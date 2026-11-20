@@ -391,70 +391,115 @@ final class TrackExtras {
 
     private void presentLyrics(LyricsDialog view, TidalClient.Track track, LyricPayload payload) {
         if (payload.data != null) {
-            boolean none = payload.data.optString("subtitles").trim().isEmpty()
-                    && payload.data.optString("lyrics").trim().isEmpty();
-            if (!none || !offerClassicalGuide(track, view)) view.display(payload.data);
+            // No sung lyrics: nothing, or only credits / a short introduction (common for NetEase classical).
+            String intro = ListeningGuide.placeholderText(
+                    payload.data.isNull("subtitles") ? "" : payload.data.optString("subtitles"),
+                    payload.data.isNull("lyrics") ? "" : payload.data.optString("lyrics"), guideSeconds(track));
+            if (intro == null) {
+                view.display(payload.data);
+                addGuideSwitch(track, view, payload.data);
+            } else if (!offerGuide(track, view, intro)) {
+                view.display(payload.data);
+            }
             return;
         }
-        if (offerClassicalGuide(track, view)) return;
+        if (offerGuide(track, view, "")) return;
         if (track.isLocal() || track.isWebdav() || track.isSmb()) {
             view.unavailable(payload.error, () -> downloadLyricsDialog(track));
         } else view.unavailable(payload.error);
     }
 
-    /** Turned on by tapping the guide button; stays on while lyrics are open, so the next movements follow. */
+    /** Turned on by tapping the guide button; stays on while lyrics are open, so the next songs follow. */
     boolean guideMode;
 
+    /** Whether a guide can be shown now: one is cached (works offline) or AI is reachable. */
+    private boolean guideAvailable(TidalClient.Track track) {
+        return ListeningGuide.cached(ui, track) != null || AiProxy.available(ui);
+    }
+
     /**
-     * Classical tracks without lyrics: offer the AI listening guide with a button (off by default).
-     * Once tapped, later classical tracks show it directly until the lyrics view closes. Nothing is
-     * offered offline unless a guide is already cached. Returns false to keep the usual view.
+     * Songs without sung lyrics (any genre): offer the AI listening guide with a button (off by
+     * default). Once tapped, later lyric-less songs show it directly until the lyrics view closes.
+     * Returns false to keep the usual view.
      */
-    boolean offerClassicalGuide(TidalClient.Track track, LyricsDialog view) {
-        if (!ClassicalGuide.isClassical(track)) return false;
-        if (ClassicalGuide.cached(ui, track) == null && !AiProxy.available(ui)) return false;
+    boolean offerGuide(TidalClient.Track track, LyricsDialog view, String intro) {
+        if (!guideAvailable(track)) return false;
         if (guideMode) {
-            showClassicalGuide(track, view);
+            showGuide(track, view, intro, () -> true);
             return true;
         }
         Runnable open = () -> {
             guideMode = true;
-            showClassicalGuide(track, view);
+            showGuide(track, view, intro, () -> true);
         };
+        // Keep the track's own introduction (NetEase) visible above the buttons.
+        String message = intro.isEmpty() ? "此歌曲暂无歌词" : intro;
         if (track.isLocal() || track.isWebdav() || track.isSmb()) {
-            view.unavailable("此歌曲暂无歌词", new String[] {"✨ AI 聆听导览", "在线搜索 / 下载歌词"},
+            view.unavailable(message, new String[] {"✨ AI 聆听导览", "在线搜索 / 下载歌词"},
                     new Runnable[] {open, () -> downloadLyricsDialog(track)});
         } else {
-            view.unavailable("此歌曲暂无歌词", new String[] {"✨ AI 聆听导览"}, new Runnable[] {open});
+            view.unavailable(message, new String[] {"✨ AI 聆听导览"}, new Runnable[] {open});
         }
         return true;
     }
 
-    /** Shows the cached guide at once, or writes one (when AI is reachable) and then shows it. */
-    void showClassicalGuide(TidalClient.Track track, LyricsDialog view) {
-        String cached = ClassicalGuide.cached(ui, track);
-        if (cached != null) {
-            view.display(guideData(cached));
-            return;
-        }
+    /**
+     * Songs with lyrics: a 「✨ 导览」 chip over the lyrics switches to the listening guide and back.
+     * It sits on the lyrics pane (not among the lyric lines), which is cleared when the song changes.
+     */
+    private void addGuideSwitch(TidalClient.Track track, LyricsDialog view, org.json.JSONObject lyrics) {
+        if (ui.lyricsPane == null || ui.lyrics != view || !guideAvailable(track)) return;
+        android.widget.TextView chip = ui.text("✨ 导览", 12, ListeningRoomColors.GOLD, true);
+        chip.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6));
+        chip.setBackground(ui.shape(ListeningRoomColors.SURFACE, 14));
+        chip.setContentDescription("切换到 AI 聆听导览");
+        boolean[] guide = {false};
+        chip.setOnClickListener(v -> {
+            if (ui.lyrics != view) return;
+            guide[0] = !guide[0];
+            chip.setText(guide[0] ? "歌词" : "✨ 导览");
+            chip.setContentDescription(guide[0] ? "切换回歌词" : "切换到 AI 聆听导览");
+            if (guide[0]) showGuide(track, view, "", () -> guide[0]);
+            else view.display(lyrics);
+        });
+        android.widget.FrameLayout.LayoutParams params = new android.widget.FrameLayout.LayoutParams(-2, -2,
+                android.view.Gravity.TOP | android.view.Gravity.END);
+        params.setMargins(0, ui.dp(6), ui.dp(6), 0);
+        ui.lyricsPane.addView(chip, params);
+    }
+
+    private long guideSeconds(TidalClient.Track track) {
         long seconds = DownloadTasks.length(track);
         if (seconds <= 0 && ui.playback != null && ui.playback.current() != null && ui.playback.current().id == track.id) {
             seconds = Math.max(0, ui.playback.player.getDuration() / 1000);
         }
-        long total = seconds;
-        view.unavailable("✨ AI 正在为这首作品编写聆听导览…");
+        return seconds;
+    }
+
+    /**
+     * Shows the cached guide at once, or writes one (when AI is reachable) and then shows it, unless
+     * {@code wanted} says the listener has switched back to the lyrics meanwhile.
+     */
+    void showGuide(TidalClient.Track track, LyricsDialog view, String intro, java.util.function.BooleanSupplier wanted) {
+        String cached = ListeningGuide.cached(ui, track);
+        if (cached != null) {
+            view.display(guideData(cached));
+            return;
+        }
+        long total = guideSeconds(track);
+        view.unavailable("✨ AI 正在为这首歌编写聆听导览…");
         ui.worker.submit(() -> {
             String lrc = null;
             try {
-                lrc = ClassicalGuide.generate(ui, track, total);
+                lrc = ListeningGuide.generate(ui, track, total, intro);
             } catch (Exception error) {
-                android.util.Log.i("ClassicalGuide", "guide unavailable: " + error.getMessage());
+                android.util.Log.i("ListeningGuide", "guide unavailable: " + error.getMessage());
             }
             String result = lrc;
             ui.runOnUiThread(() -> {
-                if (ui.lyrics != view) return;
+                if (ui.lyrics != view || !wanted.getAsBoolean()) return;
                 if (result != null) view.display(guideData(result));
-                else view.unavailable("此歌曲暂无歌词，聆听导览暂时无法生成");
+                else view.unavailable("聆听导览暂时无法生成");
             });
         });
     }
