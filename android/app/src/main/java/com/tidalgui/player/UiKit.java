@@ -96,7 +96,7 @@ abstract class UiKit extends ComponentActivity {
         for (Button button : buttons) {
             button.setMinHeight(0);
             button.setMinimumHeight(0);
-            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(-2, dp(32));
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(-2, dp(40));
             cell.setMarginEnd(dp(6));
             bar.addView(button, cell);
         }
@@ -117,8 +117,8 @@ abstract class UiKit extends ComponentActivity {
         button.setCompoundDrawablesRelativeWithIntrinsicBounds(new PlayerIcon(icon, 0x99ffffff, dp(14)), null, null, null);
         button.setCompoundDrawablePadding(dp(4));
         button.setPadding(dp(8), 0, dp(8), 0);
-        button.setMinHeight(0);
-        button.setMinimumHeight(0);
+        button.setMinHeight(dp(44));
+        button.setMinimumHeight(dp(44));
         return button;
     }
 
@@ -305,13 +305,13 @@ abstract class UiKit extends ComponentActivity {
 
     Button iconButton(String icon, String description, Runnable choose) {
         Button button = action("", description, choose);
-        PlayerIcon image = new PlayerIcon(icon, ACCENT, dp(16));
+        PlayerIcon image = new PlayerIcon(icon, ACCENT, dp(18));
         button.setCompoundDrawablesWithIntrinsicBounds(null, image, null, null);
-        button.setPadding(dp(4), dp(4), dp(4), dp(4));
-        button.setMinHeight(0);
-        button.setMinimumHeight(0);
-        button.setMinWidth(0);
-        button.setMinimumWidth(0);
+        button.setPadding(dp(10), dp(10), dp(10), dp(10));
+        button.setMinHeight(dp(44));
+        button.setMinimumHeight(dp(44));
+        button.setMinWidth(dp(44));
+        button.setMinimumWidth(dp(44));
         return button;
     }
 

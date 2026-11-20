@@ -16,6 +16,11 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    compileOptions {
+        coreLibraryDesugaringEnabled true
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
     namespace 'com.tidalgui.player'
     compileSdk 36
 
@@ -24,13 +29,14 @@ android {
         buildConfigField 'String', 'TIDAL_RELAY_ORIGIN', groovy.json.JsonOutput.toJson(relayOrigin)
         minSdk 23
         targetSdk 36
-        versionCode 70
-        versionName '0.6.60'
+        versionCode 80
+        versionName '0.6.70'
         testInstrumentationRunner "com.tidalgui.player.PlaybackSmoke"
     }
 }
 
 dependencies {
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.1.5'
     implementation 'androidx.activity:activity:1.11.0'
     implementation 'androidx.media3:media3-exoplayer:1.8.0'
     implementation 'androidx.media3:media3-exoplayer-dash:1.8.0'

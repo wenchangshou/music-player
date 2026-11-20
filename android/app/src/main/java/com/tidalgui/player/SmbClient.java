@@ -9,6 +9,7 @@ import android.provider.DocumentsContract;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -265,6 +266,52 @@ final class SmbClient {
         payload.put("file_size", item.size);
 
         return new TidalClient.Track(payload);
+    }
+
+    /** Point each song at the .lrc sitting next to it in the same listing. */
+    static void rememberLyrics(List<Item> items, List<TidalClient.Track> tracks) {
+        java.util.Map<String, String> lyrics = new java.util.HashMap<>();
+        for (Item item : items) {
+            if (item.isDirectory || item.name == null || !item.name.toLowerCase(Locale.ROOT).endsWith(".lrc")) continue;
+            lyrics.put(stripExtension(item.name).toLowerCase(Locale.ROOT), item.url);
+        }
+        for (TidalClient.Track track : tracks) {
+            String url = lyrics.get(stripExtension(track.payload.optString("file_name")).toLowerCase(Locale.ROOT));
+            if (url != null) {
+                try {
+                    track.payload.put("lrc_url", url);
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    static JSONObject lyrics(Context context, TidalClient.Track track) throws Exception {
+        String url = track.payload.optString("lrc_url");
+        if (url.isEmpty()) throw new IOException("未找到同名 LRC。下载歌词后会保存到这首歌旁边。");
+        Server server = findServer(context, track.smbServerId);
+        if (server == null) throw new IOException("找不到这首歌所在的 SMB 共享");
+        String text = readText(server, url).trim();
+        if (text.isEmpty()) throw new IOException("LRC 文件为空");
+        return new JSONObject().put("subtitles", text).put("lyrics", text);
+    }
+
+    static String readText(Server server, String url) throws Exception {
+        SmbFile file = new SmbFile(url, server.createContext());
+        if (!file.exists()) throw new IOException("未找到同名 LRC。下载歌词后会保存到这首歌旁边。");
+        try (InputStream in = file.getInputStream()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+            return out.toString(StandardCharsets.UTF_8.name());
+        }
+    }
+
+    static void writeText(Server server, String url, String text) throws Exception {
+        SmbFile file = new SmbFile(url, server.createContext());
+        try (OutputStream out = file.getOutputStream()) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        }
     }
 
     static long trackId(String identity) throws Exception {

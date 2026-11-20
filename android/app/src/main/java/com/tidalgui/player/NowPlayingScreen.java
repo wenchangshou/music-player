@@ -51,7 +51,7 @@ final class NowPlayingScreen {
         LinearLayout bar = ui.row();
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(ui.dp(6), 0, ui.dp(2), 0);
-        bar.setMinimumHeight(ui.dp(44));
+        bar.setMinimumHeight(ui.dp(52));
         ui.mini.addView(bar);
 
         ui.miniArt = ui.art(32);
@@ -97,13 +97,13 @@ final class NowPlayingScreen {
 
         if (ui.devices != null) {
             bar.addView(ui.glyph("devices", ui.remoteScreens.remoteMode() ? ACCENT : MUTED, 18, "切换播放设备", ui.remoteScreens::showDevicePicker),
-                    new LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)));
+                    new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         }
         bar.addView(ui.glyph("queue", MUTED, 18, "查看播放队列", () -> ui.open(Page.QUEUE)),
-                new LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)));
+                new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         ui.miniPlay = ui.glyph("play", INK, 18, "播放", this::toggle);
         ui.miniPlay.setBackground(ui.shape(SURFACE, 20));
-        bar.addView(ui.miniPlay, new LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)));
+        bar.addView(ui.miniPlay, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
 
         ui.miniTrack = new android.widget.FrameLayout(ui);
         ui.miniTrack.setBackgroundColor(0x22ffffff);
@@ -119,7 +119,7 @@ final class NowPlayingScreen {
         top.setGravity(Gravity.CENTER_VERTICAL);
         top.setPadding(ui.dp(12), ui.dp(2), ui.dp(12), ui.dp(2));
         top.addView(ui.iconButton("down", "收起为迷你播放", () -> showPlaybackMode(false)),
-                new LinearLayout.LayoutParams(ui.dp(32), ui.dp(32)));
+                new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
 
         LinearLayout headerCol = ui.column();
         headerCol.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -140,7 +140,7 @@ final class NowPlayingScreen {
         top.addView(ui.iconButton("more", "歌曲选项", () -> {
             if (ui.remoteScreens.remoteMode()) ui.remoteScreens.showDevicePicker();
             else if (ui.playback != null && ui.playback.current() != null) ui.catalogueScreens.trackMenu(ui.playback.current(), false);
-        }), new LinearLayout.LayoutParams(ui.dp(32), ui.dp(32)));
+        }), new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
         ui.root.addView(top);
 
         // 2. Stage FrameLayout with weight = 1f (Dynamically sized cover, no scroll overflow!)
@@ -214,13 +214,17 @@ final class NowPlayingScreen {
         ui.title = ui.single("", 17, INK, true);
         ui.subtitle = ui.single("", 12, ACCENT, false);
         ui.subtitle.setCompoundDrawablePadding(ui.dp(4));
+        ui.subtitle.setPadding(0, ui.dp(4), ui.dp(8), ui.dp(2));
+        ui.subtitle.setMinimumHeight(ui.dp(28));
         ui.subtitle.setOnClickListener(v -> {
             if (ui.remoteScreens.hasPlayingArtist()) ui.remoteScreens.openPlayingArtist();
         });
-        ui.playerAlbum = ui.single("", 11, ACCENT, false);
+        ui.playerAlbum = ui.single("", 12, ACCENT, false);
         ui.playerAlbum.setVisibility(View.GONE);
+        ui.playerAlbum.setPadding(0, ui.dp(2), ui.dp(8), ui.dp(4));
+        ui.playerAlbum.setMinimumHeight(ui.dp(28));
         ui.playerAlbum.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
-                new PlayerIcon("forward", ACCENT, ui.dp(12)), null);
+                new PlayerIcon("forward", ACCENT, ui.dp(16)), null);
         ui.playerAlbum.setCompoundDrawablePadding(ui.dp(4));
         ui.playerAlbum.setOnClickListener(v -> ui.remoteScreens.openPlayingAlbum());
 
@@ -239,15 +243,16 @@ final class NowPlayingScreen {
                 } else ui.changeFavorite(cur, !ui.favoriteIds.contains(cur.id));
             }
         });
-        titleRow.addView(ui.favorite, new LinearLayout.LayoutParams(ui.dp(32), ui.dp(32)));
+        titleRow.addView(ui.favorite, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
         body.addView(titleRow);
+        lyricTitleRow = titleRow;
 
         // 4. Hi-Fi Spec Capsule (Single-line Frosted Glass Capsule)
         LinearLayout specCard = ui.row();
         specCard.setGravity(Gravity.CENTER_VERTICAL);
         specCard.setBackground(ui.shapeWithStroke(0x18ffffff, 0x1affffff, 1, 10));
         specCard.setPadding(ui.dp(8), ui.dp(4), ui.dp(8), ui.dp(4));
-        LinearLayout.LayoutParams specLp = new LinearLayout.LayoutParams(-1, ui.dp(32));
+        LinearLayout.LayoutParams specLp = new LinearLayout.LayoutParams(-1, ui.dp(40));
         specLp.topMargin = ui.dp(6);
         specLp.bottomMargin = ui.dp(4);
         specCard.setLayoutParams(specLp);
@@ -282,6 +287,7 @@ final class NowPlayingScreen {
         ui.playerComments.setVisibility(View.GONE);
 
         body.addView(specCard);
+        lyricSpec = specCard;
 
         // 5. Seekbar & Timing
         ui.seek = new SeekBar(ui);
@@ -290,8 +296,9 @@ final class NowPlayingScreen {
         ui.seek.setProgressBackgroundTintList(ColorStateList.valueOf(0x33ffffff));
         ui.seek.setThumbTintList(ColorStateList.valueOf(GOLD));
         ui.seek.setContentDescription("播放进度");
+        ui.seek.setMinimumHeight(ui.dp(40));
         ui.seek.setPadding(ui.dp(4), 0, ui.dp(4), 0);
-        LinearLayout.LayoutParams seekLayout = new LinearLayout.LayoutParams(-1, ui.dp(24));
+        LinearLayout.LayoutParams seekLayout = new LinearLayout.LayoutParams(-1, ui.dp(40));
         seekLayout.topMargin = ui.dp(4);
         body.addView(ui.seek, seekLayout);
         ui.seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -314,10 +321,11 @@ final class NowPlayingScreen {
         time = ui.text("0:00", 10, MUTED, false);
         timing.addView(time, new LinearLayout.LayoutParams(-2, -2));
 
-        ui.playerNextTrack = ui.text("", 9, MUTED, false);
+        ui.playerNextTrack = ui.text("", 11, MUTED, false);
         ui.playerNextTrack.setGravity(Gravity.CENTER);
         ui.playerNextTrack.setSingleLine();
         ui.playerNextTrack.setEllipsize(TextUtils.TruncateAt.END);
+        ui.playerNextTrack.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6));
         ui.playerNextTrack.setOnClickListener(v -> showQueueSheet());
         timing.addView(ui.playerNextTrack, new LinearLayout.LayoutParams(0, -2, 1));
 
@@ -329,20 +337,20 @@ final class NowPlayingScreen {
         // 6. Transport Controls (Height ~48dp)
         LinearLayout transport = ui.row();
         transport.setGravity(Gravity.CENTER);
-        body.addView(transport, new LinearLayout.LayoutParams(-1, ui.dp(48)));
+        body.addView(transport, new LinearLayout.LayoutParams(-1, ui.dp(52)));
 
-        ui.shuffle = ui.glyph("shuffle", MUTED, 15, "随机播放", () -> ui.remoteScreens.control("shuffle"));
-        ui.repeat = ui.glyph("repeat", MUTED, 15, "循环模式", () -> ui.remoteScreens.control("repeat"));
-        ui.play = ui.glyph("play", BG, 18, "播放", this::toggle);
-        ui.play.setBackground(ui.shape(GOLD, 24));
+        ui.shuffle = ui.glyph("shuffle", MUTED, 18, "随机播放", () -> ui.remoteScreens.control("shuffle"));
+        ui.repeat = ui.glyph("repeat", MUTED, 18, "循环模式", () -> ui.remoteScreens.control("repeat"));
+        ui.play = ui.glyph("play", BG, 20, "播放", this::toggle);
+        ui.play.setBackground(ui.shape(GOLD, 26));
 
-        transport.addView(ui.shuffle, new LinearLayout.LayoutParams(0, ui.dp(32), 1));
-        transport.addView(ui.glyph("previous", INK, 18, "上一首", () -> ui.remoteScreens.control("previous")),
-                new LinearLayout.LayoutParams(0, ui.dp(36), 1));
-        transport.addView(ui.play, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        transport.addView(ui.glyph("next", INK, 18, "下一首", () -> ui.remoteScreens.control("next")),
-                new LinearLayout.LayoutParams(0, ui.dp(36), 1));
-        transport.addView(ui.repeat, new LinearLayout.LayoutParams(0, ui.dp(32), 1));
+        transport.addView(ui.shuffle, new LinearLayout.LayoutParams(0, ui.dp(52), 1));
+        transport.addView(ui.glyph("previous", INK, 20, "上一首", () -> ui.remoteScreens.control("previous")),
+                new LinearLayout.LayoutParams(0, ui.dp(52), 1));
+        transport.addView(ui.play, new LinearLayout.LayoutParams(ui.dp(52), ui.dp(52)));
+        transport.addView(ui.glyph("next", INK, 20, "下一首", () -> ui.remoteScreens.control("next")),
+                new LinearLayout.LayoutParams(0, ui.dp(52), 1));
+        transport.addView(ui.repeat, new LinearLayout.LayoutParams(0, ui.dp(52), 1));
 
         // 7. Extras Bottom Row (Height ~32dp, 3 refined action capsules)
         LinearLayout extras = ui.row();
@@ -354,7 +362,7 @@ final class NowPlayingScreen {
         ui.playerQueueBtn = ui.pillBtn("队列", "queue", this::showQueueSheet);
         Button notes = ui.pillBtn("手札", "note", ui.aiScreens::showNotes);
 
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, ui.dp(32), 1);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, ui.dp(44), 1);
         btnLp.setMargins(ui.dp(3), 0, ui.dp(3), 0);
         extras.addView(ui.playerLyrics, btnLp);
         extras.addView(playerDevices, btnLp);
@@ -366,6 +374,17 @@ final class NowPlayingScreen {
         ui.message.setGravity(Gravity.CENTER);
         body.addView(ui.message);
         ui.root.addView(body);
+        setLyricChrome(ui.lyricsMode);
+    }
+
+    private View lyricTitleRow;
+    private View lyricSpec;
+
+    /** While lyrics are open, the title and format rows give their space to the lyric stage. */
+    void setLyricChrome(boolean lyricsOpen) {
+        int visibility = lyricsOpen ? View.GONE : View.VISIBLE;
+        if (lyricTitleRow != null) lyricTitleRow.setVisibility(visibility);
+        if (lyricSpec != null) lyricSpec.setVisibility(visibility);
     }
 
     /** Cover-sized player, or the bottom bar. The same control is on both. */
@@ -385,12 +404,12 @@ final class NowPlayingScreen {
         chip.setTextSize(11);
         chip.setTextColor(selected ? BG : MUTED);
         chip.setBackground(selected ? ui.shape(GOLD, 12) : null);
-        chip.setPadding(ui.dp(8), 0, ui.dp(8), 0);
-        chip.setMinWidth(0);
-        chip.setMinimumWidth(0);
-        chip.setMinHeight(0);
-        chip.setMinimumHeight(0);
-        chip.setLayoutParams(new LinearLayout.LayoutParams(-2, ui.dp(24)));
+        chip.setPadding(ui.dp(14), 0, ui.dp(14), 0);
+        chip.setMinWidth(ui.dp(52));
+        chip.setMinimumWidth(ui.dp(52));
+        chip.setMinHeight(ui.dp(36));
+        chip.setMinimumHeight(ui.dp(36));
+        chip.setLayoutParams(new LinearLayout.LayoutParams(-2, ui.dp(36)));
         return chip;
     }
 
@@ -530,35 +549,47 @@ final class NowPlayingScreen {
         TidalClient api = ui.remoteScreens.tidalApi();
         if (track.tidalId > 0 && api != null) {
             long id = track.tidalId;
-            ui.worker.submit(() -> {
-                try {
-                    JSONObject data = api.lyrics(id);
-                    ui.runOnUiThread(() -> { if (ui.lyrics == view) view.display(data); });
-                } catch (Exception error) {
-                    ui.runOnUiThread(() -> { if (ui.lyrics == view) view.unavailable(UiKit.readable(error)); });
-                }
-            });
+            ui.trackExtras.loadOnce("tidal:" + id, view, () -> api.lyrics(id), NowPlayingScreen::showLyricPayload);
             return;
         }
-        if (!ui.remoteScreens.remoteHasLibrary()) {
+        if (!ui.remoteScreens.remoteHasLibrary() || ui.devices.target == null) {
             view.unavailable(ui.devices.targetName() + " 上的这首歌暂时无法读取歌词");
             return;
         }
+        String key = "remote:" + track.id;
+        TrackExtras.LyricPayload cached = ui.trackExtras.cachedLyrics(key);
+        if (cached != null) {
+            showLyricPayload(view, cached);
+            return;
+        }
+        if (!ui.trackExtras.beginLyricLoad(key)) return;
+        int epoch = ui.trackExtras.lyricEpoch(key);
         try {
             ui.devices.query(new JSONObject().put("op", "library").put("action", "lyrics").put("id", track.id),
                     (result, error) -> {
-                        if (ui.lyrics != view) return;
-                        if (!error.isEmpty()) {
-                            view.unavailable(error);
-                            return;
+                        TrackExtras.LyricPayload payload;
+                        if (!error.isEmpty()) payload = new TrackExtras.LyricPayload(null, error);
+                        else {
+                            // The device sends synced or plain lyrics as "lyrics"; the dialog parses either.
+                            String words = result.optString("lyrics");
+                            try {
+                                payload = new TrackExtras.LyricPayload(
+                                        new JSONObject().put("subtitles", words).put("lyrics", words), null);
+                            } catch (org.json.JSONException ignored) {
+                                payload = new TrackExtras.LyricPayload(null, "歌词内容无法解析");
+                            }
                         }
-                        // The device sends synced or plain lyrics as "lyrics"; the dialog parses either.
-                        String words = result.optString("lyrics");
-                        try {
-                            view.display(new JSONObject().put("subtitles", words).put("lyrics", words));
-                        } catch (org.json.JSONException ignored) {}
+                        ui.trackExtras.finishLoad(key, epoch, payload, NowPlayingScreen::showLyricPayload);
                     });
-        } catch (org.json.JSONException ignored) {}
+        } catch (org.json.JSONException ignored) {
+            ui.trackExtras.finishLoad(key, epoch, new TrackExtras.LyricPayload(null, "歌词内容无法解析"),
+                    NowPlayingScreen::showLyricPayload);
+        }
+    }
+
+    private static void showLyricPayload(LyricsDialog view, TrackExtras.LyricPayload payload) {
+        if (payload.data != null) view.display(payload.data);
+        else view.unavailable(payload.error);
     }
 
     void audioInfoRow(LinearLayout parent, String left, String leftValue, String right, String rightValue) {

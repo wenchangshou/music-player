@@ -54,6 +54,7 @@ final class WebDavScreens {
         topBar.addView(ui.text("已配置的 WebDAV 服务器", 16, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
         topBar.addView(ui.withIcon(ui.secondary("添加服务器", () -> showEditWebDavServer(null)), "plus", ACCENT));
         ui.content.addView(topBar);
+        showFavoriteFolders();
 
         if (servers.isEmpty()) {
             ui.empty("尚未添加 WebDAV 服务器", "支持连接群晖、威联通、AList、坚果云等任意 WebDAV 服务，直接流式播放网络音频。");
@@ -98,6 +99,9 @@ final class WebDavScreens {
         TextView pathView = ui.single(pathDisplay, 13, MUTED, false);
         pathView.setPadding(ui.dp(12), 0, ui.dp(8), 0);
         navBar.addView(pathView, new LinearLayout.LayoutParams(0, -2, 1));
+        navBar.addView(folderHeart(ui.webdavCurrentServer.id,
+                ui.webdavCurrentPath == null || ui.webdavCurrentPath.isEmpty() ? "/" : ui.webdavCurrentPath,
+                webdavTitle(), ui.webdavCurrentServer.name));
         navBar.addView(ui.iconButton("refresh", "刷新", this::loadWebDavDirectory));
         ui.content.addView(navBar);
 
@@ -116,10 +120,13 @@ final class WebDavScreens {
                     audioTracks.add(WebDavClient.toTrack(ui.webdavCurrentServer, item, folderName));
                 } catch (Exception ignored) {}
             }
+            WebDavClient.rememberLyrics(ui.webdavItems, audioTracks);
             Button playAll = ui.withIcon(ui.primary("播放全部 (" + audioTracks.size() + ")", () -> ui.catalogueScreens.playList(audioTracks, 0, false)), "play", BG);
             Button random = ui.withIcon(ui.secondary("随机", () -> ui.catalogueScreens.playList(audioTracks, 0, true)), "shuffle", ACCENT);
             Button downloadAll = ui.withIcon(ui.secondary("下载本目录", () -> downloadWebDavDirectory(ui.webdavCurrentServer, folderName, audioItems)), "download", ACCENT);
-            ui.content.addView(ui.toolbar(playAll, random, downloadAll));
+            List<TidalClient.Track> lyricTracks = audioTracks;
+            Button lyrics = ui.withIcon(ui.secondary("补全歌词", () -> ui.trackExtras.fillRemoteLyrics(lyricTracks, this::loadWebDavDirectory)), "lyrics", ACCENT);
+            ui.content.addView(ui.toolbar(playAll, random, downloadAll, lyrics));
         }
 
         if (webdavLoading) {
@@ -146,6 +153,7 @@ final class WebDavScreens {
                     loadWebDavDirectory();
                 });
                 ((ImageView) row.getChildAt(0)).setImageDrawable(new PlayerIcon("folder", ACCENT, ui.dp(22)));
+                row.addView(folderHeart(ui.webdavCurrentServer.id, dir.path, dir.name, ui.webdavCurrentServer.name));
                 ui.content.addView(row);
             }
         }
@@ -159,6 +167,7 @@ final class WebDavScreens {
                     audioTracks.add(WebDavClient.toTrack(ui.webdavCurrentServer, item, folderName));
                 } catch (Exception ignored) {}
             }
+            WebDavClient.rememberLyrics(ui.webdavItems, audioTracks);
 
             for (int i = 0; i < audioTracks.size(); i++) {
                 int at = i;
@@ -348,6 +357,8 @@ final class WebDavScreens {
         actions.add(() -> { if (ui.playback != null) { ui.playback.enqueue(track, true); ui.toast("已加入下一首"); } });
         choices.add("追加到队列");
         actions.add(() -> { if (ui.playback != null) { ui.playback.enqueue(track, false); ui.toast("已加入队列"); } });
+        choices.add("下载/匹配歌词");
+        actions.add(() -> ui.trackExtras.downloadLyricsDialog(track));
 
         WebDavClient.Server targetServer = ui.webdavCurrentServer;
         if (targetServer == null) {
@@ -437,5 +448,45 @@ final class WebDavScreens {
                     })
                     .show();
         });
+    }
+
+    private void showFavoriteFolders() {
+        List<RemoteFolders.Folder> folders = RemoteFolders.load(ui, "webdav");
+        if (folders.isEmpty()) return;
+        ui.section("收藏的目录");
+        List<WebDavClient.Server> servers = WebDavClient.loadServers(ui);
+        for (RemoteFolders.Folder folder : folders) {
+            LinearLayout row = ui.entry(folder.name, folder.serverName, "", () -> openFavorite(folder, servers));
+            ((ImageView) row.getChildAt(0)).setImageDrawable(new PlayerIcon("heart-filled", ACCENT, ui.dp(22)));
+            row.addView(folderHeart(folder.serverId, folder.path, folder.name, folder.serverName));
+            ui.content.addView(row);
+        }
+    }
+
+    private void openFavorite(RemoteFolders.Folder folder, List<WebDavClient.Server> servers) {
+        WebDavClient.Server server = null;
+        for (WebDavClient.Server candidate : servers) {
+            if (candidate.id.equals(folder.serverId)) server = candidate;
+        }
+        if (server == null) {
+            ui.toast("这台服务器已经删除");
+            return;
+        }
+        ui.webdavCurrentServer = server;
+        ui.webdavCurrentPath = folder.path;
+        loadWebDavDirectory();
+    }
+
+    private android.widget.ImageButton folderHeart(String serverId, String path, String name, String serverName) {
+        boolean saved = RemoteFolders.contains(ui, "webdav", serverId, path);
+        android.widget.ImageButton heart = ui.glyph(saved ? "heart-filled" : "heart", saved ? ACCENT : MUTED, 18,
+                saved ? "取消收藏目录" : "收藏目录", () -> {
+                    boolean now = RemoteFolders.toggle(ui, new RemoteFolders.Folder(
+                            "webdav", serverId, path, name, serverName));
+                    ui.toast(now ? "已收藏目录" : "已取消收藏");
+                    ui.render();
+                });
+        heart.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
+        return heart;
     }
 }

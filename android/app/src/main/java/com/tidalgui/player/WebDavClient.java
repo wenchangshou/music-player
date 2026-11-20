@@ -339,6 +339,63 @@ final class WebDavClient {
         return new TidalClient.Track(payload);
     }
 
+    /** Point each song at the .lrc sitting next to it in the same listing. */
+    static void rememberLyrics(List<Item> items, List<TidalClient.Track> tracks) {
+        java.util.Map<String, String> lyrics = new java.util.HashMap<>();
+        for (Item item : items) {
+            if (item.isDirectory || item.name == null || !item.name.toLowerCase(Locale.ROOT).endsWith(".lrc")) continue;
+            lyrics.put(stripExtension(item.name).toLowerCase(Locale.ROOT), item.url);
+        }
+        for (TidalClient.Track track : tracks) {
+            String url = lyrics.get(stripExtension(track.payload.optString("file_name")).toLowerCase(Locale.ROOT));
+            if (url != null) {
+                try {
+                    track.payload.put("lrc_url", url);
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    /** The .lrc address beside an audio URL, whether or not the file exists yet. */
+    static String siblingLrcUrl(String audioUrl) {
+        if (audioUrl == null || audioUrl.isEmpty()) return "";
+        int query = audioUrl.indexOf('?');
+        String path = query >= 0 ? audioUrl.substring(0, query) : audioUrl;
+        String tail = query >= 0 ? audioUrl.substring(query) : "";
+        int slash = path.lastIndexOf('/');
+        int dot = path.lastIndexOf('.');
+        return (dot > slash ? path.substring(0, dot) : path) + ".lrc" + tail;
+    }
+
+    static org.json.JSONObject lyrics(TidalClient.Track track) throws Exception {
+        String url = track.payload.optString("lrc_url");
+        if (url.isEmpty()) throw new IOException("未找到同名 LRC。下载歌词后会保存到这首歌旁边。");
+        String text = readText(url, track.webdavAuth).trim();
+        if (text.isEmpty()) throw new IOException("LRC 文件为空");
+        return new org.json.JSONObject().put("subtitles", text).put("lyrics", text);
+    }
+
+    static String readText(String url, String auth) throws IOException {
+        Request.Builder builder = new Request.Builder().url(url);
+        if (auth != null && !auth.isEmpty()) builder.header("Authorization", auth);
+        try (Response response = HTTP.newCall(builder.build()).execute()) {
+            if (response.code() == 404) throw new IOException("未找到同名 LRC。下载歌词后会保存到这首歌旁边。");
+            if (!response.isSuccessful() || response.body() == null) {
+                throw new IOException("读取歌词失败 (HTTP " + response.code() + ")");
+            }
+            return new String(response.body().bytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    static void writeText(String url, String auth, String text) throws IOException {
+        RequestBody body = RequestBody.create(text, MediaType.parse("text/plain; charset=utf-8"));
+        Request.Builder builder = new Request.Builder().url(url).put(body);
+        if (auth != null && !auth.isEmpty()) builder.header("Authorization", auth);
+        try (Response response = HTTP.newCall(builder.build()).execute()) {
+            if (!response.isSuccessful()) throw new IOException("保存歌词失败 (HTTP " + response.code() + ")");
+        }
+    }
+
     static long trackId(String identity) throws Exception {
         long bits = ByteBuffer.wrap(MessageDigest.getInstance("SHA-256")
                 .digest(identity.getBytes(StandardCharsets.UTF_8))).getLong();

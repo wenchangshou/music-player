@@ -404,7 +404,7 @@ final class CatalogueScreens {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(ui.dp(8), ui.dp(4), ui.dp(6), ui.dp(4));
         row.setBackground(ui.shape(SURFACE, 8));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, ui.dp(48));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, ui.dp(56));
         params.bottomMargin = ui.dp(3);
         row.setLayoutParams(params);
 
@@ -462,7 +462,7 @@ final class CatalogueScreens {
         }
 
         row.addView(ui.iconButton("more", "更多 " + track.title, () -> trackMenu(track, favoriteList)),
-                new LinearLayout.LayoutParams(ui.dp(28), ui.dp(28)));
+                new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
         return row;
     }
 
@@ -472,7 +472,7 @@ final class CatalogueScreens {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(ui.dp(8), ui.dp(4), ui.dp(6), ui.dp(4));
         row.setBackground(ui.shape(SURFACE, 8));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, ui.dp(44));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, ui.dp(56));
         params.bottomMargin = ui.dp(2);
         row.setLayoutParams(params);
 
@@ -513,7 +513,7 @@ final class CatalogueScreens {
         }
 
         row.addView(ui.iconButton("more", "更多 " + track.title, () -> trackMenu(track, false)),
-                new LinearLayout.LayoutParams(ui.dp(28), ui.dp(28)));
+                new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
         return row;
     }
 

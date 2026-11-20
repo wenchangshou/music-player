@@ -110,7 +110,7 @@ final class LyricsFill {
 
     /** Find and save the lyrics of one song; false when none of the matching results has synced lyrics. */
     boolean fill(TidalClient.Track song) throws Exception {
-        if (!song.payload.optString("lrc_uri").isEmpty()) return true;
+        if (hasLyrics(song)) return true;
         for (Candidate candidate : candidates(song)) {
             if (!candidate.match) continue;
             String lyrics = synced(fetch(candidate.source, candidate.track.id));
@@ -118,8 +118,27 @@ final class LyricsFill {
             save(song, lyrics);
             return true;
         }
-        playback.localLibrary.lyricsFound(song.id, null);
+        if (!song.isWebdav() && !song.isSmb()) playback.localLibrary.lyricsFound(song.id, null);
         return false;
+    }
+
+    private void rememberRemoteLyrics(TidalClient.Track song, String dest) throws Exception {
+        song.payload.put("lrc_url", dest);
+        stampLyrics(playback.queue, song.id, dest);
+        stampLyrics(playback.history, song.id, dest);
+    }
+
+    private static void stampLyrics(List<TidalClient.Track> tracks, long id, String dest) {
+        for (TidalClient.Track track : tracks) {
+            if (track.id != id) continue;
+            try {
+                track.payload.put("lrc_url", dest);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private static boolean hasLyrics(TidalClient.Track song) {
+        return !song.payload.optString("lrc_uri").isEmpty() || !song.payload.optString("lrc_url").isEmpty();
     }
 
     /** TIDAL and NetEase results for the song, matching ones (same title, artist and length) first. */
@@ -208,8 +227,25 @@ final class LyricsFill {
         return SYNCED.matcher(text).find() ? text.trim() : "";
     }
 
-    /** Save lyrics as the song's .lrc, replacing an earlier one. */
+    /** Save lyrics as the song's .lrc, replacing an earlier one. Remote songs get the file beside them. */
     void save(TidalClient.Track song, String lyrics) throws Exception {
+        if (song.isWebdav()) {
+            String dest = song.payload.optString("lrc_url");
+            if (dest.isEmpty()) dest = WebDavClient.siblingLrcUrl(song.webdavUrl);
+            if (dest.isEmpty()) throw new IOException("无法确定歌词要保存的位置");
+            WebDavClient.writeText(dest, song.webdavAuth, lyrics);
+            rememberRemoteLyrics(song, dest);
+            return;
+        }
+        if (song.isSmb()) {
+            SmbClient.Server server = SmbClient.findServer(playback, song.smbServerId);
+            if (server == null) throw new IOException("找不到这首歌所在的 SMB 共享");
+            String dest = song.payload.optString("lrc_url");
+            if (dest.isEmpty()) dest = WebDavClient.siblingLrcUrl(song.smbUrl);
+            SmbClient.writeText(server, dest, lyrics);
+            rememberRemoteLyrics(song, dest);
+            return;
+        }
         Uri audio = song.localUri;
         if (audio == null || !DocumentsContract.isDocumentUri(playback, audio)
                 || !"tree".equals(audio.getPathSegments().get(0))) {

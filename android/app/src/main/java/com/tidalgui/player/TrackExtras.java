@@ -6,15 +6,53 @@ import androidx.media3.common.util.UnstableApi;
 import org.json.JSONObject;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /** Part of {@link MainActivity}: TrackExtras. */
 @UnstableApi
 final class TrackExtras {
     final MainActivity ui;
+    /** Lyrics fetched this session, so leaving the player and coming back does not ask again. */
+    private final Map<String, LyricPayload> lyricCache = new LinkedHashMap<>(16, 0.75f, true);
+    private final Map<String, Integer> lyricEpoch = new HashMap<>();
+    private final Set<String> lyricLoading = new HashSet<>();
+    private static final int LYRIC_CACHE_LIMIT = 40;
+
+    static final class LyricPayload {
+        final JSONObject data;
+        final String error;
+
+        LyricPayload(JSONObject data, String error) {
+            this.data = data;
+            this.error = error;
+        }
+    }
+
+    interface LyricFetch { JSONObject fetch() throws Exception; }
 
     TrackExtras(MainActivity ui) {
         this.ui = ui;
+    }
+
+    static String lyricKey(TidalClient.Track track) {
+        String kind = track.isLocal() ? "local" : track.isNetease() ? "netease"
+                : track.isWebdav() ? "webdav" : track.isSmb() ? "smb" : "tidal";
+        return kind + ":" + track.id;
+    }
+
+    /** Drop a saved result so the next open reads the file again, after a lyric download. */
+    void dropLyrics(TidalClient.Track track) {
+        if (track == null) return;
+        String key = lyricKey(track);
+        lyricCache.remove(key);
+        lyricEpoch.merge(key, 1, Integer::sum);
+        lyricLoading.remove(key);
     }
 
 
@@ -111,6 +149,7 @@ final class TrackExtras {
                 ui.runOnUiThread(() -> {
                     if (ui.isDestroyed()) return;
                     ui.toast("歌词已保存为同名 LRC 文件");
+                    dropLyrics(track);
                     if (ui.playback != null && ui.playback.current() != null && ui.playback.current().id == track.id) {
                         if (ui.lyricsMode) showLyrics();
                     }
@@ -194,6 +233,7 @@ final class TrackExtras {
             ui.lyricsPane.setVisibility(View.GONE);
         }
         if (ui.cover != null) ui.cover.setVisibility(View.VISIBLE);
+        ui.nowPlaying.setLyricChrome(false);
     }
 
     /** Put lyrics for {@code track} in place of the cover; they reload when the track changes. */
@@ -215,6 +255,7 @@ final class TrackExtras {
         ui.lyricsPane.addView(view.view(), new android.widget.FrameLayout.LayoutParams(-1, -1));
         ui.lyricsPane.setVisibility(View.VISIBLE);
         ui.cover.setVisibility(View.INVISIBLE);
+        ui.nowPlaying.setLyricChrome(true);
         return view;
     }
 
@@ -237,27 +278,128 @@ final class TrackExtras {
                 ui.playback.player.seekTo(millis);
             }
         });
-        ui.worker.submit(() -> {
-            try {
-                org.json.JSONObject data = track.isLocal()
-                        ? LocalMusicFiles.lyrics(ui.getContentResolver(), library.latest(track)) : track.isNetease() ? netease.lyrics(track.id) : api.lyrics(track.id);
-                ui.runOnUiThread(() -> {
-                    if (ui.lyrics != view) return;
-                    boolean none = data.optString("subtitles").trim().isEmpty() && data.optString("lyrics").trim().isEmpty();
-                    if (!none || !offerClassicalGuide(track, view)) view.display(data);
-                });
-            } catch (Exception error) {
-                ui.runOnUiThread(() -> {
-                    if (ui.lyrics == view && !offerClassicalGuide(track, view)) {
-                        if (track.isLocal()) {
-                            view.unavailable(UiKit.readable(error), () -> downloadLyricsDialog(track));
-                        } else {
-                            view.unavailable(UiKit.readable(error));
+        loadOnce(lyricKey(track), view, () -> {
+            if (track.isLocal()) return LocalMusicFiles.lyrics(ui.getContentResolver(), library.latest(track));
+            if (track.isWebdav()) return WebDavClient.lyrics(track);
+            if (track.isSmb()) return SmbClient.lyrics(ui, track);
+            return track.isNetease() ? netease.lyrics(track.id) : api.lyrics(track.id);
+        }, (shown, payload) -> presentLyrics(shown, track, payload));
+    }
+
+    /** Search TIDAL and NetEase, then save a .lrc beside each song in this WebDAV or SMB folder. */
+    void fillRemoteLyrics(List<TidalClient.Track> tracks, Runnable refresh) {
+        if (ui.playback == null) {
+            ui.toast("播放服务正在启动，请重试");
+            return;
+        }
+        List<TidalClient.Track> missing = new ArrayList<>();
+        for (TidalClient.Track track : tracks) {
+            if (track.payload.optString("lrc_url").isEmpty()) missing.add(track);
+        }
+        if (missing.isEmpty()) {
+            ui.toast("这个目录的歌曲都已有歌词");
+            return;
+        }
+        new AlertDialog.Builder(ui).setTitle("补全歌词")
+                .setMessage("为 " + missing.size() + " 首还没有歌词的歌曲，从 TIDAL 和网易云查找，并保存到这个目录。")
+                .setPositiveButton("开始", (dialog, which) -> {
+                    ui.toast("正在补全这个目录的歌词");
+                    ui.worker.submit(() -> {
+                        LyricsFill fill = LyricsFill.get(ui.playback);
+                        int saved = 0;
+                        for (TidalClient.Track track : missing) {
+                            try {
+                                if (fill.fill(track)) saved++;
+                            } catch (Exception ignored) {}
+                            dropLyrics(track);
                         }
-                    }
-                });
+                        int count = saved;
+                        ui.handler.post(() -> {
+                            if (ui.isDestroyed()) return;
+                            ui.toast("已保存 " + count + " 首歌词到这个目录");
+                            if (refresh != null) refresh.run();
+                        });
+                    });
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    /**
+     * Fetch lyrics for {@code key} at most once this session. A later player screen reuses the
+     * stored text, including a failure, until {@link #dropLyrics} after a new file is saved.
+     */
+    void loadOnce(String key, LyricsDialog view, LyricFetch fetch,
+            java.util.function.BiConsumer<LyricsDialog, LyricPayload> apply) {
+        LyricPayload cached = lyricCache.get(key);
+        if (cached != null) {
+            apply.accept(view, cached);
+            return;
+        }
+        if (!lyricLoading.add(key)) return;
+        int epoch = lyricEpoch.getOrDefault(key, 0);
+        ui.worker.submit(() -> {
+            LyricPayload payload;
+            try {
+                payload = new LyricPayload(fetch.fetch(), null);
+            } catch (Exception error) {
+                payload = new LyricPayload(null, UiKit.readable(error));
             }
+            LyricPayload ready = payload;
+            ui.runOnUiThread(() -> finishLoad(key, epoch, ready, apply));
         });
+    }
+
+    /** Store a result that arrived on the main thread, from a worker or a remote query. */
+    void finishLoad(String key, int epoch, LyricPayload payload,
+            java.util.function.BiConsumer<LyricsDialog, LyricPayload> apply) {
+        if (ui.isDestroyed() || lyricEpoch.getOrDefault(key, 0) != epoch) return;
+        lyricLoading.remove(key);
+        lyricCache.put(key, payload);
+        while (lyricCache.size() > LYRIC_CACHE_LIMIT) {
+            Iterator<String> oldest = lyricCache.keySet().iterator();
+            oldest.next();
+            oldest.remove();
+        }
+        if (!ui.lyricsMode || ui.lyrics == null || !lyricsStillFor(key)) return;
+        apply.accept(ui.lyrics, payload);
+    }
+
+    int lyricEpoch(String key) {
+        return lyricEpoch.getOrDefault(key, 0);
+    }
+
+    boolean beginLyricLoad(String key) {
+        return lyricCache.get(key) == null && lyricLoading.add(key);
+    }
+
+    LyricPayload cachedLyrics(String key) {
+        return lyricCache.get(key);
+    }
+
+    private boolean lyricsStillFor(String key) {
+        if (ui.remoteScreens.remoteMode()) {
+            RemoteDevices.State state = ui.devices == null ? null : ui.devices.state;
+            RemoteDevices.Track playing = state == null ? null : state.current();
+            if (playing == null) return false;
+            String now = playing.tidalId > 0 ? "tidal:" + playing.tidalId : "remote:" + playing.id;
+            return key.equals(now);
+        }
+        TidalClient.Track current = ui.playback == null ? null : ui.playback.current();
+        return current != null && key.equals(lyricKey(current));
+    }
+
+    private void presentLyrics(LyricsDialog view, TidalClient.Track track, LyricPayload payload) {
+        if (payload.data != null) {
+            boolean none = payload.data.optString("subtitles").trim().isEmpty()
+                    && payload.data.optString("lyrics").trim().isEmpty();
+            if (!none || !offerClassicalGuide(track, view)) view.display(payload.data);
+            return;
+        }
+        if (offerClassicalGuide(track, view)) return;
+        if (track.isLocal() || track.isWebdav() || track.isSmb()) {
+            view.unavailable(payload.error, () -> downloadLyricsDialog(track));
+        } else view.unavailable(payload.error);
     }
 
     /** Turned on by tapping the guide button; stays on while lyrics are open, so the next movements follow. */
@@ -279,7 +421,7 @@ final class TrackExtras {
             guideMode = true;
             showClassicalGuide(track, view);
         };
-        if (track.isLocal()) {
+        if (track.isLocal() || track.isWebdav() || track.isSmb()) {
             view.unavailable("此歌曲暂无歌词", new String[] {"✨ AI 聆听导览", "在线搜索 / 下载歌词"},
                     new Runnable[] {open, () -> downloadLyricsDialog(track)});
         } else {

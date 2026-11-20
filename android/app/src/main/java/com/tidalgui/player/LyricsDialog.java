@@ -68,7 +68,7 @@ final class LyricsDialog {
         scroll.setMinimumHeight(dp(170));
         scroll.addView(body);
         if (inline) {
-            body.setPadding(dp(28), dp(120), dp(28), dp(120));
+            body.setPadding(dp(28), dp(48), dp(28), dp(160));
             body.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
             scroll.setVerticalScrollBarEnabled(false);
             scroll.setFillViewport(true);

@@ -55,6 +55,7 @@ final class SmbScreens {
         topBar.addView(ui.text("已配置的 SMB 共享服务器", 16, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
         topBar.addView(ui.withIcon(ui.secondary("添加共享", () -> showEditSmbServer(null)), "plus", ACCENT));
         ui.content.addView(topBar);
+        showFavoriteFolders();
 
         if (servers.isEmpty()) {
             ui.empty("尚未添加 SMB 共享", "连接 Windows 电脑、NAS、路由器等局域网共享文件夹，直接流式播放网络音频与下载。");
@@ -102,6 +103,7 @@ final class SmbScreens {
         TextView pathView = ui.single(pathDisplay, 13, MUTED, false);
         pathView.setPadding(ui.dp(12), 0, ui.dp(8), 0);
         navBar.addView(pathView, new LinearLayout.LayoutParams(0, -2, 1));
+        navBar.addView(folderHeart(ui.smbCurrentServer.id, cur, smbTitle(), ui.smbCurrentServer.name));
         navBar.addView(ui.iconButton("refresh", "刷新", this::loadSmbDirectory));
         ui.content.addView(navBar);
 
@@ -120,10 +122,13 @@ final class SmbScreens {
                     audioTracks.add(SmbClient.toTrack(ui.smbCurrentServer, item, folderName));
                 } catch (Exception ignored) {}
             }
+            SmbClient.rememberLyrics(ui.smbItems, audioTracks);
             Button playAll = ui.withIcon(ui.primary("播放全部 (" + audioTracks.size() + ")", () -> ui.catalogueScreens.playList(audioTracks, 0, false)), "play", BG);
             Button random = ui.withIcon(ui.secondary("随机", () -> ui.catalogueScreens.playList(audioTracks, 0, true)), "shuffle", ACCENT);
             Button downloadAll = ui.withIcon(ui.secondary("下载本目录", () -> downloadSmbDirectory(ui.smbCurrentServer, folderName, audioItems)), "download", ACCENT);
-            ui.content.addView(ui.toolbar(playAll, random, downloadAll));
+            List<TidalClient.Track> lyricTracks = audioTracks;
+            Button lyrics = ui.withIcon(ui.secondary("补全歌词", () -> ui.trackExtras.fillRemoteLyrics(lyricTracks, this::loadSmbDirectory)), "lyrics", ACCENT);
+            ui.content.addView(ui.toolbar(playAll, random, downloadAll, lyrics));
         }
 
         if (smbLoading) {
@@ -150,6 +155,7 @@ final class SmbScreens {
                     loadSmbDirectory();
                 });
                 ((ImageView) row.getChildAt(0)).setImageDrawable(new PlayerIcon("folder", ACCENT, ui.dp(22)));
+                row.addView(folderHeart(ui.smbCurrentServer.id, dir.url, dir.name, ui.smbCurrentServer.name));
                 ui.content.addView(row);
             }
         }
@@ -163,6 +169,7 @@ final class SmbScreens {
                     audioTracks.add(SmbClient.toTrack(ui.smbCurrentServer, item, folderName));
                 } catch (Exception ignored) {}
             }
+            SmbClient.rememberLyrics(ui.smbItems, audioTracks);
 
             for (int i = 0; i < audioTracks.size(); i++) {
                 int at = i;
@@ -401,6 +408,8 @@ final class SmbScreens {
         actions.add(() -> { if (ui.playback != null) { ui.playback.enqueue(track, true); ui.toast("已加入下一首"); } });
         choices.add("追加到队列");
         actions.add(() -> { if (ui.playback != null) { ui.playback.enqueue(track, false); ui.toast("已加入队列"); } });
+        choices.add("下载/匹配歌词");
+        actions.add(() -> ui.trackExtras.downloadLyricsDialog(track));
 
         SmbClient.Server targetServer = ui.smbCurrentServer;
         if (targetServer == null) {
@@ -501,5 +510,45 @@ final class SmbScreens {
         } catch (Exception ignored) {
             return path;
         }
+    }
+
+    private void showFavoriteFolders() {
+        List<RemoteFolders.Folder> folders = RemoteFolders.load(ui, "smb");
+        if (folders.isEmpty()) return;
+        ui.section("收藏的目录");
+        List<SmbClient.Server> servers = SmbClient.loadServers(ui);
+        for (RemoteFolders.Folder folder : folders) {
+            LinearLayout row = ui.entry(folder.name, folder.serverName, "", () -> openFavorite(folder, servers));
+            ((ImageView) row.getChildAt(0)).setImageDrawable(new PlayerIcon("heart-filled", ACCENT, ui.dp(22)));
+            row.addView(folderHeart(folder.serverId, folder.path, folder.name, folder.serverName));
+            ui.content.addView(row);
+        }
+    }
+
+    private void openFavorite(RemoteFolders.Folder folder, List<SmbClient.Server> servers) {
+        SmbClient.Server server = null;
+        for (SmbClient.Server candidate : servers) {
+            if (candidate.id.equals(folder.serverId)) server = candidate;
+        }
+        if (server == null) {
+            ui.toast("这台共享已经删除");
+            return;
+        }
+        ui.smbCurrentServer = server;
+        ui.smbCurrentPath = folder.path;
+        loadSmbDirectory();
+    }
+
+    private android.widget.ImageButton folderHeart(String serverId, String path, String name, String serverName) {
+        boolean saved = RemoteFolders.contains(ui, "smb", serverId, path);
+        android.widget.ImageButton heart = ui.glyph(saved ? "heart-filled" : "heart", saved ? ACCENT : MUTED, 18,
+                saved ? "取消收藏目录" : "收藏目录", () -> {
+                    boolean now = RemoteFolders.toggle(ui, new RemoteFolders.Folder(
+                            "smb", serverId, path, name, serverName));
+                    ui.toast(now ? "已收藏目录" : "已取消收藏");
+                    ui.render();
+                });
+        heart.setLayoutParams(new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
+        return heart;
     }
 }

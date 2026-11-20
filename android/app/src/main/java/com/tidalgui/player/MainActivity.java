@@ -512,21 +512,21 @@ public final class MainActivity extends UiKit {
                 chip.setBackground(shape(ACCENT, 14));
                 chip.setTextColor(BG);
             }
-            LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(-2, dp(30));
+            LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(-2, dp(40));
             chipLayout.setMarginEnd(dp(4));
             header.addView(chip, chipLayout);
         }
         if (page == Page.HOME || page == Page.SOURCES) {
-            header.addView(glyph("download", INK, 17, "下载管理", () -> open(Page.DOWNLOADS)),
-                    new LinearLayout.LayoutParams(dp(34), dp(34)));
-            header.addView(glyph("settings", INK, 17, "设置", () -> open(Page.SETTINGS)),
-                    new LinearLayout.LayoutParams(dp(34), dp(34)));
+            header.addView(glyph("download", INK, 18, "下载管理", () -> open(Page.DOWNLOADS)),
+                    new LinearLayout.LayoutParams(dp(44), dp(44)));
+            header.addView(glyph("settings", INK, 18, "设置", () -> open(Page.SETTINGS)),
+                    new LinearLayout.LayoutParams(dp(44), dp(44)));
         }
         if (page == Page.LOCAL && !subpage && !remoteScreens.remoteMode()) {
             header.addView(glyph("plus", INK, 18, "导入本地音乐", localScreens::importMenu),
-                    new LinearLayout.LayoutParams(dp(40), dp(40)));
+                    new LinearLayout.LayoutParams(dp(44), dp(44)));
             header.addView(glyph("more", INK, 18, "音乐库工具", localScreens::libraryTools),
-                    new LinearLayout.LayoutParams(dp(40), dp(40)));
+                    new LinearLayout.LayoutParams(dp(44), dp(44)));
         }
         if (page == Page.SEARCH) buildSearch();
         if (remoteScreens.remoteMode()) remoteScreens.remoteBanner();
@@ -745,7 +745,7 @@ public final class MainActivity extends UiKit {
             tab.setCompoundDrawablePadding(dp(2));
             tab.setPadding(0, dp(4), 0, dp(2));
             if (selected) tab.setBackground(shapeWithStroke(RAISED, 0x22d4a359, 1, 10));
-            nav.addView(tab, new LinearLayout.LayoutParams(0, dp(44), 1));
+            nav.addView(tab, new LinearLayout.LayoutParams(0, dp(52), 1));
         }
         root.addView(nav);
     }
