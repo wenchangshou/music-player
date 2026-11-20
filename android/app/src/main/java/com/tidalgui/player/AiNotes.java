@@ -47,8 +47,12 @@ final class AiNotes {
     static String read(Context context, String key) {
         File f = file(context, key);
         if (!f.isFile()) return null;
-        try {
-            return new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+        // java.nio.file needs Android 8; plain streams work on every supported version.
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            for (int n; (n = in.read(buffer)) != -1; ) out.write(buffer, 0, n);
+            return out.toString("UTF-8");
         } catch (IOException error) {
             return null;
         }

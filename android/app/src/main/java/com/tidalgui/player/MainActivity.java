@@ -56,6 +56,7 @@ public final class MainActivity extends UiKit {
     final ImportExport importExport = new ImportExport(this);
     final NowPlayingScreen nowPlaying = new NowPlayingScreen(this);
     final AiScreens aiScreens = new AiScreens(this);
+    final ForYouScreens forYou = new ForYouScreens(this);
 
     static final int IMPORT_SESSION = 1;
     static final int IMPORT_AUDIO = 2;

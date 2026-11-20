@@ -328,6 +328,7 @@ final class NowPlayingScreen {
         ui.playerNextTrack.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6));
         ui.playerNextTrack.setOnClickListener(v -> showQueueSheet());
         timing.addView(ui.playerNextTrack, new LinearLayout.LayoutParams(0, -2, 1));
+        timing.addView(ui.forYou.suggestButton(), new LinearLayout.LayoutParams(-2, -2));
 
         ui.total = ui.text("0:00", 10, MUTED, false);
         ui.total.setGravity(Gravity.END);

@@ -123,6 +123,8 @@ public final class PlaybackService extends MediaSessionService {
     private String autoDjKey = "";
     private final java.util.Set<Long> autoDjAdded = new java.util.HashSet<>();
     private final ExecutorService aiWorker = Executors.newSingleThreadExecutor();
+    /** The current song's play, written to the listening log when another song becomes current. */
+    private final ListeningLog.Session listening = new ListeningLog.Session();
 
     @Override public void onCreate() {
         super.onCreate();
@@ -189,6 +191,7 @@ public final class PlaybackService extends MediaSessionService {
             }
 
             @Override public void onIsPlayingChanged(boolean playing) {
+                listening.playing(playing, player.getDuration());
                 main.removeCallbacks(saveCheckpoint);
                 saveProgress();
                 if (playing) {
@@ -1182,7 +1185,25 @@ public final class PlaybackService extends MediaSessionService {
 
     void changed() {
         if (listener != null) listener.run();
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            main.post(this::afterChange);
+            return;
+        }
+        afterChange();
+    }
+
+    private void afterChange() {
+        trackListening();
         maybeAutoDj();
+    }
+
+    /** Ends the previous song's play in the listening log once a different song is current. */
+    private void trackListening() {
+        TidalClient.Track now = index >= 0 && index < queue.size() ? queue.get(index) : null;
+        TidalClient.Track logged = listening.track;
+        if (now == null ? logged == null : logged != null && logged.id == now.id) return;
+        ListeningLog.Entry done = now == null ? listening.finish() : listening.switchTo(now, player.isPlaying());
+        ListeningLog.get(this).record(done);
     }
 
     void setAutoDj(boolean enabled) {
@@ -1192,10 +1213,6 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     private void maybeAutoDj() {
-        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
-            main.post(this::maybeAutoDj);
-            return;
-        }
         if (!autoDj || autoDjBusy || repeat != Player.REPEAT_MODE_OFF || index < 0 || index >= queue.size()) return;
         if (queue.size() - 1 - index > AutoDj.TRIGGER_REMAINING) return;
         if (!(intendedPlay || player.isPlaying())) return;
@@ -1236,7 +1253,9 @@ public final class PlaybackService extends MediaSessionService {
     /** Runs on {@link #aiWorker}: AI picks from the library candidates, or the best-scored ones without AI. */
     private AutoDj.Plan autoDjPlan(List<TidalClient.Track> seeds, java.util.Set<Long> exclude) {
         List<TidalClient.Track> library = localLibrary.search("", null);
-        List<AutoDj.Candidate> pool = AutoDj.pool(seeds, exclude, library, new java.util.Random());
+        long now = System.currentTimeMillis();
+        AutoDj.Signals signals = ListeningStats.signals(ListeningLog.get(this).entries(), now, java.util.TimeZone.getDefault());
+        List<AutoDj.Candidate> pool = AutoDj.pool(seeds, exclude, library, new java.util.Random(), signals);
         if (pool.isEmpty()) return null;
         if (AiProxy.available(this)) { // offline: skip straight to the library match
             try {
@@ -1264,6 +1283,7 @@ public final class PlaybackService extends MediaSessionService {
         closeRemote();
         clearRemoteAuthorization();
         saveProgress();
+        ListeningLog.get(this).record(listening.finish());
         main.removeCallbacks(saveCheckpoint);
         cancelResolve();
         network.shutdownNow();

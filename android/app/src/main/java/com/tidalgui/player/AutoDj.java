@@ -32,6 +32,13 @@ final class AutoDj {
 
     private AutoDj() {}
 
+    /** Personal score adjustments from the listening log (see {@link ListeningStats#signals}). */
+    interface Signals {
+        Signals NONE = track -> 0;
+
+        double adjust(TidalClient.Track track);
+    }
+
     static final class Candidate {
         final TidalClient.Track track;
         final double score;
@@ -83,6 +90,11 @@ final class AutoDj {
     /** 候选池：高分段每张专辑最多 3 首，再随机补一些远一点的曲目，给 AI 留出拓展空间。 */
     static List<Candidate> pool(List<TidalClient.Track> seeds, Collection<Long> exclude,
                                 List<TidalClient.Track> library, Random random) {
+        return pool(seeds, exclude, library, random, Signals.NONE);
+    }
+
+    static List<Candidate> pool(List<TidalClient.Track> seeds, Collection<Long> exclude,
+                                List<TidalClient.Track> library, Random random, Signals signals) {
         Set<String> artists = new HashSet<>();
         Set<String> albums = new HashSet<>();
         Set<String> genres = new HashSet<>();
@@ -115,6 +127,7 @@ final class AutoDj {
                 }
             }
             if (track.payload.optBoolean("lossless")) score += 0.5;
+            score += signals.adjust(track);
             scored.add(new Candidate(track, score));
         }
         scored.sort((a, b) -> Double.compare(b.score, a.score));

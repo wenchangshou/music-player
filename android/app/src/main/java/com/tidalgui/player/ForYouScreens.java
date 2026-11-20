@@ -1,0 +1,234 @@
+package com.tidalgui.player;
+
+import android.app.AlertDialog;
+import android.text.TextUtils;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import androidx.media3.common.util.UnstableApi;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Random;
+import java.util.Set;
+import java.util.TimeZone;
+
+import static com.tidalgui.player.ListeningRoomColors.GOLD;
+import static com.tidalgui.player.ListeningRoomColors.INK;
+import static com.tidalgui.player.ListeningRoomColors.MUTED;
+import static com.tidalgui.player.ListeningRoomColors.SURFACE;
+
+/** Part of {@link MainActivity}: 播放页「接下来听」与首页「为你推荐」。离线按本地数据推荐，有网时 AI 润色。 */
+@UnstableApi
+final class ForYouScreens {
+    private static final int SUGGESTIONS = 3;
+    private static final int AI_CANDIDATES = 15;
+    private static final int SHELF_ALBUMS = 10;
+
+    final MainActivity ui;
+    private final Random random = new Random();
+    /** Songs already offered for the current track, so 「换一批」 shows new ones. */
+    private final Set<Long> offered = new HashSet<>();
+    private long offeredFor = Long.MIN_VALUE;
+
+    private String shelvesKey = "";
+    private List<Recommender.Shelf> shelves = new ArrayList<>();
+    private boolean shelvesBusy;
+    private final Set<String> titleRequests = new HashSet<>();
+
+    ForYouScreens(MainActivity ui) {
+        this.ui = ui;
+    }
+
+    // --- 播放页「接下来听」 ---
+
+    /** The small 「✨ 换一首」 link beside 「下一首」 on Now Playing. */
+    TextView suggestButton() {
+        TextView link = ui.text("✨ 换一首", 10, GOLD, false);
+        link.setPadding(ui.dp(8), ui.dp(4), ui.dp(4), ui.dp(4));
+        link.setContentDescription("换一首：推荐接下来听的歌");
+        link.setOnClickListener(view -> suggestNext());
+        return link;
+    }
+
+    void suggestNext() {
+        if (ui.remoteScreens.remoteMode()) {
+            ui.toast("遥控其他设备时，推荐只用于本机播放");
+            return;
+        }
+        TidalClient.Track current = ui.playback == null ? null : ui.playback.current();
+        if (current == null) {
+            ui.toast("先播放一首歌，再换下一首");
+            return;
+        }
+        if (current.id != offeredFor) {
+            offered.clear();
+            offeredFor = current.id;
+        }
+        LinearLayout rows = ui.column();
+        rows.setPadding(ui.dp(16), ui.dp(4), ui.dp(16), ui.dp(4));
+        TextView status = ui.text("正在从你的曲库里挑选…", 13, MUTED, false);
+        rows.addView(status);
+        AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("接下来听什么")
+                .setView(rows).setNegativeButton("关闭", null).setNeutralButton("换一批", null).show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> fill(dialog, rows, current));
+        fill(dialog, rows, current);
+    }
+
+    private void fill(AlertDialog dialog, LinearLayout rows, TidalClient.Track current) {
+        List<TidalClient.Track> queue = new ArrayList<>(ui.playback.queue);
+        int index = Math.max(0, ui.playback.index);
+        List<TidalClient.Track> seeds = new ArrayList<>(queue.subList(Math.max(0, index - 2), Math.min(queue.size(), index + 1)));
+        Set<Long> exclude = new HashSet<>(offered);
+        for (TidalClient.Track t : queue) exclude.add(t.id);
+        LocalLibrary library = ui.playback.localLibrary;
+        Button more = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+        more.setEnabled(false);
+        ui.worker.execute(() -> {
+            List<ListeningLog.Entry> entries = ListeningLog.get(ui).entries();
+            AutoDj.Signals signals = ListeningStats.signals(entries, System.currentTimeMillis(), TimeZone.getDefault());
+            List<AutoDj.Candidate> pool = Recommender.nextPool(seeds, exclude, library.search("", null), signals, random);
+            List<Recommender.Suggestion> picks = Recommender.pickNext(pool, current, SUGGESTIONS);
+            ui.handler.post(() -> {
+                if (ui.isDestroyed() || !dialog.isShowing()) return;
+                show(dialog, rows, picks, AiProxy.available(ui) && !pool.isEmpty() ? "AI 正在挑选…" : null);
+                more.setEnabled(!picks.isEmpty());
+            });
+            if (picks.isEmpty() || !AiProxy.available(ui)) return;
+            List<AutoDj.Candidate> top = new ArrayList<>(pool.subList(0, Math.min(AI_CANDIDATES, pool.size())));
+            List<Recommender.Suggestion> chosen;
+            try {
+                JSONObject request = new JSONObject()
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user")
+                                .put("content", Recommender.nextPrompt(current, top, SUGGESTIONS))))
+                        .put("temperature", 0.6).put("max_tokens", 400);
+                chosen = Recommender.parseNext(AiProxy.chat(ui, request).optString("content"), top, current, SUGGESTIONS);
+            } catch (Exception problem) {
+                chosen = new ArrayList<>();
+            }
+            // Fill up from the library picks when the AI returns fewer.
+            for (Recommender.Suggestion s : picks) {
+                if (chosen.size() >= SUGGESTIONS) break;
+                boolean dup = false;
+                for (Recommender.Suggestion c : chosen) dup |= c.track.id == s.track.id;
+                if (!dup) chosen.add(s);
+            }
+            List<Recommender.Suggestion> result = chosen;
+            ui.handler.post(() -> {
+                if (ui.isDestroyed() || !dialog.isShowing()) return;
+                show(dialog, rows, result, null);
+            });
+        });
+    }
+
+    private void show(AlertDialog dialog, LinearLayout rows, List<Recommender.Suggestion> picks, String note) {
+        rows.removeAllViews();
+        if (picks.isEmpty()) {
+            rows.addView(ui.text("曲库里暂时没有合适的下一首了。", 13, MUTED, false));
+            return;
+        }
+        for (Recommender.Suggestion s : picks) {
+            offered.add(s.track.id);
+            LinearLayout row = ui.column();
+            row.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10));
+            row.setBackground(ui.shape(SURFACE, 10));
+            TextView title = ui.text(s.track.title, 14, INK, true);
+            title.setSingleLine();
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(title);
+            TextView by = ui.text(s.track.artist + (s.track.album.isEmpty() ? "" : " · " + s.track.album), 12, MUTED, false);
+            by.setSingleLine();
+            by.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(by);
+            if (!s.reason.isEmpty()) row.addView(ui.text(s.reason, 12, GOLD, false));
+            row.setContentDescription("设为下一首：" + s.track.title);
+            row.setOnClickListener(view -> {
+                if (ui.playback == null) return;
+                ui.playback.enqueue(s.track, true);
+                ui.toast("已设为下一首：" + s.track.title);
+                dialog.dismiss();
+            });
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+            params.topMargin = ui.dp(8);
+            rows.addView(row, params);
+        }
+        if (note != null) {
+            TextView hint = ui.text(note, 11, MUTED, false);
+            hint.setPadding(0, ui.dp(8), 0, 0);
+            rows.addView(hint);
+        }
+    }
+
+    // --- 首页「为你推荐」 ---
+
+    /** Adds the home shelves; computed off the main thread and cached until the hour slot, day, library or log changes. */
+    void homeShelves(LocalLibrary library) {
+        if (library == null || library.size() == 0) return;
+        long now = System.currentTimeMillis();
+        TimeZone zone = TimeZone.getDefault();
+        Recommender.Bucket bucket = Recommender.bucket(ListeningStats.hourOf(now, zone));
+        String key = String.format(Locale.ROOT, "%s|%tF|%d|%d", bucket.name, now, library.size(), ListeningLog.get(ui).sizeIfLoaded());
+        if (!key.equals(shelvesKey) && !shelvesBusy) {
+            shelvesBusy = true;
+            ui.worker.execute(() -> {
+                List<TidalClient.Track> tracks = library.search("", null);
+                List<ListeningLog.Entry> entries = ListeningLog.get(ui).entries();
+                List<Recommender.Shelf> computed = new ArrayList<>();
+                Recommender.Shelf now2 = Recommender.forNow(tracks, entries, System.currentTimeMillis(), zone, SHELF_ALBUMS);
+                if (now2.albums.size() >= 3) computed.add(now2);
+                Recommender.Shelf old = Recommender.longUnplayed(tracks, entries, System.currentTimeMillis(), 30, SHELF_ALBUMS);
+                if (old.albums.size() >= 2) computed.add(old);
+                String doneKey = String.format(Locale.ROOT, "%s|%tF|%d|%d", bucket.name, System.currentTimeMillis(),
+                        library.size(), ListeningLog.get(ui).sizeIfLoaded());
+                ui.handler.post(() -> {
+                    shelvesBusy = false;
+                    shelves = computed;
+                    shelvesKey = doneKey;
+                    if (!ui.isDestroyed() && ui.page == Page.HOME && !computed.isEmpty()) ui.render();
+                });
+            });
+        }
+        for (Recommender.Shelf shelf : shelves) {
+            List<LocalLibrary.LocalGroup> groups = new ArrayList<>();
+            for (List<TidalClient.Track> album : shelf.albums) {
+                LocalLibrary.LocalGroup group = LocalLibrary.groupFor(album.get(0), 1);
+                group.members.addAll(album);
+                groups.add(group);
+            }
+            ui.homeScreens.groupShelf(shelfTitle(shelf, bucket, now), null, groups);
+        }
+    }
+
+    /** AI title for the 「此刻」 shelf when one was written today; asks for one in the background when online. */
+    private String shelfTitle(Recommender.Shelf shelf, Recommender.Bucket bucket, long now) {
+        if (shelf.title.equals("好久没听")) return shelf.title;
+        String key = AiNotes.cacheKey("shelf", String.format(Locale.ROOT, "%tF", now), bucket.name + "|" + shelf.personal);
+        String cached = AiNotes.read(ui, key);
+        if (cached != null) return bucket.name + " · " + cached;
+        if (AiProxy.available(ui) && titleRequests.add(key)) {
+            ui.worker.execute(() -> {
+                try {
+                    JSONObject request = new JSONObject()
+                            .put("messages", new JSONArray().put(new JSONObject().put("role", "user")
+                                    .put("content", Recommender.shelfTitlePrompt(shelf, bucket))))
+                            .put("temperature", 0.8).put("max_tokens", 60);
+                    String title = Recommender.parseShelfTitle(AiProxy.chat(ui, request).optString("content"));
+                    if (title == null) return;
+                    AiNotes.write(ui, key, title);
+                    ui.handler.post(() -> {
+                        if (!ui.isDestroyed() && ui.page == Page.HOME) ui.render();
+                    });
+                } catch (Exception ignored) {
+                    // Keep the plain title.
+                }
+            });
+        }
+        return shelf.title;
+    }
+}

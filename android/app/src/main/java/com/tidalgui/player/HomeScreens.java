@@ -50,6 +50,7 @@ final class HomeScreens {
 
         trackShelf("最近播放", recent.isEmpty() ? null : "播放全部",
                 recent.isEmpty() ? null : () -> ui.catalogueScreens.playList(recent, 0, false), recent);
+        ui.forYou.homeShelves(library);
         if (library != null && songs > 0) {
             groupShelf("专辑", () -> openLocalLibrary(1), localAlbums(library, recent));
             groupShelf("歌单", () -> openLocalLibrary(2), localPlaylists(library));
