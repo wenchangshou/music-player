@@ -534,6 +534,7 @@ final class LocalLibraryScreens {
             List<TidalClient.Track> result = ui.playback.localLibrary.search(query, null);
             List<LocalGroup> albums = localGroups(result, 1, query);
             List<LocalGroup> artists = localGroups(result, 3, query);
+            if (ui.forYou.naturalSearch(query, result.isEmpty() && albums.isEmpty() && artists.isEmpty())) return;
             if (result.isEmpty() && albums.isEmpty() && artists.isEmpty()) {
                 ui.empty("没有找到匹配的本地音乐", "");
                 return;

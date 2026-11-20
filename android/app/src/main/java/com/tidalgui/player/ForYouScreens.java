@@ -231,4 +231,90 @@ final class ForYouScreens {
         }
         return shelf.title;
     }
+
+    // --- 曲库自然语言搜索 ---
+
+    /** Searches being answered by AI now, and ones that failed this session. */
+    private final Set<String> searching = new HashSet<>();
+    private final Set<String> searchFailed = new HashSet<>();
+
+    private String searchKey(String query, LocalLibrary library) {
+        return AiNotes.cacheKey("nlsearch", query.trim().toLowerCase(Locale.ROOT), String.valueOf(library.size()));
+    }
+
+    /**
+     * Local search for a description ("适合深夜的钢琴"): shows the AI's picks when known (cached results work
+     * offline); with no literal match it asks AI right away, otherwise it offers a 「用 AI 理解」 link above
+     * the literal results. Returns true when the page is complete without the literal results.
+     */
+    boolean naturalSearch(String query, boolean literalEmpty) {
+        if (ui.playback == null || !LibrarySearch.looksNatural(query)) return false;
+        LocalLibrary library = ui.playback.localLibrary;
+        String key = searchKey(query, library);
+        String cached = AiNotes.read(ui, key);
+        LibrarySearch.Result result = cached == null ? null : LibrarySearch.Result.parse(cached);
+        if (result != null) {
+            showSearchResult(result, library);
+            return literalEmpty;
+        }
+        if (searchFailed.contains(key) || !AiProxy.available(ui)) return false;
+        if (literalEmpty) {
+            startSearch(query, key, library);
+            ui.empty("✨ 正在用 AI 理解「" + query + "」", "在你的曲库里按意思挑选，稍等片刻…");
+            return true;
+        }
+        LinearLayout offer = ui.row();
+        offer.setPadding(ui.dp(12), ui.dp(8), ui.dp(8), ui.dp(8));
+        offer.setBackground(ui.shape(SURFACE, 12));
+        TextView hint = ui.text("「" + query + "」像是一句描述", 13, MUTED, false);
+        offer.addView(hint, new LinearLayout.LayoutParams(0, -2, 1));
+        offer.addView(ui.action("✨ 用 AI 理解", "用 AI 按意思搜索曲库", () -> {
+            startSearch(query, key, library);
+            ui.render();
+        }));
+        ui.content.addView(offer);
+        return false;
+    }
+
+    private void startSearch(String query, String key, LocalLibrary library) {
+        if (!searching.add(key)) return;
+        ui.worker.execute(() -> {
+            LibrarySearch.Result result = null;
+            try {
+                List<List<TidalClient.Track>> albums = LibrarySearch.albums(library.search("", null));
+                JSONObject request = new JSONObject()
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user")
+                                .put("content", LibrarySearch.prompt(query, albums))))
+                        .put("temperature", 0.3).put("max_tokens", 900);
+                result = LibrarySearch.parse(AiProxy.chat(ui, request).optString("content"), albums);
+                if (result != null) AiNotes.write(ui, key, result.json());
+            } catch (Exception problem) {
+                android.util.Log.i("ForYou", "natural search unavailable: " + problem.getMessage());
+            }
+            boolean ok = result != null;
+            ui.handler.post(() -> {
+                searching.remove(key);
+                // A network problem may pass; anything else is not retried this session.
+                if (!ok && AiProxy.reachable(ui)) searchFailed.add(key);
+                if (!ok) ui.toast("AI 没能理解这次搜索，已显示普通搜索结果");
+                if (!ui.isDestroyed() && ui.page == Page.SEARCH && query.equals(ui.term)) ui.render();
+            });
+        });
+    }
+
+    private void showSearchResult(LibrarySearch.Result result, LocalLibrary library) {
+        java.util.Map<Long, TidalClient.Track> byId = new java.util.HashMap<>();
+        for (TidalClient.Track t : library.search("", null)) byId.put(t.id, t);
+        List<TidalClient.Track> tracks = new ArrayList<>();
+        for (long id : result.ids) {
+            TidalClient.Track t = byId.get(id);
+            if (t != null) tracks.add(t);
+        }
+        if (tracks.isEmpty()) return;
+        ui.section("✨ AI 理解为：" + (result.intent.isEmpty() ? "按意思挑选" : result.intent) + " · " + tracks.size() + " 首");
+        ui.content.addView(ui.toolbar(
+                ui.withIcon(ui.primary("播放全部", () -> ui.catalogueScreens.playList(tracks, 0, false)), "play", ListeningRoomColors.BG),
+                ui.withIcon(ui.secondary("随机播放", () -> ui.catalogueScreens.playList(tracks, 0, true)), "shuffle", ListeningRoomColors.ACCENT)));
+        ui.catalogueScreens.showTracks(tracks, false);
+    }
 }
