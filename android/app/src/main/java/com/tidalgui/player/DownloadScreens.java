@@ -408,6 +408,7 @@ final class DownloadScreens {
             refreshDownloads();
             return;
         }
+        ui.forYou.downloadRecommendations();
         ui.content.addView(ui.menuRow("同时下载 · " + ui.downloadTasks.parallel() + " 首", "设置同时下载的歌曲数",
                 this::chooseParallelDownloads));
         downloadRows = ui.column();

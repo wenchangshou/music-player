@@ -233,4 +233,114 @@ final class Recommender {
         String title = data == null ? "" : data.optString("title").trim().replaceAll("[《》\"“”。！!]", "");
         return title.isEmpty() || title.length() > 16 ? null : title;
     }
+
+    // --- 下载完成推荐 ---
+
+    static final class FinishedAlbum {
+        final String id, title, artist;
+
+        FinishedAlbum(String id, String title, String artist) {
+            this.id = id;
+            this.title = title;
+            this.artist = artist;
+        }
+    }
+
+    /**
+     * The most recently queued album whose downloads are all over with at least one song saved, and
+     * that has not been recommended from yet ({@code handled}).
+     */
+    static FinishedAlbum latestFinished(List<DownloadTasks.Job> jobs, Set<String> handled) {
+        Map<String, Integer> last = new LinkedHashMap<>();
+        Map<String, Boolean> active = new HashMap<>();
+        Map<String, Boolean> saved = new HashMap<>();
+        Map<String, DownloadTasks.Job> sample = new HashMap<>();
+        for (int i = 0; i < jobs.size(); i++) {
+            DownloadTasks.Job job = jobs.get(i);
+            if (job.albumId.isEmpty()) continue;
+            last.put(job.albumId, i);
+            sample.put(job.albumId, job);
+            boolean running = job.state == DownloadTasks.State.QUEUED || job.state == DownloadTasks.State.PREPARING
+                    || job.state == DownloadTasks.State.TRANSFERRING || job.state == DownloadTasks.State.WAITING;
+            if (running) active.put(job.albumId, true);
+            if (job.state == DownloadTasks.State.COMPLETE) saved.put(job.albumId, true);
+        }
+        String best = null;
+        int bestAt = -1;
+        for (Map.Entry<String, Integer> e : last.entrySet()) {
+            String id = e.getKey();
+            if (handled.contains(id) || active.containsKey(id) || !saved.containsKey(id)) continue;
+            if (e.getValue() > bestAt) {
+                bestAt = e.getValue();
+                best = id;
+            }
+        }
+        if (best == null) return null;
+        DownloadTasks.Job job = sample.get(best);
+        String title = job.albumTitle.isEmpty() ? job.title : job.albumTitle;
+        return new FinishedAlbum(best, title, job.albumArtist.isEmpty() ? job.artist : job.albumArtist);
+    }
+
+    static String downloadPrompt(FinishedAlbum album, Collection<String> owned) {
+        StringBuilder known = new StringBuilder();
+        int n = 0;
+        for (String name : owned) {
+            if (n++ >= 30) break;
+            known.append("《").append(name).append("》");
+        }
+        return "听众刚从 TIDAL 下载完专辑《" + album.title + "》— " + album.artist + "。\n"
+                + (known.length() == 0 ? "" : "听众已有的专辑（不要重复推荐）：" + known + "\n")
+                + "请推荐 4 张风格、情绪或录音质感相近、在 TIDAL 上能找到的真实专辑，优先录音出色的版本。"
+                + "每张写一句不超过 18 字的推荐理由。\n"
+                + "仅输出 JSON：{\"albums\":[{\"artist\":\"艺人原名\",\"album\":\"专辑原名\",\"reason\":\"……\"}]}";
+    }
+
+    static final class AlbumPick {
+        final String artist, album, reason;
+
+        AlbumPick(String artist, String album, String reason) {
+            this.artist = artist;
+            this.album = album;
+            this.reason = reason;
+        }
+    }
+
+    static List<AlbumPick> parseAlbumPicks(String reply) {
+        JSONObject data = AutoDj.json(reply);
+        JSONArray list = data == null ? null : data.optJSONArray("albums");
+        List<AlbumPick> picks = new ArrayList<>();
+        for (int i = 0; list != null && i < list.length() && picks.size() < 4; i++) {
+            JSONObject o = list.optJSONObject(i);
+            if (o == null) continue;
+            String artist = o.optString("artist").trim();
+            String album = o.optString("album").trim();
+            if (artist.isEmpty() || album.isEmpty()) continue;
+            String reason = o.optString("reason").trim();
+            picks.add(new AlbumPick(artist, album, reason.length() > 20 ? reason.substring(0, 20) : reason));
+        }
+        return picks;
+    }
+
+    /** Lower case, without brackets, punctuation and spaces: "Takk... (Deluxe)" → "takk". */
+    static String loose(String value) {
+        String v = value == null ? "" : value.toLowerCase(java.util.Locale.ROOT);
+        v = v.replaceAll("[(（\\[【][^)）\\]】]*[)）\\]】]", "");
+        return v.replaceAll("[\\p{P}\\p{S}\\s]+", "");
+    }
+
+    private static boolean overlaps(String a, String b) {
+        return !a.isEmpty() && !b.isEmpty() && (a.contains(b) || b.contains(a));
+    }
+
+    /** The search result that is really the recommended album (title and artist both agree), or null. */
+    static TidalClient.Collection matchAlbum(AlbumPick pick, List<TidalClient.Collection> results) {
+        String title = loose(pick.album);
+        String artist = loose(pick.artist);
+        for (TidalClient.Collection c : results) {
+            if (overlaps(loose(c.title), title) && overlaps(loose(c.albumArtist.isEmpty() ? c.subtitle : c.albumArtist), artist)) {
+                return c;
+            }
+        }
+        return null;
+    }
 }

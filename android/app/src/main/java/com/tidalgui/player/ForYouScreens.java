@@ -317,4 +317,135 @@ final class ForYouScreens {
                 ui.withIcon(ui.secondary("随机播放", () -> ui.catalogueScreens.playList(tracks, 0, true)), "shuffle", ListeningRoomColors.ACCENT)));
         ui.catalogueScreens.showTracks(tracks, false);
     }
+
+    // --- 下载完成推荐 ---
+
+    private static final String DL_HANDLED = "dl_rec_handled";
+
+    private static final class AlbumRec {
+        final TidalClient.Collection album;
+        final String reason;
+
+        AlbumRec(TidalClient.Collection album, String reason) {
+            this.album = album;
+            this.reason = reason;
+        }
+    }
+
+    /** Recommendations per finished album id; an empty list means none could be found. */
+    private final java.util.Map<String, List<AlbumRec>> dlRecs = new java.util.HashMap<>();
+    private final Set<String> dlLoading = new HashSet<>();
+
+    private Set<String> dlHandled() {
+        return new HashSet<>(ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE)
+                .getStringSet(DL_HANDLED, new HashSet<>()));
+    }
+
+    private void dlMarkHandled(String albumId) {
+        Set<String> handled = dlHandled();
+        handled.add(albumId);
+        ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).edit().putStringSet(DL_HANDLED, handled).apply();
+    }
+
+    /**
+     * Top of the download manager: after an album finishes, two similar TIDAL albums to open or
+     * download. Shown once per album, online and signed in to TIDAL only.
+     */
+    void downloadRecommendations() {
+        if (ui.remoteScreens.remoteMode() || ui.playback == null || ui.playback.client == null || !AiProxy.available(ui)) return;
+        TidalClient api = ui.playback.client;
+        List<DownloadTasks.Job> jobs = ui.downloadTasks.snapshot();
+        Recommender.FinishedAlbum done = Recommender.latestFinished(jobs, dlHandled());
+        if (done == null) return;
+        List<AlbumRec> recs = dlRecs.get(done.id);
+        if (recs == null) {
+            if (dlLoading.add(done.id)) loadDownloadRecs(done, jobs, api);
+            return;
+        }
+        if (recs.isEmpty()) return;
+
+        LinearLayout card = ui.column();
+        card.setPadding(ui.dp(14), ui.dp(10), ui.dp(10), ui.dp(12));
+        card.setBackground(ui.shape(SURFACE, 12));
+        LinearLayout head = ui.row();
+        head.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView title = ui.text("✨ 《" + done.title + "》下载完成 · 同类推荐", 13, GOLD, true);
+        title.setSingleLine();
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        head.addView(ui.action("✕", "不再推荐这张专辑的同类", () -> {
+            dlMarkHandled(done.id);
+            ui.render();
+        }));
+        card.addView(head);
+        for (AlbumRec rec : recs) {
+            LinearLayout row = ui.row();
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            row.setPadding(0, ui.dp(8), 0, 0);
+            android.widget.ImageView cover = ui.art(56);
+            ui.artwork.load(cover, rec.album.cover, 160, rec.album.title);
+            row.addView(cover, new LinearLayout.LayoutParams(ui.dp(56), ui.dp(56)));
+            LinearLayout text = ui.column();
+            text.setPadding(ui.dp(10), 0, ui.dp(6), 0);
+            TextView name = ui.text(rec.album.title, 14, INK, true);
+            name.setSingleLine();
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            text.addView(name);
+            TextView by = ui.text(rec.album.subtitle, 12, MUTED, false);
+            by.setSingleLine();
+            text.addView(by);
+            if (!rec.reason.isEmpty()) text.addView(ui.text(rec.reason, 12, GOLD, false));
+            row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(ui.action("下载", "下载专辑 " + rec.album.title, () -> {
+                dlMarkHandled(done.id);
+                ui.downloadScreens.chooseTidalDownload(rec.album, java.util.Collections.emptyList());
+            }));
+            row.setContentDescription("打开专辑 " + rec.album.title);
+            row.setOnClickListener(view -> ui.catalogueScreens.openCollection(rec.album));
+            card.addView(row);
+        }
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.bottomMargin = ui.dp(10);
+        ui.content.addView(card, params);
+    }
+
+    private void loadDownloadRecs(Recommender.FinishedAlbum done, List<DownloadTasks.Job> jobs, TidalClient api) {
+        LocalLibrary library = ui.playback.localLibrary;
+        ui.worker.execute(() -> {
+            List<AlbumRec> found = new ArrayList<>();
+            try {
+                Set<String> owned = new java.util.LinkedHashSet<>();
+                Set<String> ownedLoose = new HashSet<>();
+                Set<String> downloadedIds = new HashSet<>();
+                for (DownloadTasks.Job job : jobs) {
+                    if (!job.albumId.isEmpty()) downloadedIds.add(job.albumId);
+                    if (!job.albumTitle.isEmpty() && owned.add(job.albumTitle)) ownedLoose.add(Recommender.loose(job.albumTitle));
+                }
+                for (List<TidalClient.Track> album : Recommender.albumsOf(library.search("", null)).values()) {
+                    String title = album.get(0).album;
+                    if (owned.add(title)) ownedLoose.add(Recommender.loose(title));
+                }
+                JSONObject request = new JSONObject()
+                        .put("messages", new JSONArray().put(new JSONObject().put("role", "user")
+                                .put("content", Recommender.downloadPrompt(done, owned))))
+                        .put("temperature", 0.6).put("max_tokens", 600);
+                for (Recommender.AlbumPick pick : Recommender.parseAlbumPicks(AiProxy.chat(ui, request).optString("content"))) {
+                    if (found.size() >= 2) break;
+                    TidalClient.Collection match = Recommender.matchAlbum(pick,
+                            api.collections(pick.artist + " " + pick.album, TidalClient.Collection.Kind.ALBUM, 0, false));
+                    if (match == null || downloadedIds.contains(match.id) || ownedLoose.contains(Recommender.loose(match.title))) continue;
+                    found.add(new AlbumRec(match, pick.reason));
+                }
+            } catch (Exception problem) {
+                android.util.Log.i("ForYou", "download recommendations unavailable: " + problem.getMessage());
+            }
+            ui.handler.post(() -> {
+                dlLoading.remove(done.id);
+                // Keep a network failure retryable; otherwise remember the (possibly empty) answer.
+                if (found.isEmpty() && !AiProxy.reachable(ui)) return;
+                dlRecs.put(done.id, found);
+                if (!found.isEmpty() && !ui.isDestroyed() && ui.page == Page.DOWNLOADS) ui.render();
+            });
+        });
+    }
 }
