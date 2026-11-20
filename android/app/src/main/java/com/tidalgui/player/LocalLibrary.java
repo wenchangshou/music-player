@@ -78,6 +78,7 @@ final class LocalLibrary {
     }
 
     static LocalGroup groupFor(TidalClient.Track track, int category) {
+        if (category == 3 || category == 4) return groupsFor(track, category).get(0);
         String albumArtist = track.payload.optString("album_artist");
         String label;
         String detail = "";
@@ -86,12 +87,59 @@ final class LocalLibrary {
                 label = unknown(track.album, "未知专辑");
                 detail = albumArtist.isEmpty() ? track.artist : albumArtist;
                 break;
-            case 3: label = unknown(track.artist, "未知艺人"); break;
-            case 4: label = unknown(albumArtist, "未知专辑艺人"); break;
             case 5: label = unknown(track.payload.optString("genre"), "未知流派"); break;
             default: label = unknown(track.payload.optString("year"), "未知年份"); break;
         }
         return new LocalGroup((label + "\u0000" + detail).toLowerCase(Locale.ROOT), label, detail, category);
+    }
+
+    /**
+     * Every group a track belongs to. Artists (3) and album artists (4) give one group per credited
+     * name, so "Kathryn Stott~Yo-Yo Ma" is listed under both, next to Yo-Yo Ma's solo albums.
+     */
+    static List<LocalGroup> groupsFor(TidalClient.Track track, int category) {
+        if (category != 3 && category != 4) return java.util.Collections.singletonList(groupFor(track, category));
+        String credit = category == 3 ? track.artist : track.payload.optString("album_artist");
+        List<String> names = splitArtists(credit);
+        if (names.isEmpty()) names = java.util.Collections.singletonList(category == 3 ? "未知艺人" : "未知专辑艺人");
+        List<LocalGroup> groups = new ArrayList<>();
+        for (String name : names) groups.add(new LocalGroup(nameKey(name) + "\u0000", name, "", category));
+        return groups;
+    }
+
+    /** Whether a track belongs to the group with this key (any of its credited artists). */
+    static boolean inGroup(TidalClient.Track track, String key, int category) {
+        for (LocalGroup group : groupsFor(track, category)) if (group.key.equals(key)) return true;
+        return false;
+    }
+
+    /** Separators that always mean several artists; "&" and a bare "/" (AC/DC) are left alone. */
+    private static final java.util.regex.Pattern ARTIST_SEPARATOR = java.util.regex.Pattern.compile(
+            "\\s*(?:~|;|；|、|\\s/\\s|\\s+(?:feat\\.?|ft\\.|featuring)\\s+)\\s*", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.util.regex.Pattern CJK = java.util.regex.Pattern.compile("[\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af]");
+
+    /**
+     * Individual names in an artist credit: "A~B", "A; B", "A / B", "A feat. B", and "A, B" when the
+     * names are Chinese, Japanese or Korean (Western band names such as "Earth, Wind & Fire" keep their comma).
+     */
+    static List<String> splitArtists(String credit) {
+        List<String> names = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        if (credit == null || credit.trim().isEmpty()) return names;
+        for (String part : ARTIST_SEPARATOR.split(credit.trim())) {
+            String[] pieces = CJK.matcher(part).find() ? part.split("\\s*[,，]\\s*") : new String[] {part};
+            for (String piece : pieces) {
+                String name = piece.trim().replaceAll("\\s+", " ");
+                if (!name.isEmpty() && seen.add(nameKey(name))) names.add(name);
+            }
+        }
+        return names;
+    }
+
+    /** Matching key for a name: full-width folded, spaces collapsed, case ignored. */
+    static String nameKey(String name) {
+        return java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC).trim()
+                .replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
     }
 
     private static String unknown(String value, String fallback) {

@@ -33,9 +33,15 @@ final class RemoteLibrary {
                 if (!artist.isEmpty()) {
                     for (int i = tracks.size() - 1; i >= 0; i--) {
                         TidalClient.Track track = tracks.get(i);
-                        String a = LocalLibrary.groupFor(track, 3).label;
-                        String aa = track.payload.optString("album_artist");
-                        if (!a.equalsIgnoreCase(artist) && !aa.equalsIgnoreCase(artist)) tracks.remove(i);
+                        // Any credited artist or album artist counts ("A~B" belongs to both A and B).
+                        String key = LocalLibrary.nameKey(artist);
+                        boolean match = false;
+                        for (int category = 3; category <= 4 && !match; category++) {
+                            for (LocalLibrary.LocalGroup group : LocalLibrary.groupsFor(track, category)) {
+                                if (LocalLibrary.nameKey(group.label).equals(key)) match = true;
+                            }
+                        }
+                        if (!match) tracks.remove(i);
                     }
                 }
                 int category = input.optInt("category", 0);
@@ -45,7 +51,7 @@ final class RemoteLibrary {
                             .put("playlists", new JSONArray(library.playlists()));
                     List<TidalClient.Track> members = new ArrayList<>();
                     for (TidalClient.Track track : tracks) {
-                        if (group.equals(LocalLibrary.groupFor(track, category).key)) members.add(track);
+                        if (LocalLibrary.inGroup(track, group, category)) members.add(track);
                     }
                     tracks = members;
                 }
@@ -290,13 +296,14 @@ final class RemoteLibrary {
     private static JSONObject groups(List<TidalClient.Track> tracks, int category, int offset) throws Exception {
         java.util.Map<String, LocalLibrary.LocalGroup> groups = new java.util.LinkedHashMap<>();
         for (TidalClient.Track track : tracks) {
-            LocalLibrary.LocalGroup candidate = LocalLibrary.groupFor(track, category);
-            LocalLibrary.LocalGroup group = groups.get(candidate.key);
-            if (group == null) {
-                group = candidate;
-                groups.put(group.key, group);
+            for (LocalLibrary.LocalGroup candidate : LocalLibrary.groupsFor(track, category)) {
+                LocalLibrary.LocalGroup group = groups.get(candidate.key);
+                if (group == null) {
+                    group = candidate;
+                    groups.put(group.key, group);
+                }
+                group.members.add(track);
             }
-            group.members.add(track);
         }
         List<LocalLibrary.LocalGroup> sorted = new ArrayList<>(groups.values());
         java.text.Collator collator = java.text.Collator.getInstance();

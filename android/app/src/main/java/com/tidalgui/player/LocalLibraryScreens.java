@@ -47,7 +47,7 @@ final class LocalLibraryScreens {
             if (ui.localGroup != null) {
                 LocalGroup selected = ui.localGroup;
                 for (int i = tracks.size() - 1; i >= 0; i--) {
-                    if (!LocalLibrary.groupFor(tracks.get(i), selected.category).key.equals(selected.key)) tracks.remove(i);
+                    if (!LocalLibrary.inGroup(tracks.get(i), selected.key, selected.category)) tracks.remove(i);
                 }
                 if (selected.category == 1) sortAlbum(tracks);
                 else sortLocal(tracks);
@@ -101,13 +101,14 @@ final class LocalLibraryScreens {
         } else {
             java.util.Map<String, LocalGroup> grouped = new java.util.LinkedHashMap<>();
             for (TidalClient.Track track : tracks) {
-                LocalGroup candidate = LocalLibrary.groupFor(track, ui.localTab);
-                LocalGroup group = grouped.get(candidate.key);
-                if (group == null) {
-                    group = candidate;
-                    grouped.put(group.key, group);
+                for (LocalGroup candidate : LocalLibrary.groupsFor(track, ui.localTab)) {
+                    LocalGroup group = grouped.get(candidate.key);
+                    if (group == null) {
+                        group = candidate;
+                        grouped.put(group.key, group);
+                    }
+                    group.members.add(track);
                 }
-                group.members.add(track);
             }
             List<LocalGroup> groups = new ArrayList<>(grouped.values());
             java.text.Collator collator = java.text.Collator.getInstance();
@@ -554,15 +555,16 @@ final class LocalLibraryScreens {
         String needle = query.toLowerCase(java.util.Locale.ROOT);
         java.util.Map<String, LocalGroup> grouped = new java.util.LinkedHashMap<>();
         for (TidalClient.Track track : tracks) {
-            LocalGroup candidate = LocalLibrary.groupFor(track, category);
-            if (!candidate.label.toLowerCase(java.util.Locale.ROOT).contains(needle)) continue;
-            LocalGroup group = grouped.get(candidate.key);
-            if (group == null) {
-                if (grouped.size() >= 12) continue;
-                group = candidate;
-                grouped.put(group.key, group);
+            for (LocalGroup candidate : LocalLibrary.groupsFor(track, category)) {
+                if (!candidate.label.toLowerCase(java.util.Locale.ROOT).contains(needle)) continue;
+                LocalGroup group = grouped.get(candidate.key);
+                if (group == null) {
+                    if (grouped.size() >= 12) continue;
+                    group = candidate;
+                    grouped.put(group.key, group);
+                }
+                if (group.members.size() < 40) group.members.add(track);
             }
-            if (group.members.size() < 40) group.members.add(track);
         }
         return new ArrayList<>(grouped.values());
     }
