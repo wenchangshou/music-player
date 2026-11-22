@@ -54,8 +54,12 @@ final class HomeScreens {
         if (library != null && songs > 0) {
             groupShelf("专辑", () -> openLocalLibrary(1), localAlbums(library, recent));
             groupShelf("歌单", () -> openLocalLibrary(2), localPlaylists(library));
+            ui.content.addView(ui.toolbar(
+                    ui.withIcon(ui.secondary("聆听统计", () -> ui.openTool(Page.STATS)), "note", ACCENT),
+                    ui.withIcon(ui.secondary("按文件夹浏览", () -> openLocalLibrary(LibraryScreens.FOLDER_TAB)), "folder", ACCENT),
+                    ui.withIcon(ui.secondary("智能歌单", () -> openLocalLibrary(2)), "queue", ACCENT)));
         }
-        if (!ui.neteaseScreens.hasPlayerAccount()) {
+        if (!ui.neteaseScreens.hasPlayerAccount() && !PureLocal.on(ui)) {
             LinearLayout sync = ui.row();
             sync.setPadding(ui.dp(14), ui.dp(12), ui.dp(10), ui.dp(12));
             sync.setBackground(ui.shape(SURFACE, 15));
@@ -125,6 +129,7 @@ final class HomeScreens {
                 if (group.category == 2) {
                     ui.localPlaylist = group.label;
                     ui.localGroup = null;
+                    ui.localSmart = null;
                     ui.localTab = 2;
                     if (ui.page == Page.LOCAL) ui.render();
                     else ui.open(Page.LOCAL);
@@ -152,6 +157,7 @@ final class HomeScreens {
         ui.localTab = tab;
         ui.localPlaylist = null;
         ui.localGroup = null;
+        ui.localSmart = null;
         if (ui.page == Page.LOCAL) ui.render();
         else ui.open(Page.LOCAL);
     }
@@ -171,7 +177,7 @@ final class HomeScreens {
         TidalClient tidal = ui.remoteScreens.tidalApi();
         List<?> key = source == SearchSource.TIDAL ? java.util.Arrays.asList(source, tidal)
                 : java.util.Arrays.asList(source, prefs.getString(NeteaseClient.SETTING, ""),
-                        prefs.getString(NeteaseClient.SESSION, ""));
+                        prefs.getString(NeteaseClient.SESSION, ""), netease.lender());
         if (key.equals(personalKey)) return;
         personalKey = key;
         personalTracks = java.util.Collections.emptyList();
@@ -277,7 +283,7 @@ final class HomeScreens {
 
     void neteaseHome() {
         android.content.SharedPreferences prefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        NeteaseClient netease = new NeteaseClient(prefs);
+        NeteaseClient netease = ui.remoteScreens.neteaseApi();
         boolean signedIn = netease.signedIn();
         loadPersonalHome(SearchSource.NETEASE, netease, prefs);
 
@@ -431,7 +437,7 @@ final class HomeScreens {
         }
         boolean tidal = source == SearchSource.TIDAL;
         android.content.SharedPreferences prefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        NeteaseClient netease = new NeteaseClient(prefs);
+        NeteaseClient netease = ui.remoteScreens.neteaseApi();
         boolean signedIn = tidal ? ui.remoteScreens.tidalApi() != null : netease.signedIn();
         loadPersonalHome(source, netease, prefs);
 

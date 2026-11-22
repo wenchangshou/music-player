@@ -790,10 +790,33 @@ final class LocalLibrary {
 
     void deleteFile(long id) throws Exception {
         TidalClient.Track track = managed(id);
-        if (!DocumentsContract.deleteDocument(context.getContentResolver(), track.localUri)) {
-            throw new IOException("此文件无法删除");
+        ContentResolver resolver = context.getContentResolver();
+        try {
+            if (!DocumentsContract.deleteDocument(resolver, track.localUri)) throw new IOException("此文件无法删除");
+        } catch (SecurityException denied) {
+            throw new IOException("没有这个文件夹的写入权限，请在「管理已授权目录」里移除后重新授权");
+        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException refused) {
+            // Some storage providers answer a refused delete with one of these instead of false.
+            if (documentExists(resolver, track.localUri)) throw new IOException("存储不允许删除此文件");
         }
+        // Some providers report success but keep the file: check, so a rescan does not bring the song back.
+        if (documentExists(resolver, track.localUri)) throw new IOException("系统报告已删除，但文件仍在");
         remove(null, id);
+    }
+
+    /** Whether this document can still be found; unknown counts as gone. */
+    private static boolean documentExists(ContentResolver resolver, Uri document) {
+        try (Cursor cursor = resolver.query(document, new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID},
+                null, null, null)) {
+            return cursor != null && cursor.moveToFirst();
+        } catch (Exception gone) {
+            return false;
+        }
+    }
+
+    /** Whether deleteFile can remove this song's file: it is in one of the scanned music folders. */
+    synchronized boolean deletable(TidalClient.Track track) {
+        return isManaged(tracks.get(track.id));
     }
 
     synchronized TidalClient.Track renameFile(long id, String name) throws Exception {

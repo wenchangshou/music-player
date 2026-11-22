@@ -41,7 +41,7 @@ final class AiProxy {
 
     /** Configured, the phone has a usable network, and no recent connection failure: worth calling now. */
     static boolean available(Context context) {
-        return configured(context) && reachable(context);
+        return !PureLocal.on(context) && configured(context) && reachable(context);
     }
 
     /**

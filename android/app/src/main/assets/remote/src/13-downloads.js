@@ -2,6 +2,8 @@
   const DL_ACTIVE = new Set(["queued", "preparing", "transferring", "waiting"]);
   const DL_LABELS = { queued: "排队中", preparing: "准备中", transferring: "下载中", waiting: "等待网络",
     complete: "已完成", failed: "失败", cancelled: "已取消" };
+  // Why a download failed, as the phone classifies it ("failure"), and the fix each suggests.
+  const DL_FAILURES = { quality: "音质不满足", member: "需会员或权限", unavailable: "无版权或不可用", other: "其他原因" };
   let dlFilter = "all";
   let dlLimit = 300;
   let dlData = null;
@@ -25,7 +27,10 @@
     if (job.state === "transferring" && job.total > 0) {
       return `${label} · ${Math.floor(job.bytes * 100 / job.total)}% · ${mb(job.bytes)} / ${mb(job.total)} MB`;
     }
-    if (job.state === "failed") return `${label}：${job.error || "未知错误"}`;
+    if (job.state === "failed") {
+      const kind = DL_FAILURES[job.failure];
+      return `${label}${kind ? `（${kind}）` : ""}：${job.error || "未知错误"}`;
+    }
     if (job.state === "complete") return [label, job.resolution, job.total > 0 ? `${mb(job.total)} MB` : ""].filter(Boolean).join(" · ");
     return job.error && job.state === "waiting" ? `${label}：${job.error}` : label;
   }
@@ -325,6 +330,8 @@
         btn("取消", "cancel");
       } else {
         if (job.state !== "complete") btn("重试", "retry");
+        if (job.state !== "complete" && job.canLower) btn("降低音质", "lower");
+        if (job.state !== "complete") btn(job.source === "网易云" ? "改用 TIDAL" : "改用网易云", "fallback");
         btn("移除", "remove", "ghost danger-text");
       }
       record.lastState = job.state;
@@ -411,30 +418,38 @@
     return { root: li, header, box, thumb, img, title, sub, progressFill, count, actions, chevron, memberList, lastActionSig: "" };
   }
 
-  function updateDlGroupRow(record, groupKey, members) {
-    const done = members.filter(j => j.state === "complete").length;
-    const running = members.filter(j => DL_ACTIVE.has(j.state));
-    const failed = members.filter(j => j.state === "failed" || j.state === "cancelled");
+  function updateDlGroupRow(record, groupKey, members, album = members) {
+    // Progress counts the whole album, also while a filter shows only some of its songs.
+    const done = album.filter(j => j.state === "complete").length;
+    const running = album.filter(j => DL_ACTIVE.has(j.state));
+    const failed = album.filter(j => j.state === "failed" || j.state === "cancelled");
+    const batch = (album[0] && album[0].batch) || "";
     const rate = running.reduce((sum, j) => sum + (dlSpeeds.get(j.id)?.rate || 0), 0);
     const open = dlGroupOpen.has(groupKey) ? dlGroupOpen.get(groupKey) : (running.length > 0 || failed.length > 0);
 
     record.root.classList.toggle("closed", !open);
 
-    const groupTitle = groupKey || "单曲集";
+    const groupTitle = (album[0] && album[0].album) || "单曲集";
     if (record.title.textContent !== groupTitle) record.title.textContent = groupTitle;
 
     const first = members[0] || {};
-    const subText = [first.artist || "", `${members.length} 首曲目`].filter(Boolean).join(" · ");
+    const kinds = {};
+    for (const job of failed) if (job.failure) kinds[job.failure] = (kinds[job.failure] || 0) + 1;
+    const reasons = Object.entries(kinds).map(([kind, n]) => `${n} 首${DL_FAILURES[kind] || kind}`).join("、");
+    const stateKey = `${groupKey}#${done}#${failed.length}`;
+    if (batch && !running.length) autoCheckAlbum(batch, stateKey);
+    const checked = batch && !running.length ? albumCheckText(dlAlbumChecks.get(stateKey)) : "";
+    const subText = [first.artist || "", `${album.length} 首曲目`, reasons ? `未完成：${reasons}` : "", checked].filter(Boolean).join(" · ");
     if (record.sub.textContent !== subText) record.sub.textContent = subText;
 
     const coverJob = members.find(j => j.cover);
     const coverUrl = coverJob ? getArtworkUrl(coverJob.cover, 160) : "";
     applyArtwork(record.thumb, record.img, coverUrl, groupTitle || first.artist);
 
-    const pct = members.length ? Math.round(done * 100 / members.length) : 0;
+    const pct = album.length ? Math.round(done * 100 / album.length) : 0;
     record.progressFill.style.width = pct + "%";
 
-    const metaParts = [`${done} / ${members.length} 完成`, running.length ? `进行中 ${running.length}` : "", failed.length ? `失败 ${failed.length}` : "", rate > 0 ? speedText(rate) : ""].filter(Boolean);
+    const metaParts = [`${done} / ${album.length} 完成`, running.length ? `进行中 ${running.length}` : "", failed.length ? `失败 ${failed.length}` : "", rate > 0 ? speedText(rate) : ""].filter(Boolean);
     const countText = metaParts.join(" · ");
     if (record.count.textContent !== countText) record.count.textContent = countText;
 
@@ -446,7 +461,9 @@
       renderDownloads();
     };
 
-    const sig = `${failed.length}:${running.length}:${done === members.length}`;
+    const lowerable = failed.filter(j => j.failure === "quality" && j.canLower);
+    const elsewhere = failed.filter(j => j.failure === "member" || j.failure === "unavailable");
+    const sig = `${failed.length}:${running.length}:${done === album.length}:${lowerable.length}:${elsewhere.length}`;
     if (record.lastActionSig !== sig) {
       record.actions.replaceChildren();
       const btn = (label, action, ids, cls = "ghost") => {
@@ -461,8 +478,22 @@
         record.actions.appendChild(b);
       };
       if (failed.length) btn("重试失败", "retry", failed.map(j => j.id));
+      if (lowerable.length) btn(`降低音质 ${lowerable.length} 首`, "lower", lowerable.map(j => j.id));
+      if (elsewhere.length) btn(`改用其他音源 ${elsewhere.length} 首`, "fallback", elsewhere.map(j => j.id));
       if (running.length) btn("全部取消", "cancel", running.map(j => j.id));
-      if (!running.length) btn("移除", "remove", members.map(j => j.id), "ghost danger-text");
+      if (batch && !running.length) {
+        const check = document.createElement("button");
+        check.type = "button";
+        check.className = "ghost";
+        check.textContent = "检查";
+        check.title = "检查专辑是否完整，并一键修复";
+        check.addEventListener("click", e => {
+          e.stopPropagation();
+          checkAlbumNow(batch, groupTitle);
+        });
+        record.actions.appendChild(check);
+      }
+      if (!running.length) btn("移除", "remove", album.map(j => j.id), "ghost danger-text");
       record.lastActionSig = sig;
     }
 
@@ -561,9 +592,17 @@
 
     if (dlGrouped) {
       // Group by album
+      // A downloaded album is one group (its "batch"); other songs group by album title.
+      const groupKey = job => job.batch ? `b:${job.batch}` : `a:${job.album || ""}`;
+      const everyone = new Map();
+      for (const job of jobs) {
+        const key = groupKey(job);
+        if (!everyone.has(key)) everyone.set(key, []);
+        everyone.get(key).push(job);
+      }
       const groups = new Map();
       for (const job of shown) {
-        const key = job.album || "";
+        const key = groupKey(job);
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(job);
       }
@@ -575,7 +614,7 @@
           groupRec = createDlGroupRow(key);
           dlGroupDOM.set(key, groupRec);
         }
-        updateDlGroupRow(groupRec, key, members);
+        updateDlGroupRow(groupRec, key, members, everyone.get(key) || members);
         if (list.children[i] !== groupRec.root) {
           list.insertBefore(groupRec.root, list.children[i] || null);
         }
@@ -611,15 +650,111 @@
   }
 
   async function downloadAction(action, ids) {
-    const names = { cancel: "取消", retry: "重试", remove: "移除" };
+    const names = { cancel: "取消", retry: "重试", remove: "移除", lower: "降低音质重试", fallback: "改用其他音源" };
+    if (action === "fallback") toast(`正在另一音源查找 ${ids.length} 首…`, "i-download");
     try {
-      const reply = await downloadsCall(action, { ids });
-      const skipped = reply.skipped ? `，${reply.skipped} 项未处理（正在下载的任务需先取消）` : "";
-      toast(`已${names[action]} ${ids.length - (reply.skipped || 0)} 项${skipped}`, "i-download");
+      const reply = await downloadsCall(action, { ids: ids.slice(0, action === "fallback" ? 100 : 500) });
+      if (reply.fallback) {
+        toast(reply.fallback.summary, "i-download");
+      } else {
+        const skipped = reply.skipped ? `，${reply.skipped} 项未处理${action === "lower" ? "（已是最低音质或未连接音源）" : "（正在下载的任务需先取消）"}` : "";
+        toast(`已${names[action]} ${ids.length - (reply.skipped || 0)} 项${skipped}`, "i-download");
+      }
       if (action === "remove") ids.forEach(id => dlSelected.delete(id));
       loadDownloads(reply);
     } catch (err) {
-      toast(`${names[action]}失败：${err.message}`, "i-trash");
+      const old = /无效的下载操作/.test(err.message) ? "：手机上的听音室版本较旧，请先更新" : `：${err.message}`;
+      toast(`${names[action]}失败${old}`, "i-trash");
+    }
+  }
+
+  // Ask the phone what an album, playlist or artist download would do, then start it.
+  async function previewAndDownload(what, fields) {
+    toast("正在读取曲目信息…");
+    let preview = null;
+    try {
+      preview = (await call("downloads", { action: "preview", quality: "BEST", ...fields })).preview || null;
+    } catch (err) {
+      // Phones from before previews download straight away.
+      if (!/无效的下载操作/.test(err.message)) {
+        toast(`下载失败：${err.message}`, "i-trash");
+        return;
+      }
+    }
+    const start = async skipUnavailable => {
+      toast("正在向手机发送下载请求…");
+      try {
+        const res = await call("download", { quality: "BEST", ...fields, ...(skipUnavailable ? { skipUnavailable: true } : {}) });
+        const skipped = res.skipped ? `，${res.skipped} 首已在下载队列或已下载` : "";
+        toast(`已添加${what}：${res.queued ?? 0} 首${skipped}`, "i-music");
+        if (res.jobs) loadDownloads(res);
+      } catch (err) {
+        toast(`下载失败：${err.message}`, "i-trash");
+      }
+    };
+    if (!preview) return start(false);
+    const failing = (preview.unavailable || []).length;
+    const lead = $("customModalLead");
+    lead.style.whiteSpace = "pre-line";
+    const old = document.getElementById("dlPreviewSkip");
+    if (old) old.remove();
+    let skip = null;
+    if (failing > 0 && preview.queue > failing) {
+      const label = document.createElement("label");
+      label.id = "dlPreviewSkip";
+      label.style.cssText = "display:flex; gap:8px; align-items:center; margin-top:12px; cursor:pointer;";
+      skip = document.createElement("input");
+      skip.type = "checkbox";
+      label.append(skip, document.createTextNode(`跳过可能失败的 ${failing} 首`));
+      lead.after(label);
+    }
+    const cleanup = () => { const el = document.getElementById("dlPreviewSkip"); if (el) el.remove(); };
+    $("btnCustomModalCancel").addEventListener("click", cleanup, { once: true });
+    openConfirmModal(`下载${what}`, preview.summary || "", () => {
+      const skipping = !!(skip && skip.checked);
+      cleanup();
+      start(skipping);
+    });
+  }
+
+  // Completeness of finished albums, checked once per state on the phone. Keyed like the groups.
+  const dlAlbumChecks = new Map();
+  const dlAlbumChecking = new Set();
+
+  function albumCheckText(check) {
+    if (!check) return "";
+    return check.ok ? "✓ 完整，标签与封面齐全" : `需要处理：${(check.summary || "").replace(/\n/g, " · ")}`;
+  }
+
+  function autoCheckAlbum(batch, stateKey) {
+    if (!batch || dlAlbumChecks.has(stateKey) || dlAlbumChecking.has(stateKey)) return;
+    dlAlbumChecking.add(stateKey);
+    call("downloads", { action: "album-check", batch })
+      .then(res => { dlAlbumChecks.set(stateKey, res.check || null); renderDownloads(); })
+      .catch(() => dlAlbumChecks.set(stateKey, null))
+      .finally(() => dlAlbumChecking.delete(stateKey));
+  }
+
+  async function checkAlbumNow(batch, title) {
+    try {
+      const { check } = await call("downloads", { action: "album-check", batch });
+      if (!check) return;
+      if (!check.repairable) {
+        openConfirmModal(`检查 · ${title}`, check.summary || "", null);
+        return;
+      }
+      $("customModalLead").style.whiteSpace = "pre-line";
+      openConfirmModal(`检查 · ${title}`, `${check.summary}\n\n点「确认」一键修复：重新下载缺失和失败的歌曲，补全标签、封面和歌词。`, async () => {
+        try {
+          const res = await call("downloads", { action: "album-repair", batch, limit: dlLimit });
+          toast(`正在修复 ${res.repaired || 0} 首`, "i-download");
+          loadDownloads(res);
+        } catch (err) {
+          toast(`修复失败：${err.message}`, "i-trash");
+        }
+      });
+    } catch (err) {
+      toast(/无效的下载操作/.test(err.message) ? "手机上的听音室版本较旧，请先更新" : `检查失败：${err.message}`, "i-trash");
     }
   }
 

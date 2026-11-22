@@ -49,7 +49,8 @@ final class RemoteScreens {
     /** Create or drop the remote-control client to match the signed-in player account. */
     void syncDevices() {
         android.content.SharedPreferences saved = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        String key = saved.contains("player_account") ? saved.getString("relay_key", "") : "";
+        // Pure local mode: no account server, so no remote control of other devices either.
+        String key = saved.contains("player_account") && !PureLocal.on(ui) ? saved.getString("relay_key", "") : "";
         String origin;
         try {
             origin = key.isEmpty() ? "" : CentralRelay.normalizeOrigin(saved.getString("relay_origin", ""));
@@ -103,7 +104,7 @@ final class RemoteScreens {
         if (ui.playback == null || ui.playback.client != null || !remoteMode() || ui.devices.state == null
                 || !ui.devices.state.tidalLoggedIn || ui.devices.state.lendsTidal) return null;
         return "「" + ui.devices.targetName() + "」已登录 TIDAL，但未开放借用。请在该设备上更新到最新版，"
-                + "并在 设置 › 播放器账号 中打开“允许我的其他设备使用本机的 TIDAL 登录和下载”";
+                + "并在 设置 › 播放器账号 中打开“允许我的其他设备使用本机的 TIDAL、网易云登录和下载”";
     }
 
     /** Browsing uses the controlled device's TIDAL login, since this phone has none. */
@@ -111,6 +112,32 @@ final class RemoteScreens {
         return ui.playback != null && ui.playback.client == null && remoteMode() && ui.devices.state != null
                 && ui.devices.state.lendsTidal;
     }
+
+    /**
+     * The 网易云 client account pages read with: this phone's login, or while controlling a device
+     * that is signed in to 网易云 and lends it, that device's login (account requests go through it).
+     */
+    NeteaseClient neteaseApi() {
+        android.content.SharedPreferences prefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
+        NeteaseClient own = new NeteaseClient(prefs);
+        if (own.signedIn() || !lendsNetease()) return own;
+        RemoteDevices link = ui.devices;
+        String device = link.target;
+        return new NeteaseClient(prefs, path -> RemoteTidal.body(link.call(device,
+                new JSONObject().put("op", "netease").put("path", path).put("accept", "gzip"))), device);
+    }
+
+    /** The controlled device lends its 网易云 login. */
+    private boolean lendsNetease() {
+        return ui.playback != null && remoteMode() && ui.devices.state != null && ui.devices.state.lendsNetease;
+    }
+
+    /** Account pages use the controlled device's 网易云 login, since this phone has none. */
+    boolean borrowsNetease() {
+        return neteaseApi().lender().length() > 0;
+    }
+
+    boolean visibleBorrowsNetease;
 
     /** Downloads go to the controlled device, which lists them on the downloads page here. */
     boolean remoteDownloads() {
@@ -124,10 +151,13 @@ final class RemoteScreens {
             ui.devices.notice = "";
         }
         if (!java.util.Objects.equals(ui.visibleRemoteTarget, ui.devices.target)) resetRemoteLibrary();
+        boolean borrowing = borrowsNetease();
         boolean rebuild = !java.util.Objects.equals(ui.visibleRemoteTarget, ui.devices.target)
                 || (ui.page == Page.DEVICES && !ui.visibleDevices.equals(devicesSignature()))
                 || (ui.page == Page.QUEUE && remoteMode() && !ui.visibleRemoteQueue.equals(remoteQueueSignature()))
-                || (ui.page == Page.DOWNLOADS && ui.visibleRemoteDownloads != remoteDownloads());
+                || (ui.page == Page.DOWNLOADS && ui.visibleRemoteDownloads != remoteDownloads())
+                || visibleBorrowsNetease != borrowing;
+        visibleBorrowsNetease = borrowing;
         if (!java.util.Objects.equals(ui.visibleRemoteTarget, ui.devices.target)) {
             ui.remoteDownloadList = null;
             ui.remoteMarks = null;
@@ -366,6 +396,7 @@ final class RemoteScreens {
 
     void openLocalGroup(LocalGroup group) {
         ui.localPlaylist = null;
+        ui.localSmart = null;
         ui.localGroup = group;
         ui.localTab = group.category;
         if (ui.page == Page.LOCAL) ui.render();
@@ -538,7 +569,7 @@ final class RemoteScreens {
             android.widget.HorizontalScrollView categories = new android.widget.HorizontalScrollView(ui);
             categories.setHorizontalScrollBarEnabled(false);
             LinearLayout tabs = ui.row();
-            for (int i = 0; i < MainActivity.LIBRARY_TABS.length; i++) {
+            for (int i = 0; i < MainActivity.REMOTE_LIBRARY_TABS; i++) {
                 int tab = i;
                 tabs.addView(ui.pill(MainActivity.LIBRARY_TABS[i], ui.remoteLibTab == i, () -> {
                     ui.remoteLibTab = tab;

@@ -78,7 +78,7 @@ final class NeteaseScreens {
             scroll.addView(filters);
             ui.content.addView(scroll);
         }
-        NeteaseClient account = new NeteaseClient(ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE));
+        NeteaseClient account = ui.remoteScreens.neteaseApi();
         if (mine && !account.signedIn()) {
             ui.empty("登录后查看个人歌单", "查看你创建和收藏的网易云歌单");
             if (account.usesDefaultBackend()) ui.content.addView(ui.primary("登录网易云", () -> showNeteaseLogin(account)));
@@ -101,7 +101,7 @@ final class NeteaseScreens {
 
     void loadNeteasePlaylists(boolean append) {
         Page target = ui.page;
-        NeteaseClient account = new NeteaseClient(ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE));
+        NeteaseClient account = ui.remoteScreens.neteaseApi();
         int request = ++neteasePlaylistGeneration;
         if (!append) {
             neteaseCreated.clear();
@@ -178,7 +178,9 @@ final class NeteaseScreens {
         NeteaseClient neteaseAccount = new NeteaseClient(sourcePrefs);
         boolean neteaseIn = neteaseAccount.signedIn();
         LinearLayout netease = ui.panel("网易云音乐", neteaseIn
-                ? "已登录 · 使用网易云账号播放" : "登录后可播放账号有权访问的曲目，访客可浏览推荐歌单。");
+                ? "已登录 · 使用网易云账号播放" : ui.remoteScreens.borrowsNetease()
+                ? "使用「" + ui.devices.targetName() + "」的登录 · 每日推荐和我的歌单经由该设备读取，下载也在该设备上进行"
+                : "登录后可播放账号有权访问的曲目，访客可浏览推荐歌单。");
         List<Button> neteaseActions = new ArrayList<>();
         boolean offerLogin = neteaseAccount.usesDefaultBackend() && !neteaseIn;
         if (offerLogin) neteaseActions.add(ui.withIcon(ui.primary("扫码登录", () -> showNeteaseLogin(neteaseAccount)), "user", BG));

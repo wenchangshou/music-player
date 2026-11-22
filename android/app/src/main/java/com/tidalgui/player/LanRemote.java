@@ -473,6 +473,7 @@ final class LanRemote implements AutoCloseable {
             if (id < 0) {
                 track = playback.localLibrary.track(id);
             } else {
+                if (PureLocal.on()) throw new IOException("该设备处于纯本地模式，只播放本机的歌曲");
                 TidalClient account = onMain(() -> playback.client);
                 if (account == null) throw new IOException("请先登录 TIDAL");
                 track = account.track(id);
@@ -483,6 +484,7 @@ final class LanRemote implements AutoCloseable {
             });
         }
         if ("search".equals(operation)) {
+            if (PureLocal.on()) throw new IOException("该设备处于纯本地模式，不使用网络");
             TidalClient account = onMain(() -> playback.client);
             if (account == null) throw new IOException("请先登录 TIDAL");
             String query = input.getString("query").trim();

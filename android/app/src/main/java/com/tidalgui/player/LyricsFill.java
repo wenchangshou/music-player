@@ -70,6 +70,7 @@ final class LyricsFill {
 
     /** Fill in the lyrics of these songs, or of every song without them (ids null), in the background. */
     synchronized void start(List<Long> ids, boolean retry) throws IOException {
+        if (PureLocal.on()) throw new IOException("纯本地模式下不联网查找歌词");
         if (running) throw new IOException("正在补全歌词");
         List<TidalClient.Track> songs = new ArrayList<>();
         if (ids == null) {
@@ -143,6 +144,7 @@ final class LyricsFill {
 
     /** TIDAL and NetEase results for the song, matching ones (same title, artist and length) first. */
     List<Candidate> candidates(TidalClient.Track song) throws Exception {
+        if (PureLocal.on()) throw new IOException("纯本地模式下不联网查找歌词");
         String title = DownloadTasks.fileTitle(song.title);
         String query = (title + " " + song.artist).trim();
         List<String> keys = new ArrayList<>();
@@ -166,11 +168,11 @@ final class LyricsFill {
             // TIDAL may have had it.
         }
         // Same album first: a studio recording before its live version when lengths are unknown.
-        String album = simplified(DownloadTasks.nameKey(song.album, "-"));
+        String album = simplified(DownloadTasks.nameKey(song.album, "album"));
         if (album != null) {
             java.util.Collections.sort(matching, (left, right) -> Boolean.compare(
-                    !album.equals(simplified(DownloadTasks.nameKey(left.track.album, "-"))),
-                    !album.equals(simplified(DownloadTasks.nameKey(right.track.album, "-")))));
+                    !album.equals(simplified(DownloadTasks.nameKey(left.track.album, "album"))),
+                    !album.equals(simplified(DownloadTasks.nameKey(right.track.album, "album")))));
         }
         matching.addAll(others);
         return matching;
@@ -203,6 +205,7 @@ final class LyricsFill {
 
     /** {"synced": LRC or "", "plain": text or ""} of one TIDAL or NetEase song. */
     JSONObject fetch(String source, long id) throws Exception {
+        if (PureLocal.on()) throw new IOException("纯本地模式下不联网查找歌词");
         JSONObject words;
         if ("网易云".equals(source) || NeteaseClient.owns(id)) {
             words = playback.netease().lyrics(id);

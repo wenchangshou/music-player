@@ -81,6 +81,8 @@ final class RemoteDevices {
         boolean lendsTidal;
         /** The device is signed in to TIDAL, whether or not it lends the login. */
         boolean tidalLoggedIn;
+        /** The device is signed in to 网易云 and lets this one read its account through it. */
+        boolean lendsNetease;
         /** The device runs downloads for this one and lists them. */
         boolean downloads;
         /** Changes when the device's downloads or music files change (Android devices only). */
@@ -158,6 +160,7 @@ final class RemoteDevices {
             for (int i = 0; features != null && i < features.length(); i++) {
                 if ("tidal".equals(features.optString(i))) state.lendsTidal = value.optBoolean("loggedIn");
                 if ("downloads".equals(features.optString(i))) state.downloads = true;
+                if ("netease".equals(features.optString(i))) state.lendsNetease = true;
             }
             state.volume = value.has("volume") ? Math.max(0, Math.min(100, (int) Math.round(value.optDouble("volume")))) : -1;
             String actual = value.optString("actualQuality");

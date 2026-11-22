@@ -175,8 +175,14 @@
     resetSearchLayout();
     if ($("searchAlbumAiCuratorCard")) $("searchAlbumAiCuratorCard").hidden = true;
     $("searchDetailTitle").textContent = `${KIND_NAMES[kind]} · ${item.title || item.name || ""}`;
-    // Whole albums download through the device's TIDAL login, as in the app.
-    $("btnSearchDownloadAlbum").hidden = !(kind === "ALBUM" && (item.source === "tidal" || item.source === "qobuz"));
+    // Whole albums (TIDAL, Qobuz and 网易云), 网易云 playlists and an artist's albums download on the device, as in the app.
+    const online = item.source === "tidal" || item.source === "netease" || item.source === "qobuz";
+    const downloadLabel = !online ? ""
+      : kind === "ALBUM" ? "下载整张专辑到手机"
+      : kind === "PLAYLIST" && item.source === "netease" ? "下载整个歌单到手机"
+      : kind === "ARTIST" ? "下载该艺人的专辑到手机" : "";
+    $("btnSearchDownloadAlbum").hidden = !downloadLabel;
+    if (downloadLabel) $("btnSearchDownloadAlbum").innerHTML = `<svg class="icon"><use href="#i-download"/></svg> ${downloadLabel}`;
     window.scrollTo({ top: 0 });
     searchMessage("正在加载…");
     try {
@@ -195,6 +201,7 @@
         albums = ((releases && releases.collections) || []).map(album => ({ ...album, source: item.source }));
       }
       if (rev !== searchRevision) return;
+      searchDetail.albums = albums;
       $("searchTrackList").replaceChildren();
       if (albums.length) {
         $("searchCardsTitle").textContent = "专辑";
@@ -220,18 +227,26 @@
     executeGlobalSearch();
   });
 
-  $("btnSearchDownloadAlbum").addEventListener("click", async () => {
+  $("btnSearchDownloadAlbum").addEventListener("click", () => {
     if (!searchDetail) return;
-    const album = searchDetail.item;
-    toast("正在向手机发送下载整张专辑请求…");
-    try {
-      const res = await call("download", album.source === "qobuz"
-        ? { source: "qobuz", album: String(album.id), quality: "BEST" }
-        : { album: String(album.id), quality: "BEST" });
-      const skipped = res.skipped ? `，${res.skipped} 首已在下载队列或已下载` : "";
-      toast(`已添加「${album.title || ""}」：${res.queued ?? 0} 首${skipped}`, "i-music");
-    } catch (err) {
-      toast(`下载失败：${err.message}`, "i-trash");
+    const { item, kind } = searchDetail;
+    const name = item.title || item.name || "";
+    const source = item.source === "netease" ? { source: "netease", title: name }
+      : item.source === "qobuz" ? { source: "qobuz" } : {};
+    if (kind === "ALBUM") {
+      previewAndDownload(`专辑「${name}」`, { album: String(item.id), ...source });
+    } else if (kind === "PLAYLIST") {
+      previewAndDownload(`歌单「${name}」`, { playlist: String(item.uuid || item.id), ...source });
+    } else if (kind === "ARTIST") {
+      const ids = (searchDetail.albums || []).map(album => String(album.id)).filter(Boolean);
+      if (!ids.length) {
+        toast("还没有读到该艺人的专辑，请稍后再试");
+        return;
+      }
+      const chosen = ids.slice(0, 20);
+      const more = ids.length > chosen.length ? `（共 ${ids.length} 张，每次最多下载前 20 张）` : "";
+      previewAndDownload(`「${name}」的 ${chosen.length} 张专辑${more}`,
+        { albums: chosen, ...(item.source === "netease" || item.source === "qobuz" ? { source: item.source } : {}) });
     }
   });
 

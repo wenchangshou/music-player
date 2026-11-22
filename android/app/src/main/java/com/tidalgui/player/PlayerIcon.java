@@ -90,6 +90,14 @@ final class PlayerIcon extends Drawable {
             case "devices":
                 canvas.drawRoundRect(new RectF(2.5f,4.5f,15.5f,14.5f),1.5f,1.5f,paint); path(canvas,6,19,12,19); path(canvas,9,14.5f,9,19);
                 canvas.drawRoundRect(new RectF(16.5f,8.5f,21.5f,19.5f),1.5f,1.5f,paint); path(canvas,18.5f,17,19.5f,17); break;
+            case "sleep":
+                path(canvas,15,3.5f,11.2f,4.4f,8.2f,6.9f,6.6f,10.6f,7,14.6f,9.2f,18,12.8f,19.8f,16.8f,19.6f,20.5f,17,
+                        16.5f,16.4f,13.4f,14.2f,12,10.6f,12.6f,6.8f,15,3.5f); break;
+            case "offline":
+                canvas.drawArc(new RectF(1,7,23,29),225,90,false,paint);
+                canvas.drawArc(new RectF(4.5f,10.5f,19.5f,25.5f),225,90,false,paint);
+                canvas.drawArc(new RectF(8,14,16,22),225,90,false,paint);
+                canvas.drawCircle(12,19.5f,1.2f,fill); path(canvas,4,3,20,21); break;
             case "note":
                 canvas.drawCircle(8,17,3,paint); path(canvas,11,17,11,4.5f,19,3,19,14);
                 canvas.drawCircle(16,14,3,paint); break;

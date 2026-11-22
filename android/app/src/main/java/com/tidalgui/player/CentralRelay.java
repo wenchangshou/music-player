@@ -244,6 +244,7 @@ final class CentralRelay implements AutoCloseable {
         // TIDAL with this device's login needs the owner's consent in the settings.
         JSONArray features = new JSONArray().put("downloads");
         if (playback.lendTidal) features.put("tidal");
+        if (playback.lendTidal && playback.netease().signedIn()) features.put("netease");
         result.put("features", features);
         result.remove("login");
         result.remove("loginError");
