@@ -44,6 +44,11 @@ final class QobuzClient {
 
     private static final Pattern BUNDLE = Pattern.compile("<script src=\"(/resources/[\\d.]+-[a-z]\\d{3}/bundle\\.js)\"></script>");
     private static final Pattern APP_ID = Pattern.compile("production:\\{api:\\{appId:\"(\\d{9})\",appSecret:\"(\\w{32})\"");
+    private static final Pattern PRIVATE_KEY = Pattern.compile("authenticate\\(\\{privateKey:\"(\\w+)\"");
+    /** The web player's OAuth key (bundle.js › authenticate({privateKey})); refreshed by {@link #scrape}. */
+    static final String DEFAULT_PRIVATE_KEY = "6lz8C03UDIC7";
+    /** Where Qobuz's sign-in page sends the browser back, with ?code_autorisation=…; must be the web player's origin. */
+    static final String OAUTH_REDIRECT = PLAY + "/discover";
     private static final Pattern SEED = Pattern.compile("[a-z]\\.initialSeed\\(\"([\\w=]+)\",window\\.utimezone\\.([a-z]+)\\)");
 
     private final SharedPreferences prefs;
@@ -91,10 +96,45 @@ final class QobuzClient {
     }
 
     /** A token copied from play.qobuz.com (localStorage › localuser › token). */
+    /** Qobuz's own sign-in page; after signing in it redirects to {@link #OAUTH_REDIRECT} with code_autorisation. */
+    String oauthUrl() throws Exception {
+        return "https://www.qobuz.com/signin/oauth?ext_app_id=" + appId() + "&redirect_url=" + Uri.encode(OAUTH_REDIRECT);
+    }
+
+    /** The code from a redirect to the web player, or null when the URL is not that redirect. */
+    static String oauthCode(String url) {
+        if (url == null || !url.startsWith(PLAY + "/")) return null;
+        Matcher code = Pattern.compile("[?&]code_autorisation=([^&#]+)").matcher(url);
+        if (!code.find()) return null;
+        try {
+            return java.net.URLDecoder.decode(code.group(1), "UTF-8");
+        } catch (java.io.UnsupportedEncodingException impossible) {
+            return code.group(1);
+        }
+    }
+
+    /** Exchanges the sign-in code for a token, as the web player does (oauth/callback), then loads the account. */
+    void loginWithCode(String code) throws Exception {
+        JSONObject res = call("oauth/callback", false, "code", code,
+                "private_key", prefs.getString("private_key", DEFAULT_PRIVATE_KEY));
+        String token = res.optString("token", res.optString("user_auth_token"));
+        String userId = res.optString("user_id", res.optString("userId"));
+        if (token.isEmpty()) throw new IOException("Qobuz 没有返回登录令牌");
+        loginWithToken(userId, token);
+    }
+
     void loginWithToken(String userId, String token) throws Exception {
         prefs.edit().putString("token", token.trim()).apply();
         try {
-            JSONObject user = call("user/get", true, "user_id", userId.trim());
+            JSONObject user;
+            try {
+                user = call("user/get", true, "user_id", userId.trim());
+            } catch (ApiError first) {
+                // The web player loads the account this way right after OAuth.
+                JSONObject res = request("user/login", true, true, "extra", "partner");
+                user = res.optJSONObject("user");
+                if (user == null) throw first;
+            }
             saveUser(token.trim(), user);
         } catch (Exception problem) {
             signOut();
@@ -145,6 +185,8 @@ final class QobuzClient {
         SharedPreferences.Editor edit = prefs.edit().putString("app_id", app.group(1))
                 .putString("secrets", new JSONArray(secrets).toString())
                 .putLong("scraped_at", System.currentTimeMillis()).putString("bundle", bundle.group(1));
+        Matcher key = PRIVATE_KEY.matcher(js);
+        if (key.find()) edit.putString("private_key", key.group(1));
         if (!secrets.contains(old)) edit.remove("secret");
         edit.apply();
         return bundle.group(1) + " · app_id " + app.group(1) + " · " + secrets.size() + " 个候选密钥";
@@ -487,18 +529,32 @@ final class QobuzClient {
     }
 
     private JSONObject call(String path, boolean auth, String... params) throws Exception {
+        return request(path, auth, false, params);
+    }
+
+    /** GET with the parameters in the query, or POST with them as a form body. */
+    private JSONObject request(String path, boolean auth, boolean post, String... params) throws Exception {
         String appId = appId();
-        StringBuilder url = new StringBuilder(API).append(path).append("?app_id=").append(appId);
+        StringBuilder query = new StringBuilder("app_id=").append(appId);
         for (int i = 0; i + 1 < params.length; i += 2) {
-            url.append('&').append(params[i]).append('=').append(Uri.encode(params[i + 1]));
+            query.append('&').append(params[i]).append('=').append(Uri.encode(params[i + 1]));
         }
-        HttpURLConnection connection = (HttpURLConnection) new URL(url.toString()).openConnection();
+        String url = API + path + (post ? "" : "?" + query);
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         try {
             connection.setConnectTimeout(12000);
             connection.setReadTimeout(20000);
             connection.setRequestProperty("User-Agent", UA);
             connection.setRequestProperty("X-App-Id", appId);
             if (auth && signedIn()) connection.setRequestProperty("X-User-Auth-Token", prefs.getString("token", ""));
+            if (post) {
+                connection.setRequestMethod("POST");
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                try (java.io.OutputStream out = connection.getOutputStream()) {
+                    out.write(query.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            }
             int status = connection.getResponseCode();
             InputStream stream = status >= 200 && status < 300 ? connection.getInputStream() : connection.getErrorStream();
             String body = stream == null ? "" : TidalClient.readText(stream, 8 * 1024 * 1024);

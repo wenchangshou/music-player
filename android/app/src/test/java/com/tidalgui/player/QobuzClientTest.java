@@ -70,4 +70,11 @@ public class QobuzClientTest {
         assertTrue(QobuzClient.error(403, "<HTML><TITLE>Access Denied</TITLE>").getMessage().contains("出口 IP"));
         assertTrue(QobuzClient.error(401, "{\"message\":\"Invalid credentials\"}").getMessage().contains("Invalid credentials"));
     }
+
+    @Test public void readsTheSignInRedirect() {
+        assertEquals(null, QobuzClient.oauthCode("https://www.qobuz.com/signin/oauth?ext_app_id=1"));
+        assertEquals(null, QobuzClient.oauthCode("https://play.qobuz.com/discover"));
+        assertEquals(null, QobuzClient.oauthCode("https://play.qobuz.com.evil.example/discover?code_autorisation=x"));
+        assertEquals("ab+c=", QobuzClient.oauthCode("https://play.qobuz.com/discover?lang=fr&code_autorisation=ab%2Bc%3D#x"));
+    }
 }

@@ -43,7 +43,7 @@ final class QobuzScreens {
         ui.content.addView(head);
 
         if (!qobuz.signedIn()) {
-            ui.content.addView(ui.text("登录 Qobuz 付费账号后，可搜索、播放并下载最高 24bit/192kHz 的 FLAC。只保存登录令牌，不保存密码。",
+            ui.content.addView(ui.text("登录 Qobuz 付费账号后，可搜索、播放并下载最高 24bit/192kHz 的 FLAC。登录在 Qobuz 官方页面完成，App 只保存登录令牌。",
                     13, MUTED, false));
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, ui.dp(40));
             p.topMargin = ui.dp(12);
@@ -109,15 +109,72 @@ final class QobuzScreens {
         return field;
     }
 
+    /** Qobuz's own sign-in page in a WebView; the redirect back to the web player carries the code we exchange. */
     void login() {
-        LinearLayout body = ui.column();
-        body.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), 0);
-        EditText email = input(body, "邮箱", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        EditText password = input(body, "密码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        new AlertDialog.Builder(ui).setTitle("登录 Qobuz").setView(body)
-                .setPositiveButton("登录", (d, w) -> run("正在登录 Qobuz…",
-                        () -> client().login(email.getText().toString(), password.getText().toString())))
-                .setNegativeButton("取消", null).show();
+        ui.toast("正在打开 Qobuz 登录页…");
+        ui.worker.execute(() -> {
+            String url;
+            try {
+                url = client().oauthUrl();
+            } catch (Exception e) {
+                String message = UiKit.readable(e);
+                ui.handler.post(() -> {
+                    if (!ui.isDestroyed()) new AlertDialog.Builder(ui).setTitle("无法打开 Qobuz 登录页").setMessage(message)
+                            .setPositiveButton("测试连接", (d, w) -> diagnose()).setNegativeButton("关闭", null).show();
+                });
+                return;
+            }
+            ui.handler.post(() -> {
+                if (!ui.isDestroyed()) showSignIn(url);
+            });
+        });
+    }
+
+    @android.annotation.SuppressLint("SetJavaScriptEnabled")
+    private void showSignIn(String url) {
+        android.app.Dialog dialog = new android.app.Dialog(ui, android.R.style.Theme_DeviceDefault_NoActionBar);
+        LinearLayout page = ui.column();
+        page.setFitsSystemWindows(true);
+        LinearLayout head = ui.row();
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(ui.dp(16), ui.dp(8), ui.dp(8), ui.dp(8));
+        head.addView(ui.text("登录 Qobuz", 17, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+        head.addView(ui.glyph("back", INK, 20, "关闭", dialog::dismiss), new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
+        page.addView(head);
+        android.webkit.WebView web = new android.webkit.WebView(ui);
+        web.getSettings().setJavaScriptEnabled(true);
+        web.getSettings().setDomStorageEnabled(true);
+        boolean[] done = {false};
+        web.setWebViewClient(new android.webkit.WebViewClient() {
+            private boolean intercept(String target) {
+                String code = QobuzClient.oauthCode(target);
+                if (code == null) return false;
+                if (!done[0]) {
+                    done[0] = true;
+                    web.stopLoading();
+                    dialog.dismiss();
+                    run("正在完成 Qobuz 登录…", () -> client().loginWithCode(code));
+                }
+                return true;
+            }
+
+            @Override public boolean shouldOverrideUrlLoading(android.webkit.WebView view, android.webkit.WebResourceRequest request) {
+                return intercept(request.getUrl().toString());
+            }
+
+            @Override public void onPageStarted(android.webkit.WebView view, String target, android.graphics.Bitmap icon) {
+                if (!intercept(target)) super.onPageStarted(view, target, icon);
+            }
+        });
+        page.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+        dialog.setContentView(page);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout(-1, -1);
+            dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        dialog.setOnDismissListener(d -> web.destroy());
+        dialog.show();
+        web.loadUrl(url);
     }
 
     void loginWithToken() {
