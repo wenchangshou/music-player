@@ -34,6 +34,10 @@ final class CatalogueScreens {
     boolean showAllArtistTracks;
     int growTotal;
     boolean hasMore;
+    /** Pages already loaded this session, so going back or reopening them needs no request. */
+    final PageCache pageCache = new PageCache(PageCache.CAPACITY);
+    /** Cache key of the page being loaded; its result is stored when it arrives. */
+    private String loadingKey;
 
     void catalogue() {
         if (ui.page != Page.COLLECTION) {
@@ -122,6 +126,20 @@ final class CatalogueScreens {
         TidalClient api = ui.remoteScreens.tidalApi();
         boolean useNetease = ui.page == Page.SEARCH && ui.searchSource == SearchSource.NETEASE
                 || ui.page == Page.COLLECTION && ui.collection.isNetease();
+        loadingKey = pageKey(useNetease, api);
+        if (!append) {
+            // Seen recently: show it at once (offline too), without asking TIDAL or NetEase again.
+            PageCache.Entry cached = pageCache.get(loadingKey, System.currentTimeMillis(),
+                    PageCache.ttl(ui.page, ui.page == Page.COLLECTION ? ui.collection.kind : null), pageVersion());
+            if (cached != null) {
+                ui.tracks.addAll(cached.tracks);
+                ui.collections.addAll(cached.collections);
+                artistDetails = cached.artist;
+                hasMore = cached.more;
+                ui.render();
+                return;
+            }
+        }
         NeteaseClient netease = ui.playback == null ? null : ui.playback.netease();
         if (useNetease && netease == null) {
             ui.notice = "播放器正在连接，请稍后重试";
@@ -215,7 +233,29 @@ final class CatalogueScreens {
     void finishLoad(boolean more) {
         ui.catalogueLoading = false;
         hasMore = more;
+        if (loadingKey != null && ui.notice.isEmpty()) {
+            pageCache.put(loadingKey, new PageCache.Entry(ui.tracks, ui.collections, artistDetails, more,
+                    System.currentTimeMillis(), pageVersion()));
+        }
         ui.render();
+    }
+
+    /** What identifies a loaded page: kind, source and login, item, search term and filter tab. */
+    private String pageKey(boolean useNetease, TidalClient api) {
+        StringBuilder key = new StringBuilder(ui.page.name()).append('|')
+                .append(useNetease ? "netease" : "tidal@" + System.identityHashCode(api));
+        if (ui.page == Page.COLLECTION && ui.collection != null) {
+            key.append('|').append(ui.collection.kind).append(':').append(ui.collection.id);
+        }
+        if (ui.page == Page.SEARCH) key.append('|').append(ui.term);
+        key.append('|').append(ui.page == Page.LIBRARY ? ui.libraryFilter : ui.filter);
+        return key.toString();
+    }
+
+    /** 我的收藏 depends on the favourites: adding or removing one makes the cached page stale. */
+    private String pageVersion() {
+        if (ui.page != Page.LIBRARY) return "";
+        return ui.favoriteIds.size() + ":" + ui.favoriteIds.hashCode();
     }
 
     void artHeader(TidalClient.Collection item) {

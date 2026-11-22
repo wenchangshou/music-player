@@ -58,12 +58,54 @@
   if (!key) key = readLanPair();
   if (key && !sharedCode) saveLanPair(key);
 
-  function requireLanPair(message) {
+  function showPairPanel(message) {
     ready = false;
     $("status").textContent = message || "请先在手机配对";
     $("status").classList.remove("ok");
     $("pairPanel").hidden = false;
     if (sharedCode) $("pairCode").value = sharedCode;
+  }
+
+  // 手机没有要求配对码时（默认），页面自己完成配对，无需输入；要求配对码时才显示输入框。
+  let autoPairing = null;
+  function autoPair() {
+    if (central) return Promise.resolve(false);
+    if (autoPairing) return autoPairing;
+    autoPairing = (async () => {
+      try {
+        const res = await fetch("/api/pair", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: "" })
+        });
+        const json = res.ok ? await res.json().catch(() => ({})) : {};
+        if (!json.key) return false;
+        key = json.key;
+        saveLanPair(key);
+        $("pairPanel").hidden = true;
+        pollState();
+        loadDownloads();
+        applyRouteFromHash(location.hash);
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    autoPairing.then(ok => {
+      // Allow another try later (e.g. after the phone restarts or the key changes).
+      setTimeout(() => { autoPairing = null; }, ok ? 0 : 5000);
+    });
+    return autoPairing;
+  }
+
+  function requireLanPair(message) {
+    ready = false;
+    if (central || sharedCode) {
+      showPairPanel(message);
+      return;
+    }
+    $("status").textContent = "正在连接播放器…";
+    autoPair().then(ok => { if (!ok) showPairPanel(message); });
   }
 
   async function pair(code) {

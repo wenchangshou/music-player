@@ -165,6 +165,43 @@ final class HomeScreens {
     List<TidalClient.HomeShelf> personalDiscover = java.util.Collections.emptyList();
     boolean personalPlaylistsForAccount;
     boolean personalLoading;
+    /** When the current home rows were requested; they are fetched again after {@link #HOME_FRESH_MS}. */
+    long personalLoadedAt;
+    static final long HOME_FRESH_MS = 30 * 60_000L;
+
+    /** A finished TIDAL or NetEase home, kept so switching between the two needs no new requests. */
+    private static final class HomeSnapshot {
+        final List<TidalClient.Track> tracks, liked;
+        final List<TidalClient.Collection> playlists, square, albums;
+        final List<TidalClient.HomeShelf> discover;
+        final boolean playlistsForAccount;
+        final long at;
+
+        HomeSnapshot(HomeScreens home) {
+            tracks = home.personalTracks;
+            liked = home.personalLiked;
+            playlists = home.personalPlaylists;
+            square = home.personalSquare;
+            albums = home.personalAlbums;
+            discover = home.personalDiscover;
+            playlistsForAccount = home.personalPlaylistsForAccount;
+            at = home.personalLoadedAt;
+        }
+
+        void restore(HomeScreens home) {
+            home.personalTracks = tracks;
+            home.personalLiked = liked;
+            home.personalPlaylists = playlists;
+            home.personalSquare = square;
+            home.personalAlbums = albums;
+            home.personalDiscover = discover;
+            home.personalPlaylistsForAccount = playlistsForAccount;
+            home.personalLoadedAt = at;
+            home.personalLoading = false;
+        }
+    }
+
+    private final java.util.Map<List<?>, HomeSnapshot> homeSnapshots = new java.util.HashMap<>();
 
     void loadPersonalHome(SearchSource source, NeteaseClient netease,
                                   android.content.SharedPreferences prefs) {
@@ -172,15 +209,32 @@ final class HomeScreens {
         List<?> key = source == SearchSource.TIDAL ? java.util.Arrays.asList(source, tidal)
                 : java.util.Arrays.asList(source, prefs.getString(NeteaseClient.SETTING, ""),
                         prefs.getString(NeteaseClient.SESSION, ""));
-        if (key.equals(personalKey)) return;
+        long now = System.currentTimeMillis();
+        boolean fresh = now - personalLoadedAt < HOME_FRESH_MS;
+        if (key.equals(personalKey) && (fresh || personalLoading)) return;
+        // Keep the finished home of the source we are leaving; reuse a fresh one for the source we open.
+        if (personalKey != null && !personalLoading && !key.equals(personalKey)) {
+            homeSnapshots.put(personalKey, new HomeSnapshot(this));
+        }
+        HomeSnapshot saved = key.equals(personalKey) ? null : homeSnapshots.get(key);
+        if (saved != null && now - saved.at < HOME_FRESH_MS) {
+            personalKey = key;
+            saved.restore(this);
+            return;
+        }
+        boolean refresh = key.equals(personalKey);
         personalKey = key;
-        personalTracks = java.util.Collections.emptyList();
-        personalLiked = java.util.Collections.emptyList();
-        personalPlaylists = java.util.Collections.emptyList();
-        personalSquare = java.util.Collections.emptyList();
-        personalAlbums = java.util.Collections.emptyList();
-        personalDiscover = java.util.Collections.emptyList();
-        personalPlaylistsForAccount = false;
+        personalLoadedAt = now;
+        // A refresh of the same home keeps showing the old rows until the new ones arrive.
+        if (!refresh) {
+            personalTracks = java.util.Collections.emptyList();
+            personalLiked = java.util.Collections.emptyList();
+            personalPlaylists = java.util.Collections.emptyList();
+            personalSquare = java.util.Collections.emptyList();
+            personalAlbums = java.util.Collections.emptyList();
+            personalDiscover = java.util.Collections.emptyList();
+            personalPlaylistsForAccount = false;
+        }
         personalLoading = source == SearchSource.NETEASE || tidal != null;
         if (!personalLoading) return;
 
