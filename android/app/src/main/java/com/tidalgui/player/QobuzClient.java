@@ -453,48 +453,54 @@ final class QobuzClient {
 
     // --- 自检 ---
 
-    /** Step-by-step check on this device's network: scrape, account, search, stream per format. */
-    List<String> diagnose() {
-        List<String> lines = new ArrayList<>();
+    interface Report {
+        void line(String text);
+    }
+
+    /** Step-by-step check on this device's network, each step reported as soon as it finishes. */
+    void diagnose(Report out) {
         try {
-            lines.add("✓ 抓取网页播放器：" + scrape());
+            if (prefs.getString("app_id", "").isEmpty() || System.currentTimeMillis() - prefs.getLong("scraped_at", 0) > 3600_000) {
+                out.line("✓ 抓取网页播放器：" + scrape());
+            } else {
+                out.line("✓ 网页播放器密钥（1 小时内已抓取）：" + prefs.getString("bundle", "") + " · app_id " + prefs.getString("app_id", ""));
+            }
         } catch (Exception e) {
-            lines.add("✗ 抓取网页播放器：" + readable(e));
-            return lines;
+            out.line("✗ 抓取网页播放器：" + readable(e));
+            return;
         }
         if (!signedIn()) {
-            lines.add("· 尚未登录 Qobuz，后续步骤跳过");
-            return lines;
+            out.line("· 尚未登录 Qobuz，后续步骤跳过");
+            return;
         }
         try {
             JSONObject user = call("user/get", true, "user_id", prefs.getString("user_id", ""));
             saveUser(prefs.getString("token", ""), user);
-            lines.add("✓ 账号：" + accountLabel() + (prefs.getBoolean("hires", false) ? " · 支持 Hi-Res" : ""));
+            out.line("✓ 账号：" + accountLabel() + (prefs.getBoolean("hires", false) ? " · 支持 Hi-Res" : ""));
         } catch (Exception e) {
-            lines.add("✗ 账号：" + readable(e));
-            return lines;
+            out.line("· 账号信息读取失败（不影响播放）：" + readable(e));
         }
         List<TidalClient.Track> found;
         try {
             found = search("Radiohead Paranoid Android", 0);
-            lines.add("✓ 搜索：" + found.size() + " 首" + (found.isEmpty() ? "" : "，例如「" + found.get(0).title + "」"));
+            out.line("✓ 搜索：" + found.size() + " 首" + (found.isEmpty() ? "" : "，例如「" + found.get(0).title + "」"));
         } catch (Exception e) {
-            lines.add("✗ 搜索：" + readable(e));
-            return lines;
+            out.line("✗ 搜索：" + readable(e));
+            return;
         }
-        if (found.isEmpty()) return lines;
+        if (found.isEmpty()) return;
         long id = found.get(0).id;
         for (int i = 0; i < FORMATS.length; i++) {
             try {
                 Audio audio = audio(id, FORMATS[i]);
                 String head = head(audio.stream.uri);
-                lines.add("✓ " + FORMAT_NAMES[i] + "：实际 " + audio.format.toUpperCase(Locale.ROOT) + " " + audio.resolution()
+                out.line("✓ " + FORMAT_NAMES[i] + "：实际 " + audio.format.toUpperCase(Locale.ROOT) + " " + audio.resolution()
                         + (audio.downgraded ? "（已降级）" : "") + " · 文件头 " + head);
             } catch (Exception e) {
-                lines.add("✗ " + FORMAT_NAMES[i] + "：" + readable(e));
+                out.line("✗ " + FORMAT_NAMES[i] + "：" + readable(e));
             }
         }
-        return lines;
+        out.line("完成");
     }
 
     /** The first bytes of a stream ("fLaC" for FLAC), to confirm it is directly playable. */

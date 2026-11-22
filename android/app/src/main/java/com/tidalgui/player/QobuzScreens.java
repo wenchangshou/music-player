@@ -228,11 +228,19 @@ final class QobuzScreens {
         scroll.addView(report);
         AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("Qobuz 连接测试").setView(scroll)
                 .setPositiveButton("关闭", null).show();
-        ui.worker.execute(() -> {
-            List<String> lines = client().diagnose();
-            ui.handler.post(() -> {
-                if (dialog.isShowing()) report.setText(android.text.TextUtils.join("\n\n", lines));
+        StringBuilder text = new StringBuilder();
+        Thread check = new Thread(() -> {
+            QobuzClient.Report report1 = line -> ui.handler.post(() -> {
+                if (text.length() == 0) report.setText("");
+                text.append(text.length() == 0 ? "" : "\n\n").append(line);
+                if (dialog.isShowing()) report.setText(text);
             });
-        });
+            try {
+                client().diagnose(report1);
+            } catch (Throwable unexpected) {
+                report1.line("✗ 测试中断：" + unexpected);
+            }
+        }, "qobuz-check");
+        check.start();
     }
 }
