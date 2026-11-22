@@ -426,12 +426,9 @@ final class SmbScreens {
             actions.add(() -> downloadSmbTrack(s, track, item));
         }
 
-        new AlertDialog.Builder(ui)
-                .setTitle(track.title)
-                .setItems(choices.toArray(new String[0]), (dialog, which) -> {
+        ActionSheet.show(ui, track.title, choices.toArray(new String[0]), which -> {
                     if (which >= 0 && which < actions.size()) actions.get(which).run();
-                })
-                .show();
+                });
     }
 
     void downloadSmbTrack(SmbClient.Server server, TidalClient.Track track, SmbClient.Item item) {

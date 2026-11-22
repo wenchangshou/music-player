@@ -75,6 +75,12 @@ public final class PlaybackService extends MediaSessionService {
     private android.content.SharedPreferences remoteSettings;
     private boolean remoteRequested;
     private String remoteIssue = "";
+    /** Position saves while playing; pausing, stopping and leaving the app save at once. */
+    private static final long CHECKPOINT_MS = 15_000;
+    /** Wait before retrying LAN remote control without Wi-Fi: doubles up to a minute. */
+    private long remoteRetryMs = 5000;
+    /** Retries the relay and LAN remote as soon as a network comes up, instead of on a timer. */
+    private android.net.ConnectivityManager.NetworkCallback networkUp;
     private final Runnable restoreRemote = () -> {
         try {
             startRemote();
@@ -93,7 +99,7 @@ public final class PlaybackService extends MediaSessionService {
     private final Runnable saveCheckpoint = new Runnable() {
         @Override public void run() {
             saveProgress();
-            if (player.isPlaying()) main.postDelayed(this, 5000);
+            if (player.isPlaying()) main.postDelayed(this, CHECKPOINT_MS);
         }
     };
     ExoPlayer player;
@@ -227,7 +233,7 @@ public final class PlaybackService extends MediaSessionService {
                     MediaItem item = player.getCurrentMediaItem();
                     if (!loading && track != null && item != null
                             && item.mediaId.equals(Long.toString(track.id))) remember(track);
-                    main.postDelayed(saveCheckpoint, 5000);
+                    main.postDelayed(saveCheckpoint, CHECKPOINT_MS);
                 }
             }
 
@@ -303,6 +309,30 @@ public final class PlaybackService extends MediaSessionService {
         addSession(session);
         startRelay();
         if (remoteRequested) main.post(restoreRemote);
+        watchNetwork();
+    }
+
+    private void watchNetwork() {
+        android.net.ConnectivityManager connectivity = getSystemService(android.net.ConnectivityManager.class);
+        if (connectivity == null) return;
+        networkUp = new android.net.ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(android.net.Network network) {
+                main.post(() -> {
+                    if (relay != null) relay.networkAvailable();
+                    if (remoteRequested && remote == null) {
+                        remoteRetryMs = 5000;
+                        main.removeCallbacks(restoreRemote);
+                        main.post(restoreRemote);
+                    }
+                });
+            }
+        };
+        try {
+            connectivity.registerNetworkCallback(new android.net.NetworkRequest.Builder()
+                    .removeCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), networkUp);
+        } catch (RuntimeException ignored) {
+            networkUp = null;
+        }
     }
 
     /** Connect to the player account's server, unless signed out or in pure local mode. */
@@ -949,6 +979,8 @@ public final class PlaybackService extends MediaSessionService {
         intendedPlay = autoPlay;
         player.pause();
         changed();
+        // Files on this device need no network: no Wi-Fi lock, so the radio can sleep.
+        player.setWakeMode(track.isLocal() ? C.WAKE_MODE_LOCAL : C.WAKE_MODE_NETWORK);
         if (track.isLocal()) {
             player.setMediaItem(mediaItem(track).setUri(track.localUri).build(), position);
             actualQuality = "本地文件";
@@ -1256,10 +1288,12 @@ public final class PlaybackService extends MediaSessionService {
         try {
             remote = new LanRemote(this, remoteSettings);
             remoteIssue = "";
+            remoteRetryMs = 5000;
         } catch (IOException | RuntimeException problem) {
             remoteIssue = problem instanceof java.net.BindException
                     ? "正在等待原遥控端口恢复" : "正在等待 Wi-Fi 或以太网连接";
-            main.postDelayed(restoreRemote, 5000);
+            main.postDelayed(restoreRemote, remoteRetryMs);
+            remoteRetryMs = Math.min(60_000, remoteRetryMs * 2);
             changed();
             if (problem instanceof IOException) throw (IOException) problem;
             throw new IOException(remoteIssue, problem);
@@ -1649,6 +1683,12 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     @Override public void onDestroy() {
+        if (networkUp != null) {
+            try {
+                getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(networkUp);
+            } catch (RuntimeException ignored) {
+            }
+        }
         DownloadTasks.get(this).setSavedListener(null);
         if (relay != null) relay.close();
         closeRemote();

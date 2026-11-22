@@ -101,6 +101,19 @@ class RelayTest(unittest.TestCase):
             status, receipt = self.call(f"/api/receipt?device={phone}&command={sent['command']}", session=self.desktop)
             self.assertEqual((status, receipt), (200, {"result": reply_state}))
 
+    def test_ai_commands_may_be_larger_than_other_commands(self):
+        self.poll(self.phone)
+        phone = self.phone["id"]
+        chat = {"op": "ai", "messages": [{"role": "user", "content": "x" * 8000}]}
+        status, sent = self.call("/api/control?device=" + phone, chat, self.desktop)
+        self.assertEqual(status, 200)
+        _, reply = self.poll(self.phone)
+        self.assertEqual(reply["command"], chat)
+        status, _ = self.call("/api/control?device=" + phone, {"op": "library", "query": "x" * 8000}, self.desktop)
+        self.assertEqual(status, 400)
+        status, _ = self.call("/api/control?device=" + phone, {"op": "ai-config"}, self.desktop)
+        self.assertEqual(status, 200)
+
     def test_long_poll_delivers_command_without_delay(self):
         import time
         self.poll(self.phone)

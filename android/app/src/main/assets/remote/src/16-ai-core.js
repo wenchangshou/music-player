@@ -30,15 +30,33 @@
 
   let aiStatus = { loaded: false, configured: false, managed: central, model: "" };
   let aiStatusAt = 0;
+  let aiStatusDevice = null;
   let aiStatusPromise = null;
 
+  // 云端：优先用播放器手机上的 AI 配置（经中转调用），手机未配置时退回中转服务器统一提供的 AI。
+  async function cloudAiStatus() {
+    const [phone, server] = await Promise.all([
+      device ? call("ai-config").catch(() => null) : null,
+      fetchJson("/api/ai/config", {}, 8000).catch(() => null)
+    ]);
+    const serverReady = !!(server && server.configured);
+    if (phone && (phone.configured || !serverReady)) {
+      return { ...phone, managed: false, via: "phone", phone, serverModel: serverReady ? server.model : "" };
+    }
+    if (server) return { ...server, via: "server", phone, serverModel: serverReady ? server.model : "" };
+    throw new Error("AI 状态不可用");
+  }
+
   async function refreshAiStatus(force = false) {
-    if (!force && aiStatus.loaded && Date.now() - aiStatusAt < 60000) return aiStatus;
+    const sameDevice = !central || aiStatusDevice === device;
+    if (!force && sameDevice && aiStatus.loaded && Date.now() - aiStatusAt < 60000) return aiStatus;
     if (aiStatusPromise) return aiStatusPromise;
-    aiStatusPromise = fetchJson("/api/ai/config", {}, 8000)
+    const forDevice = central ? device : null;
+    aiStatusPromise = (central ? cloudAiStatus() : fetchJson("/api/ai/config", {}, 8000))
       .then(res => {
         aiStatus = { ...res, loaded: true };
         aiStatusAt = Date.now();
+        aiStatusDevice = forDevice;
         return aiStatus;
       })
       .catch(() => aiStatus)
@@ -94,7 +112,7 @@
     const body = { messages, temperature };
     if (maxTokens) body.max_tokens = maxTokens;
     try {
-      const res = await fetchJson("/api/ai", {
+      const res = central && aiStatus.via === "phone" ? await cloudAiChat(body, timeout) : await fetchJson("/api/ai", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
@@ -110,6 +128,21 @@
       }
       throw err;
     }
+  }
+
+  /** 手机逐条处理中转指令，AI 回复较慢，所以先让手机在后台开始，再轮询结果。 */
+  async function cloudAiChat(body, timeout) {
+    const deadline = Date.now() + timeout;
+    const { job } = await call("ai", body);
+    if (!job) throw new Error("播放器未返回 AI 任务");
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 1200));
+      const res = await call("ai", { job });
+      if (!res.pending) return res;
+    }
+    const error = new Error("AI 请求超时");
+    error.name = "AbortError";
+    throw error;
   }
 
   function aiCacheGet(cacheKey) {
@@ -185,23 +218,31 @@
     $("aiSettingsModal")?.classList.add("active");
     if ($("aiTestResult")) $("aiTestResult").hidden = true;
     const status = await refreshAiStatus(true);
-    const managed = !!status.managed;
+    // 云端编辑的是所选播放器手机上的配置；只有没选终端时才只读显示服务器的 AI。
+    const managed = central ? !status.phone : !!status.managed;
     aiSettingInputs.forEach(id => { if ($(id)) $(id).disabled = managed; });
     if ($("btnAiSave")) $("btnAiSave").hidden = managed;
     if ($("btnAiToggleKey")) $("btnAiToggleKey").hidden = managed;
     const lead = $("aiSettingsLead");
-    if (lead) {
+    if (lead && central && status.phone) {
+      lead.textContent = status.phone.configured
+        ? "配置保存在播放器手机上，云端网页通过手机调用 AI；密钥不会回传到浏览器。"
+        : status.serverModel
+          ? `手机上还没有配置，当前使用中转服务器提供的 AI（模型：${status.serverModel}）。在此保存后改用手机上的配置。`
+          : "配置保存在播放器手机上，云端网页通过手机调用 AI；密钥不会回传到浏览器。";
+    } else if (lead) {
       lead.textContent = managed
         ? (status.configured ? `AI 服务由中转服务器统一提供（模型：${status.model}），无需在此配置。` : "中转服务器尚未配置 AI 服务，请联系服务器管理员。")
         : "配置大模型服务。密钥只保存在播放器手机上，不会回传到浏览器。";
     }
     if (managed) return;
-    if ($("aiProviderSelect")) $("aiProviderSelect").value = status.provider || "ark";
-    if ($("aiEndpointInput")) $("aiEndpointInput").value = status.endpoint || PROVIDER_PRESETS.ark.endpoint;
-    if ($("aiModelInput")) $("aiModelInput").value = status.model || PROVIDER_PRESETS.ark.model;
+    const saved = central ? status.phone : status;
+    if ($("aiProviderSelect")) $("aiProviderSelect").value = saved.provider || "ark";
+    if ($("aiEndpointInput")) $("aiEndpointInput").value = saved.endpoint || PROVIDER_PRESETS.ark.endpoint;
+    if ($("aiModelInput")) $("aiModelInput").value = saved.model || PROVIDER_PRESETS.ark.model;
     if ($("aiApiKeyInput")) {
       $("aiApiKeyInput").value = "";
-      $("aiApiKeyInput").placeholder = status.hasKey ? "已保存密钥（留空保持不变）" : "sk-...";
+      $("aiApiKeyInput").placeholder = saved.hasKey ? "已保存密钥（留空保持不变）" : "sk-...";
     }
   }
 
@@ -210,18 +251,25 @@
   }
 
   async function saveAiSettings() {
-    const res = await fetchJson("/api/ai/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        provider: $("aiProviderSelect")?.value || "custom",
-        endpoint: $("aiEndpointInput")?.value.trim() || "",
-        apiKey: $("aiApiKeyInput")?.value.trim() || "",
-        model: $("aiModelInput")?.value.trim() || ""
-      })
-    }, 8000);
-    aiStatus = { ...res, loaded: true };
-    aiStatusAt = Date.now();
+    const settings = {
+      provider: $("aiProviderSelect")?.value || "custom",
+      endpoint: $("aiEndpointInput")?.value.trim() || "",
+      apiKey: $("aiApiKeyInput")?.value.trim() || "",
+      model: $("aiModelInput")?.value.trim() || ""
+    };
+    let res;
+    if (central) {
+      res = await call("ai-config", { save: settings });
+      await refreshAiStatus(true);
+    } else {
+      res = await fetchJson("/api/ai/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(settings)
+      }, 8000);
+      aiStatus = { ...res, loaded: true };
+      aiStatusAt = Date.now();
+    }
     if ($("aiApiKeyInput")) {
       $("aiApiKeyInput").value = "";
       $("aiApiKeyInput").placeholder = res.hasKey ? "已保存密钥（留空保持不变）" : "sk-...";

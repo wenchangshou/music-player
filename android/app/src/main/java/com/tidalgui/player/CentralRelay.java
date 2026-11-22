@@ -32,6 +32,10 @@ final class CentralRelay implements AutoCloseable {
     private final Thread loop;
     private volatile boolean closed;
     volatile String status = "正在连接…";
+    /** Woken early by {@link #networkAvailable()} while waiting to retry. */
+    private final Object pause = new Object();
+    /** Consecutive failed polls: without a network the retries slow down to one a minute. */
+    private volatile int failures;
 
     private static final class SessionRejected extends IOException {
         SessionRejected() { super("播放器账号登录已失效，请重新登录"); }
@@ -135,6 +139,7 @@ final class CentralRelay implements AutoCloseable {
                     }
                 }
                 receipt = null;
+                failures = 0;
                 status = "已连接";
                 JSONObject command = reply.optJSONObject("command");
                 if (command != null) {
@@ -155,10 +160,15 @@ final class CentralRelay implements AutoCloseable {
                 return;
             } catch (Exception error) {
                 status = "连接失败 · " + readable(error);
+                failures++;
             }
+            // A relay that held the request can be polled again right away.
+            if (held && "已连接".equals(status)) continue;
+            long wait = "已连接".equals(status) ? 1500 : retryDelay(failures);
             try {
-                // A relay that held the request can be polled again right away.
-                if (!held || !"已连接".equals(status)) Thread.sleep("已连接".equals(status) ? 1500 : 4500);
+                synchronized (pause) {
+                    if (!closed) pause.wait(wait);
+                }
             } catch (InterruptedException ignored) {
                 return;
             }
@@ -170,6 +180,8 @@ final class CentralRelay implements AutoCloseable {
         if ("library".equals(operation)) return RemoteLibrary.execute(playback, this::onMain, command);
         if (RemoteTidal.handles(operation)) return RemoteTidal.execute(playback, this::onMain, command);
         if ("files".equals(operation) || "file-directory".equals(operation)) return files(operation, command);
+        if ("ai-config".equals(operation)) return RemoteAi.config(playback, command);
+        if ("ai".equals(operation)) return RemoteAi.chat(playback, command);
         if ("library-scan".equals(operation)) {
             return RemoteLibrary.scan(playback, command, () -> main.post(playback::libraryChanged));
         }
@@ -358,8 +370,24 @@ final class CentralRelay implements AutoCloseable {
                 ? error.getMessage() : "设备请求失败";
     }
 
+    /** 4.5 s after the first failure, doubling to at most a minute. */
+    static long retryDelay(int failures) {
+        return Math.min(60_000L, 4_500L << Math.min(4, Math.max(0, failures - 1)));
+    }
+
+    /** A network came up: retry now instead of finishing the back-off wait. */
+    void networkAvailable() {
+        if (failures == 0) return;
+        synchronized (pause) {
+            pause.notifyAll();
+        }
+    }
+
     @Override public void close() {
         closed = true;
+        synchronized (pause) {
+            pause.notifyAll();
+        }
         loop.interrupt();
     }
 }

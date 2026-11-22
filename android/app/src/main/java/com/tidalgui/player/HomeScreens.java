@@ -42,7 +42,7 @@ final class HomeScreens {
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(0, 0, 0, ui.dp(6));
         head.addView(ui.text(greeting, 25, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
-        head.addView(ui.action("搜索", "搜索本地音乐", () -> ui.openSearch(SearchSource.LOCAL)));
+        head.addView(ui.withIcon(ui.action("搜索", "搜索本地音乐", () -> ui.openSearch(SearchSource.LOCAL)), "search", ACCENT));
         ui.content.addView(head);
         if (songs == 0 && recent.isEmpty()) {
             ui.content.addView(ui.primary("导入音乐", ui.localScreens::importMenu), new LinearLayout.LayoutParams(-2, ui.dp(40)));
@@ -353,7 +353,7 @@ final class HomeScreens {
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(0, 0, 0, ui.dp(6));
         head.addView(ui.text(greeting, 25, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
-        head.addView(ui.action("搜索", "搜索网易云", () -> ui.openSearch(SearchSource.NETEASE)));
+        head.addView(ui.withIcon(ui.action("搜索", "搜索网易云", () -> ui.openSearch(SearchSource.NETEASE)), "search", ACCENT));
         ui.content.addView(head);
         if (!signedIn && netease.usesDefaultBackend()) {
             ui.content.addView(ui.primary("登录网易云", () -> ui.neteaseScreens.showNeteaseLogin(netease)),
@@ -420,7 +420,7 @@ final class HomeScreens {
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.setPadding(0, 0, 0, ui.dp(6));
         head.addView(ui.text(greeting, 25, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
-        head.addView(ui.action("搜索", "搜索 TIDAL", () -> ui.openSearch(SearchSource.TIDAL)));
+        head.addView(ui.withIcon(ui.action("搜索", "搜索 TIDAL", () -> ui.openSearch(SearchSource.TIDAL)), "search", ACCENT));
         ui.content.addView(head);
         if (!signedIn) {
             ui.content.addView(ui.primary("登录 TIDAL", ui.loginFlow::login), new LinearLayout.LayoutParams(-2, ui.dp(40)));

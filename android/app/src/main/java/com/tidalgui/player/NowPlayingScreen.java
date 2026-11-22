@@ -186,7 +186,15 @@ final class NowPlayingScreen {
         ui.root.addView(top);
 
         // 2. Stage FrameLayout with weight = 1f (Dynamically sized cover, no scroll overflow!)
-        android.widget.FrameLayout artStage = new android.widget.FrameLayout(ui);
+        GestureDetector[] stageTouch = new GestureDetector[1];
+        // The stage watches every touch, so a sideways swipe turns the page even over the lyrics.
+        android.widget.FrameLayout artStage = new android.widget.FrameLayout(ui) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                if (stageTouch[0] != null) stageTouch[0].onTouchEvent(event);
+                super.dispatchTouchEvent(event);
+                return true;
+            }
+        };
         GradientDrawable stageBackdrop = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0x141822, BG});
         artStage.setBackground(stageBackdrop);
@@ -194,7 +202,7 @@ final class NowPlayingScreen {
         android.widget.FrameLayout artFrame = new android.widget.FrameLayout(ui);
         ui.cover = ui.art(0);
         ui.cover.setImageResource(R.drawable.listening_room);
-        ui.cover.setContentDescription("显示歌词");
+        ui.cover.setContentDescription("放大封面");
         artFrame.addView(ui.cover, new android.widget.FrameLayout.LayoutParams(-1, -1));
 
         ui.lyricsPane = new android.widget.FrameLayout(ui);
@@ -204,6 +212,12 @@ final class NowPlayingScreen {
         artStage.addView(artFrame, new android.widget.FrameLayout.LayoutParams(ui.dp(190), ui.dp(190), Gravity.CENTER));
         artStage.addView(ui.lyricsPane, new android.widget.FrameLayout.LayoutParams(-1, -1));
         spectrum.mount(artStage);
+        infoPane = new ScrollView(ui);
+        infoPane.setVisibility(View.GONE);
+        infoPane.setBackgroundColor(BG);
+        artStage.addView(infoPane, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        infoMode = false;
+        infoKey = "";
 
         // Square cover fills the stage; lyrics use the stage's full width above the controls.
         artStage.addOnLayoutChangeListener((v, left, topPos, right, bottom, oldL, oldT, oldR, oldB) -> {
@@ -219,31 +233,49 @@ final class NowPlayingScreen {
             }
         });
 
-        // Gestures on stage: swipe down to dismiss, swipe left/right for next/prev, tap for lyrics
-        GestureDetector stageGesture = new GestureDetector(ui, new GestureDetector.SimpleOnGestureListener() {
+        // Swipe sideways: cover → lyrics → spectrum → info. Tap the cover to enlarge it,
+        // swipe down on the cover or the spectrum to shrink the player.
+        stageTouch[0] = new GestureDetector(ui, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onSingleTapConfirmed(MotionEvent e) {
-                if (ui.spectrumMode) toggleSpectrum();
-                else ui.trackExtras.toggleLyrics();
+                if (stagePage() == PAGE_COVER) zoomPlayingCover();
                 return true;
             }
             @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float velocityX, float velocityY) {
                 if (e1 == null || e2 == null) return false;
                 float dx = e2.getX() - e1.getX();
                 float dy = e2.getY() - e1.getY();
-                if (dy > ui.dp(50) && Math.abs(velocityY) > ui.dp(200) && Math.abs(dy) > Math.abs(dx)) {
+                int page = stagePage();
+                if (dy > ui.dp(50) && Math.abs(velocityY) > ui.dp(200) && Math.abs(dy) > Math.abs(dx) * 1.5f
+                        && (page == PAGE_COVER || page == PAGE_SPECTRUM)) {
                     showPlaybackMode(false);
                     return true;
                 }
-                if (Math.abs(dx) > ui.dp(50) && Math.abs(velocityX) > ui.dp(200)) {
-                    if (dx > 0) ui.remoteScreens.control("previous");
-                    else ui.remoteScreens.control("next");
+                if (Math.abs(dx) > ui.dp(56) && Math.abs(velocityX) > ui.dp(200) && Math.abs(dx) > Math.abs(dy) * 1.5f) {
+                    turnStage(dx < 0 ? 1 : -1);
                     return true;
                 }
                 return false;
             }
         });
-        artStage.setOnTouchListener((v, event) -> stageGesture.onTouchEvent(event));
         ui.root.addView(artStage, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        stageDots = ui.row();
+        stageDots.setGravity(Gravity.CENTER);
+        stageDots.setPadding(0, ui.dp(4), 0, ui.dp(2));
+        for (int i = 0; i < PAGE_NAMES.length; i++) {
+            int page = i;
+            View dot = new View(ui);
+            dot.setContentDescription(PAGE_NAMES[i]);
+            dot.setOnClickListener(v -> showStagePage(page, page >= stagePage() ? 1 : -1));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ui.dp(8), ui.dp(8));
+            lp.setMargins(ui.dp(5), ui.dp(4), ui.dp(5), ui.dp(4));
+            stageDots.addView(dot, lp);
+        }
+        stageLabel = ui.text("", 11, MUTED, false);
+        stageLabel.setPadding(ui.dp(6), 0, 0, 0);
+        stageDots.addView(stageLabel);
+        shownStagePage = -1;
+        ui.root.addView(stageDots, new LinearLayout.LayoutParams(-1, ui.dp(22)));
 
         // 3. Lower Controls Container
         LinearLayout body = ui.column();
@@ -301,8 +333,9 @@ final class NowPlayingScreen {
         specLp.bottomMargin = ui.dp(4);
         specCard.setLayoutParams(specLp);
         specCard.setOnClickListener(v -> {
-            if (ui.playback != null && ui.playback.current() != null && (ui.playback.current().isLocal() || ui.playback.current().isWebdav() || ui.playback.current().isSmb())) {
-                showPlayerDetails();
+            if (ui.remoteScreens.remoteMode() || ui.playback != null && ui.playback.current() != null
+                    && (ui.playback.current().isLocal() || ui.playback.current().isWebdav() || ui.playback.current().isSmb())) {
+                showStagePage(PAGE_INFO, 1);
             } else chooseQuality();
         });
 
@@ -397,29 +430,35 @@ final class NowPlayingScreen {
                 new LinearLayout.LayoutParams(0, ui.dp(52), 1));
         transport.addView(ui.repeat, new LinearLayout.LayoutParams(0, ui.dp(52), 1));
 
-        // 7. Extras Bottom Row (Height ~32dp, 3 refined action capsules)
+        // 7. Extras: lyrics and the spectrum are pages of the stage now, so three larger buttons remain.
         LinearLayout extras = ui.row();
         extras.setGravity(Gravity.CENTER);
-        extras.setPadding(0, ui.dp(4), 0, 0);
+        extras.setPadding(0, ui.dp(6), 0, 0);
 
-        ui.playerLyrics = ui.pillBtn("歌词", "lyrics", ui.trackExtras::toggleLyrics);
-        spectrumButton = ui.pillBtn("频谱", "spectrum", this::toggleSpectrum);
-        spectrumPillReady = false;
+        // Kept off screen: other screens still update its visibility.
+        ui.playerLyrics = new Button(ui);
+        spectrumButton = null;
         playerDevices = ui.pillBtn(ui.remoteScreens.remoteMode() ? ui.devices.targetName() : "输出", "devices", ui.remoteScreens::showDevicePicker);
         ui.playerQueueBtn = ui.pillBtn("队列", "queue", this::showQueueSheet);
         Button notes = ui.pillBtn("手札", "note", ui.aiScreens::showNotes);
-        for (Button action : new Button[] {ui.playerLyrics, spectrumButton, playerDevices, ui.playerQueueBtn, notes}) {
+        String[] icons = {"devices", "queue", "note"};
+        Button[] actions = {playerDevices, ui.playerQueueBtn, notes};
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, ui.dp(52), 1);
+        btnLp.setMargins(ui.dp(4), 0, ui.dp(4), 0);
+        for (int i = 0; i < actions.length; i++) {
+            Button action = actions[i];
             action.setSingleLine();
             action.setEllipsize(TextUtils.TruncateAt.END);
+            action.setTextSize(15);
+            action.setGravity(Gravity.CENTER);
+            action.setBackground(ui.shape(0x18ffffff, 12));
+            action.setCompoundDrawablesRelativeWithIntrinsicBounds(new PlayerIcon(icons[i], 0xccffffff, ui.dp(20)), null, null, null);
+            action.setCompoundDrawablePadding(ui.dp(6));
+            action.setPadding(ui.dp(12), 0, ui.dp(12), 0);
+            action.setMinHeight(ui.dp(52));
+            action.setMinimumHeight(ui.dp(52));
+            extras.addView(action, new LinearLayout.LayoutParams(btnLp));
         }
-
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, ui.dp(44), 1);
-        btnLp.setMargins(ui.dp(2), 0, ui.dp(2), 0);
-        extras.addView(ui.playerLyrics, new LinearLayout.LayoutParams(btnLp));
-        extras.addView(spectrumButton, new LinearLayout.LayoutParams(btnLp));
-        extras.addView(playerDevices, new LinearLayout.LayoutParams(btnLp));
-        extras.addView(ui.playerQueueBtn, new LinearLayout.LayoutParams(btnLp));
-        extras.addView(notes, new LinearLayout.LayoutParams(btnLp));
         body.addView(extras);
 
         ui.message = ui.text("", 11, MUTED, false);
@@ -428,6 +467,134 @@ final class NowPlayingScreen {
         ui.root.addView(body);
         setLyricChrome(ui.lyricsMode || ui.spectrumMode);
         paintSpectrumPill();
+        paintStageDots();
+    }
+
+    static final int PAGE_COVER = 0, PAGE_LYRICS = 1, PAGE_SPECTRUM = 2, PAGE_INFO = 3;
+    static final String[] PAGE_NAMES = {"封面", "歌词", "频谱", "信息"};
+    /** Each page has its own colour, so the dots say where you are at a glance. */
+    static final int[] PAGE_COLORS = {INK, 0xff6fd3c1, GOLD, 0xff7aa7ff};
+    private ScrollView infoPane;
+    private boolean infoMode;
+    private String infoKey = "";
+    private LinearLayout stageDots;
+    private TextView stageLabel;
+    private int shownStagePage = -1;
+
+    int stagePage() {
+        if (infoMode) return PAGE_INFO;
+        if (ui.lyricsMode) return PAGE_LYRICS;
+        if (ui.spectrumMode) return PAGE_SPECTRUM;
+        return PAGE_COVER;
+    }
+
+    /** One page further in {@code step}'s direction, wrapping around; skips pages that cannot open. */
+    void turnStage(int step) {
+        int target = Math.floorMod(stagePage() + step, PAGE_NAMES.length);
+        showStagePage(target, step);
+    }
+
+    void showStagePage(int page, int step) {
+        for (int tries = 0; tries < PAGE_NAMES.length; tries++) {
+            if (stagePage() == page) break;
+            leaveStagePage();
+            enterStagePage(page);
+            if (stagePage() == page) break;
+            // No lyrics for this song, for example: go on to the next page.
+            page = Math.floorMod(page + (step < 0 ? -1 : 1), PAGE_NAMES.length);
+        }
+        paintStageDots();
+    }
+
+    private void leaveStagePage() {
+        if (infoMode) closeInfo();
+        if (ui.lyricsMode) ui.trackExtras.closeLyrics();
+        if (ui.spectrumMode) toggleSpectrum();
+    }
+
+    private void enterStagePage(int page) {
+        if (page == PAGE_LYRICS) ui.trackExtras.toggleLyrics();
+        else if (page == PAGE_SPECTRUM) toggleSpectrum();
+        else if (page == PAGE_INFO) openInfo();
+    }
+
+    private void openInfo() {
+        if (infoPane == null) return;
+        infoMode = true;
+        infoKey = "";
+        refreshInfo();
+        if (!infoMode) return;
+        infoPane.setVisibility(View.VISIBLE);
+        if (ui.cover != null) ui.cover.setVisibility(View.INVISIBLE);
+        setLyricChrome(true);
+    }
+
+    private void closeInfo() {
+        infoMode = false;
+        infoKey = "";
+        if (infoPane != null) {
+            infoPane.removeAllViews();
+            infoPane.setVisibility(View.GONE);
+        }
+        if (ui.cover != null) ui.cover.setVisibility(View.VISIBLE);
+        setLyricChrome(false);
+    }
+
+    /** Rebuilds the 信息 page when the song or what is known about its audio changes. */
+    void refreshInfo() {
+        if (!infoMode || infoPane == null || ui.page != Page.PLAYER) return;
+        String key;
+        if (ui.remoteScreens.remoteMode()) {
+            RemoteDevices.State state = ui.devices.state;
+            RemoteDevices.Track track = state == null ? null : state.current();
+            key = track == null ? "" : "r" + track.id + state.quality + state.volume + state.error;
+        } else {
+            PlaybackService service = ui.playback;
+            TidalClient.Track track = service == null ? null : service.current();
+            key = track == null ? "" : track.id + service.actualQuality + service.sourceSampleRate + ":"
+                    + service.sourceBitDepth + ":" + service.loading + ":" + System.identityHashCode(service.outputConfig);
+        }
+        if (key.equals(infoKey)) return;
+        infoKey = key;
+        LinearLayout body = ui.remoteScreens.remoteMode() ? remoteDetailsBody() : playerDetailsBody();
+        infoPane.removeAllViews();
+        if (body == null) {
+            TextView none = ui.text("暂无播放信息", 14, MUTED, false);
+            none.setGravity(Gravity.CENTER);
+            none.setPadding(0, ui.dp(40), 0, 0);
+            infoPane.addView(none);
+            return;
+        }
+        body.setPadding(ui.dp(24), ui.dp(12), ui.dp(24), ui.dp(16));
+        infoPane.addView(body);
+    }
+
+    void paintStageDots() {
+        if (stageDots == null) return;
+        int page = stagePage();
+        if (page == shownStagePage) return;
+        shownStagePage = page;
+        for (int i = 0; i < PAGE_NAMES.length; i++) {
+            View dot = stageDots.getChildAt(i);
+            boolean on = i == page;
+            int color = PAGE_COLORS[i];
+            dot.setBackground(ui.shape(on ? color : (color & 0x00ffffff) | 0x55000000, 4));
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) dot.getLayoutParams();
+            lp.width = ui.dp(on ? 20 : 8);
+            dot.setLayoutParams(lp);
+        }
+        stageLabel.setText(PAGE_NAMES[page]);
+        stageLabel.setTextColor(PAGE_COLORS[page]);
+    }
+
+    void zoomPlayingCover() {
+        if (ui.cover == null) return;
+        if (ui.remoteScreens.remoteMode()) {
+            ui.zoomCover(ui.cover, null);
+            return;
+        }
+        TidalClient.Track track = ui.playback == null ? null : ui.playback.current();
+        ui.zoomCover(ui.cover, track == null ? null : image -> ui.artwork.load(image, track, 1280));
     }
 
     final SpectrumStage spectrum;
@@ -511,9 +678,22 @@ final class NowPlayingScreen {
             showRemoteDetails();
             return;
         }
+        LinearLayout body = playerDetailsBody();
+        if (body == null) return;
+        TidalClient.Track track = ui.playback.current();
+        ScrollView scroll = new ScrollView(ui);
+        scroll.addView(body);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(ui).setTitle("播放信息")
+                .setView(scroll).setPositiveButton("关闭", null);
+        if (!track.isLocal() && !track.isWebdav() && !track.isSmb()) dialog.setNeutralButton("选择音质", (view, choice) -> chooseQuality());
+        dialog.show();
+    }
+
+    /** 播放信息 of this phone's track: the 信息 page of the player and the dialog share it. */
+    LinearLayout playerDetailsBody() {
         PlaybackService service = ui.playback;
         TidalClient.Track track = service == null ? null : service.current();
-        if (track == null) return;
+        if (track == null) return null;
         androidx.media3.common.Format format = service.loading ? null : service.player.getAudioFormat();
         int rate = format != null && format.sampleRate > 0 ? format.sampleRate : service.sourceSampleRate;
         int depth = service.sourceBitDepth > 0 ? service.sourceBitDepth : audioBitDepth(format);
@@ -566,12 +746,7 @@ final class NowPlayingScreen {
         body.addView(ui.text("系统重采样 · 未知", 13, MUTED, false));
         float speed = service.player.getPlaybackParameters().speed;
         if (speed != 1f) body.addView(ui.text("播放速度 · " + speed + "×", 13, MUTED, false));
-        ScrollView scroll = new ScrollView(ui);
-        scroll.addView(body);
-        AlertDialog.Builder dialog = new AlertDialog.Builder(ui).setTitle("播放信息")
-                .setView(scroll).setPositiveButton("关闭", null);
-        if (!track.isLocal() && !track.isWebdav() && !track.isSmb()) dialog.setNeutralButton("选择音质", (view, choice) -> chooseQuality());
-        dialog.show();
+        return body;
     }
 
     void releaseFacts(LinearLayout body, JSONObject payload) {
@@ -613,9 +788,23 @@ final class NowPlayingScreen {
 
     /** 播放信息 of the controlled device, from what it reports. */
     void showRemoteDetails() {
+        LinearLayout body = remoteDetailsBody();
+        if (body == null) return;
         RemoteDevices.State state = ui.devices.state;
+        boolean local = "本地音乐".equals(state.current().source);
+        int requested = java.util.Arrays.asList(PlaybackService.QUALITIES).indexOf(state.requested);
+        ScrollView scroll = new ScrollView(ui);
+        scroll.addView(body);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(ui).setTitle("播放信息 · " + ui.devices.targetName())
+                .setView(scroll).setPositiveButton("关闭", null);
+        if (!local && requested >= 0) dialog.setNeutralButton("选择音质", (view, choice) -> chooseQuality());
+        dialog.show();
+    }
+
+    LinearLayout remoteDetailsBody() {
+        RemoteDevices.State state = ui.devices == null ? null : ui.devices.state;
         RemoteDevices.Track track = state == null ? null : state.current();
-        if (track == null) return;
+        if (track == null) return null;
         String name = ui.devices.targetName();
         LinearLayout body = ui.column();
         body.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(18));
@@ -633,12 +822,7 @@ final class NowPlayingScreen {
         }
         if (state.volume >= 0) body.addView(ui.text("音量 · " + state.volume, 13, MUTED, false));
         if (!state.error.isEmpty()) body.addView(ui.text(state.error, 13, 0xffff9aa6, false));
-        ScrollView scroll = new ScrollView(ui);
-        scroll.addView(body);
-        AlertDialog.Builder dialog = new AlertDialog.Builder(ui).setTitle("播放信息 · " + name)
-                .setView(scroll).setPositiveButton("关闭", null);
-        if (!local && requested >= 0) dialog.setNeutralButton("选择音质", (view, choice) -> chooseQuality());
-        dialog.show();
+        return body;
     }
 
     /**
@@ -812,24 +996,20 @@ final class NowPlayingScreen {
             RemoteDevices.Track current = state.current();
             if (current != null && "网易云".equals(current.source)) {
                 int level = java.util.Arrays.asList(NeteaseClient.PLAY_LEVELS).indexOf(state.requestedNetease);
-                new AlertDialog.Builder(ui).setTitle(ui.devices.targetName() + " 的网易云音质")
-                        .setSingleChoiceItems(NeteaseClient.PLAY_CHOICES, level, (dialog, choice) -> {
-                            dialog.dismiss();
+                ActionSheet.choose(ui, ui.devices.targetName() + " 的网易云音质", NeteaseClient.PLAY_CHOICES, level, choice -> {
                             try {
                                 ui.devices.send(new JSONObject().put("op", "quality")
                                         .put("value", "netease:" + NeteaseClient.PLAY_LEVELS[choice]));
                             } catch (org.json.JSONException ignored) {}
-                        }).setNegativeButton("取消", null).show();
+                        });
                 return;
             }
             int selected = java.util.Arrays.asList(PlaybackService.QUALITIES).indexOf(state.requested);
-            new AlertDialog.Builder(ui).setTitle(ui.devices.targetName() + " 的播放音质")
-                    .setSingleChoiceItems(PlaybackService.QUALITY_CHOICES, selected, (dialog, choice) -> {
-                        dialog.dismiss();
+            ActionSheet.choose(ui, ui.devices.targetName() + " 的播放音质", PlaybackService.QUALITY_CHOICES, selected, choice -> {
                         try {
                             ui.devices.send(new JSONObject().put("op", "quality").put("value", PlaybackService.QUALITIES[choice]));
                         } catch (org.json.JSONException ignored) {}
-                    }).setNegativeButton("取消", null).show();
+                    });
             return;
         }
         if (ui.playback == null) return;
@@ -840,23 +1020,19 @@ final class NowPlayingScreen {
 
     void chooseTidalQuality() {
         if (ui.playback == null) return;
-        new AlertDialog.Builder(ui).setTitle("TIDAL 播放音质")
-                .setSingleChoiceItems(PlaybackService.QUALITY_CHOICES, ui.playback.quality, (dialog, selected) -> {
-                    dialog.dismiss();
+        ActionSheet.choose(ui, "TIDAL 播放音质", PlaybackService.QUALITY_CHOICES, ui.playback.quality, selected -> {
                     ui.playback.setQuality(selected);
                     if (ui.page == Page.SETTINGS) ui.render();
-                }).setNegativeButton("取消", null).show();
+                });
     }
 
     void chooseNeteaseQuality() {
         if (ui.playback == null) return;
         int selected = java.util.Arrays.asList(NeteaseClient.PLAY_LEVELS).indexOf(ui.playback.neteaseLevel);
-        new AlertDialog.Builder(ui).setTitle("网易云播放音质")
-                .setSingleChoiceItems(NeteaseClient.PLAY_CHOICES, selected, (dialog, choice) -> {
-                    dialog.dismiss();
+        ActionSheet.choose(ui, "网易云播放音质", NeteaseClient.PLAY_CHOICES, selected, choice -> {
                     ui.playback.setNeteaseLevel(NeteaseClient.PLAY_LEVELS[choice]);
                     if (ui.page == Page.SETTINGS) ui.render();
-                }).setNegativeButton("取消", null).show();
+                });
     }
 
     /** The selected quality for the current track, by its official name. */
@@ -891,7 +1067,7 @@ final class NowPlayingScreen {
         }
         if ((ui.page == Page.CONNECTIONS && !ui.visibleRemoteLink.equals(ui.playback.remoteLink()))
                 || (ui.page == Page.QUEUE && (ui.visibleQueueIndex != ui.playback.index
-                || ui.visibleQueueRevision != ui.playback.queueRevision))) {
+                || ui.visibleQueueRevision != ui.playback.queueRevision) && !ui.moveQueueHighlight())) {
             ui.render();
             return;
         }
@@ -1100,6 +1276,8 @@ final class NowPlayingScreen {
 
     void updatePosition() {
         updateSleep();
+        paintStageDots();
+        refreshInfo();
         if (ui.remoteScreens.remoteMode()) {
             RemoteDevices.State state = ui.devices.state;
             long duration = state == null ? 0 : state.durationMs;

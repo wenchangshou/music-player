@@ -340,14 +340,11 @@ final class WebDavScreens {
         for (int i = 0; i < roots.size(); i++) {
             labels[i] = LocalMusicFiles.displayPath(roots.get(i));
         }
-        new AlertDialog.Builder(ui)
-                .setTitle("选择存储目录")
-                .setItems(labels, (d, which) -> {
+        ActionSheet.list(ui, "选择存储目录", labels, which -> {
                     if (which >= 0 && which < roots.size()) {
                         callback.onFolder(roots.get(which));
                     }
-                })
-                .show();
+                });
     }
 
     void webdavTrackMenu(TidalClient.Track track, WebDavClient.Item item) {
@@ -375,12 +372,9 @@ final class WebDavScreens {
             actions.add(() -> downloadWebDavTrack(s, track, item));
         }
 
-        new AlertDialog.Builder(ui)
-                .setTitle(track.title)
-                .setItems(choices.toArray(new String[0]), (dialog, which) -> {
+        ActionSheet.show(ui, track.title, choices.toArray(new String[0]), which -> {
                     if (which >= 0 && which < actions.size()) actions.get(which).run();
-                })
-                .show();
+                });
     }
 
     void downloadWebDavTrack(WebDavClient.Server server, TidalClient.Track track, WebDavClient.Item item) {

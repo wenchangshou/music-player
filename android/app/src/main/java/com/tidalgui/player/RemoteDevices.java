@@ -190,6 +190,8 @@ final class RemoteDevices {
     private final ArrayDeque<JSONObject> commands = new ArrayDeque<>();
     private boolean running, commandBusy, stateBusy, devicesBusy, closed;
     private long lastDevices, lastState, lastVolumeCommand;
+    /** Longer waits after failed device lists (no network), up to a minute; reset by success. */
+    private long devicesBackoff;
     private int generation;
 
     volatile List<Device> devices = Collections.emptyList();
@@ -211,7 +213,7 @@ final class RemoteDevices {
         @Override public void run() {
             if (!running || closed) return;
             long now = SystemClock.elapsedRealtime();
-            if (!devicesBusy && now - lastDevices >= (target != null ? 3000 : 6000)) fetchDevices();
+            if (!devicesBusy && now - lastDevices >= Math.max(target != null ? 3000 : 6000, devicesBackoff)) fetchDevices();
             if (target != null) {
                 if (!commandBusy && !stateBusy && !commands.isEmpty()) dispatch();
                 else if (!commandBusy && !stateBusy && commands.isEmpty() && now - lastState >= 1000) fetchState();
@@ -225,6 +227,7 @@ final class RemoteDevices {
         if (closed || running) return;
         running = true;
         lastDevices = 0;
+        devicesBackoff = 0;
         main.post(loop);
     }
 
@@ -239,7 +242,10 @@ final class RemoteDevices {
         network.shutdownNow();
     }
 
-    void refreshSoon() { lastDevices = 0; }
+    void refreshSoon() {
+        lastDevices = 0;
+        devicesBackoff = 0;
+    }
 
     boolean active() { return target != null; }
 
@@ -323,6 +329,7 @@ final class RemoteDevices {
                 if (closed) return;
                 if (message.isEmpty()) {
                     devices = result;
+                    devicesBackoff = 0;
                     devicesLoaded = true;
                     devicesError = "";
                     Device selected = targetDevice();
@@ -330,7 +337,10 @@ final class RemoteDevices {
                         notice = targetName() + " 已离线，已切回本机";
                         select(null);
                     }
-                } else devicesError = message;
+                } else {
+                    devicesError = message;
+                    devicesBackoff = Math.min(60_000, Math.max(6_000, devicesBackoff * 2));
+                }
                 listener.run();
             });
         });

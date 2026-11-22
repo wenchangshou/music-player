@@ -45,8 +45,7 @@ final class ImportExport {
         }
         new AlertDialog.Builder(ui).setTitle("音乐文件夹").setItems(display, (dialog, selected) -> {
             Uri tree = folders.get(selected);
-            new AlertDialog.Builder(ui).setTitle(display[selected])
-                    .setItems(new String[]{"重新扫描", "取消目录授权"}, (action, which) -> {
+            ActionSheet.show(ui, display[selected], new String[]{"重新扫描", "取消目录授权"}, which -> {
                         if (which == 0) scanDirectory(tree, false);
                         else new AlertDialog.Builder(ui).setTitle("从音乐库移除此目录？")
                                 .setMessage("文件会保留在原目录。").setNegativeButton("取消", null)
@@ -67,7 +66,7 @@ final class ImportExport {
                                     ui.playback.libraryChanged();
                                     if (ui.page == Page.CONNECTIONS) ui.render();
                                 }).show();
-                    }).show();
+                    });
         }).setPositiveButton("添加目录", (dialog, which) -> pickFolder()).setNegativeButton("关闭", null).show();
     }
 

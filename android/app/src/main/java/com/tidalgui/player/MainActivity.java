@@ -47,6 +47,7 @@ public final class MainActivity extends UiKit {
     final WebDavScreens webdavScreens = new WebDavScreens(this);
     final SmbScreens smbScreens = new SmbScreens(this);
     final LocalLibraryScreens localScreens = new LocalLibraryScreens(this);
+    final AlbumViews albumViews = new AlbumViews(this);
     final LibraryScreens libraryScreens = new LibraryScreens(this);
     final CatalogueScreens catalogueScreens = new CatalogueScreens(this);
     final DownloadScreens downloadScreens = new DownloadScreens(this);
@@ -296,6 +297,8 @@ public final class MainActivity extends UiKit {
             return insets;
         });
         setContentView(root);
+        // Rows and buttons are rebuilt on every render; give each new one a press state.
+        root.getViewTreeObserver().addOnGlobalLayoutListener(() -> addTouchFeedback(root));
         getOnBackPressedDispatcher().addCallback(this, back);
         bound = bindService(new Intent(this, PlaybackService.class).setAction(PlaybackService.LOCAL_BIND),
                 playbackConnection, BIND_AUTO_CREATE);
@@ -348,6 +351,7 @@ public final class MainActivity extends UiKit {
     }
 
     void goBack() {
+        backNavigation = true;
         switch (page) {
             case PLAYER: navigate(playerBack); break;
             case COLLECTION:
@@ -465,8 +469,49 @@ public final class MainActivity extends UiKit {
         else render();
     }
 
+    /** Scroll offset of each page the user has left, so going back lands where they were. */
+    final java.util.LinkedHashMap<String, Integer> scrollMemory = new java.util.LinkedHashMap<String, Integer>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Integer> eldest) { return size() > 40; }
+    };
+    String renderedKey;
+    boolean backNavigation;
+    /** Offset still to be reached once the page's content has loaded or grown; -1 when none. */
+    int pendingScroll = -1;
+
+    /** Identifies what a render shows, so a refresh of the same view can be told from a new one. */
+    String pageKey() {
+        StringBuilder key = new StringBuilder(page.name());
+        switch (page) {
+            case HOME: key.append('|').append(homeSource); break;
+            case SEARCH: key.append('|').append(searchSource).append('|').append(term); break;
+            case LOCAL:
+                key.append('|').append(localTab).append('|').append(localPlaylist)
+                        .append('|').append(localGroup == null ? null : localGroup.label)
+                        .append('|').append(remoteLibTab).append('|').append(remoteLibPlaylist).append('|').append(remoteLibGroup);
+                break;
+            case LIBRARY: key.append('|').append(libraryFilter); break;
+            case COLLECTION: key.append('|').append(collection == null ? null : collection.title); break;
+            case OFFLINE: key.append('|').append(offlineAlbum == null ? null : offlineAlbum.title); break;
+            case WEBDAV: key.append('|').append(webdavCurrentPath); break;
+            case SMB: key.append('|').append(smbCurrentPath); break;
+            default: break;
+        }
+        return key.toString();
+    }
+
     void render() {
         nowPlaying.spectrum.park();
+        String key = pageKey();
+        if (listScroll != null && renderedKey != null) {
+            scrollMemory.put(renderedKey, pendingScroll >= 0 ? pendingScroll : listScroll.getScrollY());
+        }
+        boolean samePage = key.equals(renderedKey);
+        boolean returning = backNavigation;
+        backNavigation = false;
+        pendingScroll = -1;
+        Integer remembered = samePage || returning ? scrollMemory.get(key) : null;
+        if (!samePage && !returning) scrollMemory.remove(key);
+        renderedKey = key;
         remoteScreens.syncDevices();
         downloaded = downloadScreens.shownDownloads();
         markUpdates.clear();
@@ -506,11 +551,13 @@ public final class MainActivity extends UiKit {
         playerSpecEngine = null;
         playerSpecPort = null;
         playerQueueBtn = null;
+        queueRows.clear();
         if (page == Page.PLAYER) {
             nowPlaying.buildNowPlaying();
             nowPlaying.updatePlayer();
             if (lyricsMode) trackExtras.showLyrics();
             else if (spectrumMode) nowPlaying.spectrum.start();
+            if (!samePage) enter(root, dp(28), 220);
             return;
         }
 
@@ -568,6 +615,11 @@ public final class MainActivity extends UiKit {
 
         listScroll = new ScrollView(this);
         listScroll.setFillViewport(true);
+        listScroll.setOnTouchListener((view, event) -> {
+            // The user took over: stop steering the scroll position.
+            if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) pendingScroll = -1;
+            return false;
+        });
         listScroll.setOnScrollChangeListener((view, scrollX, scrollY, oldX, oldY) -> {
             if (loadMore == null) return;
             View child = ((ScrollView) view).getChildAt(0);
@@ -617,16 +669,59 @@ public final class MainActivity extends UiKit {
         buildNav();
         root.requestApplyInsets();
         nowPlaying.updatePlayer();
+        if (!samePage) enter(listStage, dp(10), 170);
         if (homeScrollRestore >= 0 && listScroll != null) {
             int y = homeScrollRestore;
             homeScrollRestore = -1;
             if (y > 0) listScroll.post(() -> listScroll.scrollTo(0, y));
+        } else if (remembered != null && remembered > 0 && revealTrackId == Long.MIN_VALUE && !revealQueue) {
+            restoreScroll(remembered);
         }
         remoteScreens.revealPlayingRow();
         if (revealQueue) {
             revealQueue = false;
             remoteScreens.revealTag(QUEUE_PLAYING);
         }
+    }
+
+    /** Fades a freshly built page in from slightly below, so a page change reads as movement. */
+    void enter(View view, int rise, long millis) {
+        view.setAlpha(0f);
+        view.setTranslationY(rise);
+        view.animate().alpha(1f).translationY(0f).setDuration(millis)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f)).withLayer().start();
+    }
+
+    /**
+     * Returns the list to {@code y} once it is tall enough. Long lists only build their first rows,
+     * so scrolling to the current end makes them grow; catalogue pages fill in after loading.
+     */
+    void restoreScroll(int y) {
+        ScrollView scroller = listScroll;
+        if (scroller == null) return;
+        pendingScroll = y;
+        scroller.getViewTreeObserver().addOnGlobalLayoutListener(new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+            @Override public void onGlobalLayout() {
+                if (listScroll != scroller || pendingScroll < 0) {
+                    remove();
+                    return;
+                }
+                View child = scroller.getChildAt(0);
+                if (child == null || scroller.getHeight() == 0) return;
+                int max = Math.max(0, child.getHeight() - scroller.getHeight());
+                int target = pendingScroll;
+                scroller.scrollTo(0, Math.min(target, max));
+                if (max >= target || (loadMore == null && !catalogueLoading)) {
+                    pendingScroll = -1;
+                    remove();
+                }
+            }
+
+            private void remove() {
+                android.view.ViewTreeObserver observer = scroller.getViewTreeObserver();
+                if (observer.isAlive()) observer.removeOnGlobalLayoutListener(this);
+            }
+        });
     }
 
     String pageTitle() {
@@ -660,34 +755,16 @@ public final class MainActivity extends UiKit {
 
     void buildSearch() {
         LinearLayout bar = row();
-        bar.setPadding(dp(16), 0, dp(16), dp(6));
-        EditText search = new EditText(this);
-        search.setSingleLine(true);
-        search.setTextColor(INK);
-        search.setHintTextColor(MUTED);
-        search.setHint(searchSource != SearchSource.LOCAL ? "搜索 " + searchSource.label : "搜索本地歌曲、专辑或艺人");
-        search.setBackground(shapeWithStroke(SURFACE, 0x1affffff, 1, 14));
-        search.setPadding(dp(14), 0, dp(14), 0);
-        search.setText(input);
-        search.addTextChangedListener(new android.text.TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { input = s.toString(); }
-            @Override public void afterTextChanged(android.text.Editable editable) {}
+        bar.setPadding(dp(16), 0, dp(16), dp(8));
+        String hint = searchSource == SearchSource.LOCAL
+                ? (remoteScreens.remoteMode() ? "搜索 " + devices.targetName() + " 的音乐" : "搜索本地歌曲、专辑或艺人")
+                : "搜索 " + searchSource.label + " 的歌曲、专辑或艺人";
+        LinearLayout box = searchField(hint, input, text -> input = text, () -> submitSearch(input), () -> {
+            input = "";
+            if (!term.isEmpty()) submitSearch("");
         });
-        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
-        Runnable submit = () -> {
-            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(search.getWindowToken(), 0);
-            term = input.trim();
-            if (searchSource != SearchSource.LOCAL) catalogueScreens.load(false);
-            else render();
-        };
-        search.setOnEditorActionListener((v, action, event) -> {
-            if (action != EditorInfo.IME_ACTION_SEARCH) return false;
-            submit.run();
-            return true;
-        });
-        bar.addView(search, new LinearLayout.LayoutParams(0, dp(48), 1));
-        bar.addView(action("搜索", "提交搜索", submit));
+        EditText search = (EditText) box.getTag();
+        bar.addView(box, new LinearLayout.LayoutParams(-1, dp(46)));
         root.addView(bar);
         if (focusSearch) {
             focusSearch = false;
@@ -699,12 +776,109 @@ public final class MainActivity extends UiKit {
             });
         }
         if (PureLocal.on(this)) return; // pure local mode searches this device's music only
-        LinearLayout scopes = row();
-        scopes.setPadding(dp(20), 0, dp(20), 0);
-        for (SearchSource source : SearchSource.values()) {
-            scopes.addView(pill(source.label, searchSource == source, () -> openSearch(source)));
+        SearchSource[] sources = SearchSource.values();
+        String[] names = new String[sources.length];
+        int current = 0;
+        for (int i = 0; i < sources.length; i++) {
+            names[i] = sources[i].label;
+            if (sources[i] == searchSource) current = i;
         }
+        android.widget.HorizontalScrollView scopes = pills(names, current, index -> openSearch(sources[index]));
+        scopes.setPadding(dp(16), 0, dp(16), dp(2));
+        scopes.setClipToPadding(false);
         root.addView(scopes);
+    }
+
+    static final String[] SEARCH_KINDS = {"歌曲", "专辑", "歌单", "艺人"};
+
+    /** Runs a search with the same steps for every source, and remembers it. */
+    void submitSearch(String query) {
+        input = query;
+        term = query.trim();
+        rememberSearch(term);
+        if (searchSource != SearchSource.LOCAL) catalogueScreens.load(false);
+        else render();
+    }
+
+    /** Song / album / playlist / artist pills above results, the same for local and online search. */
+    void searchKinds(int[] counts) {
+        String[] labels = SEARCH_KINDS.clone();
+        if (counts != null) {
+            for (int i = 0; i < labels.length; i++) if (counts[i] > 0) labels[i] += " " + counts[i];
+        }
+        android.widget.HorizontalScrollView kinds = pills(labels, filter, index -> {
+            filter = index;
+            if (searchSource != SearchSource.LOCAL) catalogueScreens.load(false);
+            else render();
+        });
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+        layout.bottomMargin = dp(8);
+        content.addView(kinds, layout);
+    }
+
+    static final String RECENT_SEARCHES = "recent_searches";
+
+    List<String> recentSearches() {
+        String saved = getPreferences(MODE_PRIVATE).getString(RECENT_SEARCHES, "");
+        List<String> recent = new ArrayList<>();
+        for (String entry : saved.split("\n")) if (!entry.isEmpty()) recent.add(entry);
+        return recent;
+    }
+
+    void rememberSearch(String query) {
+        if (query.isEmpty()) return;
+        List<String> recent = recentSearches();
+        recent.remove(query);
+        recent.add(0, query);
+        while (recent.size() > 12) recent.remove(recent.size() - 1);
+        getPreferences(MODE_PRIVATE).edit().putString(RECENT_SEARCHES, TextUtils.join("\n", recent)).apply();
+    }
+
+    /** Before anything is searched: recent searches, shared by every source, one tap to repeat. */
+    void searchStart(String heading, String detail) {
+        List<String> recent = recentSearches();
+        if (recent.isEmpty()) {
+            empty(heading, detail);
+            return;
+        }
+        LinearLayout head = row();
+        TextView title = text("最近搜索", 16, INK, true);
+        head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        head.addView(action("清除", "清除最近搜索", () -> {
+            getPreferences(MODE_PRIVATE).edit().remove(RECENT_SEARCHES).apply();
+            render();
+        }));
+        head.setPadding(0, dp(4), 0, dp(4));
+        content.addView(head);
+        LinearLayout lines = column();
+        LinearLayout line = null;
+        int used = 0;
+        int width = getResources().getDisplayMetrics().widthPixels - dp(40);
+        android.graphics.Paint measure = new android.graphics.Paint();
+        measure.setTextSize(13 * getResources().getDisplayMetrics().scaledDensity);
+        for (String query : recent) {
+            int chipWidth = (int) measure.measureText(query) + dp(28 + 8);
+            if (line == null || used + chipWidth > width) {
+                line = row();
+                lines.addView(line);
+                used = 0;
+            }
+            Button chip = pill(query, false, () -> submitSearch(query));
+            chip.setTextSize(13);
+            chip.setTextColor(INK);
+            chip.setSingleLine();
+            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setMaxWidth(width);
+            chip.setMinHeight(0);
+            chip.setMinimumHeight(0);
+            chip.setPadding(dp(14), 0, dp(14), 0);
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(-2, dp(34));
+            cell.setMarginEnd(dp(8));
+            cell.bottomMargin = dp(8);
+            line.addView(chip, cell);
+            used += chipWidth;
+        }
+        content.addView(lines);
     }
 
     void switchSearchSource(SearchSource source) {
@@ -715,6 +889,12 @@ public final class MainActivity extends UiKit {
         previous.filter = filter;
         searchSource = source;
         SearchState next = searches.get(source);
+        // One query across sources: switching source searches the same words there.
+        if (!input.trim().isEmpty()) {
+            next.input = input;
+            next.term = term.isEmpty() ? next.term : term;
+        }
+        next.filter = filter;
         input = next.input;
         term = next.term;
         filter = next.filter;
@@ -784,6 +964,7 @@ public final class MainActivity extends UiKit {
                     && (page == Page.LIBRARY || (page == Page.COLLECTION && collectionBack == Page.LIBRARY)));
             Button tab = action(labels[i], labels[i], () -> {
                 if (target == Page.SEARCH) {
+                    focusSearch = true;
                     if (page == Page.SEARCH) render();
                     else openSearch(pure ? SearchSource.LOCAL : homeSource);
                     return;
@@ -881,23 +1062,49 @@ public final class MainActivity extends UiKit {
             for (int i = from; i < to; i++) {
                 int at = i;
                 TidalClient.Track track = playback.queue.get(at);
-                boolean playingNow = i == playback.index;
-                LinearLayout entry = entry(displayTitle(track),
-                        playingNow ? "正在播放" + (track.artist.isEmpty() ? "" : " · " + track.artist) : track.artist,
+                LinearLayout entry = entry(displayTitle(track), track.artist,
                         track.cover, () -> playback.playAt(at, 0, true));
                 artwork.load((ImageView) entry.getChildAt(0), track, 160);
-                if (playingNow) {
-                    entry.setTag(QUEUE_PLAYING);
-                    entry.setBackground(shape(RAISED, 12));
-                    LinearLayout info = (LinearLayout) entry.getChildAt(1);
-                    ((TextView) info.getChildAt(0)).setTextColor(ACCENT);
-                    ((TextView) info.getChildAt(1)).setTextColor(ACCENT);
-                }
+                styleQueueRow(entry, track, i == playback.index);
+                queueRows.put(at, entry);
                 entry.addView(iconButton("more", "调整队列 " + track.title, () -> remoteScreens.editQueue(at, track)));
                 content.addView(entry);
             }
         });
         if (revealQueue && playback.index >= LOCAL_PAGE_SIZE) catalogueScreens.fillTo(playback.index);
+    }
+
+    /** Queue rows built so far, by queue position, so a track change can restyle them in place. */
+    final android.util.SparseArray<LinearLayout> queueRows = new android.util.SparseArray<>();
+
+    void styleQueueRow(LinearLayout entry, TidalClient.Track track, boolean playingNow) {
+        entry.setTag(playingNow ? QUEUE_PLAYING : null);
+        entry.setBackground(playingNow ? shape(RAISED, 12) : shape(SURFACE, 10));
+        LinearLayout info = (LinearLayout) entry.getChildAt(1);
+        TextView heading = (TextView) info.getChildAt(0);
+        TextView detail = (TextView) info.getChildAt(1);
+        heading.setTextColor(playingNow ? ACCENT : INK);
+        detail.setTextColor(playingNow ? ACCENT : MUTED);
+        detail.setText(playingNow ? "正在播放" + (track.artist.isEmpty() ? "" : " · " + track.artist) : track.artist);
+    }
+
+    /**
+     * When only the playing position moved, moves the highlight instead of rebuilding the queue,
+     * which kept throwing the list back while it was being read. Returns false when a rebuild is needed.
+     */
+    boolean moveQueueHighlight() {
+        if (page != Page.QUEUE || playback == null || remoteScreens.remoteMode()
+                || visibleQueueRevision != playback.queueRevision) return false;
+        int next = playback.index;
+        if (next < 0 || next >= playback.queue.size()) return false;
+        LinearLayout old = queueRows.get(visibleQueueIndex);
+        if (old != null && visibleQueueIndex < playback.queue.size()) {
+            styleQueueRow(old, playback.queue.get(visibleQueueIndex), false);
+        }
+        LinearLayout now = queueRows.get(next);
+        if (now != null) styleQueueRow(now, playback.queue.get(next), true);
+        visibleQueueIndex = next;
+        return true;
     }
 
     /** While controlling another device, the volume keys change that device's media volume. */

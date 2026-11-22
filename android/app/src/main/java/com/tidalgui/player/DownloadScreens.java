@@ -587,9 +587,7 @@ final class DownloadScreens {
         int current = ui.remoteDownloadList == null ? 0 : ui.remoteDownloadList.optInt("parallel");
         String[] choices = new String[max];
         for (int i = 0; i < max; i++) choices[i] = (i + 1) + " 首" + (i == 0 ? "（逐首下载）" : "");
-        new AlertDialog.Builder(ui).setTitle(ui.devices.targetName() + " · 同时下载")
-                .setSingleChoiceItems(choices, Math.max(-1, current - 1), (dialog, choice) -> {
-                    dialog.dismiss();
+        ActionSheet.choose(ui, ui.devices.targetName() + " · 同时下载", choices, Math.max(-1, current - 1), choice -> {
                     try {
                         ui.devices.query(new JSONObject().put("op", "downloads").put("action", "parallel").put("count", choice + 1),
                                 (result, error) -> {
@@ -597,7 +595,7 @@ final class DownloadScreens {
                                     else remoteDownloadsArrived(result);
                                 });
                     } catch (org.json.JSONException ignored) {}
-                }).setNegativeButton("取消", null).show();
+                });
     }
 
     void downloadChoices(String title, int quality, Uri directory, DownloadChoice callback) {
@@ -725,13 +723,11 @@ final class DownloadScreens {
         for (int i = 0; i < choices.length; i++) {
             choices[i] = (i + 1) + " 首" + (i == 0 ? "（逐首下载）" : i == 2 ? "（推荐）" : "");
         }
-        new AlertDialog.Builder(ui).setTitle("同时下载")
-                .setSingleChoiceItems(choices, ui.downloadTasks.parallel() - 1, (dialog, choice) -> {
-                    dialog.dismiss();
+        ActionSheet.choose(ui, "同时下载", choices, ui.downloadTasks.parallel() - 1, choice -> {
                     ui.downloadTasks.setParallel(choice + 1);
                     ui.toast("同时下载 " + (choice + 1) + " 首，正在下载的歌曲不受影响");
                     ui.render();
-                }).setNegativeButton("取消", null).show();
+                });
     }
 
     void refreshDownloads() {
@@ -1608,8 +1604,7 @@ final class DownloadScreens {
                 } else runDownloadBatch(action, targets);
             });
         }
-        if (!labels.isEmpty()) new AlertDialog.Builder(ui).setTitle("批量管理下载")
-                .setItems(labels.toArray(new String[0]), (dialog, index) -> options.get(index).run()).show();
+        if (!labels.isEmpty()) ActionSheet.show(ui, "批量管理下载", labels.toArray(new String[0]), index -> options.get(index).run());
     }
 
     void runDownloadBatch(DownloadBatch action, List<DownloadTasks.Job> targets) {
@@ -1700,8 +1695,7 @@ final class DownloadScreens {
                 choices.add(() -> ui.loginFlow.openTidalBrowser(Uri.parse("https://tidal.com/browse/track/" + job.track)));
             }
         }
-        new AlertDialog.Builder(ui).setTitle(job.title)
-                .setItems(labels.toArray(new String[0]), (dialog, index) -> choices.get(index).run()).show();
+        ActionSheet.show(ui, job.title, labels.toArray(new String[0]), index -> choices.get(index).run());
     }
 
     void openDownload(DownloadTasks.Job job) {

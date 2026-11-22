@@ -2465,6 +2465,37 @@ body:not([data-view]) #miniPlayer {
   .cards-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 12px; }
 }
 
+/* Album views: three-column grid, list (cover + two lines), slideshow (one album per screen) */
+.album-view-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 10px; }
+.album-view-bar:has(+ .cards-grid:not(.album-view)), .album-view-bar:has(+ .cards-grid[hidden]) { display: none; }
+.album-view-modes { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--surface-glass); border: 1px solid var(--border); }
+.album-view-modes button { border: 0; background: none; color: var(--muted); padding: 5px 14px; border-radius: 999px; font-size: 13px; min-height: 32px; }
+.album-view-modes button[aria-pressed="true"] { background: var(--accent); color: #111; }
+.album-slide-nav { display: none; align-items: center; gap: 4px; color: var(--muted); font-size: 13px; }
+.album-view-bar.slides .album-slide-nav { display: inline-flex; }
+.album-slide-nav button { font-size: 20px; min-width: 40px; min-height: 36px; padding: 0 8px; }
+.cards-grid.view-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+@media (min-width: 900px) { .cards-grid.view-grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; } }
+.cards-grid.view-grid > .card-item { padding: 6px; }
+.cards-grid.view-grid .card-artwork { margin-bottom: 6px; }
+.cards-grid.view-list { grid-template-columns: 1fr; gap: 6px; }
+.cards-grid.view-list > .card-item { display: grid; grid-template-columns: 56px minmax(0, 1fr); grid-template-rows: auto auto; column-gap: 12px; align-items: center; padding: 6px; }
+.cards-grid.view-list > .card-item:hover, .cards-grid.view-slides > .card-item:hover { transform: none; box-shadow: none; }
+.cards-grid.view-list .card-artwork { grid-row: 1 / span 2; width: 56px; margin: 0; border-radius: 6px; }
+.cards-grid.view-list .card-artwork:before { font-size: 20px; }
+.cards-grid.view-list .card-play-overlay button { width: 32px; height: 32px; }
+.cards-grid.view-list .card-title { align-self: end; font-size: 15px; }
+.cards-grid.view-list .card-subtitle { align-self: start; }
+.cards-grid.view-slides { display: flex; gap: 0; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; overscroll-behavior-x: contain; }
+.cards-grid.view-slides::-webkit-scrollbar { display: none; }
+.cards-grid.view-slides > .card-item { flex: 0 0 100%; scroll-snap-align: center; align-items: center; background: none; border: 0; padding: 4px 0 8px; }
+.cards-grid.view-slides .card-artwork { width: min(100%, 58vh); margin-bottom: 14px; }
+.cards-grid.view-slides .card-title { font-size: 20px; text-align: center; white-space: normal; }
+.cards-grid.view-slides .card-subtitle { font-size: 14px; text-align: center; }
+.cover-zoom { position: fixed; inset: 0; z-index: 10000; background: rgba(0,0,0,0.92); display: grid; place-items: center; cursor: zoom-out; padding: 16px; }
+.cover-zoom img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 6px; box-shadow: 0 20px 60px rgba(0,0,0,0.6); }
+#albumHeroArtwork { cursor: zoom-in; }
+
 /* AI Auxiliary Styles */
 .ai-glow-btn {
   background: linear-gradient(135deg, rgba(45, 226, 171, 0.15), rgba(245, 197, 66, 0.15)) !important;
@@ -3838,6 +3869,6 @@ body:not([data-view]) #miniPlayer {
   <symbol id="i-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 </svg>
 
-<script src="/app.js?v=2026112205" defer></script>
+<script src="/app.js?v=2026112207" defer></script>
 </body>
 </html>

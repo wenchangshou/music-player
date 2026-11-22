@@ -79,6 +79,11 @@ final class PlayerIcon extends Drawable {
             case "download":
                 path(canvas,12,4,12,15); path(canvas,7,10.5f,12,15.5f,17,10.5f); path(canvas,5,20,19,20); break;
             case "plus": path(canvas,12,5,12,19); path(canvas,5,12,19,12); break;
+            case "close": path(canvas,6,6,18,18); path(canvas,18,6,6,18); break;
+            case "check": path(canvas,5,12.5f,10,17.5f,19,7); break;
+            case "trash":
+                path(canvas,4,7,20,7); path(canvas,9,7,9,4.5f,15,4.5f,15,7); path(canvas,6.5f,7,7.5f,20,16.5f,20,17.5f,7); break;
+            case "up": path(canvas,12,19,12,5); path(canvas,6,11,12,5,18,11); break;
             case "refresh":
                 canvas.drawArc(new RectF(5,5,19,19),-60,290,false,paint); path(canvas,18.5f,3.5f,18.5f,7.8f,14.2f,7.8f); break;
             case "sort":

@@ -3,6 +3,7 @@ package com.tidalgui.player;
 import android.app.AlertDialog;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -40,22 +41,17 @@ final class CatalogueScreens {
     private String loadingKey;
 
     void catalogue() {
-        if (ui.page != Page.COLLECTION) {
-            LinearLayout chips = ui.row();
-            String[] names = ui.page == Page.LIBRARY
-                    ? new String[]{"歌曲", "专辑", "歌单", "艺人", "自建"}
-                    : new String[]{"歌曲", "专辑", "歌单", "艺人"};
-            for (int i = 0; i < names.length; i++) {
-                int selected = i;
-                Button chip = ui.action(names[i], names[i], () -> {
-                    if (ui.page == Page.LIBRARY) ui.libraryFilter = selected;
-                    else ui.filter = selected;
-                    load(false);
-                });
-                if (i == (ui.page == Page.LIBRARY ? ui.libraryFilter : ui.filter)) chip.setBackground(ui.shape(RAISED, 18));
-                chips.addView(chip);
-            }
-            ui.content.addView(chips);
+        if (ui.page == Page.SEARCH) {
+            if (!ui.term.isEmpty()) ui.searchKinds(null);
+        } else if (ui.page != Page.COLLECTION) {
+            android.widget.HorizontalScrollView chips = ui.pills(new String[]{"歌曲", "专辑", "歌单", "艺人", "自建"},
+                    ui.libraryFilter, index -> {
+                        ui.libraryFilter = index;
+                        load(false);
+                    });
+            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+            layout.bottomMargin = ui.dp(8);
+            ui.content.addView(chips, layout);
         } else {
             artHeader(artistDetails == null ? ui.collection : artistDetails.artist);
         }
@@ -77,8 +73,8 @@ final class CatalogueScreens {
                     }));
                 }
             }
-            artistSection("专辑", artistDetails.albums);
-            artistSection("单曲与 EP", artistDetails.singles);
+            albumSection("专辑", artistDetails.albums);
+            albumSection("单曲与 EP", artistDetails.singles);
             artistSection("相似艺人", artistDetails.similar);
             if (!artistDetails.biography.isEmpty()) {
                 ui.section("艺人简介");
@@ -97,10 +93,18 @@ final class CatalogueScreens {
         } else if (!ui.tracks.isEmpty() || !ui.collections.isEmpty()) {
             if (!ui.tracks.isEmpty()) showTracks(new ArrayList<>(ui.tracks), ui.page == Page.LIBRARY);
             if (ui.page == Page.COLLECTION && ui.collection.kind == TidalClient.Collection.Kind.ARTIST
-                    && !ui.collections.isEmpty()) ui.section("专辑");
-            for (TidalClient.Collection item : ui.collections) collectionRow(item);
+                    && !ui.collections.isEmpty()) {
+                // 网易云 and Qobuz artists: their albums, in the chosen album view.
+                List<AlbumViews.Item> albums = new ArrayList<>();
+                for (TidalClient.Collection item : ui.collections) albums.add(albumItem(item));
+                albumHeading("专辑");
+                ui.albumViews.show("artist:" + ui.collection.id, albums);
+                if (ui.albumViews.mode() == AlbumViews.LIST) markRows(ui.collections);
+            } else {
+                for (TidalClient.Collection item : ui.collections) collectionRow(item);
+            }
         } else if (ui.page == Page.SEARCH && ui.term.isEmpty()) {
-            ui.empty("搜索音乐", "输入歌曲名、艺人名，或按类型查找专辑和歌单");
+            ui.searchStart("搜索 " + ui.searchSource.label, "输入歌曲名、艺人名，或按类型查找专辑和歌单");
         } else {
             ui.empty("暂无内容", "");
         }
@@ -277,6 +281,8 @@ final class CatalogueScreens {
         ImageView image = ui.art(140);
         if (artist) image.setBackground(ui.shape(RAISED, 70));
         ui.artwork.load(image, item.cover, 320, item.title);
+        image.setContentDescription("放大封面");
+        image.setOnClickListener(v -> ui.zoomCover(image, large -> ui.artwork.load(large, item.cover, 1280, item.title)));
         header.addView(image, new LinearLayout.LayoutParams(ui.dp(140), ui.dp(140)));
         LinearLayout info = ui.column();
         info.setPadding(ui.dp(16), 0, 0, 0);
@@ -345,9 +351,73 @@ final class CatalogueScreens {
                     TidalClient.Collection item = items.get(i);
                     names[i] = item.subtitle.isEmpty() ? item.title : item.title + " · " + item.subtitle;
                 }
+                ActionSheet.list(ui, title, names, index -> openCollection(items.get(index)));
+            }));
+        }
+    }
+
+    /** A section heading with the album view switch beside it. */
+    void albumHeading(String title) {
+        LinearLayout heading = ui.row();
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = ui.text(title, 16, INK, true);
+        name.setPadding(0, ui.dp(10), 0, ui.dp(6));
+        heading.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+        heading.addView(ui.albumViews.switcher());
+        ui.content.addView(heading);
+    }
+
+    /** An artist's albums or singles: three rows of the grid, six list rows, or a slideshow of all. */
+    void albumSection(String title, List<TidalClient.Collection> items) {
+        if (items.isEmpty()) return;
+        albumHeading(title);
+        int mode = ui.albumViews.mode();
+        int preview = mode == AlbumViews.SLIDES ? items.size() : Math.min(mode == AlbumViews.GRID ? 9 : 6, items.size());
+        List<AlbumViews.Item> shown = new ArrayList<>();
+        for (int i = 0; i < preview; i++) shown.add(albumItem(items.get(i)));
+        int first = ui.content.getChildCount();
+        ui.albumViews.show("artist:" + ui.collection.id + ":" + title, shown);
+        if (mode == AlbumViews.LIST) markRows(items.subList(0, preview), first);
+        if (items.size() > preview) {
+            ui.content.addView(ui.action("查看全部 · " + title, "查看全部" + title, () -> {
+                String[] names = new String[items.size()];
+                for (int i = 0; i < names.length; i++) {
+                    TidalClient.Collection item = items.get(i);
+                    names[i] = item.subtitle.isEmpty() ? item.title : item.title + " · " + item.subtitle;
+                }
                 new AlertDialog.Builder(ui).setTitle(title).setItems(names, (dialog, index) ->
                         openCollection(items.get(index))).setNegativeButton("关闭", null).show();
             }));
+        }
+    }
+
+    AlbumViews.Item albumItem(TidalClient.Collection item) {
+        String detail = item.subtitle.isEmpty() ? collectionKind(item) : item.subtitle;
+        return new AlbumViews.Item(item.title, detail,
+                image -> ui.artwork.load(image, item.cover, 320, item.title),
+                image -> ui.artwork.load(image, item.cover, 1280, item.title),
+                () -> openCollection(item));
+    }
+
+    private void markRows(List<TidalClient.Collection> items) {
+        markRows(items, ui.content.getChildCount() - items.size());
+    }
+
+    /** In the list view, albums with downloaded songs say so under their name, as elsewhere. */
+    private void markRows(List<TidalClient.Collection> items, int first) {
+        for (int i = 0; i < items.size(); i++) {
+            View row = ui.content.getChildAt(first + i);
+            if (!(row instanceof LinearLayout) || ((LinearLayout) row).getChildCount() < 2) continue;
+            View info = ((LinearLayout) row).getChildAt(1);
+            if (!(info instanceof LinearLayout) || ((LinearLayout) info).getChildCount() < 2) continue;
+            TextView subtitle = (TextView) ((LinearLayout) info).getChildAt(1);
+            TidalClient.Collection item = items.get(i);
+            String detail = item.subtitle.isEmpty() ? collectionKind(item) : item.subtitle;
+            ui.downloadScreens.mark(() -> {
+                int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.album(item) : 0;
+                subtitle.setText(saved > 0 ? "已下载 " + saved + " 首 · " + detail : detail);
+                subtitle.setTextColor(saved > 0 ? ACCENT : MUTED);
+            });
         }
     }
 
@@ -484,7 +554,6 @@ final class CatalogueScreens {
         ImageView image = ui.art(36);
         image.setBackground(ui.shape(RAISED, 6));
         ui.artwork.load(image, track, 160);
-        image.setOnClickListener(v -> playTrack.run());
         row.addView(image);
 
         LinearLayout info = ui.column();
@@ -525,7 +594,7 @@ final class CatalogueScreens {
         metaRow.addView(artistView, new LinearLayout.LayoutParams(0, -2, 1));
 
         info.addView(metaRow);
-        info.setOnClickListener(v -> playTrack.run());
+        row.setOnClickListener(v -> playTrack.run());
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
 
         long dur = DownloadTasks.length(track);
@@ -566,7 +635,7 @@ final class CatalogueScreens {
             TextView artistView = ui.single(track.artist, 10, MUTED, false);
             info.addView(artistView);
         }
-        info.setOnClickListener(v -> playTrack.run());
+        row.setOnClickListener(v -> playTrack.run());
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
 
         AudioBadge spec = ui.audioSpecBadge(track);
@@ -673,9 +742,8 @@ final class CatalogueScreens {
                 } catch (org.json.JSONException ignored) {}
             });
         }
-        new AlertDialog.Builder(ui).setTitle(track.title)
-                .setItems(choices.toArray(new String[0]), (dialog, choice) -> {
+        ActionSheet.show(ui, track.title, choices.toArray(new String[0]), choice -> {
                     if (ui.playback != null) actions.get(choice).run();
-                }).show();
+                });
     }
 }

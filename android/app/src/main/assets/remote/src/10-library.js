@@ -489,6 +489,7 @@
 
   function renderAlbumGridCards(albums, container, onOpen) {
     container.replaceChildren();
+    applyAlbumView(container, true);
     if (!albums.length) {
       container.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:40px; color:var(--muted);">暂无专辑</div>`;
       return;
@@ -542,10 +543,12 @@
       frag.appendChild(card);
     });
     container.appendChild(frag);
+    updateSlideCounter(container);
   }
 
   function renderArtistGridCards(artists, container, onOpen) {
     container.replaceChildren();
+    applyAlbumView(container, false);
     if (!artists.length) {
       container.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:40px; color:var(--muted);">暂无艺人</div>`;
       return;
@@ -652,6 +655,7 @@
 
   function renderGeneralGroupCards(groups, categoryName, container) {
     container.replaceChildren();
+    applyAlbumView(container, false);
     if (!groups.length) {
       container.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:40px; color:var(--muted);">暂无内容</div>`;
       return;
@@ -710,6 +714,7 @@
 
   function renderCollectionCards(collections, kind, container, onOpen) {
     container.replaceChildren();
+    applyAlbumView(container, kind === "ALBUM");
     if (!collections.length) {
       container.innerHTML = `<div style="grid-column:1/-1; text-align:center; padding:40px; color:var(--muted);">暂无内容</div>`;
       return;
@@ -749,6 +754,7 @@
       frag.appendChild(card);
     });
     container.appendChild(frag);
+    updateSlideCounter(container);
   }
 
   async function openAlbumDetail(album) {

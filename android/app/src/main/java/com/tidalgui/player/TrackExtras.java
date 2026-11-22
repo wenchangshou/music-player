@@ -64,16 +64,14 @@ final class TrackExtras {
         // so the positions of the others stay the same.
         String[] options = {"下一首播放", "追加到队列", "加入本地歌单",
                 PureLocal.on(ui) ? "下载/匹配歌词（纯本地模式下不可用）" : "下载/匹配歌词", remove};
-        new AlertDialog.Builder(ui).setTitle(track.title)
-                .setItems(options, (dialog, choice) -> {
+        ActionSheet.show(ui, track.title, options, choice -> {
                     if (ui.playback == null) return;
                     if (choice == 0) ui.playback.enqueue(track, true);
                     else if (choice == 1) ui.playback.enqueue(track, false);
                     else if (choice == 2) {
                         List<String> names = ui.playback.localLibrary.playlists();
                         names.add("新建歌单…");
-                        new AlertDialog.Builder(ui).setTitle("加入歌单").setItems(names.toArray(new String[0]),
-                                (picker, index) -> {
+                        ActionSheet.list(ui, "加入歌单", names.toArray(new String[0]), index -> {
                                     if (ui.playback == null) return;
                                     if (index == names.size() - 1) ui.localScreens.newLocalPlaylist(track);
                                     else {
@@ -81,7 +79,7 @@ final class TrackExtras {
                                         ui.playback.libraryChanged();
                                         ui.toast("已加入歌单");
                                     }
-                                }).show();
+                                });
                     } else if (choice == 3) {
                         if (PureLocal.on(ui)) ui.toast("纯本地模式下不联网查找歌词");
                         else downloadLyricsDialog(track);
@@ -93,7 +91,7 @@ final class TrackExtras {
                         return;
                     }
                     if (choice < 2) ui.toast(ui.remoteScreens.remoteMode() ? "已加入本机队列，本地歌曲只能在本机播放" : "已加入播放队列");
-                }).show();
+                });
     }
 
     void downloadLyricsDialog(TidalClient.Track track) {
@@ -121,14 +119,10 @@ final class TrackExtras {
                         String matchTag = c.match ? " ★精准匹配" : "";
                         labels.add("[" + c.source + "] " + c.track.title + " - " + c.track.artist + durStr + matchTag);
                     }
-                    new AlertDialog.Builder(ui)
-                            .setTitle("选择要下载的歌词 (" + candidates.size() + ")")
-                            .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+                    ActionSheet.list(ui, "选择要下载的歌词 (" + candidates.size() + ")", labels.toArray(new String[0]), which -> {
                                 LyricsFill.Candidate picked = candidates.get(which);
                                 savePickedLyrics(track, picked);
-                            })
-                            .setNegativeButton("取消", null)
-                            .show();
+                            });
                 });
             } catch (Exception error) {
                 ui.runOnUiThread(() -> {

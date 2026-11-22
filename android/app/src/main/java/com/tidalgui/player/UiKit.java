@@ -109,6 +109,75 @@ abstract class UiKit extends ComponentActivity {
     }
 
     /** Sleek compact pill button for player bottom bar. */
+    /** Puts a larger copy of an artwork into the viewer. */
+    interface ArtLoad {
+        void into(ImageView image);
+    }
+
+    /**
+     * Full-screen cover: starts with what {@code shown} already displays, then loads a larger copy.
+     * Pinch or double-tap to zoom, drag while zoomed, tap to close.
+     */
+    void zoomCover(ImageView shown, ArtLoad large) {
+        android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        frame.setBackgroundColor(0xff000000);
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setContentDescription("封面大图，点按关闭");
+        if (shown != null && shown.getDrawable() != null) {
+            android.graphics.drawable.Drawable.ConstantState state = shown.getDrawable().getConstantState();
+            image.setImageDrawable(state != null ? state.newDrawable(getResources()) : shown.getDrawable());
+        }
+        frame.addView(image, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        if (large != null) large.into(image);
+        float[] zoom = {1f};
+        android.view.ScaleGestureDetector pinch = new android.view.ScaleGestureDetector(this,
+                new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override public boolean onScale(android.view.ScaleGestureDetector detector) {
+                        zoom[0] = Math.max(1f, Math.min(5f, zoom[0] * detector.getScaleFactor()));
+                        image.setScaleX(zoom[0]);
+                        image.setScaleY(zoom[0]);
+                        if (zoom[0] == 1f) {
+                            image.setTranslationX(0);
+                            image.setTranslationY(0);
+                        }
+                        return true;
+                    }
+                });
+        android.view.GestureDetector taps = new android.view.GestureDetector(this,
+                new android.view.GestureDetector.SimpleOnGestureListener() {
+                    @Override public boolean onSingleTapConfirmed(android.view.MotionEvent event) {
+                        dialog.dismiss();
+                        return true;
+                    }
+
+                    @Override public boolean onDoubleTap(android.view.MotionEvent event) {
+                        zoom[0] = zoom[0] > 1f ? 1f : 2.5f;
+                        image.animate().scaleX(zoom[0]).scaleY(zoom[0]).translationX(0).translationY(0)
+                                .setDuration(180).start();
+                        return true;
+                    }
+
+                    @Override public boolean onScroll(android.view.MotionEvent start, android.view.MotionEvent now,
+                            float distanceX, float distanceY) {
+                        if (zoom[0] <= 1f || pinch.isInProgress()) return false;
+                        float limitX = image.getWidth() * (zoom[0] - 1) / 2;
+                        float limitY = image.getHeight() * (zoom[0] - 1) / 2;
+                        image.setTranslationX(Math.max(-limitX, Math.min(limitX, image.getTranslationX() - distanceX)));
+                        image.setTranslationY(Math.max(-limitY, Math.min(limitY, image.getTranslationY() - distanceY)));
+                        return true;
+                    }
+                });
+        frame.setOnTouchListener((view, event) -> {
+            pinch.onTouchEvent(event);
+            taps.onTouchEvent(event);
+            return true;
+        });
+        dialog.setContentView(frame);
+        dialog.show();
+    }
+
     Button pillBtn(String label, String icon, Runnable choose) {
         Button button = action(label, label, choose);
         button.setTextColor(0xccffffff);
@@ -212,18 +281,20 @@ abstract class UiKit extends ComponentActivity {
     /** Full-width list row with a chevron, for settings-style navigation and commands. */
     Button menuRow(String label, String description, Runnable choose) {
         Button button = action(label, description, choose);
-        boolean destructive = label.startsWith("退出") || label.startsWith("关闭");
-        button.setTextColor(destructive ? 0xffff8f8f : INK);
-        button.setTextSize(14);
+        boolean destructive = label.startsWith("退出") || label.startsWith("关闭") || ActionSheet.isDestructive(label);
+        button.setTextColor(destructive ? ActionSheet.DANGER : INK);
+        button.setTextSize(15);
         button.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        button.setBackground(shape(0x14ffffff, 10));
-        button.setPadding(dp(12), 0, dp(10), 0);
+        button.setBackground(shapeWithStroke(SURFACE, 0x0fffffff, 1, 12));
+        button.setPadding(dp(16), 0, dp(12), 0);
+        button.setSingleLine();
+        button.setEllipsize(TextUtils.TruncateAt.END);
         if (!destructive) {
             button.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
-                    new PlayerIcon("forward", MUTED, dp(14)), null);
+                    new PlayerIcon("forward", 0x80ffffff, dp(14)), null);
         }
-        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, dp(44));
-        layout.bottomMargin = dp(5);
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, dp(52));
+        layout.bottomMargin = dp(6);
         button.setLayoutParams(layout);
         return button;
     }
@@ -261,14 +332,14 @@ abstract class UiKit extends ComponentActivity {
         entry.setLayoutParams(params);
         ImageView image = art(38);
         artwork.load(image, art, 160, title);
-        image.setOnClickListener(v -> choose.run());
         entry.addView(image);
         LinearLayout info = column();
         info.setPadding(dp(10), 0, dp(4), 0);
         info.addView(single(title, 14, INK, true));
         info.addView(single(detail, 11, MUTED, false));
-        info.setOnClickListener(v -> choose.run());
         entry.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        // The whole row is the target, so the gaps respond and the press shows on the row.
+        entry.setOnClickListener(v -> choose.run());
         return entry;
     }
 
@@ -388,6 +459,141 @@ abstract class UiKit extends ComponentActivity {
 
     void toast(String message) {
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show();
+    }
+
+    interface Change { void to(String text); }
+
+    /**
+     * The one search box used everywhere: a magnifier, the text, and a clear button that shows
+     * while there is text. {@code submit} runs on the keyboard's search key.
+     */
+    LinearLayout searchField(String hint, String value, Change change, Runnable submit, Runnable cleared) {
+        LinearLayout box = row();
+        box.setBackground(shapeWithStroke(SURFACE, 0x1affffff, 1, 14));
+        box.setPadding(dp(12), 0, dp(4), 0);
+        ImageView magnifier = new ImageView(this);
+        magnifier.setImageDrawable(new PlayerIcon("search", MUTED, dp(16)));
+        box.addView(magnifier, new LinearLayout.LayoutParams(dp(18), dp(18)));
+        android.widget.EditText field = new android.widget.EditText(this);
+        field.setSingleLine(true);
+        field.setTextColor(INK);
+        field.setTextSize(15);
+        field.setHintTextColor(MUTED);
+        field.setHint(hint);
+        field.setBackground(null);
+        field.setPadding(dp(8), 0, dp(4), 0);
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        field.setText(value);
+        box.addView(field, new LinearLayout.LayoutParams(0, -1, 1));
+        android.widget.ImageButton clear = glyph("close", MUTED, 14, "清除搜索", () -> {
+            field.setText("");
+            field.requestFocus();
+            android.view.inputmethod.InputMethodManager keyboard = getSystemService(android.view.inputmethod.InputMethodManager.class);
+            if (keyboard != null) keyboard.showSoftInput(field, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+            if (cleared != null) cleared.run();
+        });
+        clear.setVisibility(value.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
+        box.addView(clear, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        field.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                clear.setVisibility(s.length() == 0 ? android.view.View.GONE : android.view.View.VISIBLE);
+                change.to(s.toString());
+            }
+            @Override public void afterTextChanged(android.text.Editable editable) {}
+        });
+        field.setOnEditorActionListener((v, action, event) -> {
+            boolean enter = event != null && event.getKeyCode() == android.view.KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == android.view.KeyEvent.ACTION_DOWN;
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH && !enter) return false;
+            android.view.inputmethod.InputMethodManager keyboard = getSystemService(android.view.inputmethod.InputMethodManager.class);
+            if (keyboard != null) keyboard.hideSoftInputFromWindow(field.getWindowToken(), 0);
+            submit.run();
+            return true;
+        });
+        box.setTag(field);
+        return box;
+    }
+
+    interface Choice { void at(int index); }
+
+    /** A scrolling row of pills, one selected: the single style for every filter and scope. */
+    android.widget.HorizontalScrollView pills(String[] labels, int selected, Choice choose) {
+        android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+        LinearLayout bar = row();
+        for (int i = 0; i < labels.length; i++) {
+            int index = i;
+            Button chip = pill(labels[i], i == selected, () -> {
+                if (index != selected) choose.at(index);
+            });
+            chip.setTextSize(12);
+            chip.setMinHeight(0);
+            chip.setMinimumHeight(0);
+            chip.setPadding(dp(14), 0, dp(14), 0);
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(-2, dp(32));
+            cell.setMarginEnd(dp(6));
+            bar.addView(chip, cell);
+        }
+        scroll.addView(bar);
+        return scroll;
+    }
+
+    /** Press colour laid over any tappable surface. */
+    static final int PRESS_TINT = 0x2effffff;
+
+    /**
+     * Gives every tappable view under {@code view} a visible press: a ripple drawn as a foreground
+     * clipped to the view's own rounded shape, and a slight shrink for buttons. Custom backgrounds
+     * set with {@link #shape} replace the theme's ripple, which left most of the app with no
+     * feedback at all. Views that already have a ripple, or draw their own state, are left alone.
+     */
+    void addTouchFeedback(android.view.View view) {
+        if (view.getVisibility() == android.view.View.GONE) return;
+        if (view.isClickable() && needsFeedback(view)) {
+            android.graphics.drawable.Drawable background = view.getBackground();
+            android.graphics.drawable.Drawable mask = null;
+            if (background instanceof GradientDrawable && background.getConstantState() != null) {
+                // Copy keeps the corner radius; the mask only needs to be opaque.
+                mask = background.getConstantState().newDrawable().mutate();
+                ((GradientDrawable) mask).setColor(0xffffffff);
+            } else if (!(view instanceof android.widget.ImageButton) || background != null) {
+                mask = shape(0xffffffff, 10);
+            }
+            view.setForeground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf(PRESS_TINT), null, mask));
+            if (view instanceof Button || view instanceof android.widget.ImageButton) {
+                view.setStateListAnimator(pressShrink());
+            }
+        }
+        if (view instanceof android.view.ViewGroup && !(view instanceof android.widget.AdapterView)) {
+            android.view.ViewGroup group = (android.view.ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) addTouchFeedback(group.getChildAt(i));
+        }
+    }
+
+    private static boolean needsFeedback(android.view.View view) {
+        if (view.getForeground() != null) return false;
+        if (view.getBackground() instanceof android.graphics.drawable.RippleDrawable) return false;
+        return !(view instanceof android.widget.EditText || view instanceof android.widget.CompoundButton
+                || view instanceof android.widget.AbsSeekBar || view instanceof android.widget.AdapterView
+                || view instanceof android.widget.ScrollView || view instanceof android.widget.HorizontalScrollView);
+    }
+
+    private android.animation.StateListAnimator pressShrink() {
+        android.animation.StateListAnimator animator = new android.animation.StateListAnimator();
+        animator.addState(new int[] {android.R.attr.state_pressed}, scaleTo(0.96f, 70));
+        animator.addState(new int[0], scaleTo(1f, 120));
+        return animator;
+    }
+
+    private static android.animation.Animator scaleTo(float scale, long millis) {
+        android.animation.AnimatorSet set = new android.animation.AnimatorSet();
+        set.playTogether(android.animation.ObjectAnimator.ofFloat(null, "scaleX", scale),
+                android.animation.ObjectAnimator.ofFloat(null, "scaleY", scale));
+        set.setDuration(millis);
+        return set;
     }
 
     int dp(int value) {

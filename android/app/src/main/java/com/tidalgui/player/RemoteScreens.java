@@ -632,7 +632,7 @@ final class RemoteScreens {
         if (filters && ui.remoteLibTab == 0 && !inside) {
             ui.content.addView(ui.toolbar(
                     ui.withIcon(ui.secondary("排序 · " + MainActivity.LIBRARY_SORTS[remoteLibSort], this::chooseRemoteSort), "sort", ACCENT),
-                    ui.withIcon(ui.secondary("查找", () -> ui.openSearch(SearchSource.LOCAL)), "search", ACCENT)));
+                    ui.withIcon(ui.secondary("搜索", () -> ui.openSearch(SearchSource.LOCAL)), "search", ACCENT)));
         }
         boolean local = false;
         for (JSONObject track : remoteLibTracks) if (track.optLong("id") < 0) local = true;
@@ -659,12 +659,10 @@ final class RemoteScreens {
     }
 
     void chooseRemoteSort() {
-        new AlertDialog.Builder(ui).setTitle("排序")
-                .setSingleChoiceItems(MainActivity.LIBRARY_SORTS, remoteLibSort, (dialog, choice) -> {
-                    dialog.dismiss();
+        ActionSheet.choose(ui, "排序", MainActivity.LIBRARY_SORTS, remoteLibSort, choice -> {
                     remoteLibSort = choice;
                     ui.render();
-                }).setNegativeButton("取消", null).show();
+                });
     }
 
     void remoteLibrarySend(JSONObject command, String message) {
@@ -707,15 +705,14 @@ final class RemoteScreens {
 
     void remoteLibraryMenu(JSONObject track) {
         String name = ui.devices.targetName();
-        new AlertDialog.Builder(ui).setTitle(track.optString("title"))
-                .setItems(new String[]{"下一首播放", "追加到队列"}, (dialog, choice) -> {
+        ActionSheet.show(ui, track.optString("title"), new String[]{"下一首播放", "追加到队列"}, choice -> {
                     if (!remoteMode()) return;
                     try {
                         remoteLibrarySend(new JSONObject().put("op", "library").put("action", "song")
                                 .put("id", track.optLong("id")).put("mode", choice == 0 ? "next" : "add"),
                                 choice == 0 ? "已加入 " + name + " 的下一首" : "已加入 " + name + " 的队列");
                     } catch (org.json.JSONException ignored) {}
-                }).show();
+                });
     }
 
     /** Home while controlling another device: what it plays and where its music is. */
@@ -941,8 +938,7 @@ final class RemoteScreens {
     }
 
     void editRemoteQueue(int at, RemoteDevices.Track track) {
-        new AlertDialog.Builder(ui).setTitle(track.title)
-                .setItems(new String[]{"移到上一位", "移到下一位", "移除"}, (dialog, choice) -> {
+        ActionSheet.show(ui, track.title, new String[]{"移到上一位", "移到下一位", "移除"}, choice -> {
                     RemoteDevices.State state = remoteMode() ? ui.devices.state : null;
                     if (state == null || at >= state.queue.size()) return;
                     if (choice == 0 && at > 0) remoteQueueCommand("move", at, at - 1);
@@ -951,7 +947,7 @@ final class RemoteScreens {
                         if (at == state.index) ui.toast("正在播放的歌曲不能移除");
                         else remoteQueueCommand("remove", at, 0);
                     }
-                }).show();
+                });
     }
 
     static String deviceStatus(RemoteDevices.Device device) {
@@ -989,8 +985,7 @@ final class RemoteScreens {
         }
         if (others.isEmpty()) labels.add(ui.devices.devicesLoaded ? "暂无其他设备" : "正在读取设备…");
         labels.add("管理设备…");
-        new AlertDialog.Builder(ui).setTitle("播放设备")
-                .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+        ActionSheet.list(ui, "播放设备", labels.toArray(new String[0]), which -> {
                     int offset = canPull ? 2 : 1;
                     if (which == 0) selectDevice(null);
                     else if (canPull && which == 1) transferHere();
@@ -1000,7 +995,7 @@ final class RemoteScreens {
                         if (device.online) selectDevice(device.id);
                         else ui.toast(device.name + " 离线");
                     }
-                }).setNegativeButton("取消", null).show();
+                });
     }
 
     /** Every player signed in to this player account. */
@@ -1088,14 +1083,13 @@ final class RemoteScreens {
     }
 
     void editQueue(int at, TidalClient.Track track) {
-        new AlertDialog.Builder(ui).setTitle(track.title)
-                .setItems(new String[]{"移到上一位", "移到下一位", "移除"}, (dialog, choice) -> {
+        ActionSheet.show(ui, track.title, new String[]{"移到上一位", "移到下一位", "移除"}, choice -> {
                     if (ui.playback == null || at >= ui.playback.queue.size() || ui.playback.queue.get(at) != track) return;
                     if (choice == 0) ui.playback.move(at, at - 1);
                     else if (choice == 1) ui.playback.move(at, at + 1);
                     else if (at == ui.playback.index) ui.toast("正在播放的歌曲不能移除");
                     else ui.playback.remove(at);
                     ui.render();
-                }).show();
+                });
     }
 }

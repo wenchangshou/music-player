@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parent
 ASSETS = Path(os.environ.get("TIDAL_REMOTE_ASSETS", ROOT.parent / "android/app/src/main/assets/remote"))
 ID = re.compile(r"[a-zA-Z0-9_-]{1,64}\Z")
 COMMANDS = {"library", "search", "add", "toggle", "next", "previous", "seek", "shuffle", "repeat", "play", "remove", "move",
-            "tracks", "volume", "clear", "quality", "tidal", "netease", "download", "downloads", "library-scan", "files", "file-directory"}
+            "tracks", "volume", "clear", "quality", "tidal", "netease", "download", "downloads", "library-scan", "files", "file-directory",
+            "ai", "ai-config"}
 MAX_JSON = 1024 * 1024
 # Long polling: a device poll waits this long for a command, a receipt request for its result.
 # Short enough that device state stays fresh and request slots are freed quickly.
@@ -578,7 +579,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(relay.issue_pairing(device))
                     return
                 if post and path == "/api/control":
-                    self.respond(relay.control(device, self.payload(4096)))
+                    # AI conversations are larger than ordinary commands; the player limits them itself.
+                    command = self.payload(65536)
+                    if command.get("op") != "ai" and int(self.headers.get("Content-Length", "0")) > 4096:
+                        raise APIError(400, "请求格式无效")
+                    self.respond(relay.control(device, command))
                     return
                 if not post and path == "/api/receipt":
                     self.respond(relay.receipt(device, query.get("command", [""])[0], query.get("wait") == ["1"]))
