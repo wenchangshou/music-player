@@ -169,6 +169,9 @@ final class CentralRelay implements AutoCloseable {
         String operation = command.getString("op");
         if ("library".equals(operation)) return RemoteLibrary.execute(playback, this::onMain, command);
         if (RemoteTidal.handles(operation)) return RemoteTidal.execute(playback, this::onMain, command);
+        if ("library-scan".equals(operation)) {
+            return RemoteLibrary.scan(playback, command, () -> main.post(playback::libraryChanged));
+        }
         if ("search".equals(operation) || "add".equals(operation)) {
             TidalClient api = onMain(() -> playback.client);
             if (api == null) throw new IOException("请先在此设备登录 TIDAL");

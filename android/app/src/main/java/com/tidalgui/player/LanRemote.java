@@ -446,9 +446,7 @@ final class LanRemote implements AutoCloseable {
         }
         if ("library-scan".equals(operation)) {
             requireFiles();
-            JSONObject result = RemoteLibrary.scan(playback);
-            main.post(playback::libraryChanged);
-            return result;
+            return RemoteLibrary.scan(playback, input, () -> main.post(playback::libraryChanged));
         }
         if ("files".equals(operation) || operation.startsWith("file-")) {
             requireFiles();

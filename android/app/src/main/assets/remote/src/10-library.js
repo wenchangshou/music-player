@@ -974,13 +974,25 @@
   });
 
   $("btnScanLibrary").addEventListener("click", async () => {
+    const btn = $("btnScanLibrary");
+    btn.disabled = true;
     toast("正在重新扫描音乐库…");
     try {
-      const res = await call("library-scan", {});
+      let res = await call("library-scan", {});
+      // 手机在后台扫描（大曲库可能要几分钟），这里每 2 秒问一次进度。
+      const deadline = Date.now() + 15 * 60 * 1000;
+      while (res.running && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 2000));
+        res = await call("library-scan", { status: true });
+      }
+      if (res.running) throw new Error("扫描仍在进行，请稍后刷新曲库");
+      if (res.error) throw new Error(res.error);
       toast(`扫描完成，共 ${res.scanned || 0} 首歌曲`, "i-music");
       loadLibrary();
     } catch (err) {
       toast(`扫描失败：${err.message}`, "i-trash");
+    } finally {
+      btn.disabled = false;
     }
   });
 

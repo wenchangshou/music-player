@@ -433,11 +433,41 @@ final class RemoteLibrary {
         return value;
     }
 
-    static JSONObject scan(PlaybackService player) throws Exception {
-        List<Uri> folders = player.localLibrary.folders();
-        if (folders.isEmpty()) throw new IOException("请先在手机授权音乐目录");
-        int tracks = 0;
-        for (Uri folder : folders) tracks += player.localLibrary.scan(folder).total;
-        return new JSONObject().put("scanned", tracks);
+    private static final Object SCAN = new Object();
+    private static Thread scanning;
+    private static int scanned = -1;
+    private static String scanError = "";
+
+    /**
+     * Rescans the authorized folders in the background, since a large library takes longer than a
+     * relay receipt waits. {"status": true} only reports progress: running, scanned, error.
+     */
+    static JSONObject scan(PlaybackService player, JSONObject input, Runnable changed) throws Exception {
+        synchronized (SCAN) {
+            if (!input.optBoolean("status") && scanning == null) {
+                List<Uri> folders = player.localLibrary.folders();
+                if (folders.isEmpty()) throw new IOException("请先在手机授权音乐目录");
+                scanned = -1;
+                scanError = "";
+                scanning = new Thread(() -> {
+                    int tracks = 0;
+                    String error = "";
+                    try {
+                        for (Uri folder : folders) tracks += player.localLibrary.scan(folder).total;
+                    } catch (Exception e) {
+                        error = e.getMessage() == null ? "扫描失败" : e.getMessage();
+                    }
+                    synchronized (SCAN) {
+                        scanned = tracks;
+                        scanError = error;
+                        scanning = null;
+                    }
+                    changed.run();
+                }, "remote-library-scan");
+                scanning.start();
+            }
+            return new JSONObject().put("running", scanning != null).put("scanned", Math.max(0, scanned))
+                    .put("error", scanError);
+        }
     }
 }
