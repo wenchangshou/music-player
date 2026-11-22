@@ -21,7 +21,7 @@
     }
     maybeRefreshSideNotes(state);
     ready = true;
-    $("status").textContent = "已连接设备";
+    $("status").textContent = central && cloudDeviceName ? `已连接 · ${cloudDeviceName}` : "已连接设备";
     $("status").classList.add("ok");
 
     const track = state.queue?.[state.index];

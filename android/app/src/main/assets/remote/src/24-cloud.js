@@ -1,0 +1,256 @@
+  // =========================================================================
+  // 云端（中转服务器）模式：必须登录播放器账号，登录后选择要遥控的终端。
+  // 账号会话保存在本浏览器；所选终端记在 localStorage，下次自动连上（离线时也保留）。
+  // =========================================================================
+
+  const CLOUD_DEVICE_KEY = "tidal-central-device";
+  let cloudDevices = [];
+  let cloudDeviceName = "";
+  let cloudPolling = false;
+  let cloudRefreshTimer = null;
+
+  function cloudSavedDevice() {
+    try { return localStorage.getItem(CLOUD_DEVICE_KEY) || ""; } catch { return ""; }
+  }
+
+  function cloudSaveDevice(id) {
+    try {
+      if (id) localStorage.setItem(CLOUD_DEVICE_KEY, id);
+      else localStorage.removeItem(CLOUD_DEVICE_KEY);
+    } catch {}
+  }
+
+  /** "网页 · Chrome · Windows"：账号的设备列表里显示这个浏览器。 */
+  function cloudClientName() {
+    const ua = navigator.userAgent;
+    const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome"
+      : /Safari\//.test(ua) ? "Safari" : "浏览器";
+    const os = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Mac OS X/.test(ua) ? "macOS"
+      : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "";
+    return ["网页", browser, os].filter(Boolean).join(" · ").slice(0, 80);
+  }
+
+  function cloudLock(locked) {
+    document.body.classList.toggle("cloud-locked", locked);
+  }
+
+  function cloudShowPanel(mode, message = "") {
+    const panel = $("adminPanel");
+    if (!panel) return;
+    panel.hidden = false;
+    $("cloudLoginBox").hidden = mode !== "login";
+    $("cloudDeviceBox").hidden = mode !== "devices";
+    $("adminMessage").textContent = message;
+    if (mode === "login") setTimeout(() => $("accountName")?.focus(), 50);
+  }
+
+  /** 会话失效或未登录：锁住界面，只显示登录框。 */
+  function cloudRequireLogin(message) {
+    ready = false;
+    device = "";
+    cloudDeviceName = "";
+    $("status").textContent = message || "请登录播放器账号";
+    $("status").classList.remove("ok");
+    cloudLock(true);
+    cloudShowPanel("login", message && message !== "请登录播放器账号" ? message : "");
+  }
+
+  async function cloudLogin(username, password) {
+    const res = await fetchJson("/account/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password, platform: "web", name: cloudClientName() })
+    }, 15000);
+    if (!res.key) throw new Error("登录失败，未收到会话密钥");
+    key = res.key;
+    saveLanPair(key);
+  }
+
+  async function cloudLogout() {
+    try { await fetchJson("/account/logout", { method: "POST" }, 8000); } catch {}
+    key = "";
+    saveLanPair("");
+    cloudSaveDevice("");
+    cloudRequireLogin();
+    $("status").textContent = "已退出登录";
+  }
+
+  function cloudAgo(seconds) {
+    if (seconds == null) return "";
+    if (seconds < 90) return "刚刚在线";
+    if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟前在线`;
+    if (seconds < 86400) return `${Math.round(seconds / 3600)} 小时前在线`;
+    return `${Math.round(seconds / 86400)} 天前在线`;
+  }
+
+  async function cloudLoadDevices() {
+    const res = await fetchJson("/api/devices", {}, 10000);
+    // 只列可遥控的终端（播放器手机 / 桌面端），不列其他网页会话。
+    cloudDevices = (res.devices || []).filter(d => d.platform !== "web");
+    return cloudDevices;
+  }
+
+  function renderCloudDevices() {
+    const list = $("cloudDeviceList");
+    if (!list) return;
+    list.replaceChildren();
+    if (!cloudDevices.length) {
+      const empty = document.createElement("p");
+      empty.className = "modal-lead";
+      empty.textContent = "这个账号下还没有终端。请在播放器的「设置 › 设备与连接」里登录同一账号。";
+      list.append(empty);
+      return;
+    }
+    const sorted = [...cloudDevices].sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
+    for (const d of sorted) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "cloud-device" + (d.id === device ? " current" : "") + (d.online ? "" : " offline");
+      const playing = d.nowPlaying && d.nowPlaying.title
+        ? `${d.nowPlaying.playing ? "正在播放" : "已暂停"}：${d.nowPlaying.title}${d.nowPlaying.artist ? " — " + d.nowPlaying.artist : ""}`
+        : "";
+      const state = d.online ? "在线" : (cloudAgo(d.lastSeenAgo) || "离线");
+      row.innerHTML = `<span class="dot"></span>
+        <span class="info"><span class="name"></span><span class="meta"></span><span class="np"></span></span>
+        <span class="pick"></span>`;
+      row.querySelector(".name").textContent = d.name;
+      row.querySelector(".meta").textContent = [d.platform === "android" ? "Android 播放器" : "桌面端", state, d.version ? "v" + d.version : ""].filter(Boolean).join(" · ");
+      row.querySelector(".np").textContent = playing;
+      row.querySelector(".np").hidden = !playing;
+      row.querySelector(".pick").textContent = d.id === device ? "当前" : "遥控";
+      row.addEventListener("click", () => chooseCloudDevice(d));
+      list.append(row);
+    }
+  }
+
+  async function openCloudDevices() {
+    cloudShowPanel("devices");
+    $("cloudDeviceList").textContent = "正在读取终端…";
+    try {
+      await cloudLoadDevices();
+      renderCloudDevices();
+    } catch (err) {
+      if (err.status !== 401) $("adminMessage").textContent = err.message;
+    }
+    clearInterval(cloudRefreshTimer);
+    // 选择终端时每 5 秒刷新在线状态。
+    cloudRefreshTimer = setInterval(async () => {
+      if ($("adminPanel").hidden || $("cloudDeviceBox").hidden) return clearInterval(cloudRefreshTimer);
+      try { await cloudLoadDevices(); renderCloudDevices(); } catch {}
+    }, 5000);
+  }
+
+  function chooseCloudDevice(d) {
+    const switching = device && device !== d.id;
+    device = d.id;
+    cloudDeviceName = d.name;
+    cloudSaveDevice(d.id);
+    lastState = null;
+    clearInterval(cloudRefreshTimer);
+    $("adminPanel").hidden = true;
+    cloudLock(false);
+    $("status").textContent = d.online ? `正在连接「${d.name}」…` : `「${d.name}」当前离线，上线后自动同步`;
+    $("status").classList.remove("ok");
+    if (switching) toast(`已切换到「${d.name}」`, "i-devices");
+    if (!cloudPolling) {
+      cloudPolling = true;
+      pollState();
+    }
+    loadDownloads();
+    applyRouteFromHash(location.hash);
+  }
+
+  /** 云端模式启动：未登录 → 登录框；已登录 → 恢复上次的终端，或只有一台在线时自动选中，否则让用户选。 */
+  async function cloudStart() {
+    if (!key) {
+      cloudRequireLogin();
+      return;
+    }
+    cloudLock(true);
+    $("status").textContent = "正在读取终端…";
+    let devices;
+    try {
+      devices = await cloudLoadDevices();
+    } catch (err) {
+      if (err.status === 401) return; // fetchJson 已切到登录框
+      $("status").textContent = err.message;
+      cloudShowPanel("devices", err.message);
+      return;
+    }
+    const saved = devices.find(d => d.id === cloudSavedDevice());
+    const online = devices.filter(d => d.online);
+    if (saved) chooseCloudDevice(saved);
+    else if (online.length === 1) chooseCloudDevice(online[0]);
+    else {
+      $("status").textContent = "请选择要遥控的终端";
+      openCloudDevices();
+    }
+  }
+
+  function mountCloud() {
+    if (!central) return;
+    const style = document.createElement("style");
+    style.textContent = `
+body.cloud-locked main > section:not(#adminPanel), body.cloud-locked .nav-pills, body.cloud-locked #miniPlayer,
+body.cloud-locked .ai-chat-fab, body.cloud-locked #btnAiSettings { display: none !important; }
+#adminPanel { max-width: 560px; margin: 24px auto; }
+#adminPanel h2 { margin: 0 0 6px; }
+#accountForm input { flex: 1 1 160px; }
+.cloud-device-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.cloud-device { display: grid; grid-template-columns: 12px 1fr auto; align-items: center; gap: 12px; width: 100%; text-align: left;
+  padding: 12px 14px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface-raised);
+  color: var(--ink); font: inherit; cursor: pointer; }
+.cloud-device:hover { border-color: var(--border-focus); }
+.cloud-device.current { border-color: var(--accent); }
+.cloud-device .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+.cloud-device.offline .dot { background: var(--dim); box-shadow: none; }
+.cloud-device .info { display: flex; flex-direction: column; min-width: 0; }
+.cloud-device .name { font-weight: 600; }
+.cloud-device .meta, .cloud-device .np { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cloud-device .np { color: var(--ink); opacity: .8; }
+.cloud-device .pick { font-size: 12.5px; color: var(--accent); }
+.cloud-actions { display: flex; gap: 8px; justify-content: space-between; margin-top: 14px; flex-wrap: wrap; }
+.cloud-actions button { font: inherit; padding: 6px 14px; border-radius: var(--radius-full); border: 1px solid var(--border);
+  background: transparent; color: var(--muted); cursor: pointer; }
+.cloud-actions button:hover { color: var(--ink); border-color: var(--border-focus); }
+`;
+    document.head.append(style);
+
+    const panel = $("adminPanel");
+    const form = $("accountForm");
+    const title = panel.querySelector("h2");
+    const lead = panel.querySelector(".modal-lead");
+    const login = document.createElement("div");
+    login.id = "cloudLoginBox";
+    title.textContent = "登录播放器账号";
+    lead.textContent = "云端遥控需要登录。登录后可选择账号下任意一台在线的播放器。";
+    login.append(title, lead, form);
+    const devices = document.createElement("div");
+    devices.id = "cloudDeviceBox";
+    devices.hidden = true;
+    devices.innerHTML = `<h2>选择终端</h2><p class="modal-lead">选择要遥控的播放器。离线的终端上线后会自动同步。</p>
+      <div class="cloud-device-list" id="cloudDeviceList"></div>
+      <div class="cloud-actions"><button type="button" id="cloudRefresh">刷新</button><button type="button" id="cloudLogout">退出登录</button></div>`;
+    panel.prepend(login, devices);
+    $("cloudRefresh").addEventListener("click", openCloudDevices);
+    $("cloudLogout").addEventListener("click", cloudLogout);
+
+    form.addEventListener("submit", async e => {
+      e.preventDefault();
+      const btn = form.querySelector("button");
+      btn.disabled = true;
+      $("adminMessage").textContent = "";
+      try {
+        await cloudLogin($("accountName").value.trim(), $("accountPassword").value);
+        $("accountPassword").value = "";
+        toast("登录成功", "i-music");
+        await cloudStart();
+      } catch (err) {
+        $("adminMessage").textContent = err.status === 400 ? "用户名或密码格式无效" : err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btnDevices").title = "选择终端 / 账号";
+  }

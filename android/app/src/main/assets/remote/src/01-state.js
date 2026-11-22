@@ -59,6 +59,10 @@
   if (key && !sharedCode) saveLanPair(key);
 
   function requireLanPair(message) {
+    if (central) {
+      cloudRequireLogin(message);
+      return;
+    }
     ready = false;
     $("status").textContent = message || "请先在手机配对";
     $("status").classList.remove("ok");
@@ -108,38 +112,12 @@
 
   $("btnDevices").addEventListener("click", () => {
     if (central) {
-      $("adminPanel").hidden = !$("adminPanel").hidden;
+      if (!key) cloudRequireLogin();
+      else if ($("adminPanel").hidden || $("cloudDeviceBox").hidden) openCloudDevices();
+      else if (device) $("adminPanel").hidden = true;
     } else {
       $("pairPanel").hidden = !$("pairPanel").hidden;
       if (!$("pairPanel").hidden) $("pairCode").focus();
-    }
-  });
-
-  // Account login in central relay mode
-  $("accountForm").addEventListener("submit", async e => {
-    e.preventDefault();
-    const btn = $("accountForm").querySelector("button");
-    btn.disabled = true;
-    try {
-      const res = await fetchJson("/account/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: $("accountName").value.trim(),
-          password: $("accountPassword").value
-        })
-      });
-      if (res.key) {
-        key = res.key;
-        saveLanPair(key);
-        $("adminPanel").hidden = true;
-        toast("账号登录成功！", "i-music");
-        pollState();
-      }
-    } catch (err) {
-      $("adminMessage").textContent = err.message;
-    } finally {
-      btn.disabled = false;
     }
   });
 
