@@ -8,6 +8,7 @@
       let match;
       const times = [];
       let lastIndex = 0;
+      timeRegex.lastIndex = 0;
       while ((match = timeRegex.exec(raw)) !== null) {
         const min = parseInt(match[1], 10);
         const sec = parseInt(match[2], 10);
@@ -21,7 +22,14 @@
       }
     }
     result.sort((a, b) => a.time - b.time);
-    return result;
+    const folded = [];
+    for (const line of result) {
+      const prev = folded[folded.length - 1];
+      if (prev && Math.abs(prev.time - line.time) < 0.001 && !prev.translation && prev.text !== line.text) {
+        prev.translation = line.text;
+      } else folded.push(line);
+    }
+    return folded;
   }
 
   function buildLyricsFragment(lyrics) {
@@ -31,6 +39,12 @@
       div.className = "lyric-line";
       div.dataset.index = idx;
       div.textContent = item.text;
+      if (item.translation) {
+        const translation = document.createElement("span");
+        translation.className = "lyric-tr";
+        translation.textContent = item.translation;
+        div.appendChild(translation);
+      }
       div.addEventListener("click", () => {
         call("seek", { ms: Math.round(item.time * 1000) });
       });

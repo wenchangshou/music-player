@@ -1,6 +1,7 @@
 package com.tidalgui.player;
 
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
@@ -14,9 +15,14 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.exoplayer.audio.TeeAudioProcessor;
 import androidx.media3.exoplayer.dash.DashMediaSource;
 import androidx.media3.exoplayer.dash.manifest.DashManifest;
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser;
@@ -91,6 +97,8 @@ public final class PlaybackService extends MediaSessionService {
         }
     };
     ExoPlayer player;
+    /** PCM copied out of the renderer, so the spectrum does not depend on the system effect. */
+    final SpectrumTap spectrumTap = new SpectrumTap();
     TidalClient client;
     LocalLibrary localLibrary;
     volatile boolean remoteFiles;
@@ -162,7 +170,16 @@ public final class PlaybackService extends MediaSessionService {
         restoreState();
         if (client == null) retainNonTidalState();
 
-        player = new ExoPlayer.Builder(this).build();
+        player = new ExoPlayer.Builder(this, new DefaultRenderersFactory(this) {
+            @Override protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput,
+                    boolean enableAudioTrackPlaybackParams) {
+                return new DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .setAudioProcessors(new AudioProcessor[] {new TeeAudioProcessor(spectrumTap)})
+                        .build();
+            }
+        }).build();
         player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
             @Override public void onAudioTrackInitialized(EventTime time,
                     androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig config) {

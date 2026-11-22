@@ -35,6 +35,7 @@ final class NowPlayingScreen {
 
     NowPlayingScreen(MainActivity ui) {
         this.ui = ui;
+        spectrum = new SpectrumStage(ui);
     }
 
     TextView time;
@@ -161,6 +162,7 @@ final class NowPlayingScreen {
 
         artStage.addView(artFrame, new android.widget.FrameLayout.LayoutParams(ui.dp(190), ui.dp(190), Gravity.CENTER));
         artStage.addView(ui.lyricsPane, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        spectrum.mount(artStage);
 
         // Square cover fills the stage; lyrics use the stage's full width above the controls.
         artStage.addOnLayoutChangeListener((v, left, topPos, right, bottom, oldL, oldT, oldR, oldB) -> {
@@ -179,7 +181,8 @@ final class NowPlayingScreen {
         // Gestures on stage: swipe down to dismiss, swipe left/right for next/prev, tap for lyrics
         GestureDetector stageGesture = new GestureDetector(ui, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onSingleTapConfirmed(MotionEvent e) {
-                ui.trackExtras.toggleLyrics();
+                if (ui.spectrumMode) toggleSpectrum();
+                else ui.trackExtras.toggleLyrics();
                 return true;
             }
             @Override public boolean onFling(MotionEvent e1, MotionEvent e2, float velocityX, float velocityY) {
@@ -359,23 +362,63 @@ final class NowPlayingScreen {
         extras.setPadding(0, ui.dp(4), 0, 0);
 
         ui.playerLyrics = ui.pillBtn("歌词", "lyrics", ui.trackExtras::toggleLyrics);
+        spectrumButton = ui.pillBtn("频谱", "spectrum", this::toggleSpectrum);
+        spectrumPillReady = false;
         playerDevices = ui.pillBtn(ui.remoteScreens.remoteMode() ? ui.devices.targetName() : "输出", "devices", ui.remoteScreens::showDevicePicker);
         ui.playerQueueBtn = ui.pillBtn("队列", "queue", this::showQueueSheet);
         Button notes = ui.pillBtn("手札", "note", ui.aiScreens::showNotes);
+        for (Button action : new Button[] {ui.playerLyrics, spectrumButton, playerDevices, ui.playerQueueBtn, notes}) {
+            action.setSingleLine();
+            action.setEllipsize(TextUtils.TruncateAt.END);
+        }
 
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, ui.dp(44), 1);
-        btnLp.setMargins(ui.dp(3), 0, ui.dp(3), 0);
-        extras.addView(ui.playerLyrics, btnLp);
-        extras.addView(playerDevices, btnLp);
-        extras.addView(ui.playerQueueBtn, btnLp);
-        extras.addView(notes, btnLp);
+        btnLp.setMargins(ui.dp(2), 0, ui.dp(2), 0);
+        extras.addView(ui.playerLyrics, new LinearLayout.LayoutParams(btnLp));
+        extras.addView(spectrumButton, new LinearLayout.LayoutParams(btnLp));
+        extras.addView(playerDevices, new LinearLayout.LayoutParams(btnLp));
+        extras.addView(ui.playerQueueBtn, new LinearLayout.LayoutParams(btnLp));
+        extras.addView(notes, new LinearLayout.LayoutParams(btnLp));
         body.addView(extras);
 
         ui.message = ui.text("", 11, MUTED, false);
         ui.message.setGravity(Gravity.CENTER);
         body.addView(ui.message);
         ui.root.addView(body);
-        setLyricChrome(ui.lyricsMode);
+        setLyricChrome(ui.lyricsMode || ui.spectrumMode);
+        paintSpectrumPill();
+    }
+
+    final SpectrumStage spectrum;
+    private Button spectrumButton;
+    private boolean spectrumPillReady;
+    private boolean spectrumPillOn;
+
+    /** Cover, lyrics, or the spectrum. The three share one stage. */
+    void toggleSpectrum() {
+        if (ui.spectrumMode) {
+            ui.spectrumMode = false;
+            spectrum.stop(true);
+            paintSpectrumPill();
+            return;
+        }
+        ui.spectrumMode = true;
+        if (ui.lyricsMode) ui.trackExtras.closeLyrics();
+        else spectrum.start();
+        paintSpectrumPill();
+    }
+
+    void paintSpectrumPill() {
+        if (spectrumButton == null) return;
+        boolean on = ui.spectrumMode;
+        if (spectrumPillReady && spectrumPillOn == on) return;
+        spectrumPillReady = true;
+        spectrumPillOn = on;
+        spectrumButton.setTextColor(on ? GOLD : 0xccffffff);
+        spectrumButton.setBackground(ui.shape(on ? 0x33d4a359 : 0x18ffffff, 8));
+        spectrumButton.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                new PlayerIcon("spectrum", on ? GOLD : 0x99ffffff, ui.dp(14)), null, null, null);
+        spectrumButton.setContentDescription(on ? "关闭频谱" : "频谱");
     }
 
     private View lyricTitleRow;
@@ -451,6 +494,7 @@ final class NowPlayingScreen {
                 track.isLocal() ? LocalMusicFiles.displayPath(track.localUri)
                 : track.isWebdav() ? track.webdavUrl
                 : track.isSmb() ? track.smbUrl : "");
+        releaseFacts(body, track.payload);
         boolean isDsd = false;
         String dsdLabel = "";
         String filename = track.payload.optString("file_name", "").toLowerCase(Locale.ROOT);
@@ -487,6 +531,34 @@ final class NowPlayingScreen {
                 .setView(scroll).setPositiveButton("关闭", null);
         if (!track.isLocal() && !track.isWebdav() && !track.isSmb()) dialog.setNeutralButton("选择音质", (view, choice) -> chooseQuality());
         dialog.show();
+    }
+
+    void releaseFacts(LinearLayout body, JSONObject payload) {
+        fact(body, "作曲", payload.optString("composer"));
+        fact(body, "作词", payload.optString("lyricist"));
+        fact(body, "制作", payload.optString("producer"));
+        fact(body, "厂牌", payload.optString("label"));
+        fact(body, "版权", payload.optString("copyright"));
+        fact(body, "UPC", payload.optString("upc"));
+        String description = payload.optString("description").trim();
+        if (description.isEmpty()) return;
+        TextView essay = ui.text(description, 13, INK, false);
+        essay.setPadding(0, ui.dp(8), 0, 0);
+        essay.setMaxLines(5);
+        essay.setEllipsize(TextUtils.TruncateAt.END);
+        essay.setTextIsSelectable(true);
+        essay.setOnClickListener(view -> {
+            essay.setMaxLines(Integer.MAX_VALUE);
+            essay.setEllipsize(null);
+        });
+        body.addView(essay);
+    }
+
+    void fact(LinearLayout body, String name, String value) {
+        if (value == null || value.trim().isEmpty()) return;
+        TextView line = ui.text(name + " · " + value.trim(), 13, MUTED, false);
+        line.setTextIsSelectable(true);
+        body.addView(line);
     }
 
     /** 来源 and, for local music, the file path (selectable so it can be copied). */
@@ -950,6 +1022,10 @@ final class NowPlayingScreen {
         }
 
         ui.playerLyrics.setVisibility(current == null ? View.GONE : View.VISIBLE);
+        if (spectrumButton != null) {
+            spectrumButton.setVisibility(current == null ? View.GONE : View.VISIBLE);
+            paintSpectrumPill();
+        }
         ui.playerComments.setVisibility(View.GONE);
         ui.favorite.setVisibility(View.VISIBLE);
         ui.favorite.setEnabled(current != null && !ui.favoriteBusy);

@@ -203,6 +203,8 @@ public final class MainActivity extends UiKit {
     /** Now Playing: lyrics shown in place of the cover, and whether lyrics mode is on. */
     android.widget.FrameLayout lyricsPane;
     boolean lyricsMode;
+    /** Now Playing stage shows the spectrum instead of the cover. */
+    boolean spectrumMode;
     /** Same tab numbers as {@link #LIBRARY_TABS}; {@link #REMOTE_RECENT} for recently played. */
     int remoteLibTab;
     String remoteLibQuery = "";
@@ -306,9 +308,11 @@ public final class MainActivity extends UiKit {
         remoteScreens.syncDevices();
         if (devices != null) devices.resume();
         handler.post(tick);
+        if (page == Page.PLAYER && spectrumMode) nowPlaying.spectrum.start();
     }
 
     @Override protected void onStop() {
+        nowPlaying.spectrum.park();
         started = false;
         if (devices != null) devices.pause();
         handler.removeCallbacks(tick);
@@ -317,6 +321,7 @@ public final class MainActivity extends UiKit {
     }
 
     @Override protected void onDestroy() {
+        nowPlaying.spectrum.park();
         loginFlow.cancelLogin();
         if (lyrics != null) lyrics.dismiss();
         if (devices != null) devices.close();
@@ -442,6 +447,7 @@ public final class MainActivity extends UiKit {
     }
 
     void render() {
+        nowPlaying.spectrum.park();
         remoteScreens.syncDevices();
         downloaded = downloadScreens.shownDownloads();
         markUpdates.clear();
@@ -485,6 +491,7 @@ public final class MainActivity extends UiKit {
             nowPlaying.buildNowPlaying();
             nowPlaying.updatePlayer();
             if (lyricsMode) trackExtras.showLyrics();
+            else if (spectrumMode) nowPlaying.spectrum.start();
             return;
         }
 

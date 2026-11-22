@@ -358,6 +358,51 @@ final class LocalLibraryScreens {
         return card;
     }
 
+    private void releaseNotes(List<TidalClient.Track> tracks) {
+        String description = "";
+        String label = "";
+        String copyright = "";
+        String upc = "";
+        for (TidalClient.Track track : tracks) {
+            if (description.isEmpty()) description = track.payload.optString("description").trim();
+            if (label.isEmpty()) label = track.payload.optString("label").trim();
+            if (copyright.isEmpty()) copyright = track.payload.optString("copyright").trim();
+            if (upc.isEmpty()) upc = track.payload.optString("upc").trim();
+        }
+        if (description.isEmpty() && label.isEmpty() && copyright.isEmpty() && upc.isEmpty()) return;
+        if (!label.isEmpty() || !copyright.isEmpty() || !upc.isEmpty()) {
+            StringBuilder line = new StringBuilder();
+            if (!label.isEmpty()) line.append(label);
+            if (!copyright.isEmpty()) {
+                if (line.length() > 0) line.append(" · ");
+                line.append(copyright);
+            }
+            if (!upc.isEmpty()) {
+                if (line.length() > 0) line.append(" · ");
+                line.append("UPC ").append(upc);
+            }
+            TextView facts = ui.text(line.toString(), 11, MUTED, false);
+            facts.setPadding(ui.dp(4), ui.dp(8), ui.dp(4), 0);
+            facts.setTextIsSelectable(true);
+            ui.content.addView(facts);
+        }
+        if (description.isEmpty()) return;
+        TextView essay = ui.text(description, 13, INK, false);
+        essay.setPadding(ui.dp(4), ui.dp(6), ui.dp(4), ui.dp(2));
+        essay.setMaxLines(6);
+        essay.setEllipsize(TextUtils.TruncateAt.END);
+        essay.setOnClickListener(view -> {
+            if (essay.getMaxLines() == 6) {
+                essay.setMaxLines(Integer.MAX_VALUE);
+                essay.setEllipsize(null);
+            } else {
+                essay.setMaxLines(6);
+                essay.setEllipsize(TextUtils.TruncateAt.END);
+            }
+        });
+        ui.content.addView(essay);
+    }
+
     void renderAlbumDetailView(List<TidalClient.Track> tracks, String albumName) {
         if (tracks.isEmpty()) return;
         TidalClient.Track sample = tracks.get(0);
@@ -400,6 +445,7 @@ final class LocalLibraryScreens {
 
         banner.addView(meta, new LinearLayout.LayoutParams(0, -2, 1));
         ui.content.addView(banner);
+        releaseNotes(tracks);
 
         Button all = ui.withIcon(ui.primary("播放全部", () -> ui.catalogueScreens.playList(tracks, 0, false)), "play", BG);
         Button random = ui.withIcon(ui.secondary("随机播放", () -> ui.catalogueScreens.playList(tracks, 0, true)), "shuffle", ACCENT);

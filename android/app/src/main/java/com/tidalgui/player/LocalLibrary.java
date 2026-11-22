@@ -878,7 +878,7 @@ final class LocalLibrary {
             String audio = metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO);
             if (!"yes".equals(audio)) throw new IOException("未找到音轨");
             String title = field(metadata, MediaMetadataRetriever.METADATA_KEY_TITLE);
-            return new TidalClient.Track(new JSONObject().put("id", id)
+            JSONObject data = new JSONObject().put("id", id)
                     .put("local_uri", uri.toString()).put("local_root", root == null ? "" : root.toString())
                     .put("file_name", filename)
                     .put("album_artist", field(metadata, MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST))
@@ -890,7 +890,13 @@ final class LocalLibrary {
                     .put("duration", length(metadata))
                     .put("lossless", lossless(metadata, filename))
                     .put("artist", new JSONObject().put("name", field(metadata, MediaMetadataRetriever.METADATA_KEY_ARTIST)))
-                    .put("album", new JSONObject().put("title", field(metadata, MediaMetadataRetriever.METADATA_KEY_ALBUM))));
+                    .put("album", new JSONObject().put("title", field(metadata, MediaMetadataRetriever.METADATA_KEY_ALBUM)));
+            try (InputStream input = context.getContentResolver().openInputStream(uri)) {
+                if (input != null) copyNotes(data, AudioTags.read(input));
+            } catch (Exception ignored) {}
+            if (data.optString("composer").isEmpty()) data.put("composer", field(metadata, MediaMetadataRetriever.METADATA_KEY_COMPOSER));
+            if (data.optString("lyricist").isEmpty()) data.put("lyricist", field(metadata, MediaMetadataRetriever.METADATA_KEY_WRITER));
+            return new TidalClient.Track(data);
         } finally {
             metadata.release();
         }
@@ -931,6 +937,13 @@ final class LocalLibrary {
         if (year.matches("[0-9]{4}")) return year;
         String date = field(metadata, MediaMetadataRetriever.METADATA_KEY_DATE);
         return date.matches("[0-9]{4}.*") ? date.substring(0, 4) : "";
+    }
+
+    private static void copyNotes(JSONObject data, JSONObject notes) throws org.json.JSONException {
+        for (String key : new String[]{"description", "label", "copyright", "upc", "composer", "lyricist", "producer"}) {
+            String value = notes.optString(key).trim();
+            if (!value.isEmpty()) data.put(key, value);
+        }
     }
 
     private static String field(MediaMetadataRetriever metadata, int key) {

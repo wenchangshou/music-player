@@ -219,6 +219,11 @@ final class TrackExtras {
             closeLyrics();
             return;
         }
+        if (ui.spectrumMode) {
+            ui.spectrumMode = false;
+            ui.nowPlaying.spectrum.stop(false);
+            ui.nowPlaying.paintSpectrumPill();
+        }
         ui.lyricsMode = true;
         showLyrics();
         if (ui.lyrics == null) ui.lyricsMode = false;
@@ -231,6 +236,10 @@ final class TrackExtras {
         if (ui.lyricsPane != null) {
             ui.lyricsPane.removeAllViews();
             ui.lyricsPane.setVisibility(View.GONE);
+        }
+        if (ui.spectrumMode) {
+            ui.nowPlaying.spectrum.start();
+            return;
         }
         if (ui.cover != null) ui.cover.setVisibility(View.VISIBLE);
         ui.nowPlaying.setLyricChrome(false);

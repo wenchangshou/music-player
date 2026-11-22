@@ -9,8 +9,12 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class NeteaseClient {
     static final String DEFAULT_BASE = PlayerAccount.ORIGIN.isEmpty() ? "" : PlayerAccount.ORIGIN + "/netease";
@@ -378,8 +382,130 @@ final class NeteaseClient {
         return data == null ? -1 : data.optLong("count", -1);
     }
 
+    private static final Pattern LYRIC_TIME = Pattern.compile("\\[(\\d{1,4}):(\\d{2})(?:[.:](\\d{1,3}))?]");
+
     JSONObject lyrics(long trackId) throws Exception {
-        JSONObject lrc = get("lyric?id=" + nativeId(trackId)).optJSONObject("lrc");
-        return new JSONObject().put("subtitles", lrc == null ? "" : lrc.optString("lyric"));
+        JSONObject data = get("lyric?id=" + nativeId(trackId));
+        String original = lyricText(data.optJSONObject("lrc"));
+        String translated = lyricText(data.optJSONObject("tlyric"));
+        return new JSONObject().put("subtitles", withTranslation(original, translated));
+    }
+
+    private static String lyricText(JSONObject block) {
+        return block == null ? "" : block.optString("lyric");
+    }
+
+    /**
+     * Original LRC with a translation line on the same timestamps, when 网易云 has one.
+     * A translation that repeats the original, or that has no matching time, is left out.
+     */
+    static String withTranslation(String original, String translated) {
+        Map<Long, String> extra = new LinkedHashMap<>();
+        for (String raw : (translated == null ? "" : translated).split("\\r?\\n")) {
+            LyricLine line = lyricLine(raw);
+            if (line == null || line.text.isEmpty()) continue;
+            for (long stamp : line.times) extra.putIfAbsent(stamp, line.text);
+        }
+        if (extra.isEmpty()) return original == null ? "" : original;
+        if (original == null || original.isEmpty()) return translated.trim();
+        StringBuilder out = new StringBuilder();
+        for (String raw : original.split("\\r?\\n", -1)) {
+            if (out.length() > 0) out.append('\n');
+            out.append(raw);
+            LyricLine line = lyricLine(raw);
+            if (line == null || line.text.isEmpty()) continue;
+            String translation = null;
+            for (long stamp : line.times) {
+                translation = extra.get(stamp);
+                if (translation != null) break;
+            }
+            if (translation == null || translation.equals(line.text)) continue;
+            for (long stamp : line.times) extra.remove(stamp);
+            out.append('\n').append(raw.trim().substring(0, line.tags)).append(translation);
+        }
+        return out.toString();
+    }
+
+    private static LyricLine lyricLine(String raw) {
+        String row = raw.trim();
+        Matcher matcher = LYRIC_TIME.matcher(row);
+        List<Long> times = new ArrayList<>();
+        int offset = 0;
+        while (matcher.find() && matcher.start() == offset) {
+            String fraction = matcher.group(3);
+            long millis = Long.parseLong(matcher.group(1)) * 60000L + Long.parseLong(matcher.group(2)) * 1000L;
+            if (fraction != null) millis += Long.parseLong((fraction + "00").substring(0, 3));
+            times.add(millis);
+            offset = matcher.end();
+        }
+        if (times.isEmpty()) return null;
+        return new LyricLine(offset, times, row.substring(offset).trim());
+    }
+
+    private static final class LyricLine {
+        final int tags;
+        final List<Long> times;
+        final String text;
+
+        LyricLine(int tags, List<Long> times, String text) {
+            this.tags = tags;
+            this.times = times;
+            this.text = text;
+        }
+    }
+
+    /**
+     * Album description, company and publish date, with the artist biography appended.
+     * A missing biography leaves the album text in place.
+     */
+    JSONObject albumNotes(String catalogueId) throws Exception {
+        long id = Long.parseLong(catalogueId);
+        long albumId = owns(id) ? nativeId(id) : id;
+        if (albumId <= 0) return new JSONObject();
+        JSONObject album = get("album?id=" + albumId).optJSONObject("album");
+        if (album == null) return new JSONObject();
+        String description = AudioTags.plain(album.optString("description"));
+        if (description.isEmpty()) description = AudioTags.plain(album.optString("briefDesc"));
+        JSONObject artist = album.optJSONObject("artist");
+        String name = artist == null ? "" : artist.optString("name").trim();
+        String bio = "";
+        if (artist != null && artist.optLong("id") > 0) {
+            try { bio = artistText(artist.optLong("id")); }
+            catch (Exception ignored) {}
+        }
+        if (!bio.isEmpty()) {
+            String headed = name.isEmpty() ? bio : name + "：\n" + bio;
+            description = description.isEmpty() ? headed : description + "\n\n" + headed;
+        }
+        String date = "";
+        long published = album.optLong("publishTime");
+        if (published > 0) {
+            date = new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT)
+                    .format(new java.util.Date(published));
+        }
+        return new JSONObject()
+                .put("description", AudioTags.clip(description, 8000))
+                .put("label", album.optString("company").trim())
+                .put("date", date);
+    }
+
+    private String artistText(long artistId) throws Exception {
+        JSONObject desc = get("artist/desc?id=" + artistId);
+        String bio = AudioTags.plain(desc.optString("briefDesc"));
+        JSONArray sections = desc.optJSONArray("introduction");
+        if (sections == null) return bio;
+        StringBuilder more = new StringBuilder();
+        for (int i = 0; i < sections.length(); i++) {
+            JSONObject section = sections.optJSONObject(i);
+            if (section == null) continue;
+            String text = AudioTags.plain(section.optString("txt"));
+            if (text.isEmpty()) continue;
+            if (more.length() > 0) more.append("\n\n");
+            String title = section.optString("ti").trim();
+            if (!title.isEmpty()) more.append(title).append('\n');
+            more.append(text);
+        }
+        if (bio.isEmpty()) return more.toString();
+        return more.length() == 0 ? bio : bio + "\n\n" + more;
     }
 }

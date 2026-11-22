@@ -60,6 +60,14 @@ final class DownloadTasks {
             @Override public JSONObject lyrics(long track) throws Exception {
                 return api.lyrics(track);
             }
+
+            @Override public JSONObject albumNotes(String albumId) throws Exception {
+                return api.releaseNotes(albumId);
+            }
+
+            @Override public JSONObject credits(long track) throws Exception {
+                return api.trackCredits(track);
+            }
         };
     }
 
@@ -76,6 +84,10 @@ final class DownloadTasks {
 
             @Override public JSONObject lyrics(long track) throws Exception {
                 return api.lyrics(track);
+            }
+
+            @Override public JSONObject albumNotes(String albumId) throws Exception {
+                return api.albumNotes(albumId);
             }
         };
     }
@@ -119,6 +131,12 @@ final class DownloadTasks {
 
         /** Lyrics in the TIDAL shape ("subtitles" holds synced LRC), or null when unavailable. */
         default JSONObject lyrics(long track) throws Exception { return null; }
+
+        /** Album description, label, copyright, UPC and date. Empty when this source has none. */
+        default JSONObject albumNotes(String albumId) throws Exception { return new JSONObject(); }
+
+        /** Composer, lyricist and producer. Empty when this source has none. */
+        default JSONObject credits(long track) throws Exception { return new JSONObject(); }
     }
 
     static final class Audio {
@@ -168,6 +186,13 @@ final class DownloadTasks {
         /** Tracks on this disc of the album (0 when unknown) and the release date, for tags. */
         int totalTracks;
         String date = "";
+        String description = "";
+        String label = "";
+        String copyright = "";
+        String upc = "";
+        String composer = "";
+        String lyricist = "";
+        String producer = "";
         String batch = "";
         int order = Integer.MAX_VALUE;
         boolean hidden;
@@ -206,6 +231,13 @@ final class DownloadTasks {
             cover = saved.optString("cover");
             totalTracks = saved.optInt("totalTracks");
             date = saved.optString("date");
+            description = saved.optString("description");
+            label = saved.optString("label");
+            copyright = saved.optString("copyright");
+            upc = saved.optString("upc");
+            composer = saved.optString("composer");
+            lyricist = saved.optString("lyricist");
+            producer = saved.optString("producer");
             resolution = saved.optString("resolution");
             verifiedLossless = saved.optBoolean("verifiedLossless");
             checkedDash = saved.optBoolean("checkedDash");
@@ -224,7 +256,10 @@ final class DownloadTasks {
                     .put("state", state.name()).put("error", error).put("systemId", systemId)
                     .put("document", document == null ? "" : document.toString())
                     .put("albumId", albumId).put("albumTitle", albumTitle).put("batch", batch)
-                    .put("albumArtist", albumArtist).put("version", version).put("cover", cover).put("totalTracks", totalTracks).put("date", date).put("resolution", resolution).put("verifiedLossless", verifiedLossless).put("checkedDash", checkedDash).put("number", number)
+                    .put("albumArtist", albumArtist).put("version", version).put("cover", cover).put("totalTracks", totalTracks).put("date", date)
+                    .put("description", description).put("label", label).put("copyright", copyright).put("upc", upc)
+                    .put("composer", composer).put("lyricist", lyricist).put("producer", producer)
+                    .put("resolution", resolution).put("verifiedLossless", verifiedLossless).put("checkedDash", checkedDash).put("number", number)
                     .put("disc", disc).put("volumes", volumes)
                     .put("order", order).put("hidden", hidden).put("adopted", adopted);
         }
@@ -559,6 +594,8 @@ final class DownloadTasks {
 
     /** Goes up whenever a download adds or removes a file, so file browsers know to reload. */
     private long revision;
+    /** Album notes fetched once per source and album while a batch is downloading. */
+    private final java.util.concurrent.ConcurrentHashMap<String, JSONObject> releaseNoteCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     int parallel() {
         return queue.getCorePoolSize();
@@ -615,6 +652,14 @@ final class DownloadTasks {
 
             @Override public JSONObject lyrics(long track) throws Exception {
                 return resolve.lyrics(track);
+            }
+
+            @Override public JSONObject albumNotes(String albumId) throws Exception {
+                return resolve.albumNotes(albumId);
+            }
+
+            @Override public JSONObject credits(long track) throws Exception {
+                return resolve.credits(track);
             }
         };
         Map<String, List<TidalClient.Track>> libraryIndex = libraryIndex();
@@ -819,6 +864,7 @@ final class DownloadTasks {
             if (adoptSaved(job, attempt, directory, resolve)) return;
             Audio audio = resolveQuality(resolve, job.track, job.quality);
             if (!audio.format.matches("mp3|flac|m4a|aac|wav|ogg|opus")) throw new IOException("未知音频格式");
+            applyCatalogue(job, resolve);
             synchronized (this) {
                 if (!current(job, attempt)) return;
                 job.state = State.TRANSFERRING;
@@ -923,6 +969,40 @@ final class DownloadTasks {
 
     private boolean current(Job job, int attempt) {
         return job.attempt == attempt && job.active();
+    }
+
+    /** Fills tags from the album page and the track credits. A failed lookup leaves the song downloading. */
+    private void applyCatalogue(Job job, Resolve resolve) {
+        JSONObject notes = notesFor(job, resolve);
+        JSONObject credits = new JSONObject();
+        try {
+            JSONObject found = resolve.credits(job.track);
+            if (found != null) credits = found;
+        } catch (Exception ignored) {}
+        if (job.description.isEmpty()) job.description = AudioTags.clip(notes.optString("description"), 8000);
+        if (job.label.isEmpty()) job.label = notes.optString("label").trim();
+        if (job.copyright.isEmpty()) job.copyright = notes.optString("copyright").trim();
+        if (job.upc.isEmpty()) job.upc = notes.optString("upc").trim();
+        if (job.date.isEmpty()) job.date = notes.optString("date").trim();
+        if (job.composer.isEmpty()) job.composer = credits.optString("composer").trim();
+        if (job.lyricist.isEmpty()) job.lyricist = credits.optString("lyricist").trim();
+        if (job.producer.isEmpty()) job.producer = credits.optString("producer").trim();
+    }
+
+    private JSONObject notesFor(Job job, Resolve resolve) {
+        if (job.albumId.isEmpty()) return new JSONObject();
+        String key = job.source + "\0" + job.albumId;
+        JSONObject cached = releaseNoteCache.get(key);
+        if (cached != null) return cached;
+        JSONObject notes;
+        try {
+            notes = resolve.albumNotes(job.albumId);
+        } catch (Exception ignored) {
+            notes = new JSONObject();
+        }
+        if (notes == null) notes = new JSONObject();
+        JSONObject raced = releaseNoteCache.putIfAbsent(key, notes);
+        return raced == null ? notes : raced;
     }
 
     /** Details of one task and its saved file, for a remote that opens it. */

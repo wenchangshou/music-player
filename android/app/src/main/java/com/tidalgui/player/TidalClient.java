@@ -783,6 +783,77 @@ final class TidalClient {
         return get("tracks/" + id + "/lyrics");
     }
 
+    /** Copyright, UPC and the artist biography. Empty fields when the album has none. */
+    JSONObject releaseNotes(String id) throws Exception {
+        if (id == null || !id.matches("[0-9]{1,20}")) return new JSONObject();
+        JSONObject album = get("albums/" + Uri.encode(id));
+        JSONObject artist = album.optJSONObject("artist");
+        if (artist == null) {
+            JSONArray artists = album.optJSONArray("artists");
+            artist = artists == null ? null : artists.optJSONObject(0);
+        }
+        String name = artist == null ? "" : artist.optString("name").trim();
+        String bio = "";
+        String artistId = artist == null ? "" : artist.optString("id");
+        if (!artistId.isEmpty()) {
+            try { bio = AudioTags.plain(artistBiography(artistId)); }
+            catch (Exception ignored) {}
+        }
+        String description = bio.isEmpty() ? "" : (name.isEmpty() ? bio : name + "：\n" + bio);
+        return new JSONObject()
+                .put("description", AudioTags.clip(description, 8000))
+                .put("copyright", album.optString("copyright").trim())
+                .put("upc", album.optString("upc").trim());
+    }
+
+    /** Composer, lyricist and producer from the track credits. Other roles are left out. */
+    JSONObject trackCredits(long id) throws Exception {
+        String body = request("GET", "tracks/" + id + "/credits", null).trim();
+        JSONArray items;
+        if (body.startsWith("[")) items = new JSONArray(body);
+        else {
+            JSONObject data = new JSONObject(body);
+            items = data.optJSONArray("credits");
+            if (items == null) items = data.optJSONArray("items");
+            if (items == null) items = new JSONArray();
+        }
+        String composer = "";
+        String lyricist = "";
+        String producer = "";
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            String type = item.optString("type", item.optString("role")).trim();
+            String names = creditNames(item);
+            if (names.isEmpty()) continue;
+            if ("Composer".equalsIgnoreCase(type)) composer = joinCredit(composer, names);
+            else if ("Lyricist".equalsIgnoreCase(type) || "Writer".equalsIgnoreCase(type)) lyricist = joinCredit(lyricist, names);
+            else if ("Producer".equalsIgnoreCase(type)) producer = joinCredit(producer, names);
+        }
+        return new JSONObject().put("composer", composer).put("lyricist", lyricist).put("producer", producer);
+    }
+
+    private static String creditNames(JSONObject item) {
+        JSONArray people = item.optJSONArray("contributors");
+        if (people == null) people = item.optJSONArray("artists");
+        String names = "";
+        if (people != null) {
+            for (int i = 0; i < people.length(); i++) {
+                JSONObject person = people.optJSONObject(i);
+                String name = person == null ? people.optString(i) : person.optString("name");
+                names = joinCredit(names, name);
+            }
+        }
+        return names.isEmpty() ? item.optString("name").trim() : names;
+    }
+
+    private static String joinCredit(String current, String name) {
+        name = name == null ? "" : name.trim();
+        if (name.isEmpty() || current.equals(name) || current.startsWith(name + "、")
+                || current.endsWith("、" + name) || current.contains("、" + name + "、")) return current;
+        return current.isEmpty() ? name : current + "、" + name;
+    }
+
     List<Track> radio(long id) throws Exception {
         return tracks(get("tracks/" + id + "/radio?limit=50").getJSONArray("items"));
     }

@@ -40,10 +40,16 @@ final class LyricsDialog {
     private static final class Line {
         final long at;
         final String text;
+        final String translation;
 
         Line(long at, String text) {
+            this(at, text, "");
+        }
+
+        Line(long at, String text, String translation) {
             this.at = at;
             this.text = text;
+            this.translation = translation == null ? "" : translation;
         }
     }
 
@@ -117,17 +123,52 @@ final class LyricsDialog {
             if (!value.isEmpty()) for (long stamp : timestamps) lines.add(new Line(stamp, value));
         }
         Collections.sort(lines, (a, b) -> Long.compare(a.at, b.at));
+        List<Line> grouped = new ArrayList<>();
+        for (Line line : lines) {
+            if (!grouped.isEmpty()) {
+                Line previous = grouped.get(grouped.size() - 1);
+                // A second line on the same timestamp is the translation.
+                if (previous.at == line.at && previous.translation.isEmpty() && !previous.text.equals(line.text)) {
+                    grouped.set(grouped.size() - 1, new Line(previous.at, previous.text, line.text));
+                    continue;
+                }
+            }
+            grouped.add(line);
+        }
+        lines.clear();
+        lines.addAll(grouped);
         body.removeAllViews();
         if (lines.isEmpty()) {
             String plain = data.isNull("lyrics") ? "" : data.optString("lyrics");
             body.addView(text(plain.isEmpty() ? "此歌曲暂无歌词" : plain));
         } else {
-            for (Line line : lines) {
-                TextView view = text(line.text);
-                view.setOnClickListener(ignored -> seek.at(line.at));
-                body.addView(view);
-            }
+            for (Line line : lines) body.addView(row(line));
         }
+    }
+
+    /** Original line, with the translation underneath when this timestamp has one. */
+    private View row(Line line) {
+        if (line.translation.isEmpty()) {
+            TextView view = text(line.text);
+            view.setOnClickListener(ignored -> seek.at(line.at));
+            return view;
+        }
+        LinearLayout block = new LinearLayout(body.getContext());
+        block.setOrientation(LinearLayout.VERTICAL);
+        if (dialog == null) {
+            block.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+            block.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        }
+        TextView main = text(line.text);
+        main.setPadding(0, dp(8), 0, 0);
+        TextView translation = text(line.translation);
+        translation.setTextSize(translationSize(false));
+        translation.setTextColor(translationColor(false));
+        translation.setPadding(0, dp(2), 0, dp(8));
+        block.addView(main);
+        block.addView(translation);
+        block.setOnClickListener(ignored -> seek.at(line.at));
+        return block;
     }
 
     void dismiss() {
@@ -186,24 +227,45 @@ final class LyricsDialog {
         }
         if (next == active) return;
         boolean opening = active < 0;
-        if (active >= 0 && active < body.getChildCount()) {
-            TextView prev = (TextView) body.getChildAt(active);
-            prev.setTextColor(INACTIVE);
-            prev.setTextSize(idleSize());
-            prev.setTypeface(null, android.graphics.Typeface.NORMAL);
-        }
+        if (active >= 0 && active < body.getChildCount()) style(body.getChildAt(active), false);
         active = next;
         if (active >= 0 && active < body.getChildCount()) {
-            TextView current = (TextView) body.getChildAt(active);
-            current.setTextColor(ACTIVE);
-            current.setTextSize(focusSize());
-            current.setTypeface(null, android.graphics.Typeface.BOLD);
+            View current = body.getChildAt(active);
+            style(current, true);
             center(current, opening);
         }
     }
 
+    private void style(View child, boolean active) {
+        if (child instanceof TextView) styleLine((TextView) child, active, true);
+        else if (child instanceof LinearLayout && ((LinearLayout) child).getChildCount() >= 2) {
+            styleLine((TextView) ((LinearLayout) child).getChildAt(0), active, true);
+            styleLine((TextView) ((LinearLayout) child).getChildAt(1), active, false);
+        }
+    }
+
+    private void styleLine(TextView view, boolean active, boolean primary) {
+        if (primary) {
+            view.setTextColor(active ? ACTIVE : INACTIVE);
+            view.setTextSize(active ? focusSize() : idleSize());
+            view.setTypeface(null, active ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+        } else {
+            view.setTextColor(translationColor(active));
+            view.setTextSize(translationSize(active));
+            view.setTypeface(null, android.graphics.Typeface.NORMAL);
+        }
+    }
+
+    private int translationSize(boolean active) {
+        return active ? (dialog == null ? 16 : 13) : (dialog == null ? 13 : 12);
+    }
+
+    private int translationColor(boolean active) {
+        return active ? 0xD0ffffff : 0x66ffffff;
+    }
+
     /** Put the current line in the middle. The first placement waits until the lines have height. */
-    private void center(TextView current, boolean jump) {
+    private void center(View current, boolean jump) {
         Runnable place = () -> {
             int y = Math.max(0, current.getTop() - scroll.getHeight() / 2 + current.getHeight() / 2);
             if (jump) scroll.scrollTo(0, y);

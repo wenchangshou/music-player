@@ -93,6 +93,11 @@ final class PlayerIcon extends Drawable {
             case "note":
                 canvas.drawCircle(8,17,3,paint); path(canvas,11,17,11,4.5f,19,3,19,14);
                 canvas.drawCircle(16,14,3,paint); break;
+            case "spectrum":
+                canvas.drawRoundRect(new RectF(3.2f,13,6.2f,20),1,1,fill);
+                canvas.drawRoundRect(new RectF(8,8,11,20),1,1,fill);
+                canvas.drawRoundRect(new RectF(12.8f,4,15.8f,20),1,1,fill);
+                canvas.drawRoundRect(new RectF(17.6f,10,20.6f,20),1,1,fill); break;
             default: break;
         }
         canvas.restore();

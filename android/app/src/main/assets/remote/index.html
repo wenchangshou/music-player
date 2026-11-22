@@ -484,6 +484,15 @@ main {
   transform: scale(1.08);
   text-shadow: 0 0 20px rgba(255, 255, 255, 0.6), 0 0 45px var(--accent-glow);
 }
+.lyric-line .lyric-tr {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.72em;
+  font-weight: 450;
+  line-height: 1.45;
+  opacity: 0.72;
+}
+.lyric-line.active .lyric-tr { opacity: 0.9; }
 .stage-meta,
 .stage-progress,
 .stage-transport,
@@ -3828,6 +3837,6 @@ body:not([data-view]) #miniPlayer {
   <symbol id="i-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
 </svg>
 
-<script src="/app.js?v=2026112003" defer></script>
+<script src="/app.js?v=2026112004" defer></script>
 </body>
 </html>
