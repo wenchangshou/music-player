@@ -643,6 +643,7 @@
 
   // 执行批量上传
   async function startBatchUpload() {
+    if (cloudUploadBlocked()) return;
     const selectedGroups = uploadFolderGroups.filter(g => g.checked);
     if (selectedGroups.length === 0) {
       toast("请至少勾选一个要上传的子目录", "i-trash");
@@ -850,7 +851,15 @@
   }
 
   // 绑定文件夹选择与上传相关事件
+  // 上传要把文件直接传到手机，只能在局域网里用；云端中转只转发指令。
+  function cloudUploadBlocked() {
+    if (!central) return false;
+    toast("云端只能浏览文件，上传请在和手机同一局域网时打开手机上显示的遥控地址", "i-trash");
+    return true;
+  }
+
   $("btnUploadFolder").addEventListener("click", () => {
+    if (cloudUploadBlocked()) return;
     uploadFolderGroups = [];
     $("uploadFolderInput").value = "";
     $("uploadFolderInput").click();
@@ -874,6 +883,7 @@
   });
 
   $("btnUploadFiles").addEventListener("click", () => {
+    if (cloudUploadBlocked()) return;
     $("uploadFileInput").value = "";
     $("uploadFileInput").click();
   });

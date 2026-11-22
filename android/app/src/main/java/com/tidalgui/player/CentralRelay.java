@@ -169,6 +169,7 @@ final class CentralRelay implements AutoCloseable {
         String operation = command.getString("op");
         if ("library".equals(operation)) return RemoteLibrary.execute(playback, this::onMain, command);
         if (RemoteTidal.handles(operation)) return RemoteTidal.execute(playback, this::onMain, command);
+        if ("files".equals(operation) || "file-directory".equals(operation)) return files(operation, command);
         if ("library-scan".equals(operation)) {
             return RemoteLibrary.scan(playback, command, () -> main.post(playback::libraryChanged));
         }
@@ -197,6 +198,27 @@ final class CentralRelay implements AutoCloseable {
             playback.remoteControl(operation, command);
             return snapshot();
         });
+    }
+
+    /**
+     * Browsing this device's music folders from the web page through the relay: the storage roots
+     * ("files", always roots only, since every song would not fit in a relay reply) and one folder's
+     * contents. Needs the same 「允许远程文件管理」 as the LAN remote; uploads stay LAN-only.
+     */
+    private JSONObject files(String operation, JSONObject command) throws Exception {
+        if (!onMain(() -> playback.remoteFiles)) throw new IOException("请先在手机允许远程文件管理");
+        LocalLibrary library = playback.localLibrary;
+        if ("files".equals(operation)) {
+            JSONArray folders = new JSONArray();
+            for (android.net.Uri root : library.folders()) {
+                folders.put(new JSONObject().put("id", root.toString())
+                        .put("name", android.provider.DocumentsContract.getTreeDocumentId(root)));
+            }
+            return new JSONObject().put("files", new JSONArray()).put("folders", folders);
+        }
+        synchronized (library.fileOperations) {
+            return library.fileDirectory(command.getString("root"), command.getString("path"));
+        }
     }
 
     /** Play or queue a list of TIDAL tracks sent by another device of this account. */

@@ -225,15 +225,15 @@ final class SettingsScreens {
         }
         ui.section("远程文件管理");
         android.widget.Switch files = new android.widget.Switch(ui);
-        files.setText("允许已配对浏览器管理音乐文件");
+        files.setText("允许遥控网页管理音乐文件");
         files.setTextColor(INK);
-        files.setEnabled(remoteEnabled && ui.playback.localLibrary.hasFolders());
+        files.setEnabled(ui.playback != null && ui.playback.localLibrary.hasFolders());
         files.setChecked(ui.playback != null && ui.playback.remoteFiles);
         files.setOnCheckedChangeListener((view, enabled) -> {
             if (ui.playback != null) ui.playback.setRemoteFiles(enabled);
         });
         ui.content.addView(files);
-        ui.content.addView(ui.text("管理范围仅限已授权的音乐目录。重新启用遥控时会恢复此前的权限。", 13, MUTED, false));
+        ui.content.addView(ui.text("已配对的局域网网页可浏览和上传；登录同一播放器账号的云端网页只能浏览。管理范围仅限已授权的音乐目录。", 13, MUTED, false));
         ui.content.addView(ui.menuRow("管理扫描目录", "管理扫描目录", ui.importExport::chooseFolders));
     }
 
