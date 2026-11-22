@@ -162,6 +162,7 @@ final class RemoteLibrary {
                 if (track == null || track.id != id) throw new IOException("当前歌曲已切换");
                 JSONObject words = track.isLocal()
                         ? LocalMusicFiles.lyrics(player.getContentResolver(), library.latest(track))
+                        : PureLocal.on() ? new JSONObject()
                         : track.isNetease()
                         ? player.netease().lyrics(id)
                         : account(player, main).lyrics(id);
@@ -211,6 +212,33 @@ final class RemoteLibrary {
 
     private static JSONObject tidal(PlaybackService player, Dispatcher main, JSONObject input,
             String action, String query, int offset, long id) throws Exception {
+        if (PureLocal.on()) throw new IOException("该设备处于纯本地模式，不使用网络");
+        if (action.startsWith("qobuz-")) {
+            QobuzClient qobuz = player.qobuz();
+            if (!qobuz.signedIn()) throw new IOException("请先在播放器的 Qobuz 首页登录");
+            switch (action) {
+                case "qobuz-search":
+                    if (query.isEmpty()) throw new IOException("请输入搜索内容");
+                    return tidalPage(qobuz.search(query, offset), offset);
+                case "qobuz-collections": {
+                    TidalClient.Collection.Kind kind = TidalClient.Collection.Kind.valueOf(input.getString("kind"));
+                    List<TidalClient.Collection> collections = qobuz.collections(query, kind, offset);
+                    return collections(collections, collections.size() >= 40 ? offset + collections.size() : -1);
+                }
+                case "qobuz-collection": {
+                    TidalClient.Collection.Kind kind = TidalClient.Collection.Kind.valueOf(input.getString("kind"));
+                    String collectionId = qobuzCollection(input);
+                    JSONObject data = new JSONObject().put("id", collectionId).put("uuid", collectionId)
+                            .put("name", "").put("title", "");
+                    List<TidalClient.Track> tracks = qobuz.collectionTracks(new TidalClient.Collection(data, kind), offset);
+                    return page(tracks, kind == TidalClient.Collection.Kind.PLAYLIST && tracks.size() >= 50 ? offset + 50 : -1);
+                }
+                case "qobuz-artist-albums":
+                    return collections(qobuz.artistAlbums(qobuzCollection(input)), -1);
+                default:
+                    throw new IOException("无效音乐库操作");
+            }
+        }
         if (action.startsWith("netease-")) {
             NeteaseClient netease = player.netease();
             switch (action) {
@@ -275,6 +303,14 @@ final class RemoteLibrary {
             default:
                 throw new IOException("无效音乐库操作");
         }
+    }
+
+    /** A Qobuz album, artist or playlist id from the browser, with the "qobuz:" prefix. */
+    private static String qobuzCollection(JSONObject input) throws IOException {
+        String value = bounded(input, "collection", 100);
+        String bare = QobuzClient.nativeCollection(value);
+        if (!bare.matches("[A-Za-z0-9-]{1,60}")) throw new IOException("无效 Qobuz 标识");
+        return QobuzClient.PREFIX + bare;
     }
 
     private static int trackNumber(TidalClient.Track track, String field, int fallback) {
@@ -367,6 +403,14 @@ final class RemoteLibrary {
     private static TidalClient.Track resolve(PlaybackService player, Dispatcher main, long id, JSONObject sent)
             throws Exception {
         if (id < 0) return player.localLibrary.track(id);
+        if (QobuzClient.owns(id)) {
+            if (sent == null || sent.optString("title").isEmpty()) return player.qobuz().track(id);
+            JSONObject data = new JSONObject().put("id", id).put("title", sent.optString("title"))
+                    .put("artist", new JSONObject().put("name", sent.optString("artist")))
+                    .put("album", new JSONObject().put("title", sent.optString("album"))
+                            .put("cover", sent.optString("cover")));
+            return new TidalClient.Track(data);
+        }
         if (NeteaseClient.owns(id)) {
             if (sent == null || sent.optString("title").isEmpty()) throw new IOException("缺少网易云曲目信息");
             JSONObject data = new JSONObject().put("id", id).put("title", sent.optString("title"))
@@ -391,11 +435,41 @@ final class RemoteLibrary {
         return value;
     }
 
-    static JSONObject scan(PlaybackService player) throws Exception {
-        List<Uri> folders = player.localLibrary.folders();
-        if (folders.isEmpty()) throw new IOException("请先在手机授权音乐目录");
-        int tracks = 0;
-        for (Uri folder : folders) tracks += player.localLibrary.scan(folder).total;
-        return new JSONObject().put("scanned", tracks);
+    private static final Object SCAN = new Object();
+    private static Thread scanning;
+    private static int scanned = -1;
+    private static String scanError = "";
+
+    /**
+     * Rescans the authorized folders in the background, since a large library takes longer than a
+     * relay receipt waits. {"status": true} only reports progress: running, scanned, error.
+     */
+    static JSONObject scan(PlaybackService player, JSONObject input, Runnable changed) throws Exception {
+        synchronized (SCAN) {
+            if (!input.optBoolean("status") && scanning == null) {
+                List<Uri> folders = player.localLibrary.folders();
+                if (folders.isEmpty()) throw new IOException("请先在手机授权音乐目录");
+                scanned = -1;
+                scanError = "";
+                scanning = new Thread(() -> {
+                    int tracks = 0;
+                    String error = "";
+                    try {
+                        for (Uri folder : folders) tracks += player.localLibrary.scan(folder).total;
+                    } catch (Exception e) {
+                        error = e.getMessage() == null ? "扫描失败" : e.getMessage();
+                    }
+                    synchronized (SCAN) {
+                        scanned = tracks;
+                        scanError = error;
+                        scanning = null;
+                    }
+                    changed.run();
+                }, "remote-library-scan");
+                scanning.start();
+            }
+            return new JSONObject().put("running", scanning != null).put("scanned", Math.max(0, scanned))
+                    .put("error", scanError);
+        }
     }
 }

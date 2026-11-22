@@ -258,6 +258,7 @@ final class ArtworkLoader {
     }
 
     private Bitmap remoteArtwork(Uri uri, int size) {
+        if (PureLocal.on()) return null; // pure local mode: only covers already cached
         HttpURLConnection connection = null;
         try {
             connection = (HttpURLConnection) new URL(uri.toString()).openConnection();

@@ -198,6 +198,7 @@ final class ImportExport {
                     ui.localTab = 2;
                     ui.localPlaylist = saved;
                     ui.localGroup = null;
+                    ui.localSmart = null;
                     service.libraryChanged();
                     ui.toast("已导入 " + parsed.ids.size() + " 首"
                             + (parsed.missing == 0 ? "" : "，跳过 " + parsed.missing + " 首未匹配"));

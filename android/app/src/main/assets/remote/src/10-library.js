@@ -295,7 +295,7 @@
   // look up by id, carry their title, artist and cover.
   function songRequest(track, mode) {
     const request = { action: "song", id: track.id, mode };
-    if (track.kind === "netease") {
+    if (track.kind === "netease" || track.kind === "qobuz") {
       request.track = { id: track.id, title: track.title, artist: track.artist, album: track.album, cover: track.cover };
     }
     return request;
@@ -359,6 +359,13 @@
     const titleWrap = li.querySelector(".track-title-wrap");
     li.querySelector(".track-title").textContent = track.title || "未知曲目";
 
+    if (track.kind === "qobuz" && track.bitDepth) {
+      const badge = document.createElement("span");
+      badge.className = "badge-tag";
+      badge.textContent = track.bitDepth > 16 ? `Hi-Res ${track.bitDepth}/${+(track.sampleRate / 1000).toFixed(1)}` : "CD";
+      titleWrap.appendChild(badge);
+    }
+
     if (track.lossless) {
       const badge = document.createElement("span");
       badge.className = "badge-tag";
@@ -386,13 +393,18 @@
       li.querySelector(".track-duration").textContent = formatTime(track.duration);
     }
 
-    const canDownload = !track.isLocal && track.id > 0 && track.kind !== "netease" && track.kind !== "local";
+    // TIDAL songs by id; 网易云 songs with their details, since the phone cannot look them up by id.
+    const canDownload = !track.isLocal && track.id > 0 && track.kind !== "local"
+      && track.kind !== "webdav" && track.kind !== "smb";
     if (canDownload) {
       const btnDl = li.querySelector(".btn-dl-track");
       btnDl.hidden = false;
       btnDl.addEventListener("click", () => {
         toast("正在发送下载请求…");
-        call("download", { ids: [track.id], quality: "BEST" })
+        const request = track.kind === "netease" ? { netease: [track], quality: "BEST" }
+          : track.kind === "qobuz" ? { source: "qobuz", ids: [track.id], quality: "BEST" }
+          : { ids: [track.id], quality: "BEST" };
+        call("download", request)
           .then(() => toast(`已将「${track.title}」加入手机下载队列`, "i-music"))
           .catch(err => toast(`下载失败：${err.message}`, "i-trash"));
       });
@@ -414,6 +426,7 @@
       toast(`已设为下一首播放：${track.title}`);
     });
 
+    if (track.kind === "qobuz" || track.kind === "netease") li.querySelector(".btn-add-fav").hidden = true;
     li.querySelector(".btn-add-fav").addEventListener("click", () => {
       if (track.isLocal) {
         call("library", { action: "local-favorite", id: track.id });
@@ -920,23 +933,22 @@
     $("libraryTrackList").hidden = false;
     $("libraryCardsView").hidden = true;
     $("btnLibBack").hidden = false;
-    $("btnDownloadAlbum").hidden = kind !== "ALBUM";
+    $("btnDownloadAlbum").hidden = !(kind === "ALBUM" || (kind === "PLAYLIST" && libraryTab === "netease"));
+    currentCollectionKind = kind;
 
     const action = libraryTab === "netease" ? "netease-collection" : "tidal-collection";
     const res = await call("library", { action, kind, collection: collection.id || collection.uuid });
     renderTrackRows(res.tracks || [], $("libraryTrackList"), false);
   }
 
-  $("btnDownloadAlbum").addEventListener("click", async () => {
+  let currentCollectionKind = "";
+  $("btnDownloadAlbum").addEventListener("click", () => {
     if (!currentCollection) return;
-    const albumId = currentCollection.id || currentCollection.uuid;
-    toast("正在向手机发送下载整张专辑请求…");
-    try {
-      const res = await call("download", { album: String(albumId), quality: "BEST" });
-      toast(`已成功添加下载任务！共 ${res.queued || "整张"} 首曲目`, "i-music");
-    } catch (err) {
-      toast(`下载失败：${err.message}`, "i-trash");
-    }
+    const id = String(currentCollection.id || currentCollection.uuid);
+    const name = currentCollection.title || currentCollection.name || "";
+    const netease = libraryTab === "netease" ? { source: "netease", title: name } : {};
+    if (currentCollectionKind === "PLAYLIST") previewAndDownload(`歌单「${name}」`, { playlist: id, ...netease });
+    else previewAndDownload(`专辑「${name}」`, { album: id, ...netease });
   });
 
   $("btnDetailPlayAll").addEventListener("click", () => playTracks(currentDetailTracks, false));
@@ -950,27 +962,32 @@
     }
   });
 
-  $("btnDetailDownload").addEventListener("click", async () => {
+  $("btnDetailDownload").addEventListener("click", () => {
     if (!currentDetail || !currentDetail.data) return;
     const item = currentDetail.data;
-    const albumId = item.id || item.uuid;
-    toast("正在向手机发送下载整张专辑请求…");
-    try {
-      const res = await call("download", { album: String(albumId), quality: "BEST" });
-      toast(`已成功添加下载任务！共 ${res.queued || "整张"} 首曲目`, "i-music");
-    } catch (err) {
-      toast(`下载失败：${err.message}`, "i-trash");
-    }
+    previewAndDownload(`专辑「${item.title || item.name || ""}」`, { album: String(item.id || item.uuid) });
   });
 
   $("btnScanLibrary").addEventListener("click", async () => {
+    const btn = $("btnScanLibrary");
+    btn.disabled = true;
     toast("正在重新扫描音乐库…");
     try {
-      const res = await call("library-scan", {});
+      let res = await call("library-scan", {});
+      // 手机在后台扫描（大曲库可能要几分钟），这里每 2 秒问一次进度。
+      const deadline = Date.now() + 15 * 60 * 1000;
+      while (res.running && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 2000));
+        res = await call("library-scan", { status: true });
+      }
+      if (res.running) throw new Error("扫描仍在进行，请稍后刷新曲库");
+      if (res.error) throw new Error(res.error);
       toast(`扫描完成，共 ${res.scanned || 0} 首歌曲`, "i-music");
       loadLibrary();
     } catch (err) {
       toast(`扫描失败：${err.message}`, "i-trash");
+    } finally {
+      btn.disabled = false;
     }
   });
 

@@ -43,16 +43,52 @@ final class NeteaseClient {
     private final android.content.SharedPreferences preferences;
     private final String base;
     private final String session;
+    /** Another device's login this client borrows for account requests; null for this device's own. */
+    private final Lender lender;
+    private final String lenderId;
+
+    /** Account requests sent to the device that lends its login; returns the reply body. */
+    interface Lender {
+        String get(String path) throws Exception;
+    }
 
     NeteaseClient(android.content.SharedPreferences settings) {
+        this(settings, null, "");
+    }
+
+    /**
+     * With a {@code lender}, account requests (daily picks, own playlists, liked songs) go to the
+     * device {@code lenderId} and use its login; everything else is read anonymously from here.
+     */
+    NeteaseClient(android.content.SharedPreferences settings, Lender lender, String lenderId) {
         preferences = settings;
         String custom = settings.getString(SETTING, "");
         base = custom.isEmpty() ? DEFAULT_BASE : custom;
-        session = usesDefaultBackend() ? settings.getString(SESSION, "") : "";
+        this.lender = lender;
+        this.lenderId = lender == null ? "" : lenderId;
+        session = lender != null ? "borrowed:" + lenderId : usesDefaultBackend() ? settings.getString(SESSION, "") : "";
     }
 
     boolean usesDefaultBackend() { return !DEFAULT_BASE.isEmpty() && DEFAULT_BASE.equals(base); }
     boolean signedIn() { return !session.isEmpty(); }
+    /** The device whose login this client borrows; empty for this device's own. */
+    String lender() { return lenderId; }
+
+    /** Account reads another device may make with this device's login: never login or audio links. */
+    static boolean lendable(String path) {
+        if (path == null || path.length() > 512 || path.contains("..") || path.contains("//") || path.contains("#")
+                || path.contains("\\")) return false;
+        for (int i = 0; i < path.length(); i++) if (path.charAt(i) <= ' ') return false;
+        return path.startsWith("recommend/songs") || path.startsWith("user/account") || path.startsWith("user/playlist?")
+                || path.startsWith("playlist/track/all?");
+    }
+
+    /** A lendable request made for another device with this device's login. */
+    String lend(String path) throws Exception {
+        if (!lendable(path)) throw new IOException("不允许的网易云请求");
+        if (lender != null || !signedIn()) throw new IOException("此设备尚未登录网易云");
+        return get(path).toString();
+    }
 
     JSONObject startLogin() throws Exception {
         return get("login/qr/start");
@@ -87,7 +123,8 @@ final class NeteaseClient {
     private JSONObject get(String path) throws Exception {
         boolean authorized = path.startsWith("song/url/v1?") || path.startsWith("recommend/") || path.startsWith("user/")
                 || path.startsWith("playlist/track/all?");
-        JSONObject body = request(path, "X-Netease-Session", authorized ? session : "");
+        JSONObject body = authorized && lender != null && lendable(path) ? new JSONObject(lender.get(path))
+                : request(path, "X-Netease-Session", authorized && lender == null ? session : "");
         int code = body.optInt("code", 200);
         if (code != 200) throw new IOException("网易云接口错误 " + code);
         return body;
@@ -139,9 +176,29 @@ final class NeteaseClient {
                 return offset == 0 ? tracks(get("album?id=" + id).optJSONArray("songs")) : new ArrayList<>();
             case ARTIST:
                 return offset == 0 ? tracks(get("artists?id=" + id).optJSONArray("hotSongs")) : new ArrayList<>();
-            default:
-                return tracks(get("playlist/track/all?id=" + id + "&limit=50&offset=" + offset).optJSONArray("songs"));
+            default: {
+                JSONObject page = get("playlist/track/all?id=" + id + "&limit=50&offset=" + offset);
+                return tracks(page.optJSONArray("songs"), page.optJSONArray("privileges"));
+            }
         }
+    }
+
+    /** Every song of a playlist, up to {@code limit}, for a download. */
+    List<TidalClient.Track> playlistTracks(TidalClient.Collection item, int limit) throws Exception {
+        List<TidalClient.Track> all = new ArrayList<>();
+        java.util.Set<Long> seen = new java.util.HashSet<>();
+        while (all.size() < limit) {
+            List<TidalClient.Track> page = collectionTracks(item, all.size());
+            int added = 0;
+            for (TidalClient.Track track : page) {
+                if (all.size() < limit && seen.add(track.id)) {
+                    all.add(track);
+                    added++;
+                }
+            }
+            if (page.size() < 50 || added == 0) break;
+        }
+        return all;
     }
 
     List<TidalClient.Collection> artistAlbums(String id) throws Exception {
@@ -150,13 +207,30 @@ final class NeteaseClient {
     }
 
     private static List<TidalClient.Track> tracks(JSONArray data) throws Exception {
+        return tracks(data, null);
+    }
+
+    /** Songs; {@code privileges} is the separate list some replies (playlists) carry instead of each song's own. */
+    private static List<TidalClient.Track> tracks(JSONArray data, JSONArray privileges) throws Exception {
         List<TidalClient.Track> result = new ArrayList<>();
         if (data == null) return result;
+        java.util.Map<Long, JSONObject> rights = new java.util.HashMap<>();
+        for (int i = 0; privileges != null && i < privileges.length(); i++) {
+            JSONObject item = privileges.optJSONObject(i);
+            if (item != null) rights.put(item.optLong("id"), item);
+        }
         for (int i = 0; i < data.length(); i++) {
             JSONObject song = data.getJSONObject(i);
+            JSONObject privilege = song.optJSONObject("privilege");
+            if (privilege == null) privilege = rights.get(song.optLong("id"));
             JSONObject track = new JSONObject().put("id", catalogueId(song.getLong("id")))
                     .put("title", song.getString("name")).put("duration", song.optLong("dt") / 1000)
                     .put("artists", song.optJSONArray("ar"));
+            // Album position, for tags and file names: "no" is the track number, "cd" e.g. "01".
+            if (song.optInt("no") > 0) track.put("trackNumber", song.optInt("no"));
+            int disc = discNumber(song.optString("cd"));
+            if (disc > 0) track.put("volumeNumber", disc);
+            availability(track, song, privilege);
             JSONObject album = song.optJSONObject("al");
             if (album != null) {
                 long id = album.optLong("id");
@@ -166,6 +240,79 @@ final class NeteaseClient {
             result.add(new TidalClient.Track(track));
         }
         return result;
+    }
+
+    /**
+     * What a download can expect, from the catalogue alone: "fee" (1 会员, 4 付费专辑),
+     * "noCopyright" and "maxLevel" (e.g. "lossless"). These come without the account, so a
+     * member may still get songs marked 会员; no copyright and the best level hold for everyone.
+     */
+    private static void availability(JSONObject track, JSONObject song, JSONObject privilege) throws Exception {
+        int fee = privilege != null && privilege.has("fee") ? privilege.optInt("fee") : song.optInt("fee");
+        track.put("fee", fee);
+        boolean noCopyright = (privilege != null && privilege.optInt("st") < 0)
+                || (song.has("noCopyrightRcmd") && !song.isNull("noCopyrightRcmd"));
+        if (noCopyright) track.put("noCopyright", true);
+        String level = privilege == null ? "" : privilege.optString("maxBrLevel");
+        if (!level.isEmpty() && !"null".equals(level)) track.put("maxLevel", level);
+    }
+
+    /** Whether a 网易云 level (from {@link #PLAY_LEVELS}) is lossless; "hires" and better also count. */
+    static boolean losslessLevel(String level) {
+        return "lossless".equals(level) || "hires".equals(level) || "jymaster".equals(level)
+                || "sky".equals(level) || "jyeffect".equals(level);
+    }
+
+    /** Disc number from 网易云's "cd" field ("01", "2", "CD1"); 0 when there is none. */
+    static int discNumber(String cd) {
+        String digits = cd == null ? "" : cd.replaceAll("[^0-9]", "");
+        if (digits.isEmpty() || digits.length() > 3) return 0;
+        return Integer.parseInt(digits);
+    }
+
+    /** An album's details and tracks, read together for a download. */
+    static final class Release {
+        final TidalClient.Collection album;
+        final List<TidalClient.Track> tracks;
+
+        Release(TidalClient.Collection album, List<TidalClient.Track> tracks) {
+            this.album = album;
+            this.tracks = tracks;
+        }
+    }
+
+    /**
+     * The whole album for a download: album artist, disc count and release date on the album,
+     * and the release date on each track so the files are tagged with it.
+     */
+    Release release(TidalClient.Collection item) throws Exception {
+        long catalogue = Long.parseLong(item.id);
+        JSONObject data = get("album?id=" + nativeId(catalogue));
+        List<TidalClient.Track> tracks = tracks(data.optJSONArray("songs"));
+        JSONObject album = data.optJSONObject("album");
+        if (album == null) return new Release(item, tracks);
+        String date = "";
+        long published = album.optLong("publishTime");
+        if (published > 0) {
+            date = new java.text.SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(new java.util.Date(published));
+        }
+        int volumes = 1;
+        for (TidalClient.Track track : tracks) volumes = Math.max(volumes, track.payload.optInt("volumeNumber", 1));
+        JSONObject entry = new JSONObject().put("id", item.id)
+                .put("title", album.optString("name", item.title))
+                .put("cover", album.optString("picUrl", item.cover))
+                .put("releaseDate", date).put("numberOfVolumes", volumes);
+        JSONObject artist = album.optJSONObject("artist");
+        String name = artist == null ? "" : artist.optString("name").trim();
+        if (!name.isEmpty()) entry.put("artist", new JSONObject().put("name", name));
+        List<TidalClient.Track> dated = new ArrayList<>();
+        for (TidalClient.Track track : tracks) {
+            JSONObject payload = new JSONObject(track.payload.toString());
+            JSONObject release = payload.optJSONObject("album");
+            if (release != null && !date.isEmpty()) release.put("releaseDate", date);
+            dated.add(new TidalClient.Track(payload));
+        }
+        return new Release(new TidalClient.Collection(entry, TidalClient.Collection.Kind.ALBUM), dated);
     }
 
     private static List<TidalClient.Collection> collections(JSONArray data, TidalClient.Collection.Kind kind) throws Exception {

@@ -55,7 +55,72 @@ final class SettingsScreens {
         }
     }
 
+    /** 纯本地模式的开关，放在设置最上面。 */
+    void pureLocalPanel() {
+        boolean pure = PureLocal.on(ui);
+        LinearLayout box = ui.panel("纯本地模式", pure
+                ? "已开启 · 只播放本机的音乐，不使用网络。登录、下载记录和设置都保留。"
+                : "只播放本机的音乐，不使用网络：隐藏 TIDAL、网易云和网络存储，不连播放器账号的服务器，"
+                + "不用 AI，未完成的下载暂停。关闭后立刻恢复。");
+        android.widget.Switch main = new android.widget.Switch(ui);
+        main.setText("开启纯本地模式");
+        main.setTextColor(INK);
+        main.setChecked(pure);
+        main.setOnCheckedChangeListener((view, enabled) -> togglePureLocal(enabled));
+        box.addView(main, new LinearLayout.LayoutParams(-1, ui.dp(48)));
+        android.widget.Switch lan = new android.widget.Switch(ui);
+        lan.setText("纯本地模式下保留局域网遥控");
+        lan.setTextColor(INK);
+        lan.setChecked(PureLocal.lan(ui));
+        lan.setOnCheckedChangeListener((view, keep) -> {
+            if (ui.playback != null) ui.playback.setPureLocalLan(keep);
+            else PureLocal.prefs(ui).edit().putBoolean(PureLocal.LAN, keep).apply();
+        });
+        box.addView(lan, new LinearLayout.LayoutParams(-1, ui.dp(48)));
+        TextView about = ui.text("默认关闭。打开后，同一局域网的电脑或手机仍可遥控本机播放本机的音乐（需已在“局域网遥控”中开启）。",
+                13, MUTED, false);
+        about.setPadding(0, 0, 0, ui.dp(6));
+        box.addView(about);
+    }
+
+    /** Turn pure local mode on or off from the settings switch or the home page button. */
+    void togglePureLocal(boolean enabled) {
+        if (enabled == PureLocal.on(ui)) return;
+        if (ui.playback != null) ui.playback.setPureLocal(enabled);
+        else PureLocal.set(ui, enabled);
+        if (enabled) {
+            ui.homeSource = SearchSource.LOCAL;
+            ui.switchSearchSource(SearchSource.LOCAL);
+        }
+        ui.remoteScreens.syncDevices();
+        ui.toast(enabled ? "已开启纯本地模式 · 只播放本机音乐" : "已关闭纯本地模式");
+        if (!enabled || ui.page == Page.HOME || ui.page == Page.SETTINGS || ui.page == Page.LOCAL) ui.render();
+        else ui.navigate(Page.HOME);
+    }
+
+    /** Once, when the app opens with no network: offer pure local mode. Never switches by itself. */
+    void offerPureLocal() {
+        android.content.SharedPreferences prefs = PureLocal.prefs(ui);
+        if (PureLocal.on(ui) || prefs.getBoolean(PureLocal.ASKED, false) || online()) return;
+        prefs.edit().putBoolean(PureLocal.ASKED, true).apply();
+        new AlertDialog.Builder(ui).setTitle("当前没有网络")
+                .setMessage("要切换到纯本地模式吗？只播放本机的音乐，界面更精简，也不会在后台尝试联网。"
+                        + "\n\n之后可以在首页右上角或 设置 › 纯本地模式 随时开关。这个提示只出现一次。")
+                .setNegativeButton("暂不", null)
+                .setPositiveButton("切换", (dialog, which) -> togglePureLocal(true)).show();
+    }
+
+    private boolean online() {
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                ui.getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return true;
+        android.net.Network network = cm.getActiveNetwork();
+        android.net.NetworkCapabilities caps = network == null ? null : cm.getNetworkCapabilities(network);
+        return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    }
+
     void settings() {
+        pureLocalPanel();
         // 局域网遥控放在设置页最上面：一眼看到地址，一下开关。
         LinearLayout lan = ui.panel("局域网遥控", lanStatus());
         lanRemoteControls(lan);
@@ -92,6 +157,22 @@ final class SettingsScreens {
         LinearLayout connection = ui.panel("设备与连接", "局域网遥控、文件管理和多端后台。");
         connection.addView(ui.menuRow("设备与连接", "设备与连接", () -> ui.open(Page.CONNECTIONS)));
         LinearLayout sound = ui.panel("播放设置", "TIDAL 默认流媒体音质。");
+        android.widget.Switch gapless = new android.widget.Switch(ui);
+        gapless.setText("无缝播放（本地文件）");
+        gapless.setTextColor(INK);
+        gapless.setChecked(ui.playback == null || ui.playback.gapless);
+        gapless.setOnCheckedChangeListener((view, enabled) -> {
+            if (ui.playback != null) ui.playback.setGapless(enabled);
+        });
+        sound.addView(gapless, new LinearLayout.LayoutParams(-1, ui.dp(48)));
+        android.widget.Switch resume = new android.widget.Switch(ui);
+        resume.setText("长曲目续播（10 分钟以上的本地歌曲记住播放位置）");
+        resume.setTextColor(INK);
+        resume.setChecked(ui.playback == null || ui.playback.resumeLong);
+        resume.setOnCheckedChangeListener((view, enabled) -> {
+            if (ui.playback != null) ui.playback.setResumeLong(enabled);
+        });
+        sound.addView(resume, new LinearLayout.LayoutParams(-1, ui.dp(56)));
         sound.addView(ui.menuRow("TIDAL 音质 · " + (ui.playback == null ? PlaybackService.QUALITY_NAMES[0]
                 : PlaybackService.QUALITY_NAMES[ui.playback.quality]), "选择 TIDAL 播放音质", ui.nowPlaying::chooseTidalQuality));
         sound.addView(ui.menuRow("网易云音质 · " + (ui.playback == null ? "无损" : NeteaseClient.levelName(ui.playback.neteaseLevel)),
@@ -116,7 +197,7 @@ final class SettingsScreens {
                         () -> ui.loginFlow.openTidalBrowser(Uri.parse(PlayerAccount.ORIGIN))));
             }
             android.widget.Switch lend = new android.widget.Switch(ui);
-            lend.setText("允许我的其他设备使用本机的 TIDAL 登录和下载");
+            lend.setText("允许我的其他设备使用本机的 TIDAL、网易云登录和下载");
             lend.setTextColor(INK);
             lend.setChecked(ui.playback != null && ui.playback.lendTidal);
             lend.setOnCheckedChangeListener((view, enabled) -> {
@@ -124,7 +205,7 @@ final class SettingsScreens {
             });
             ui.content.addView(lend);
             ui.content.addView(ui.text("开启后，同一播放器账号的设备遥控本机时，可以通过本机的 TIDAL 登录浏览、收藏，"
-                    + "并在本机下载和管理下载。它们拿不到本机的登录凭据。", 13, MUTED, false));
+                    + "读取本机网易云账号的每日推荐和歌单，并在本机下载和管理下载。它们拿不到本机的登录凭据。", 13, MUTED, false));
             ui.content.addView(ui.menuRow("退出播放器账号", "退出播放器账号", this::playerAccountLogout));
         }
         ui.section("局域网遥控");

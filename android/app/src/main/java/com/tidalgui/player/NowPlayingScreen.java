@@ -114,7 +114,44 @@ final class NowPlayingScreen {
         ui.mini.addView(ui.miniTrack, new LinearLayout.LayoutParams(-1, ui.dp(2)));
     }
 
+    android.widget.ImageButton sleepButton;
+    String visibleSleep;
+
+    /** Sleep timer: stop after a time (fading out), at the end of this song or of this album. */
+    void chooseSleep() {
+        PlaybackService playback = ui.playback;
+        if (playback == null) return;
+        int[] minutes = {15, 30, 45, 60, 90};
+        List<String> labels = new ArrayList<>();
+        for (int value : minutes) labels.add(value + " 分钟后");
+        labels.add("播完这首后");
+        labels.add("播完这张专辑后");
+        if (playback.sleepMode != PlaybackService.SLEEP_OFF) labels.add("关闭定时（" + playback.sleepLabel() + "）");
+        new android.app.AlertDialog.Builder(ui).setTitle("睡眠定时")
+                .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+                    if (ui.playback == null) return;
+                    if (which < minutes.length) ui.playback.sleepIn(minutes[which]);
+                    else if (which == minutes.length) ui.playback.sleepAfter(PlaybackService.SLEEP_TRACK);
+                    else if (which == minutes.length + 1) ui.playback.sleepAfter(PlaybackService.SLEEP_ALBUM);
+                    else ui.playback.cancelSleep();
+                    String label = ui.playback.sleepLabel();
+                    ui.toast(label.isEmpty() ? "已关闭睡眠定时" : "睡眠定时 · " + label);
+                    updatePlayer();
+                }).show();
+    }
+
+    /** The sleep button lights up and reads the time left while a timer runs. */
+    void updateSleep() {
+        if (sleepButton == null || ui.playback == null) return;
+        String label = ui.playback.sleepLabel();
+        if (label.equals(visibleSleep)) return;
+        visibleSleep = label;
+        sleepButton.setImageDrawable(new PlayerIcon("sleep", label.isEmpty() ? MUTED : ACCENT, ui.dp(18)));
+        sleepButton.setContentDescription(label.isEmpty() ? "睡眠定时" : "睡眠定时 · " + label);
+    }
+
     void buildNowPlaying() {
+        visibleSleep = null;
         // 1. Top row: Down button (32dp) + 2-line header + More button (32dp)
         LinearLayout top = ui.row();
         top.setGravity(Gravity.CENTER_VERTICAL);
@@ -138,6 +175,10 @@ final class NowPlayingScreen {
         headerCol.addView(ui.playerSubHeading);
         top.addView(headerCol, new LinearLayout.LayoutParams(0, -2, 1));
 
+        if (!ui.remoteScreens.remoteMode()) {
+            sleepButton = ui.glyph("sleep", MUTED, 18, "睡眠定时", this::chooseSleep);
+            top.addView(sleepButton, new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)));
+        } else sleepButton = null;
         top.addView(ui.iconButton("more", "歌曲选项", () -> {
             if (ui.remoteScreens.remoteMode()) ui.remoteScreens.showDevicePicker();
             else if (ui.playback != null && ui.playback.current() != null) ui.catalogueScreens.trackMenu(ui.playback.current(), false);
@@ -1058,6 +1099,7 @@ final class NowPlayingScreen {
     }
 
     void updatePosition() {
+        updateSleep();
         if (ui.remoteScreens.remoteMode()) {
             RemoteDevices.State state = ui.devices.state;
             long duration = state == null ? 0 : state.durationMs;

@@ -47,6 +47,7 @@ public final class MainActivity extends UiKit {
     final WebDavScreens webdavScreens = new WebDavScreens(this);
     final SmbScreens smbScreens = new SmbScreens(this);
     final LocalLibraryScreens localScreens = new LocalLibraryScreens(this);
+    final LibraryScreens libraryScreens = new LibraryScreens(this);
     final CatalogueScreens catalogueScreens = new CatalogueScreens(this);
     final DownloadScreens downloadScreens = new DownloadScreens(this);
     final TrackExtras trackExtras = new TrackExtras(this);
@@ -56,6 +57,8 @@ public final class MainActivity extends UiKit {
     final ImportExport importExport = new ImportExport(this);
     final NowPlayingScreen nowPlaying = new NowPlayingScreen(this);
     final AiScreens aiScreens = new AiScreens(this);
+    final AiChatScreens aiChat = new AiChatScreens(this);
+    final QobuzScreens qobuzScreens = new QobuzScreens(this);
     final ForYouScreens forYou = new ForYouScreens(this);
 
     static final int IMPORT_SESSION = 1;
@@ -119,9 +122,17 @@ public final class MainActivity extends UiKit {
     String localScanSummary = "";
     String localPlaylist;
     LocalGroup localGroup;
+    /** The folder open in the 「文件夹」 tab; null for the list of scanned folders. */
+    String localFolder;
+    /** The smart playlist open in the 「歌单」 tab. */
+    LibraryInsights.Smart localSmart;
+    /** Where back leads from the statistics and duplicates pages. */
+    Page toolBack = Page.LOCAL;
     String exportPlaylist;
     int localSort;
-    static final String[] LIBRARY_TABS = {"歌曲", "专辑", "歌单", "艺人", "专辑艺人", "流派", "年份"};
+    static final String[] LIBRARY_TABS = {"歌曲", "专辑", "歌单", "艺人", "专辑艺人", "流派", "年份", "文件夹"};
+    /** Tabs another device's library has: all but the folders, which only this device can browse. */
+    static final int REMOTE_LIBRARY_TABS = 7;
     static final String[] LIBRARY_SORTS = {"标题", "艺人", "专辑", "年份（新到旧）", "导入顺序"};
     int localTab;
     /** Items already built for the list that grows as the user scrolls. */
@@ -222,6 +233,7 @@ public final class MainActivity extends UiKit {
             } else {
                 render();
             }
+            settingsScreens.offerPureLocal();
         }
 
         @Override public void onServiceDisconnected(ComponentName name) {
@@ -262,6 +274,7 @@ public final class MainActivity extends UiKit {
         } catch (IllegalArgumentException ignored) {
             homeSource = SearchSource.LOCAL;
         }
+        if (PureLocal.on(this)) homeSource = SearchSource.LOCAL;
         searchSource = homeSource;
         for (SearchSource entry : SearchSource.values()) searches.put(entry, new SearchState());
         if (state != null) exportPlaylist = state.getString("export_playlist");
@@ -345,6 +358,8 @@ public final class MainActivity extends UiKit {
                 }
                 break;
             case QUEUE: navigate(queueBack); break;
+            case STATS:
+            case DUPLICATES: navigate(toolBack); break;
             case DEVICES: navigate(devicesBack); break;
             case OFFLINE:
                 if (offlineAlbum != null) {
@@ -361,11 +376,15 @@ public final class MainActivity extends UiKit {
                 break;
             case LOCAL:
                 if (remoteScreens.remoteLibInside()) remoteScreens.remoteLibLeave();
-                else if (!remoteScreens.remoteMode() && (localPlaylist != null || localGroup != null)) {
+                else if (!remoteScreens.remoteMode() && localSmart != null) {
+                    localSmart = null;
+                    render();
+                } else if (!remoteScreens.remoteMode() && (localPlaylist != null || localGroup != null)) {
                     localPlaylist = null;
                     localGroup = null;
                     render();
-                } else navigate(Page.HOME);
+                } else if (remoteScreens.remoteMode() || playback == null
+                        || !libraryScreens.folderBack(playback.localLibrary)) navigate(Page.HOME);
                 break;
             case LIBRARY: navigate(Page.SOURCES); break;
             case CONNECTIONS: navigate(Page.SETTINGS); break;
@@ -501,7 +520,10 @@ public final class MainActivity extends UiKit {
         root.addView(header);
         boolean subpage = page == Page.OFFLINE || page == Page.NETEASE_PLAYLISTS || page == Page.NETEASE_SQUARE || page == Page.DOWNLOADS || page == Page.COLLECTION || page == Page.QUEUE || page == Page.SETTINGS
                 || page == Page.CONNECTIONS || page == Page.ACCOUNT || page == Page.LIBRARY || page == Page.DEVICES
-                || (page == Page.LOCAL && (remoteScreens.remoteMode() ? remoteScreens.remoteLibInside() : localPlaylist != null || localGroup != null));
+                || page == Page.STATS || page == Page.DUPLICATES
+                || (page == Page.LOCAL && (remoteScreens.remoteMode() ? remoteScreens.remoteLibInside()
+                        : localPlaylist != null || localGroup != null || localSmart != null
+                        || (localTab == LibraryScreens.FOLDER_TAB && localFolder != null)));
         if (subpage) header.addView(iconButton("back", "返回", this::goBack));
         TextView heading = text(pageTitle(), subpage ? 18 : 22, INK, true);
         heading.setSingleLine();
@@ -523,6 +545,11 @@ public final class MainActivity extends UiKit {
             LinearLayout.LayoutParams chipLayout = new LinearLayout.LayoutParams(-2, dp(40));
             chipLayout.setMarginEnd(dp(4));
             header.addView(chip, chipLayout);
+        }
+        if (page == Page.HOME) {
+            boolean pure = PureLocal.on(this);
+            header.addView(glyph("offline", pure ? GOLD : MUTED, 18, pure ? "关闭纯本地模式" : "切换到纯本地模式",
+                    () -> settingsScreens.togglePureLocal(!pure)), new LinearLayout.LayoutParams(dp(44), dp(44)));
         }
         if (page == Page.HOME || page == Page.SOURCES) {
             header.addView(glyph("download", INK, 18, "下载管理", () -> open(Page.DOWNLOADS)),
@@ -554,6 +581,10 @@ public final class MainActivity extends UiKit {
         listScroll.addView(content);
         switch (page) {
             case HOME:
+                if (PureLocal.on(this)) {
+                    homeScreens.home();
+                    break;
+                }
                 buildHomeSources();
                 if (homeSource == SearchSource.LOCAL) homeScreens.home();
                 else homeScreens.sourceHome(homeSource);
@@ -565,7 +596,7 @@ public final class MainActivity extends UiKit {
             case NETEASE_PLAYLISTS:
             case NETEASE_SQUARE: neteaseScreens.neteasePlaylistPage(); break;
             case SEARCH:
-                if (searchSource != SearchSource.LOCAL) catalogueScreens.catalogue();
+                if (searchSource != SearchSource.LOCAL && !PureLocal.on(this)) catalogueScreens.catalogue();
                 else localScreens.localResults(term);
                 break;
             case LIBRARY:
@@ -575,10 +606,13 @@ public final class MainActivity extends UiKit {
             case SETTINGS: settingsScreens.settings(); break;
             case DOWNLOADS: downloadScreens.downloadsPage(); break;
             case OFFLINE: downloadScreens.offlinePage(); break;
+            case STATS: libraryScreens.statsPage(); break;
+            case DUPLICATES: libraryScreens.duplicatesPage(); break;
             case CONNECTIONS: settingsScreens.connections(); break;
             case ACCOUNT: settingsScreens.tidalSettings(); break;
             default: break;
         }
+        aiChat.addFab(listStage);
         nowPlaying.buildMini();
         buildNav();
         root.requestApplyInsets();
@@ -602,7 +636,8 @@ public final class MainActivity extends UiKit {
             case LOCAL: if (remoteScreens.remoteMode()) return remoteScreens.remoteLibInside()
                     ? (remoteLibGroup.isEmpty() ? remoteLibPlaylist : remoteLibGroupTitle)
                     : devices.targetName() + " 的音乐库";
-                return localPlaylist != null ? localPlaylist : localGroup != null ? localGroup.label : "音乐库";
+                return localSmart != null ? localSmart.title : localPlaylist != null ? localPlaylist
+                        : localGroup != null ? localGroup.label : "音乐库";
             case SOURCES: return "音源";
             case WEBDAV: return webdavScreens.webdavTitle();
             case SMB: return smbScreens.smbTitle();
@@ -612,6 +647,8 @@ public final class MainActivity extends UiKit {
             case COLLECTION: return collection.title;
             case QUEUE: return "播放队列";
             case SETTINGS: return "设置";
+            case STATS: return "聆听统计";
+            case DUPLICATES: return "重复歌曲";
             case DOWNLOADS: return "下载管理";
             case OFFLINE: return offlineAlbum == null ? "已下载" : offlineAlbum.title;
             case CONNECTIONS: return "设备与连接";
@@ -661,6 +698,7 @@ public final class MainActivity extends UiKit {
                 if (keyboard != null) keyboard.showSoftInput(search, InputMethodManager.SHOW_IMPLICIT);
             });
         }
+        if (PureLocal.on(this)) return; // pure local mode searches this device's music only
         LinearLayout scopes = row();
         scopes.setPadding(dp(20), 0, dp(20), 0);
         for (SearchSource source : SearchSource.values()) {
@@ -701,7 +739,17 @@ public final class MainActivity extends UiKit {
         }
     }
 
+    /** Open the statistics or duplicates page; back returns to the page it was opened from. */
+    void openTool(Page tool) {
+        if (page != tool) toolBack = page == Page.PLAYER ? Page.LOCAL : page;
+        open(tool);
+    }
+
     void enterSource(SearchSource source) {
+        if (PureLocal.on(this) && source != SearchSource.LOCAL) {
+            toast("纯本地模式下只使用本机音乐，可在首页右上角或设置中关闭");
+            return;
+        }
         homeSource = source;
         getPreferences(MODE_PRIVATE).edit().putString(HOME_SOURCE, source.name()).apply();
         switchSearchSource(source);
@@ -726,8 +774,9 @@ public final class MainActivity extends UiKit {
         LinearLayout nav = row();
         nav.setPadding(dp(8), dp(2), dp(8), dp(2));
         nav.setBackgroundColor(BG);
-        Page[] pages = {Page.HOME, Page.LOCAL, Page.SEARCH, Page.SOURCES};
-        String[] labels = {"首页", "曲库", "搜索", "服务"};
+        boolean pure = PureLocal.on(this);
+        Page[] pages = {Page.HOME, Page.LOCAL, Page.SEARCH, pure ? Page.SETTINGS : Page.SOURCES};
+        String[] labels = {"首页", "曲库", "搜索", pure ? "设置" : "服务"};
         String[] icons = {"home", "library", "search", "settings"};
         for (int i = 0; i < pages.length; i++) {
             Page target = pages[i];
@@ -736,12 +785,14 @@ public final class MainActivity extends UiKit {
             Button tab = action(labels[i], labels[i], () -> {
                 if (target == Page.SEARCH) {
                     if (page == Page.SEARCH) render();
-                    else openSearch(homeSource);
+                    else openSearch(pure ? SearchSource.LOCAL : homeSource);
                     return;
                 }
                 if (target == Page.LOCAL) {
                     localPlaylist = null;
                     localGroup = null;
+                    localSmart = null;
+                    localFolder = null;
                 }
                 if (target == page) render();
                 else open(target);
@@ -784,7 +835,7 @@ public final class MainActivity extends UiKit {
     void share(TidalClient.Track track) {
         Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
                 .putExtra(Intent.EXTRA_TEXT, track.title + " · " + track.artist
-                        + "\n" + (track.isNetease() ? NeteaseClient.songLink(track.id) : "https://tidal.com/browse/track/" + track.id));
+                        + "\n" + (track.isNetease() ? NeteaseClient.songLink(track.id) : track.isQobuz() ? QobuzClient.trackLink(track.id) : "https://tidal.com/browse/track/" + track.id));
         startActivity(Intent.createChooser(share, "分享歌曲"));
     }
 

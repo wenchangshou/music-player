@@ -100,7 +100,11 @@
 
   function requireLanPair(message) {
     ready = false;
-    if (central || sharedCode) {
+    if (central) {
+      cloudRequireLogin(message);
+      return;
+    }
+    if (sharedCode) {
       showPairPanel(message);
       return;
     }
@@ -150,38 +154,12 @@
 
   $("btnDevices").addEventListener("click", () => {
     if (central) {
-      $("adminPanel").hidden = !$("adminPanel").hidden;
+      if (!key) cloudRequireLogin();
+      else if ($("adminPanel").hidden || $("cloudDeviceBox").hidden) openCloudDevices();
+      else if (device) $("adminPanel").hidden = true;
     } else {
       $("pairPanel").hidden = !$("pairPanel").hidden;
       if (!$("pairPanel").hidden) $("pairCode").focus();
-    }
-  });
-
-  // Account login in central relay mode
-  $("accountForm").addEventListener("submit", async e => {
-    e.preventDefault();
-    const btn = $("accountForm").querySelector("button");
-    btn.disabled = true;
-    try {
-      const res = await fetchJson("/account/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: $("accountName").value.trim(),
-          password: $("accountPassword").value
-        })
-      });
-      if (res.key) {
-        key = res.key;
-        saveLanPair(key);
-        $("adminPanel").hidden = true;
-        toast("账号登录成功！", "i-music");
-        pollState();
-      }
-    } catch (err) {
-      $("adminMessage").textContent = err.message;
-    } finally {
-      btn.disabled = false;
     }
   });
 
@@ -269,6 +247,23 @@
     }
   }
 
+  /** 等播放器执行完中转指令并取回结果；服务器每次最多挂起约 5 秒，这里反复等待，最长约 65 秒。 */
+  async function cloudReceipt(command, suffix) {
+    if (!command) throw new Error("中转服务器未返回指令编号");
+    const deadline = Date.now() + 65000;
+    const sep = suffix ? "&" : "?";
+    while (Date.now() < deadline) {
+      const res = await fetchJson(`/api/receipt${suffix}${sep}command=${encodeURIComponent(command)}&wait=1`, {}, 15000);
+      if (res && res.result !== undefined) {
+        const payload = res.result || {};
+        if (payload.error) throw new Error(payload.error);
+        return payload;
+      }
+      if (!res || !res.held) await new Promise(r => setTimeout(r, 400));
+    }
+    throw new Error("播放器响应超时，请确认它在线");
+  }
+
   async function call(op, fields = {}) {
     const headers = { "Content-Type": "application/json" };
     const suffix = central && device ? "?device=" + encodeURIComponent(device) : "";
@@ -276,7 +271,10 @@
     if (!central) {
       res = await fetchJson("/api/control", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
     } else {
-      res = await fetchJson("/api/control" + suffix, { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+      if (!device) throw new Error("请先选择要遥控的终端");
+      // 中转服务器只排队转发：先拿到指令编号，再等播放器回报结果。
+      const queued = await fetchJson("/api/control" + suffix, { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+      res = await cloudReceipt(queued.command, suffix);
     }
     if (res && res.queue && Array.isArray(res.queue)) {
       renderPlayback(res);
@@ -920,7 +918,7 @@
     }
     maybeRefreshSideNotes(state);
     ready = true;
-    $("status").textContent = "已连接设备";
+    $("status").textContent = central && cloudDeviceName ? `已连接 · ${cloudDeviceName}` : "已连接设备";
     $("status").classList.add("ok");
 
     const track = state.queue?.[state.index];
@@ -1593,7 +1591,7 @@
   // look up by id, carry their title, artist and cover.
   function songRequest(track, mode) {
     const request = { action: "song", id: track.id, mode };
-    if (track.kind === "netease") {
+    if (track.kind === "netease" || track.kind === "qobuz") {
       request.track = { id: track.id, title: track.title, artist: track.artist, album: track.album, cover: track.cover };
     }
     return request;
@@ -1657,6 +1655,13 @@
     const titleWrap = li.querySelector(".track-title-wrap");
     li.querySelector(".track-title").textContent = track.title || "未知曲目";
 
+    if (track.kind === "qobuz" && track.bitDepth) {
+      const badge = document.createElement("span");
+      badge.className = "badge-tag";
+      badge.textContent = track.bitDepth > 16 ? `Hi-Res ${track.bitDepth}/${+(track.sampleRate / 1000).toFixed(1)}` : "CD";
+      titleWrap.appendChild(badge);
+    }
+
     if (track.lossless) {
       const badge = document.createElement("span");
       badge.className = "badge-tag";
@@ -1684,13 +1689,18 @@
       li.querySelector(".track-duration").textContent = formatTime(track.duration);
     }
 
-    const canDownload = !track.isLocal && track.id > 0 && track.kind !== "netease" && track.kind !== "local";
+    // TIDAL songs by id; 网易云 songs with their details, since the phone cannot look them up by id.
+    const canDownload = !track.isLocal && track.id > 0 && track.kind !== "local"
+      && track.kind !== "webdav" && track.kind !== "smb";
     if (canDownload) {
       const btnDl = li.querySelector(".btn-dl-track");
       btnDl.hidden = false;
       btnDl.addEventListener("click", () => {
         toast("正在发送下载请求…");
-        call("download", { ids: [track.id], quality: "BEST" })
+        const request = track.kind === "netease" ? { netease: [track], quality: "BEST" }
+          : track.kind === "qobuz" ? { source: "qobuz", ids: [track.id], quality: "BEST" }
+          : { ids: [track.id], quality: "BEST" };
+        call("download", request)
           .then(() => toast(`已将「${track.title}」加入手机下载队列`, "i-music"))
           .catch(err => toast(`下载失败：${err.message}`, "i-trash"));
       });
@@ -1712,6 +1722,7 @@
       toast(`已设为下一首播放：${track.title}`);
     });
 
+    if (track.kind === "qobuz" || track.kind === "netease") li.querySelector(".btn-add-fav").hidden = true;
     li.querySelector(".btn-add-fav").addEventListener("click", () => {
       if (track.isLocal) {
         call("library", { action: "local-favorite", id: track.id });
@@ -2218,23 +2229,22 @@
     $("libraryTrackList").hidden = false;
     $("libraryCardsView").hidden = true;
     $("btnLibBack").hidden = false;
-    $("btnDownloadAlbum").hidden = kind !== "ALBUM";
+    $("btnDownloadAlbum").hidden = !(kind === "ALBUM" || (kind === "PLAYLIST" && libraryTab === "netease"));
+    currentCollectionKind = kind;
 
     const action = libraryTab === "netease" ? "netease-collection" : "tidal-collection";
     const res = await call("library", { action, kind, collection: collection.id || collection.uuid });
     renderTrackRows(res.tracks || [], $("libraryTrackList"), false);
   }
 
-  $("btnDownloadAlbum").addEventListener("click", async () => {
+  let currentCollectionKind = "";
+  $("btnDownloadAlbum").addEventListener("click", () => {
     if (!currentCollection) return;
-    const albumId = currentCollection.id || currentCollection.uuid;
-    toast("正在向手机发送下载整张专辑请求…");
-    try {
-      const res = await call("download", { album: String(albumId), quality: "BEST" });
-      toast(`已成功添加下载任务！共 ${res.queued || "整张"} 首曲目`, "i-music");
-    } catch (err) {
-      toast(`下载失败：${err.message}`, "i-trash");
-    }
+    const id = String(currentCollection.id || currentCollection.uuid);
+    const name = currentCollection.title || currentCollection.name || "";
+    const netease = libraryTab === "netease" ? { source: "netease", title: name } : {};
+    if (currentCollectionKind === "PLAYLIST") previewAndDownload(`歌单「${name}」`, { playlist: id, ...netease });
+    else previewAndDownload(`专辑「${name}」`, { album: id, ...netease });
   });
 
   $("btnDetailPlayAll").addEventListener("click", () => playTracks(currentDetailTracks, false));
@@ -2248,27 +2258,32 @@
     }
   });
 
-  $("btnDetailDownload").addEventListener("click", async () => {
+  $("btnDetailDownload").addEventListener("click", () => {
     if (!currentDetail || !currentDetail.data) return;
     const item = currentDetail.data;
-    const albumId = item.id || item.uuid;
-    toast("正在向手机发送下载整张专辑请求…");
-    try {
-      const res = await call("download", { album: String(albumId), quality: "BEST" });
-      toast(`已成功添加下载任务！共 ${res.queued || "整张"} 首曲目`, "i-music");
-    } catch (err) {
-      toast(`下载失败：${err.message}`, "i-trash");
-    }
+    previewAndDownload(`专辑「${item.title || item.name || ""}」`, { album: String(item.id || item.uuid) });
   });
 
   $("btnScanLibrary").addEventListener("click", async () => {
+    const btn = $("btnScanLibrary");
+    btn.disabled = true;
     toast("正在重新扫描音乐库…");
     try {
-      const res = await call("library-scan", {});
+      let res = await call("library-scan", {});
+      // 手机在后台扫描（大曲库可能要几分钟），这里每 2 秒问一次进度。
+      const deadline = Date.now() + 15 * 60 * 1000;
+      while (res.running && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 2000));
+        res = await call("library-scan", { status: true });
+      }
+      if (res.running) throw new Error("扫描仍在进行，请稍后刷新曲库");
+      if (res.error) throw new Error(res.error);
       toast(`扫描完成，共 ${res.scanned || 0} 首歌曲`, "i-music");
       loadLibrary();
     } catch (err) {
       toast(`扫描失败：${err.message}`, "i-trash");
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2365,7 +2380,9 @@
   let searchRevision = 0;
   let searchDetail = null;
   const KIND_NAMES = { TRACK: "歌曲", ALBUM: "专辑", PLAYLIST: "歌单", ARTIST: "艺人" };
-  const SOURCE_NAMES = { tidal: "TIDAL", netease: "网易云", local: "本地" };
+  const SOURCE_NAMES = { tidal: "TIDAL", qobuz: "Qobuz", netease: "网易云", local: "本地" };
+  // 播放器未登录 Qobuz 时，「全部源」静默跳过它，只在单独选 Qobuz 时提示。
+  const QOBUZ_SIGNED_OUT = /登录 Qobuz/;
 
   function updateSearchPlaceholder() {
     const input = $("globalSearchInput");
@@ -2401,7 +2418,7 @@
   });
 
   function searchSources() {
-    return currentSearchSource === "all" ? ["tidal", "netease", "local"] : [currentSearchSource];
+    return currentSearchSource === "all" ? ["tidal", "qobuz", "netease", "local"] : [currentSearchSource];
   }
 
   function searchMessage(text, danger = false) {
@@ -2473,7 +2490,7 @@
     const jobs = searchSources().map(async source => {
       try {
         if (kind === "TRACK") {
-          const action = source === "tidal" ? "tidal-search" : source === "netease" ? "netease-search" : "local";
+          const action = source === "local" ? "local" : `${source}-search`;
           return (await call("library", { action, query: q })).tracks || [];
         }
         const items = source === "local"
@@ -2481,6 +2498,7 @@
           : (await call("library", { action: `${source}-collections`, kind, query: q })).collections || [];
         return items.map(item => ({ ...item, source, sourceName: currentSearchSource === "all" ? SOURCE_NAMES[source] : "" }));
       } catch (err) {
+        if (source === "qobuz" && currentSearchSource === "all" && QOBUZ_SIGNED_OUT.test(err.message)) return [];
         failures.push(`${SOURCE_NAMES[source]}：${err.message}`);
         return [];
       }
@@ -2509,8 +2527,14 @@
     resetSearchLayout();
     if ($("searchAlbumAiCuratorCard")) $("searchAlbumAiCuratorCard").hidden = true;
     $("searchDetailTitle").textContent = `${KIND_NAMES[kind]} · ${item.title || item.name || ""}`;
-    // Whole albums download through the device's TIDAL login, as in the app.
-    $("btnSearchDownloadAlbum").hidden = !(kind === "ALBUM" && item.source === "tidal");
+    // Whole albums (TIDAL, Qobuz and 网易云), 网易云 playlists and an artist's albums download on the device, as in the app.
+    const online = item.source === "tidal" || item.source === "netease" || item.source === "qobuz";
+    const downloadLabel = !online ? ""
+      : kind === "ALBUM" ? "下载整张专辑到手机"
+      : kind === "PLAYLIST" && item.source === "netease" ? "下载整个歌单到手机"
+      : kind === "ARTIST" ? "下载该艺人的专辑到手机" : "";
+    $("btnSearchDownloadAlbum").hidden = !downloadLabel;
+    if (downloadLabel) $("btnSearchDownloadAlbum").innerHTML = `<svg class="icon"><use href="#i-download"/></svg> ${downloadLabel}`;
     window.scrollTo({ top: 0 });
     searchMessage("正在加载…");
     try {
@@ -2529,6 +2553,7 @@
         albums = ((releases && releases.collections) || []).map(album => ({ ...album, source: item.source }));
       }
       if (rev !== searchRevision) return;
+      searchDetail.albums = albums;
       $("searchTrackList").replaceChildren();
       if (albums.length) {
         $("searchCardsTitle").textContent = "专辑";
@@ -2554,16 +2579,26 @@
     executeGlobalSearch();
   });
 
-  $("btnSearchDownloadAlbum").addEventListener("click", async () => {
+  $("btnSearchDownloadAlbum").addEventListener("click", () => {
     if (!searchDetail) return;
-    const album = searchDetail.item;
-    toast("正在向手机发送下载整张专辑请求…");
-    try {
-      const res = await call("download", { album: String(album.id), quality: "BEST" });
-      const skipped = res.skipped ? `，${res.skipped} 首已在下载队列或已下载` : "";
-      toast(`已添加「${album.title || ""}」：${res.queued ?? 0} 首${skipped}`, "i-music");
-    } catch (err) {
-      toast(`下载失败：${err.message}`, "i-trash");
+    const { item, kind } = searchDetail;
+    const name = item.title || item.name || "";
+    const source = item.source === "netease" ? { source: "netease", title: name }
+      : item.source === "qobuz" ? { source: "qobuz" } : {};
+    if (kind === "ALBUM") {
+      previewAndDownload(`专辑「${name}」`, { album: String(item.id), ...source });
+    } else if (kind === "PLAYLIST") {
+      previewAndDownload(`歌单「${name}」`, { playlist: String(item.uuid || item.id), ...source });
+    } else if (kind === "ARTIST") {
+      const ids = (searchDetail.albums || []).map(album => String(album.id)).filter(Boolean);
+      if (!ids.length) {
+        toast("还没有读到该艺人的专辑，请稍后再试");
+        return;
+      }
+      const chosen = ids.slice(0, 20);
+      const more = ids.length > chosen.length ? `（共 ${ids.length} 张，每次最多下载前 20 张）` : "";
+      previewAndDownload(`「${name}」的 ${chosen.length} 张专辑${more}`,
+        { albums: chosen, ...(item.source === "netease" || item.source === "qobuz" ? { source: item.source } : {}) });
     }
   });
 
@@ -2736,6 +2771,8 @@
   const DL_ACTIVE = new Set(["queued", "preparing", "transferring", "waiting"]);
   const DL_LABELS = { queued: "排队中", preparing: "准备中", transferring: "下载中", waiting: "等待网络",
     complete: "已完成", failed: "失败", cancelled: "已取消" };
+  // Why a download failed, as the phone classifies it ("failure"), and the fix each suggests.
+  const DL_FAILURES = { quality: "音质不满足", member: "需会员或权限", unavailable: "无版权或不可用", other: "其他原因" };
   let dlFilter = "all";
   let dlLimit = 300;
   let dlData = null;
@@ -2759,7 +2796,10 @@
     if (job.state === "transferring" && job.total > 0) {
       return `${label} · ${Math.floor(job.bytes * 100 / job.total)}% · ${mb(job.bytes)} / ${mb(job.total)} MB`;
     }
-    if (job.state === "failed") return `${label}：${job.error || "未知错误"}`;
+    if (job.state === "failed") {
+      const kind = DL_FAILURES[job.failure];
+      return `${label}${kind ? `（${kind}）` : ""}：${job.error || "未知错误"}`;
+    }
     if (job.state === "complete") return [label, job.resolution, job.total > 0 ? `${mb(job.total)} MB` : ""].filter(Boolean).join(" · ");
     return job.error && job.state === "waiting" ? `${label}：${job.error}` : label;
   }
@@ -3059,6 +3099,8 @@
         btn("取消", "cancel");
       } else {
         if (job.state !== "complete") btn("重试", "retry");
+        if (job.state !== "complete" && job.canLower) btn("降低音质", "lower");
+        if (job.state !== "complete") btn(job.source === "网易云" ? "改用 TIDAL" : "改用网易云", "fallback");
         btn("移除", "remove", "ghost danger-text");
       }
       record.lastState = job.state;
@@ -3145,30 +3187,38 @@
     return { root: li, header, box, thumb, img, title, sub, progressFill, count, actions, chevron, memberList, lastActionSig: "" };
   }
 
-  function updateDlGroupRow(record, groupKey, members) {
-    const done = members.filter(j => j.state === "complete").length;
-    const running = members.filter(j => DL_ACTIVE.has(j.state));
-    const failed = members.filter(j => j.state === "failed" || j.state === "cancelled");
+  function updateDlGroupRow(record, groupKey, members, album = members) {
+    // Progress counts the whole album, also while a filter shows only some of its songs.
+    const done = album.filter(j => j.state === "complete").length;
+    const running = album.filter(j => DL_ACTIVE.has(j.state));
+    const failed = album.filter(j => j.state === "failed" || j.state === "cancelled");
+    const batch = (album[0] && album[0].batch) || "";
     const rate = running.reduce((sum, j) => sum + (dlSpeeds.get(j.id)?.rate || 0), 0);
     const open = dlGroupOpen.has(groupKey) ? dlGroupOpen.get(groupKey) : (running.length > 0 || failed.length > 0);
 
     record.root.classList.toggle("closed", !open);
 
-    const groupTitle = groupKey || "单曲集";
+    const groupTitle = (album[0] && album[0].album) || "单曲集";
     if (record.title.textContent !== groupTitle) record.title.textContent = groupTitle;
 
     const first = members[0] || {};
-    const subText = [first.artist || "", `${members.length} 首曲目`].filter(Boolean).join(" · ");
+    const kinds = {};
+    for (const job of failed) if (job.failure) kinds[job.failure] = (kinds[job.failure] || 0) + 1;
+    const reasons = Object.entries(kinds).map(([kind, n]) => `${n} 首${DL_FAILURES[kind] || kind}`).join("、");
+    const stateKey = `${groupKey}#${done}#${failed.length}`;
+    if (batch && !running.length) autoCheckAlbum(batch, stateKey);
+    const checked = batch && !running.length ? albumCheckText(dlAlbumChecks.get(stateKey)) : "";
+    const subText = [first.artist || "", `${album.length} 首曲目`, reasons ? `未完成：${reasons}` : "", checked].filter(Boolean).join(" · ");
     if (record.sub.textContent !== subText) record.sub.textContent = subText;
 
     const coverJob = members.find(j => j.cover);
     const coverUrl = coverJob ? getArtworkUrl(coverJob.cover, 160) : "";
     applyArtwork(record.thumb, record.img, coverUrl, groupTitle || first.artist);
 
-    const pct = members.length ? Math.round(done * 100 / members.length) : 0;
+    const pct = album.length ? Math.round(done * 100 / album.length) : 0;
     record.progressFill.style.width = pct + "%";
 
-    const metaParts = [`${done} / ${members.length} 完成`, running.length ? `进行中 ${running.length}` : "", failed.length ? `失败 ${failed.length}` : "", rate > 0 ? speedText(rate) : ""].filter(Boolean);
+    const metaParts = [`${done} / ${album.length} 完成`, running.length ? `进行中 ${running.length}` : "", failed.length ? `失败 ${failed.length}` : "", rate > 0 ? speedText(rate) : ""].filter(Boolean);
     const countText = metaParts.join(" · ");
     if (record.count.textContent !== countText) record.count.textContent = countText;
 
@@ -3180,7 +3230,9 @@
       renderDownloads();
     };
 
-    const sig = `${failed.length}:${running.length}:${done === members.length}`;
+    const lowerable = failed.filter(j => j.failure === "quality" && j.canLower);
+    const elsewhere = failed.filter(j => j.failure === "member" || j.failure === "unavailable");
+    const sig = `${failed.length}:${running.length}:${done === album.length}:${lowerable.length}:${elsewhere.length}`;
     if (record.lastActionSig !== sig) {
       record.actions.replaceChildren();
       const btn = (label, action, ids, cls = "ghost") => {
@@ -3195,8 +3247,22 @@
         record.actions.appendChild(b);
       };
       if (failed.length) btn("重试失败", "retry", failed.map(j => j.id));
+      if (lowerable.length) btn(`降低音质 ${lowerable.length} 首`, "lower", lowerable.map(j => j.id));
+      if (elsewhere.length) btn(`改用其他音源 ${elsewhere.length} 首`, "fallback", elsewhere.map(j => j.id));
       if (running.length) btn("全部取消", "cancel", running.map(j => j.id));
-      if (!running.length) btn("移除", "remove", members.map(j => j.id), "ghost danger-text");
+      if (batch && !running.length) {
+        const check = document.createElement("button");
+        check.type = "button";
+        check.className = "ghost";
+        check.textContent = "检查";
+        check.title = "检查专辑是否完整，并一键修复";
+        check.addEventListener("click", e => {
+          e.stopPropagation();
+          checkAlbumNow(batch, groupTitle);
+        });
+        record.actions.appendChild(check);
+      }
+      if (!running.length) btn("移除", "remove", album.map(j => j.id), "ghost danger-text");
       record.lastActionSig = sig;
     }
 
@@ -3295,9 +3361,17 @@
 
     if (dlGrouped) {
       // Group by album
+      // A downloaded album is one group (its "batch"); other songs group by album title.
+      const groupKey = job => job.batch ? `b:${job.batch}` : `a:${job.album || ""}`;
+      const everyone = new Map();
+      for (const job of jobs) {
+        const key = groupKey(job);
+        if (!everyone.has(key)) everyone.set(key, []);
+        everyone.get(key).push(job);
+      }
       const groups = new Map();
       for (const job of shown) {
-        const key = job.album || "";
+        const key = groupKey(job);
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(job);
       }
@@ -3309,7 +3383,7 @@
           groupRec = createDlGroupRow(key);
           dlGroupDOM.set(key, groupRec);
         }
-        updateDlGroupRow(groupRec, key, members);
+        updateDlGroupRow(groupRec, key, members, everyone.get(key) || members);
         if (list.children[i] !== groupRec.root) {
           list.insertBefore(groupRec.root, list.children[i] || null);
         }
@@ -3345,15 +3419,111 @@
   }
 
   async function downloadAction(action, ids) {
-    const names = { cancel: "取消", retry: "重试", remove: "移除" };
+    const names = { cancel: "取消", retry: "重试", remove: "移除", lower: "降低音质重试", fallback: "改用其他音源" };
+    if (action === "fallback") toast(`正在另一音源查找 ${ids.length} 首…`, "i-download");
     try {
-      const reply = await downloadsCall(action, { ids });
-      const skipped = reply.skipped ? `，${reply.skipped} 项未处理（正在下载的任务需先取消）` : "";
-      toast(`已${names[action]} ${ids.length - (reply.skipped || 0)} 项${skipped}`, "i-download");
+      const reply = await downloadsCall(action, { ids: ids.slice(0, action === "fallback" ? 100 : 500) });
+      if (reply.fallback) {
+        toast(reply.fallback.summary, "i-download");
+      } else {
+        const skipped = reply.skipped ? `，${reply.skipped} 项未处理${action === "lower" ? "（已是最低音质或未连接音源）" : "（正在下载的任务需先取消）"}` : "";
+        toast(`已${names[action]} ${ids.length - (reply.skipped || 0)} 项${skipped}`, "i-download");
+      }
       if (action === "remove") ids.forEach(id => dlSelected.delete(id));
       loadDownloads(reply);
     } catch (err) {
-      toast(`${names[action]}失败：${err.message}`, "i-trash");
+      const old = /无效的下载操作/.test(err.message) ? "：手机上的听音室版本较旧，请先更新" : `：${err.message}`;
+      toast(`${names[action]}失败${old}`, "i-trash");
+    }
+  }
+
+  // Ask the phone what an album, playlist or artist download would do, then start it.
+  async function previewAndDownload(what, fields) {
+    toast("正在读取曲目信息…");
+    let preview = null;
+    try {
+      preview = (await call("downloads", { action: "preview", quality: "BEST", ...fields })).preview || null;
+    } catch (err) {
+      // Phones from before previews download straight away.
+      if (!/无效的下载操作/.test(err.message)) {
+        toast(`下载失败：${err.message}`, "i-trash");
+        return;
+      }
+    }
+    const start = async skipUnavailable => {
+      toast("正在向手机发送下载请求…");
+      try {
+        const res = await call("download", { quality: "BEST", ...fields, ...(skipUnavailable ? { skipUnavailable: true } : {}) });
+        const skipped = res.skipped ? `，${res.skipped} 首已在下载队列或已下载` : "";
+        toast(`已添加${what}：${res.queued ?? 0} 首${skipped}`, "i-music");
+        if (res.jobs) loadDownloads(res);
+      } catch (err) {
+        toast(`下载失败：${err.message}`, "i-trash");
+      }
+    };
+    if (!preview) return start(false);
+    const failing = (preview.unavailable || []).length;
+    const lead = $("customModalLead");
+    lead.style.whiteSpace = "pre-line";
+    const old = document.getElementById("dlPreviewSkip");
+    if (old) old.remove();
+    let skip = null;
+    if (failing > 0 && preview.queue > failing) {
+      const label = document.createElement("label");
+      label.id = "dlPreviewSkip";
+      label.style.cssText = "display:flex; gap:8px; align-items:center; margin-top:12px; cursor:pointer;";
+      skip = document.createElement("input");
+      skip.type = "checkbox";
+      label.append(skip, document.createTextNode(`跳过可能失败的 ${failing} 首`));
+      lead.after(label);
+    }
+    const cleanup = () => { const el = document.getElementById("dlPreviewSkip"); if (el) el.remove(); };
+    $("btnCustomModalCancel").addEventListener("click", cleanup, { once: true });
+    openConfirmModal(`下载${what}`, preview.summary || "", () => {
+      const skipping = !!(skip && skip.checked);
+      cleanup();
+      start(skipping);
+    });
+  }
+
+  // Completeness of finished albums, checked once per state on the phone. Keyed like the groups.
+  const dlAlbumChecks = new Map();
+  const dlAlbumChecking = new Set();
+
+  function albumCheckText(check) {
+    if (!check) return "";
+    return check.ok ? "✓ 完整，标签与封面齐全" : `需要处理：${(check.summary || "").replace(/\n/g, " · ")}`;
+  }
+
+  function autoCheckAlbum(batch, stateKey) {
+    if (!batch || dlAlbumChecks.has(stateKey) || dlAlbumChecking.has(stateKey)) return;
+    dlAlbumChecking.add(stateKey);
+    call("downloads", { action: "album-check", batch })
+      .then(res => { dlAlbumChecks.set(stateKey, res.check || null); renderDownloads(); })
+      .catch(() => dlAlbumChecks.set(stateKey, null))
+      .finally(() => dlAlbumChecking.delete(stateKey));
+  }
+
+  async function checkAlbumNow(batch, title) {
+    try {
+      const { check } = await call("downloads", { action: "album-check", batch });
+      if (!check) return;
+      if (!check.repairable) {
+        openConfirmModal(`检查 · ${title}`, check.summary || "", null);
+        return;
+      }
+      $("customModalLead").style.whiteSpace = "pre-line";
+      openConfirmModal(`检查 · ${title}`, `${check.summary}\n\n点「确认」一键修复：重新下载缺失和失败的歌曲，补全标签、封面和歌词。`, async () => {
+        try {
+          const res = await call("downloads", { action: "album-repair", batch, limit: dlLimit });
+          toast(`正在修复 ${res.repaired || 0} 首`, "i-download");
+          loadDownloads(res);
+        } catch (err) {
+          toast(`修复失败：${err.message}`, "i-trash");
+        }
+      });
+    } catch (err) {
+      toast(/无效的下载操作/.test(err.message) ? "手机上的听音室版本较旧，请先更新" : `检查失败：${err.message}`, "i-trash");
     }
   }
 
@@ -4355,6 +4525,10 @@
   // --- Polling & Connection Loop ---
   async function pollState() {
     if (pollActive) return;
+    if (central && (!key || !device)) {
+      setTimeout(pollState, 1800);
+      return;
+    }
     pollActive = true;
     try {
       const suffix = central && device ? "?device=" + encodeURIComponent(device) : "";
@@ -4362,8 +4536,15 @@
       renderPlayback(res);
       $("pairPanel").hidden = true;
     } catch (err) {
-      if (err.status === 401) {
-        requireLanPair("配对已失效，请重新输入配对码");
+      if (central && err.status === 404) {
+        // 终端已被移除（在账号里退出了）：重新选择。
+        cloudSaveDevice("");
+        device = "";
+        cloudLock(true);
+        $("status").textContent = "所选终端已不在账号中，请重新选择";
+        openCloudDevices();
+      } else if (err.status === 401) {
+        requireLanPair(central ? "登录已失效，请重新登录" : "配对已失效，请重新输入配对码");
       } else {
         $("status").textContent = "正在重连…";
         $("status").classList.remove("ok");
@@ -4395,7 +4576,7 @@
   const AI_CACHE_PREFIX = "tidal_ai_c1_";
   const AI_BUDGET_KEY = "tidal_ai_budget";
   // 每个场景每小时最多调用次数，防止自动触发的功能失控消耗额度。
-  const AI_BUDGETS = { autodj: 10, bubble: 20, notes: 30, album: 30, search: 20, mood: 20, genre: 80, dlrec: 10, profile: 6, test: 10, default: 30 };
+  const AI_BUDGETS = { autodj: 10, bubble: 20, notes: 30, album: 30, search: 20, mood: 20, genre: 80, dlrec: 10, profile: 6, chat: 120, test: 10, default: 30 };
 
   const PROVIDER_PRESETS = {
     ark: { endpoint: "https://ark.cn-beijing.volces.com/api/v3", model: "deepseek-v4-1-flash-261017" },
@@ -6731,6 +6912,575 @@ ${externalMax ? `- 如果候选中合适的不足，可在 external 中补充最
     return { theme: String(parsed.theme || "").slice(0, 16), local, external };
   }
 
+  // =========================================================================
+  // AI 对话：悬浮按钮 + 抽屉。模型用文字 JSON 调用工具（搜索 / 曲目 / 播放 / 下载），
+  // 只能引用工具结果里的编号（r1、r2…），前端据此渲染封面卡片。离线时退回本地曲库搜索。
+  // =========================================================================
+
+  const CHAT_STORE_KEY = "tidal_ai_chat_v1";
+  const CHAT_MAX_STEPS = 5;
+  const CHAT_MAX_SAVED = 60;
+
+  const chat = {
+    messages: [],   // { role: "user" | "assistant", text, cards: [{ ref, note }], notes: [] }
+    items: {},      // ref -> 条目（专辑 / 单曲 / 艺人）
+    seq: 0,
+    busy: false,
+    open: false
+  };
+
+  function chatLoad() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(CHAT_STORE_KEY) || "null");
+      if (saved && Array.isArray(saved.messages)) {
+        chat.messages = saved.messages.slice(-CHAT_MAX_SAVED);
+        chat.items = saved.items || {};
+        chat.seq = saved.seq || 0;
+      }
+    } catch {}
+  }
+
+  function chatSave() {
+    // 只保留仍被消息引用、或最近产生的条目，避免本地存储无限增长。
+    const used = new Set();
+    chat.messages.forEach(m => (m.cards || []).forEach(c => used.add(c.ref)));
+    const items = {};
+    Object.entries(chat.items).forEach(([ref, item]) => {
+      if (used.has(ref) || Number(ref.slice(1)) > chat.seq - 60) items[ref] = item;
+    });
+    chat.items = items;
+    try {
+      localStorage.setItem(CHAT_STORE_KEY, JSON.stringify({ messages: chat.messages.slice(-CHAT_MAX_SAVED), items, seq: chat.seq }));
+    } catch {}
+  }
+
+  // --- 条目登记：工具结果统一成精简结构，并分配编号 ---
+  function chatRegister(raw, type, source) {
+    const ref = "r" + (++chat.seq);
+    const item = {
+      ref, type, source,
+      id: String(raw.id ?? raw.uuid ?? ""),
+      title: raw.title || raw.name || "",
+      artist: raw.artist || raw.subtitle || raw.detail || "",
+      album: raw.album || "",
+      cover: getArtworkUrl(raw, 320) || "",
+      year: raw.year || "",
+      count: raw.count || 0,
+      duration: raw.duration || 0
+    };
+    // 在线专辑的 subtitle 是「艺人 · 年份」。
+    const m = !raw.artist && /^(.*?)(?:\s*·\s*)?(\d{4})$/.exec(item.artist);
+    if (m) { item.artist = m[1]; item.year = item.year || m[2]; }
+    if (type === "album" && source === "local") item.tracks = (raw.tracks || []).map(t => chatTrackLite(t));
+    chat.items[ref] = item;
+    return item;
+  }
+
+  function chatTrackLite(t) {
+    return { id: t.id, title: t.title, artist: t.artist, album: t.album, cover: t.cover };
+  }
+
+  function chatDescribe(item) {
+    const kind = { album: "专辑", track: "单曲", artist: "艺人" }[item.type] || item.type;
+    const src = { local: "本地", tidal: "TIDAL", qobuz: "Qobuz", netease: "网易云" }[item.source] || item.source;
+    const parts = [`${item.ref} ${kind}|${src}`, item.title];
+    if (item.artist && item.type !== "artist") parts.push(item.artist);
+    if (item.type === "track" && item.album) parts.push(`《${item.album}》`);
+    if (item.year) parts.push(item.year);
+    if (item.count) parts.push(`${item.count}首`);
+    if (item.duration) parts.push(formatChatDuration(item.duration));
+    return parts.join(" | ");
+  }
+
+  function formatChatDuration(sec) {
+    const s = Math.round(Number(sec) || 0);
+    return s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : "";
+  }
+
+  // --- 工具 ---
+  const CHAT_TOOLS = {
+    async search_local({ query }) {
+      const res = await call("library", { action: "local", query: String(query || ""), limit: 200 });
+      const tracks = res.tracks || [];
+      const albums = new Map();
+      tracks.forEach(t => {
+        const key = `${t.album || ""}|${t.artist || ""}`;
+        if (!t.album) return;
+        if (!albums.has(key)) albums.set(key, { id: "local:" + key, title: t.album, artist: t.artist, cover: t.cover, year: t.year, tracks: [] });
+        albums.get(key).tracks.push(t);
+      });
+      const out = [];
+      [...albums.values()].slice(0, 8).forEach(a => {
+        a.count = a.tracks.length;
+        out.push(chatRegister(a, "album", "local"));
+      });
+      tracks.slice(0, 12).forEach(t => out.push(chatRegister(t, "track", "local")));
+      return out.length ? out.map(chatDescribe).join("\n") : "本地曲库无结果";
+    },
+
+    async search_online({ query, kind = "album", source = "tidal" }) {
+      const src = source === "netease" || source === "qobuz" ? source : "tidal";
+      const q = String(query || "").trim();
+      if (!q) return "缺少 query";
+      const k = String(kind).toLowerCase();
+      if (k === "track") {
+        const res = await call("library", { action: `${src}-search`, query: q });
+        const list = (res.tracks || []).slice(0, 12).map(t => chatRegister(t, "track", src));
+        return list.length ? list.map(chatDescribe).join("\n") : "无结果";
+      }
+      const KIND = k === "artist" ? "ARTIST" : "ALBUM";
+      const res = await call("library", { action: `${src}-collections`, kind: KIND, query: q });
+      const list = (res.collections || []).slice(0, 10).map(c => chatRegister(c, KIND === "ARTIST" ? "artist" : "album", src));
+      return list.length ? list.map(chatDescribe).join("\n") : "无结果";
+    },
+
+    async album_tracks({ ref }) {
+      const item = chat.items[ref];
+      if (!item) return `未知编号 ${ref}`;
+      if (item.type === "artist") {
+        const res = await call("library", { action: `${item.source}-artist-albums`, collection: item.id });
+        const list = (res.collections || []).slice(0, 20).map(c => chatRegister(c, "album", item.source));
+        return list.length ? list.map(chatDescribe).join("\n") : "该艺人暂无专辑";
+      }
+      const tracks = await chatAlbumTracks(item);
+      return tracks.length
+        ? tracks.slice(0, 30).map((t, i) => `${i + 1}. ${t.title}${t.duration ? " " + formatChatDuration(t.duration) : ""}`).join("\n")
+        : "没有曲目";
+    },
+
+    async play({ ref, queue }) {
+      const item = chat.items[ref];
+      if (!item) return `未知编号 ${ref}`;
+      if (queue && item.type === "track") {
+        await call("add", { id: item.id, next: true });
+        return `已把「${item.title}」排到下一首`;
+      }
+      const tracks = item.type === "track" ? [item] : await chatAlbumTracks(item);
+      if (!tracks.length) return "没有可播放的曲目";
+      await playTracks(tracks.map(chatTrackLite));
+      return `开始播放「${item.title}」`;
+    },
+
+    async download({ refs }) {
+      const list = (Array.isArray(refs) ? refs : [refs]).map(r => chat.items[r]).filter(Boolean);
+      if (!list.length) return "没有有效编号";
+      const lines = [];
+      const trackIds = [];
+      for (const item of list.slice(0, 10)) {
+        if (item.source !== "tidal" && item.source !== "qobuz") {
+          lines.push(`${item.ref}：${item.source === "local" ? "已在本地，无需下载" : "网易云暂不支持远程下载"}`);
+          continue;
+        }
+        if (item.type === "track" && item.source === "tidal") { trackIds.push(Number(item.id)); continue; }
+        if (item.type === "artist") { lines.push(`${item.ref}：艺人不能直接下载，请先查专辑`); continue; }
+        try {
+          const req = item.source === "qobuz"
+            ? (item.type === "track" ? { source: "qobuz", ids: [Number(item.id)] } : { source: "qobuz", album: item.id })
+            : { album: item.id };
+          const res = await call("download", { ...req, quality: "BEST" });
+          lines.push(`${item.ref}：「${item.title}」已加入 ${res.queued ?? 0} 首${res.skipped ? `，${res.skipped} 首已存在` : ""}`);
+        } catch (err) {
+          lines.push(`${item.ref}：下载失败（${err.message}）`);
+        }
+      }
+      if (trackIds.length) {
+        try {
+          const res = await call("download", { ids: trackIds, quality: "BEST" });
+          lines.push(`单曲已加入 ${res.queued ?? 0} 首${res.skipped ? `，${res.skipped} 首已存在` : ""}`);
+        } catch (err) {
+          lines.push(`单曲下载失败（${err.message}）`);
+        }
+      }
+      toast("AI 已提交下载任务", "i-download");
+      return lines.join("\n");
+    }
+  };
+
+  async function chatAlbumTracks(item) {
+    if (item.source === "local") return item.tracks || [];
+    const res = await call("library", { action: `${item.source}-collection`, kind: "ALBUM", collection: item.id });
+    return res.tracks || [];
+  }
+
+  // --- 提示词与对话循环 ---
+  function chatSystemPrompt() {
+    const now = lastState && Array.isArray(lastState.queue) ? lastState.queue[lastState.index] : null;
+    const playing = now ? `当前正在播放：${now.title} — ${now.artist}${now.album ? `《${now.album}》` : ""}` : "当前没有播放";
+    return `你是「听音室」播放器里的音乐助理，懂古典、爵士、摇滚、流行与发烧录音。用户用中文和你聊天来找歌、找专辑、了解音乐、播放和下载。
+${playing}。
+
+你每次只输出一个 JSON 对象，不要输出任何其他文字：
+{"say":"给用户看的话","actions":[{"tool":"工具名","args":{...}}],"show":[{"ref":"r3","note":"一句话介绍"}]}
+
+工具：
+- search_local {"query":"关键词"}：搜机内本地曲库（离线可用，优先使用）。
+- search_online {"query":"艺人 专辑名","kind":"album|track|artist","source":"tidal|qobuz|netease"}：在线搜索。TIDAL 与 Qobuz 有 Hi-Res 且可下载，古典和爵士优先试 Qobuz。
+- album_tracks {"ref":"r3"}：查看专辑曲目；对艺人编号则列出其专辑。
+- play {"ref":"r3","queue":false}：播放专辑或单曲；queue=true 时单曲排到下一首。
+- download {"refs":["r3","r5"]}：把 TIDAL 或 Qobuz 的专辑/单曲下载到播放器，最高音质。
+
+规则：
+1. 需要信息时先只给 actions（say 可以简短说明在做什么），系统会把结果以「[工具结果]」发回给你，然后你再继续。
+2. 只能引用工具结果里出现过的编号，绝不编造编号、专辑或曲目。搜不到就换关键词（英文原名、艺人名）再搜，最多尝试几次后如实告诉用户。
+3. 最终回复时 actions 为空，show 列出要展示成封面卡片的编号（最多 8 个），note 写一句有信息量的介绍（年代、厂牌、录音、地位等你确知的内容，不确定就不写）。say 里可以做更完整的介绍和推荐理由，用 **粗体** 强调，不要重复罗列卡片里已有的标题。
+4. 用户明确要求下载时直接调用 download，不必再确认；推荐类请求只展示，不要擅自下载。用户说「本地有没有」就查 search_local。
+5. 同一专辑有多个版本时，优先原版/重制版中最权威的一个，并在 note 说明版本区别。`;
+  }
+
+  function chatHistoryForModel() {
+    const msgs = [];
+    let budget = 9000;
+    for (let i = chat.messages.length - 1; i >= 0 && msgs.length < 16; i--) {
+      const m = chat.messages[i];
+      if (m.pending) continue;
+      let text = m.text || "";
+      if (m.role === "assistant" && m.cards && m.cards.length) {
+        text += "\n[已展示] " + m.cards.map(c => chat.items[c.ref] ? chatDescribe(chat.items[c.ref]) : c.ref).join("；");
+      }
+      if (m.role === "assistant") text = JSON.stringify({ say: text, actions: [], show: [] });
+      budget -= text.length;
+      if (budget < 0) break;
+      msgs.unshift({ role: m.role, content: text });
+    }
+    return msgs;
+  }
+
+  function parseChatReply(text) {
+    const data = extractJson(text);
+    if (data && typeof data === "object") {
+      return {
+        say: typeof data.say === "string" ? data.say : "",
+        actions: Array.isArray(data.actions) ? data.actions.filter(a => a && CHAT_TOOLS[a.tool]).slice(0, 4) : [],
+        show: Array.isArray(data.show) ? data.show : []
+      };
+    }
+    return { say: String(text || "").trim(), actions: [], show: [] };
+  }
+
+  async function chatRunTurn(userText, liveMsg) {
+    const convo = [{ role: "system", content: chatSystemPrompt() }, ...chatHistoryForModel()];
+    const shown = [];
+    const sayParts = [];
+    for (let step = 0; step < CHAT_MAX_STEPS; step++) {
+      const reply = parseChatReply(await callAiChat({ messages: convo, temperature: 0.4, scene: "chat", maxTokens: 1600, timeout: 60000 }));
+      convo.push({ role: "assistant", content: JSON.stringify(reply) });
+      reply.show.forEach(s => {
+        const ref = typeof s === "string" ? s : s && s.ref;
+        if (ref && chat.items[ref] && !shown.some(x => x.ref === ref)) shown.push({ ref, note: (s && s.note) || "" });
+      });
+      if (!reply.actions.length) {
+        if (reply.say) sayParts.push(reply.say);
+        break;
+      }
+      if (reply.say) chatSetStatus(liveMsg, reply.say);
+      const results = [];
+      for (const action of reply.actions) {
+        chatSetStatus(liveMsg, chatActionLabel(action));
+        let out;
+        try {
+          out = await CHAT_TOOLS[action.tool](action.args || {});
+        } catch (err) {
+          out = `出错：${err.message}`;
+        }
+        results.push(`${action.tool} ${JSON.stringify(action.args || {})}\n${out}`);
+        if (action.tool === "download" || action.tool === "play") liveMsg.notes.push(out);
+      }
+      convo.push({ role: "user", content: "[工具结果]\n" + results.join("\n\n") });
+      if (step === CHAT_MAX_STEPS - 2) convo.push({ role: "user", content: "请根据已有结果给出最终回复（actions 为空）。" });
+    }
+    liveMsg.text = sayParts.join("\n\n") || (shown.length ? "" : "这次没有找到合适的结果，换个说法试试？");
+    liveMsg.cards = shown.slice(0, 8);
+  }
+
+  function chatActionLabel(action) {
+    const a = action.args || {};
+    switch (action.tool) {
+      case "search_local": return `正在搜本地曲库：${a.query || ""}`;
+      case "search_online": return `正在 ${a.source === "netease" ? "网易云" : "TIDAL"} 搜索：${a.query || ""}`;
+      case "album_tracks": return "正在查看曲目…";
+      case "play": return "正在播放…";
+      case "download": return "正在提交下载…";
+      default: return "处理中…";
+    }
+  }
+
+  // 离线兜底：不经 AI，直接拿用户原话搜本地曲库。
+  async function chatOfflineTurn(userText, liveMsg) {
+    const before = chat.seq;
+    await CHAT_TOOLS.search_local({ query: userText });
+    const refs = Object.keys(chat.items).filter(r => Number(r.slice(1)) > before);
+    liveMsg.text = refs.length ? "AI 暂不可用（播放器未联网或未配置），先给你本地曲库里的匹配：" : "AI 暂不可用，本地曲库里也没有找到匹配。";
+    liveMsg.cards = refs.slice(0, 8).map(ref => ({ ref, note: "" }));
+  }
+
+  async function chatSend(text) {
+    text = String(text || "").trim();
+    if (!text || chat.busy) return;
+    chat.busy = true;
+    chat.messages.push({ role: "user", text });
+    const liveMsg = { role: "assistant", text: "", cards: [], notes: [], pending: true, status: "思考中…" };
+    chat.messages.push(liveMsg);
+    renderChat();
+    try {
+      await refreshAiStatus();
+      if (!aiReady()) await chatOfflineTurn(text, liveMsg);
+      else await chatRunTurn(text, liveMsg);
+    } catch (err) {
+      if (err instanceof AiUnavailableError && !liveMsg.cards.length) {
+        try { await chatOfflineTurn(text, liveMsg); } catch { liveMsg.text = err.message; }
+      } else {
+        liveMsg.text = `出错了：${err.message}`;
+      }
+    } finally {
+      delete liveMsg.pending;
+      delete liveMsg.status;
+      chat.busy = false;
+      chatSave();
+      renderChat();
+    }
+  }
+
+  // --- 界面 ---
+  const CHAT_CSS = `
+.ai-chat-fab { position: fixed; right: 20px; bottom: 96px; z-index: 60; width: 52px; height: 52px; border-radius: 50%;
+  border: 1px solid var(--border-focus); background: var(--surface-raised); color: var(--accent); display: grid; place-items: center;
+  box-shadow: 0 8px 28px rgba(0,0,0,.45), 0 0 0 4px var(--accent-glow); cursor: pointer; transition: transform .2s; }
+.ai-chat-fab:hover { transform: scale(1.06); }
+.ai-chat-fab .icon { width: 24px; height: 24px; }
+body.ai-chat-open .ai-chat-fab { display: none; }
+.ai-chat-drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 120; width: min(440px, 100vw); display: flex; flex-direction: column;
+  background: var(--surface); border-left: 1px solid var(--border); box-shadow: -16px 0 48px rgba(0,0,0,.5);
+  transform: translateX(100%); transition: transform .28s cubic-bezier(.2,0,0,1); }
+body.ai-chat-open .ai-chat-drawer { transform: none; }
+.ai-chat-head { display: flex; align-items: center; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.ai-chat-head h2 { margin: 0; font-size: 16px; flex: 1; display: flex; align-items: center; gap: 8px; }
+.ai-chat-head h2 .icon { color: var(--accent); width: 18px; height: 18px; }
+.ai-chat-head button { background: none; border: 0; color: var(--muted); padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font: inherit; }
+.ai-chat-head button:hover { color: var(--ink); background: var(--surface-hover); }
+.ai-chat-log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; overscroll-behavior: contain; }
+.ai-chat-msg { max-width: 92%; line-height: 1.55; overflow-wrap: anywhere; }
+.ai-chat-msg.user { align-self: flex-end; background: var(--accent); color: var(--accent-ink); padding: 8px 12px; border-radius: 14px 14px 4px 14px; }
+.ai-chat-msg.assistant { align-self: stretch; max-width: 100%; color: var(--ink); }
+.ai-chat-msg.assistant p { margin: 0 0 8px; }
+.ai-chat-status { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 8px; }
+.ai-chat-status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: aiChatPulse 1s infinite alternate; }
+@keyframes aiChatPulse { from { opacity: .25; } to { opacity: 1; } }
+.ai-chat-note { font-size: 12.5px; color: var(--muted); background: var(--surface-raised); border-radius: var(--radius-sm); padding: 6px 10px; margin: 6px 0; white-space: pre-line; }
+.ai-chat-cards { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.ai-chat-card { display: grid; grid-template-columns: 64px 1fr; gap: 12px; padding: 8px; border-radius: var(--radius-md);
+  background: var(--surface-raised); border: 1px solid var(--border); }
+.ai-chat-card img, .ai-chat-card .ph { width: 64px; height: 64px; border-radius: var(--radius-sm); object-fit: cover; background: var(--surface-hover); display: grid; place-items: center; color: var(--dim); }
+.ai-chat-card.artist img { border-radius: 50%; }
+.ai-chat-card .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ai-chat-card .s { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ai-chat-card .n { font-size: 12.5px; color: var(--ink); opacity: .85; margin-top: 2px; }
+.ai-chat-card .b { display: inline-block; font-size: 10.5px; padding: 0 6px; border-radius: var(--radius-full); border: 1px solid var(--border-focus); color: var(--accent); margin-right: 6px; vertical-align: 1px; }
+.ai-chat-card .b.netease { color: #ff6b7a; border-color: rgba(255,107,122,.4); }
+.ai-chat-card .b.qobuz { color: #7fb2ff; border-color: rgba(127,178,255,.4); }
+.ai-chat-card .b.local { color: var(--gold); border-color: rgba(245,197,66,.4); }
+.ai-chat-card .acts { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
+.ai-chat-card .acts button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: var(--radius-full); border: 1px solid var(--border); background: transparent; color: var(--ink); cursor: pointer; }
+.ai-chat-card .acts button:hover { border-color: var(--border-focus); color: var(--accent); }
+.ai-chat-suggest { display: flex; flex-wrap: wrap; gap: 6px; }
+.ai-chat-suggest button { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: var(--radius-full); border: 1px solid var(--border); background: var(--surface-raised); color: var(--ink); cursor: pointer; }
+.ai-chat-suggest button:hover { border-color: var(--border-focus); }
+.ai-chat-input { display: flex; gap: 8px; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }
+.ai-chat-input textarea { flex: 1; resize: none; font: inherit; color: var(--ink); background: var(--surface-raised); border: 1px solid var(--border);
+  border-radius: var(--radius-md); padding: 10px 12px; max-height: 120px; outline: none; }
+.ai-chat-input textarea:focus { border-color: var(--border-focus); }
+.ai-chat-input button { border: 0; border-radius: var(--radius-md); background: var(--accent); color: var(--accent-ink); font: inherit; font-weight: 600; padding: 0 16px; cursor: pointer; }
+.ai-chat-input button:disabled { opacity: .5; cursor: default; }
+@media (max-width: 720px) { .ai-chat-fab { right: 16px; bottom: 92px; } }
+`;
+
+  const CHAT_SUGGESTIONS = ["帮我找卡拉扬 1963 年的贝多芬交响曲全集", "本地有哪些 Keith Jarrett 的专辑？", "推荐几张录音特别好的后摇专辑", "下载 Radiohead 的 OK Computer"];
+
+  function chatFormat(text) {
+    return escapeHtml(text || "")
+      .split(/\n{2,}/)
+      .map(p => `<p>${p.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\n/g, "<br>")}</p>`)
+      .join("");
+  }
+
+  function chatSetStatus(msg, status) {
+    msg.status = status;
+    renderChat();
+  }
+
+  function chatCard(c) {
+    const item = chat.items[c.ref];
+    if (!item) return null;
+    const el = document.createElement("div");
+    el.className = "ai-chat-card" + (item.type === "artist" ? " artist" : "");
+    const srcName = { local: "本地", tidal: "TIDAL", qobuz: "Qobuz", netease: "网易云" }[item.source] || "";
+    const kind = { album: "专辑", track: "单曲", artist: "艺人" }[item.type] || "";
+    const sub = [kind, item.type !== "artist" ? item.artist : "", item.type === "track" ? item.album : "", item.year, item.count ? `${item.count} 首` : ""].filter(Boolean).join(" · ");
+    el.innerHTML = `${item.cover ? `<img alt="" loading="lazy" decoding="async">` : `<div class="ph"><svg class="icon"><use href="#i-music"/></svg></div>`}
+      <div style="min-width:0">
+        <div class="t"><span class="b ${escapeHtml(item.source)}">${escapeHtml(srcName)}</span>${escapeHtml(item.title)}</div>
+        <div class="s">${escapeHtml(sub)}</div>
+        ${c.note ? `<div class="n">${escapeHtml(c.note)}</div>` : ""}
+        <div class="acts"></div>
+      </div>`;
+    if (item.cover) {
+      const img = el.querySelector("img");
+      img.addEventListener("error", () => {
+        const ph = document.createElement("div");
+        ph.className = "ph";
+        ph.innerHTML = `<svg class="icon"><use href="#i-music"/></svg>`;
+        img.replaceWith(ph);
+      }, { once: true });
+      img.src = item.cover;
+    }
+    const acts = el.querySelector(".acts");
+    const add = (label, fn) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try { const out = await fn(); if (out) toast(out); } catch (err) { toast(err.message, "i-trash"); }
+        b.disabled = false;
+      });
+      acts.append(b);
+    };
+    if (item.type !== "artist") add("播放", () => CHAT_TOOLS.play({ ref: item.ref }));
+    if (item.type === "track") add("下一首", () => CHAT_TOOLS.play({ ref: item.ref, queue: true }));
+    if ((item.source === "tidal" || item.source === "qobuz") && item.type !== "artist") add("下载", () => CHAT_TOOLS.download({ refs: [item.ref] }));
+    if (item.source !== "local" && item.type !== "track") add("详情", () => {
+      closeChat();
+      showView("search");
+      openSearchCollection({ id: item.id, title: item.title, subtitle: item.artist, cover: item.cover, source: item.source }, item.type === "artist" ? "ARTIST" : "ALBUM");
+    });
+    return el;
+  }
+
+  function renderChat() {
+    const log = $("aiChatLog");
+    if (!log) return;
+    log.replaceChildren();
+    if (!chat.messages.length) {
+      const hello = document.createElement("div");
+      hello.className = "ai-chat-msg assistant";
+      hello.innerHTML = `<p>想听什么？可以用自然语言找专辑、单曲，问问作品背景，或者直接让我下载到播放器。</p>`;
+      const sug = document.createElement("div");
+      sug.className = "ai-chat-suggest";
+      CHAT_SUGGESTIONS.forEach(s => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = s;
+        b.addEventListener("click", () => chatSend(s));
+        sug.append(b);
+      });
+      hello.append(sug);
+      log.append(hello);
+    }
+    chat.messages.forEach(m => {
+      const el = document.createElement("div");
+      el.className = `ai-chat-msg ${m.role}`;
+      if (m.role === "user") {
+        el.textContent = m.text;
+      } else {
+        if (m.text) el.innerHTML = chatFormat(m.text);
+        (m.notes || []).forEach(n => {
+          const note = document.createElement("div");
+          note.className = "ai-chat-note";
+          note.textContent = n;
+          el.append(note);
+        });
+        if (m.cards && m.cards.length) {
+          const box = document.createElement("div");
+          box.className = "ai-chat-cards";
+          m.cards.forEach(c => { const card = chatCard(c); if (card) box.append(card); });
+          el.append(box);
+        }
+        if (m.pending) {
+          const st = document.createElement("div");
+          st.className = "ai-chat-status";
+          st.textContent = m.status || "思考中…";
+          el.append(st);
+        }
+      }
+      log.append(el);
+    });
+    log.scrollTop = log.scrollHeight;
+    if ($("aiChatSend")) $("aiChatSend").disabled = chat.busy;
+  }
+
+  function openChat() {
+    chat.open = true;
+    document.body.classList.add("ai-chat-open");
+    renderChat();
+    setTimeout(() => $("aiChatText")?.focus(), 250);
+    refreshAiStatus();
+  }
+
+  function closeChat() {
+    chat.open = false;
+    document.body.classList.remove("ai-chat-open");
+  }
+
+  function mountAiChat() {
+    if ($("aiChatDrawer")) return;
+    chatLoad();
+    const style = document.createElement("style");
+    style.textContent = CHAT_CSS;
+    document.head.append(style);
+
+    const fab = document.createElement("button");
+    fab.type = "button";
+    fab.className = "ai-chat-fab";
+    fab.id = "aiChatFab";
+    fab.title = "AI 音乐助理";
+    fab.innerHTML = `<svg class="icon"><use href="#i-sparkles"/></svg>`;
+    fab.addEventListener("click", openChat);
+
+    const drawer = document.createElement("aside");
+    drawer.className = "ai-chat-drawer";
+    drawer.id = "aiChatDrawer";
+    drawer.setAttribute("aria-label", "AI 音乐助理");
+    drawer.innerHTML = `
+      <div class="ai-chat-head">
+        <h2><svg class="icon"><use href="#i-sparkles"/></svg>AI 音乐助理</h2>
+        <button type="button" id="aiChatClear" title="清空对话">清空</button>
+        <button type="button" id="aiChatClose" title="关闭">✕</button>
+      </div>
+      <div class="ai-chat-log" id="aiChatLog"></div>
+      <form class="ai-chat-input" id="aiChatForm">
+        <textarea id="aiChatText" rows="1" placeholder="找歌、找专辑、让我下载…" maxlength="500"></textarea>
+        <button type="submit" id="aiChatSend">发送</button>
+      </form>`;
+    document.body.append(fab, drawer);
+
+    $("aiChatClose").addEventListener("click", closeChat);
+    $("aiChatClear").addEventListener("click", () => {
+      if (chat.busy) return;
+      chat.messages = [];
+      chat.items = {};
+      chatSave();
+      renderChat();
+    });
+    const input = $("aiChatText");
+    $("aiChatForm").addEventListener("submit", e => {
+      e.preventDefault();
+      const text = input.value;
+      input.value = "";
+      input.style.height = "";
+      chatSend(text);
+    });
+    input.addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        $("aiChatForm").requestSubmit();
+      }
+    });
+    input.addEventListener("input", () => {
+      input.style.height = "";
+      input.style.height = Math.min(input.scrollHeight, 120) + "px";
+    });
+    document.addEventListener("keydown", e => { if (e.key === "Escape" && chat.open) closeChat(); });
+  }
+
   // --- 曲库自然语言搜索 ---
   // 输入像"适合深夜独处的慢歌""有大提琴的古典"这类描述时：普通筛选没有结果就自动交给 AI，
   // 有结果则在顶部给出"用 AI 理解"入口。AI 只在本地曲库的专辑索引里挑选，结果都是机内文件。
@@ -6913,10 +7663,271 @@ ${lines.join("\n")}
     }, 700);
   }
 
+  // =========================================================================
+  // 云端（中转服务器）模式：必须登录播放器账号，登录后选择要遥控的终端。
+  // 账号会话保存在本浏览器；所选终端记在 localStorage，下次自动连上（离线时也保留）。
+  // =========================================================================
+
+  const CLOUD_DEVICE_KEY = "tidal-central-device";
+  let cloudDevices = [];
+  let cloudDeviceName = "";
+  let cloudPolling = false;
+  let cloudRefreshTimer = null;
+
+  function cloudSavedDevice() {
+    try { return localStorage.getItem(CLOUD_DEVICE_KEY) || ""; } catch { return ""; }
+  }
+
+  function cloudSaveDevice(id) {
+    try {
+      if (id) localStorage.setItem(CLOUD_DEVICE_KEY, id);
+      else localStorage.removeItem(CLOUD_DEVICE_KEY);
+    } catch {}
+  }
+
+  /** "网页 · Chrome · Windows"：账号的设备列表里显示这个浏览器。 */
+  function cloudClientName() {
+    const ua = navigator.userAgent;
+    const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome"
+      : /Safari\//.test(ua) ? "Safari" : "浏览器";
+    const os = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Mac OS X/.test(ua) ? "macOS"
+      : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "";
+    return ["网页", browser, os].filter(Boolean).join(" · ").slice(0, 80);
+  }
+
+  function cloudLock(locked) {
+    document.body.classList.toggle("cloud-locked", locked);
+  }
+
+  function cloudShowPanel(mode, message = "") {
+    const panel = $("adminPanel");
+    if (!panel) return;
+    panel.hidden = false;
+    $("cloudLoginBox").hidden = mode !== "login";
+    $("cloudDeviceBox").hidden = mode !== "devices";
+    $("adminMessage").textContent = message;
+    if (mode === "login") setTimeout(() => $("accountName")?.focus(), 50);
+  }
+
+  /** 会话失效或未登录：锁住界面，只显示登录框。 */
+  function cloudRequireLogin(message) {
+    ready = false;
+    device = "";
+    cloudDeviceName = "";
+    $("status").textContent = message || "请登录播放器账号";
+    $("status").classList.remove("ok");
+    cloudLock(true);
+    cloudShowPanel("login", message && message !== "请登录播放器账号" ? message : "");
+  }
+
+  async function cloudLogin(username, password) {
+    const res = await fetchJson("/account/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password, platform: "web", name: cloudClientName() })
+    }, 15000);
+    if (!res.key) throw new Error("登录失败，未收到会话密钥");
+    key = res.key;
+    saveLanPair(key);
+  }
+
+  async function cloudLogout() {
+    try { await fetchJson("/account/logout", { method: "POST" }, 8000); } catch {}
+    key = "";
+    saveLanPair("");
+    cloudSaveDevice("");
+    cloudRequireLogin();
+    $("status").textContent = "已退出登录";
+  }
+
+  function cloudAgo(seconds) {
+    if (seconds == null) return "";
+    if (seconds < 90) return "刚刚在线";
+    if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟前在线`;
+    if (seconds < 86400) return `${Math.round(seconds / 3600)} 小时前在线`;
+    return `${Math.round(seconds / 86400)} 天前在线`;
+  }
+
+  async function cloudLoadDevices() {
+    const res = await fetchJson("/api/devices", {}, 10000);
+    // 只列可遥控的终端（播放器手机 / 桌面端），不列其他网页会话。
+    cloudDevices = (res.devices || []).filter(d => d.platform !== "web");
+    return cloudDevices;
+  }
+
+  function renderCloudDevices() {
+    const list = $("cloudDeviceList");
+    if (!list) return;
+    list.replaceChildren();
+    if (!cloudDevices.length) {
+      const empty = document.createElement("p");
+      empty.className = "modal-lead";
+      empty.textContent = "这个账号下还没有终端。请在播放器的首页或「音源」页登录同一个播放器账号。";
+      list.append(empty);
+      return;
+    }
+    const sorted = [...cloudDevices].sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
+    for (const d of sorted) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "cloud-device" + (d.id === device ? " current" : "") + (d.online ? "" : " offline");
+      const playing = d.nowPlaying && d.nowPlaying.title
+        ? `${d.nowPlaying.playing ? "正在播放" : "已暂停"}：${d.nowPlaying.title}${d.nowPlaying.artist ? " — " + d.nowPlaying.artist : ""}`
+        : "";
+      const state = d.online ? "在线" : (cloudAgo(d.lastSeenAgo) || "离线");
+      row.innerHTML = `<span class="dot"></span>
+        <span class="info"><span class="name"></span><span class="meta"></span><span class="np"></span></span>
+        <span class="pick"></span>`;
+      row.querySelector(".name").textContent = d.name;
+      row.querySelector(".meta").textContent = [d.platform === "android" ? "Android 播放器" : "桌面端", state, d.version ? "v" + d.version : ""].filter(Boolean).join(" · ");
+      row.querySelector(".np").textContent = playing;
+      row.querySelector(".np").hidden = !playing;
+      row.querySelector(".pick").textContent = d.id === device ? "当前" : "遥控";
+      row.addEventListener("click", () => chooseCloudDevice(d));
+      list.append(row);
+    }
+  }
+
+  async function openCloudDevices() {
+    cloudShowPanel("devices");
+    $("cloudDeviceList").textContent = "正在读取终端…";
+    try {
+      await cloudLoadDevices();
+      renderCloudDevices();
+    } catch (err) {
+      if (err.status !== 401) $("adminMessage").textContent = err.message;
+    }
+    clearInterval(cloudRefreshTimer);
+    // 选择终端时每 5 秒刷新在线状态。
+    cloudRefreshTimer = setInterval(async () => {
+      if ($("adminPanel").hidden || $("cloudDeviceBox").hidden) return clearInterval(cloudRefreshTimer);
+      try { await cloudLoadDevices(); renderCloudDevices(); } catch {}
+    }, 5000);
+  }
+
+  function chooseCloudDevice(d) {
+    const switching = device && device !== d.id;
+    device = d.id;
+    cloudDeviceName = d.name;
+    cloudSaveDevice(d.id);
+    lastState = null;
+    clearInterval(cloudRefreshTimer);
+    $("adminPanel").hidden = true;
+    cloudLock(false);
+    $("status").textContent = d.online ? `正在连接「${d.name}」…` : `「${d.name}」当前离线，上线后自动同步`;
+    $("status").classList.remove("ok");
+    if (switching) toast(`已切换到「${d.name}」`, "i-devices");
+    if (!cloudPolling) {
+      cloudPolling = true;
+      pollState();
+    }
+    loadDownloads();
+    applyRouteFromHash(location.hash);
+  }
+
+  /** 云端模式启动：未登录 → 登录框；已登录 → 恢复上次的终端，或只有一台在线时自动选中，否则让用户选。 */
+  async function cloudStart() {
+    if (!key) {
+      cloudRequireLogin();
+      return;
+    }
+    cloudLock(true);
+    $("status").textContent = "正在读取终端…";
+    let devices;
+    try {
+      devices = await cloudLoadDevices();
+    } catch (err) {
+      if (err.status === 401) return; // fetchJson 已切到登录框
+      $("status").textContent = err.message;
+      cloudShowPanel("devices", err.message);
+      return;
+    }
+    const saved = devices.find(d => d.id === cloudSavedDevice());
+    const online = devices.filter(d => d.online);
+    if (saved) chooseCloudDevice(saved);
+    else if (online.length === 1) chooseCloudDevice(online[0]);
+    else {
+      $("status").textContent = "请选择要遥控的终端";
+      openCloudDevices();
+    }
+  }
+
+  function mountCloud() {
+    if (!central) return;
+    const style = document.createElement("style");
+    style.textContent = `
+body.cloud-locked main > section:not(#adminPanel), body.cloud-locked .nav-pills, body.cloud-locked #miniPlayer,
+body.cloud-locked .ai-chat-fab, body.cloud-locked #btnAiSettings { display: none !important; }
+#adminPanel { max-width: 560px; margin: 24px auto; }
+#adminPanel h2 { margin: 0 0 6px; }
+#accountForm input { flex: 1 1 160px; }
+.cloud-device-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.cloud-device { display: grid; grid-template-columns: 12px 1fr auto; align-items: center; gap: 12px; width: 100%; text-align: left;
+  padding: 12px 14px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface-raised);
+  color: var(--ink); font: inherit; cursor: pointer; }
+.cloud-device:hover { border-color: var(--border-focus); }
+.cloud-device.current { border-color: var(--accent); }
+.cloud-device .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+.cloud-device.offline .dot { background: var(--dim); box-shadow: none; }
+.cloud-device .info { display: flex; flex-direction: column; min-width: 0; }
+.cloud-device .name { font-weight: 600; }
+.cloud-device .meta, .cloud-device .np { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cloud-device .np { color: var(--ink); opacity: .8; }
+.cloud-device .pick { font-size: 12.5px; color: var(--accent); }
+.cloud-actions { display: flex; gap: 8px; justify-content: space-between; margin-top: 14px; flex-wrap: wrap; }
+.cloud-actions button { font: inherit; padding: 6px 14px; border-radius: var(--radius-full); border: 1px solid var(--border);
+  background: transparent; color: var(--muted); cursor: pointer; }
+.cloud-actions button:hover { color: var(--ink); border-color: var(--border-focus); }
+`;
+    document.head.append(style);
+
+    const panel = $("adminPanel");
+    const form = $("accountForm");
+    const title = panel.querySelector("h2");
+    const lead = panel.querySelector(".modal-lead");
+    const login = document.createElement("div");
+    login.id = "cloudLoginBox";
+    title.textContent = "登录播放器账号";
+    lead.textContent = "云端遥控需要登录。登录后可选择账号下任意一台在线的播放器。";
+    login.append(title, lead, form);
+    const devices = document.createElement("div");
+    devices.id = "cloudDeviceBox";
+    devices.hidden = true;
+    devices.innerHTML = `<h2>选择终端</h2><p class="modal-lead">选择要遥控的播放器。离线的终端上线后会自动同步。</p>
+      <div class="cloud-device-list" id="cloudDeviceList"></div>
+      <div class="cloud-actions"><button type="button" id="cloudRefresh">刷新</button><button type="button" id="cloudLogout">退出登录</button></div>`;
+    panel.prepend(login, devices);
+    $("cloudRefresh").addEventListener("click", openCloudDevices);
+    $("cloudLogout").addEventListener("click", cloudLogout);
+
+    form.addEventListener("submit", async e => {
+      e.preventDefault();
+      const btn = form.querySelector("button");
+      btn.disabled = true;
+      $("adminMessage").textContent = "";
+      try {
+        await cloudLogin($("accountName").value.trim(), $("accountPassword").value);
+        $("accountPassword").value = "";
+        toast("登录成功", "i-music");
+        await cloudStart();
+      } catch (err) {
+        $("adminMessage").textContent = err.status === 400 ? "用户名或密码格式无效" : err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btnDevices").title = "选择终端 / 账号";
+  }
+
   // --- Init ---
   window.addEventListener("DOMContentLoaded", () => {
     startProgressTicker();
-    if (sharedCode) {
+    mountAiChat();
+    if (central) {
+      mountCloud();
+      cloudStart();
+    } else if (sharedCode) {
       pair(sharedCode);
     } else if (!key) {
       requireLanPair("请先在手机配对");
