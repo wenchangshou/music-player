@@ -28,7 +28,9 @@
   let searchRevision = 0;
   let searchDetail = null;
   const KIND_NAMES = { TRACK: "歌曲", ALBUM: "专辑", PLAYLIST: "歌单", ARTIST: "艺人" };
-  const SOURCE_NAMES = { tidal: "TIDAL", netease: "网易云", local: "本地" };
+  const SOURCE_NAMES = { tidal: "TIDAL", qobuz: "Qobuz", netease: "网易云", local: "本地" };
+  // 播放器未登录 Qobuz 时，「全部源」静默跳过它，只在单独选 Qobuz 时提示。
+  const QOBUZ_SIGNED_OUT = /登录 Qobuz/;
 
   function updateSearchPlaceholder() {
     const input = $("globalSearchInput");
@@ -64,7 +66,7 @@
   });
 
   function searchSources() {
-    return currentSearchSource === "all" ? ["tidal", "netease", "local"] : [currentSearchSource];
+    return currentSearchSource === "all" ? ["tidal", "qobuz", "netease", "local"] : [currentSearchSource];
   }
 
   function searchMessage(text, danger = false) {
@@ -136,7 +138,7 @@
     const jobs = searchSources().map(async source => {
       try {
         if (kind === "TRACK") {
-          const action = source === "tidal" ? "tidal-search" : source === "netease" ? "netease-search" : "local";
+          const action = source === "local" ? "local" : `${source}-search`;
           return (await call("library", { action, query: q })).tracks || [];
         }
         const items = source === "local"
@@ -144,6 +146,7 @@
           : (await call("library", { action: `${source}-collections`, kind, query: q })).collections || [];
         return items.map(item => ({ ...item, source, sourceName: currentSearchSource === "all" ? SOURCE_NAMES[source] : "" }));
       } catch (err) {
+        if (source === "qobuz" && currentSearchSource === "all" && QOBUZ_SIGNED_OUT.test(err.message)) return [];
         failures.push(`${SOURCE_NAMES[source]}：${err.message}`);
         return [];
       }
@@ -173,7 +176,7 @@
     if ($("searchAlbumAiCuratorCard")) $("searchAlbumAiCuratorCard").hidden = true;
     $("searchDetailTitle").textContent = `${KIND_NAMES[kind]} · ${item.title || item.name || ""}`;
     // Whole albums download through the device's TIDAL login, as in the app.
-    $("btnSearchDownloadAlbum").hidden = !(kind === "ALBUM" && item.source === "tidal");
+    $("btnSearchDownloadAlbum").hidden = !(kind === "ALBUM" && (item.source === "tidal" || item.source === "qobuz"));
     window.scrollTo({ top: 0 });
     searchMessage("正在加载…");
     try {
@@ -222,7 +225,9 @@
     const album = searchDetail.item;
     toast("正在向手机发送下载整张专辑请求…");
     try {
-      const res = await call("download", { album: String(album.id), quality: "BEST" });
+      const res = await call("download", album.source === "qobuz"
+        ? { source: "qobuz", album: String(album.id), quality: "BEST" }
+        : { album: String(album.id), quality: "BEST" });
       const skipped = res.skipped ? `，${res.skipped} 首已在下载队列或已下载` : "";
       toast(`已添加「${album.title || ""}」：${res.queued ?? 0} 首${skipped}`, "i-music");
     } catch (err) {

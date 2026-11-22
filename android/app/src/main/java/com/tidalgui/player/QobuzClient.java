@@ -32,9 +32,14 @@ final class QobuzClient {
     static final String API = "https://www.qobuz.com/api.json/0.2/";
     static final String PLAY = "https://play.qobuz.com";
     static final String PREFIX = "qobuz:";
-    /** 网易云占用 (2^52, 2^53)，Qobuz 用 (2^53, 2^53 + 2^52)。 */
-    private static final long ID_BASE = 1L << 53;
-    private static final long ID_END = ID_BASE + (1L << 52);
+    /**
+     * 网易云占用 (2^52, 2^53)，Qobuz 用 (2^51, 2^52)：都不超过 JavaScript 能精确表示的 2^53，网页遥控才能原样传回。
+     * 早期版本用过 (2^53, 2^53 + 2^52)，已保存的队列和下载仍按 {@link #LEGACY_BASE} 识别。
+     */
+    private static final long ID_BASE = 1L << 51;
+    private static final long ID_END = 1L << 52;
+    private static final long LEGACY_BASE = 1L << 53;
+    private static final long LEGACY_END = LEGACY_BASE + (1L << 52);
     static final String UA = "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Mobile Safari/537.36";
     private static final long SCRAPE_TTL_MS = 3L * 24 * 3600 * 1000;
 
@@ -59,12 +64,12 @@ final class QobuzClient {
 
     // --- 编号 ---
 
-    static boolean owns(long id) { return id > ID_BASE && id < ID_END; }
+    static boolean owns(long id) { return id > ID_BASE && id < ID_END || id > LEGACY_BASE && id < LEGACY_END; }
 
-    static long nativeId(long id) { return id - ID_BASE; }
+    static long nativeId(long id) { return id > LEGACY_BASE ? id - LEGACY_BASE : id - ID_BASE; }
 
     static long catalogueId(long id) throws IOException {
-        if (id <= 0 || id >= (1L << 52)) throw new IOException("Qobuz 曲目编号无效");
+        if (id <= 0 || id >= ID_BASE) throw new IOException("Qobuz 曲目编号无效");
         return ID_BASE + id;
     }
 
@@ -237,6 +242,14 @@ final class QobuzClient {
     }
 
     // --- 目录 ---
+
+    /** One track with its album, for downloads requested by id (web remote). */
+    TidalClient.Track track(long id) throws Exception {
+        JSONObject t = call("track/get", true, "track_id", String.valueOf(nativeId(id)));
+        List<TidalClient.Track> list = tracks(new JSONArray().put(t), null);
+        if (list.isEmpty()) throw new IOException("Qobuz 曲目不存在");
+        return list.get(0);
+    }
 
     List<TidalClient.Track> search(String query, int offset) throws Exception {
         JSONObject res = call("catalog/search", true, "query", query, "type", "tracks", "limit", "50", "offset", String.valueOf(offset));

@@ -1012,6 +1012,13 @@ public final class PlaybackService extends MediaSessionService {
                 .put("lyrics", track.isLocal() ? (track.payload.optString("lrc_uri").isEmpty()
                         ? (track.payload.optBoolean("lyrics_missing") ? "missing" : "none") : "saved") : "");
         if (trackNumber > 0) res.put("trackNumber", trackNumber);
+        if (track.isQobuz()) {
+            res.put("bitDepth", track.payload.optInt("bitDepth")).put("sampleRate", track.payload.optInt("sampleRate"));
+            String qobuzAlbum = track.payload.optString("qobuz_album");
+            if (!qobuzAlbum.isEmpty()) res.put("qobuzAlbum", QobuzClient.PREFIX + qobuzAlbum);
+            String year = track.payload.optString("year");
+            if (!year.isEmpty()) res.put("year", year);
+        }
         if (discNumber > 0) res.put("discNumber", discNumber);
         if (track.isLocal()) {
             String year = track.payload.optString("year");

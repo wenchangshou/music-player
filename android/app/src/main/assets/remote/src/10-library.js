@@ -295,7 +295,7 @@
   // look up by id, carry their title, artist and cover.
   function songRequest(track, mode) {
     const request = { action: "song", id: track.id, mode };
-    if (track.kind === "netease") {
+    if (track.kind === "netease" || track.kind === "qobuz") {
       request.track = { id: track.id, title: track.title, artist: track.artist, album: track.album, cover: track.cover };
     }
     return request;
@@ -359,6 +359,13 @@
     const titleWrap = li.querySelector(".track-title-wrap");
     li.querySelector(".track-title").textContent = track.title || "未知曲目";
 
+    if (track.kind === "qobuz" && track.bitDepth) {
+      const badge = document.createElement("span");
+      badge.className = "badge-tag";
+      badge.textContent = track.bitDepth > 16 ? `Hi-Res ${track.bitDepth}/${+(track.sampleRate / 1000).toFixed(1)}` : "CD";
+      titleWrap.appendChild(badge);
+    }
+
     if (track.lossless) {
       const badge = document.createElement("span");
       badge.className = "badge-tag";
@@ -392,7 +399,9 @@
       btnDl.hidden = false;
       btnDl.addEventListener("click", () => {
         toast("正在发送下载请求…");
-        call("download", { ids: [track.id], quality: "BEST" })
+        call("download", track.kind === "qobuz"
+          ? { source: "qobuz", ids: [track.id], quality: "BEST" }
+          : { ids: [track.id], quality: "BEST" })
           .then(() => toast(`已将「${track.title}」加入手机下载队列`, "i-music"))
           .catch(err => toast(`下载失败：${err.message}`, "i-trash"));
       });
@@ -414,6 +423,7 @@
       toast(`已设为下一首播放：${track.title}`);
     });
 
+    if (track.kind === "qobuz" || track.kind === "netease") li.querySelector(".btn-add-fav").hidden = true;
     li.querySelector(".btn-add-fav").addEventListener("click", () => {
       if (track.isLocal) {
         call("library", { action: "local-favorite", id: track.id });

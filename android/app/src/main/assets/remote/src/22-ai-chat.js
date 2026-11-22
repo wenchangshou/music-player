@@ -68,7 +68,7 @@
 
   function chatDescribe(item) {
     const kind = { album: "专辑", track: "单曲", artist: "艺人" }[item.type] || item.type;
-    const src = { local: "本地", tidal: "TIDAL", netease: "网易云" }[item.source] || item.source;
+    const src = { local: "本地", tidal: "TIDAL", qobuz: "Qobuz", netease: "网易云" }[item.source] || item.source;
     const parts = [`${item.ref} ${kind}|${src}`, item.title];
     if (item.artist && item.type !== "artist") parts.push(item.artist);
     if (item.type === "track" && item.album) parts.push(`《${item.album}》`);
@@ -105,7 +105,7 @@
     },
 
     async search_online({ query, kind = "album", source = "tidal" }) {
-      const src = source === "netease" ? "netease" : "tidal";
+      const src = source === "netease" || source === "qobuz" ? source : "tidal";
       const q = String(query || "").trim();
       if (!q) return "缺少 query";
       const k = String(kind).toLowerCase();
@@ -153,14 +153,17 @@
       const lines = [];
       const trackIds = [];
       for (const item of list.slice(0, 10)) {
-        if (item.source !== "tidal") {
+        if (item.source !== "tidal" && item.source !== "qobuz") {
           lines.push(`${item.ref}：${item.source === "local" ? "已在本地，无需下载" : "网易云暂不支持远程下载"}`);
           continue;
         }
-        if (item.type === "track") { trackIds.push(Number(item.id)); continue; }
-        if (item.type !== "album") { lines.push(`${item.ref}：艺人不能直接下载，请先查专辑`); continue; }
+        if (item.type === "track" && item.source === "tidal") { trackIds.push(Number(item.id)); continue; }
+        if (item.type === "artist") { lines.push(`${item.ref}：艺人不能直接下载，请先查专辑`); continue; }
         try {
-          const res = await call("download", { album: item.id, quality: "BEST" });
+          const req = item.source === "qobuz"
+            ? (item.type === "track" ? { source: "qobuz", ids: [Number(item.id)] } : { source: "qobuz", album: item.id })
+            : { album: item.id };
+          const res = await call("download", { ...req, quality: "BEST" });
           lines.push(`${item.ref}：「${item.title}」已加入 ${res.queued ?? 0} 首${res.skipped ? `，${res.skipped} 首已存在` : ""}`);
         } catch (err) {
           lines.push(`${item.ref}：下载失败（${err.message}）`);
@@ -197,10 +200,10 @@ ${playing}。
 
 工具：
 - search_local {"query":"关键词"}：搜机内本地曲库（离线可用，优先使用）。
-- search_online {"query":"艺人 专辑名","kind":"album|track|artist","source":"tidal|netease"}：在线搜索。TIDAL 音质最好且可下载。
+- search_online {"query":"艺人 专辑名","kind":"album|track|artist","source":"tidal|qobuz|netease"}：在线搜索。TIDAL 与 Qobuz 有 Hi-Res 且可下载，古典和爵士优先试 Qobuz。
 - album_tracks {"ref":"r3"}：查看专辑曲目；对艺人编号则列出其专辑。
 - play {"ref":"r3","queue":false}：播放专辑或单曲；queue=true 时单曲排到下一首。
-- download {"refs":["r3","r5"]}：把 TIDAL 专辑/单曲下载到播放器，最高音质。
+- download {"refs":["r3","r5"]}：把 TIDAL 或 Qobuz 的专辑/单曲下载到播放器，最高音质。
 
 规则：
 1. 需要信息时先只给 actions（say 可以简短说明在做什么），系统会把结果以「[工具结果]」发回给你，然后你再继续。
@@ -359,6 +362,7 @@ body.ai-chat-open .ai-chat-drawer { transform: none; }
 .ai-chat-card .n { font-size: 12.5px; color: var(--ink); opacity: .85; margin-top: 2px; }
 .ai-chat-card .b { display: inline-block; font-size: 10.5px; padding: 0 6px; border-radius: var(--radius-full); border: 1px solid var(--border-focus); color: var(--accent); margin-right: 6px; vertical-align: 1px; }
 .ai-chat-card .b.netease { color: #ff6b7a; border-color: rgba(255,107,122,.4); }
+.ai-chat-card .b.qobuz { color: #7fb2ff; border-color: rgba(127,178,255,.4); }
 .ai-chat-card .b.local { color: var(--gold); border-color: rgba(245,197,66,.4); }
 .ai-chat-card .acts { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
 .ai-chat-card .acts button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: var(--radius-full); border: 1px solid var(--border); background: transparent; color: var(--ink); cursor: pointer; }
@@ -394,7 +398,7 @@ body.ai-chat-open .ai-chat-drawer { transform: none; }
     if (!item) return null;
     const el = document.createElement("div");
     el.className = "ai-chat-card" + (item.type === "artist" ? " artist" : "");
-    const srcName = { local: "本地", tidal: "TIDAL", netease: "网易云" }[item.source] || "";
+    const srcName = { local: "本地", tidal: "TIDAL", qobuz: "Qobuz", netease: "网易云" }[item.source] || "";
     const kind = { album: "专辑", track: "单曲", artist: "艺人" }[item.type] || "";
     const sub = [kind, item.type !== "artist" ? item.artist : "", item.type === "track" ? item.album : "", item.year, item.count ? `${item.count} 首` : ""].filter(Boolean).join(" · ");
     el.innerHTML = `${item.cover ? `<img alt="" loading="lazy" decoding="async">` : `<div class="ph"><svg class="icon"><use href="#i-music"/></svg></div>`}
@@ -428,7 +432,7 @@ body.ai-chat-open .ai-chat-drawer { transform: none; }
     };
     if (item.type !== "artist") add("播放", () => CHAT_TOOLS.play({ ref: item.ref }));
     if (item.type === "track") add("下一首", () => CHAT_TOOLS.play({ ref: item.ref, queue: true }));
-    if (item.source === "tidal" && item.type !== "artist") add("下载", () => CHAT_TOOLS.download({ refs: [item.ref] }));
+    if ((item.source === "tidal" || item.source === "qobuz") && item.type !== "artist") add("下载", () => CHAT_TOOLS.download({ refs: [item.ref] }));
     if (item.source !== "local" && item.type !== "track") add("详情", () => {
       closeChat();
       showView("search");

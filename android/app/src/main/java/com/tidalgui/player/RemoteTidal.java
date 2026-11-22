@@ -44,6 +44,7 @@ final class RemoteTidal {
             }
             return downloads(playback, main, command);
         }
+        if ("download".equals(operation) && "qobuz".equals(command.optString("source"))) return qobuzDownload(playback, command);
         TidalClient api = main.run(() -> playback.client);
         if (api == null) throw new IOException("此设备尚未登录 TIDAL");
         if ("download".equals(operation)) return download(playback, api, command);
@@ -109,6 +110,32 @@ final class RemoteTidal {
             case 2: return "LOW";
             default: return "BEST";
         }
+    }
+
+    /** A Qobuz album ("album": "qobuz:…") or songs ("ids") into this device's download folder, with its Qobuz login. */
+    private static JSONObject qobuzDownload(PlaybackService playback, JSONObject command) throws Exception {
+        QobuzClient qobuz = playback.qobuz();
+        DownloadTasks.Resolve resolve = DownloadTasks.qobuz(qobuz);
+        if (resolve == null) throw new IOException("此设备尚未登录 Qobuz");
+        int quality = quality(command.optString("quality", "BEST"));
+        String album = QobuzClient.nativeCollection(command.optString("album"));
+        List<TidalClient.Track> items = new ArrayList<>();
+        if (!album.isEmpty()) {
+            if (!album.matches("[A-Za-z0-9-]{1,60}")) throw new IOException("无效的专辑");
+            JSONObject data = new JSONObject().put("id", QobuzClient.PREFIX + album).put("title", "");
+            items = qobuz.collectionTracks(new TidalClient.Collection(data, TidalClient.Collection.Kind.ALBUM), 0);
+        } else {
+            JSONArray ids = command.getJSONArray("ids");
+            if (ids.length() < 1 || ids.length() > 100) throw new IOException("每次可下载 1–100 首歌曲");
+            for (int i = 0; i < ids.length(); i++) {
+                long id = ids.getLong(i);
+                if (!QobuzClient.owns(id)) throw new IOException("不是 Qobuz 曲目");
+                items.add(qobuz.track(id));
+            }
+        }
+        if (items.isEmpty()) throw new IOException("暂无可下载的曲目");
+        int skipped = DownloadTasks.get(playback).add(items, "Qobuz", quality, MusicDownload.directory(playback), resolve);
+        return list(DownloadTasks.get(playback)).put("queued", items.size() - skipped).put("skipped", skipped);
     }
 
     private static JSONObject download(PlaybackService playback, TidalClient api, JSONObject command) throws Exception {

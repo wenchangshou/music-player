@@ -18,6 +18,10 @@ public class QobuzClientTest {
         assertFalse(QobuzClient.owns(NeteaseClient.catalogueId(59954169)));
         assertFalse(QobuzClient.owns(59954169));
         assertEquals(59954169, QobuzClient.nativeId(id));
+        assertTrue("web remote must get the id back exactly", id <= (1L << 53) - 1);
+        long legacy = (1L << 53) + 59954169;
+        assertTrue(QobuzClient.owns(legacy));
+        assertEquals(59954169, QobuzClient.nativeId(legacy));
     }
 
     @Test public void mapsAlbumTracks() throws Exception {
