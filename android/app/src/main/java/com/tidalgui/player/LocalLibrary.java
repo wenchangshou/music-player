@@ -381,6 +381,98 @@ final class LocalLibrary {
         return result;
     }
 
+    /** Whether a document id lies inside an authorized tree ("primary:" is a whole volume, otherwise a folder path). */
+    static boolean covers(String treeDocumentId, String documentId) {
+        if (treeDocumentId == null || documentId == null || treeDocumentId.isEmpty()) return false;
+        if (documentId.equals(treeDocumentId)) return true;
+        String prefix = treeDocumentId.endsWith(":") || treeDocumentId.endsWith("/") ? treeDocumentId : treeDocumentId + "/";
+        return documentId.startsWith(prefix);
+    }
+
+    /** "primary:Download/艺人/专辑/01. 歌.flac" for a file saved through MediaStore (Android 10+), else null. */
+    private String externalStorageId(Uri media) {
+        if (android.os.Build.VERSION.SDK_INT < 29 || !"media".equals(media.getAuthority())) return null;
+        try (Cursor cursor = context.getContentResolver().query(media, new String[]{
+                android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                android.provider.MediaStore.MediaColumns.VOLUME_NAME}, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst()) return null;
+            String path = cursor.getString(0);
+            String name = cursor.getString(1);
+            String volume = cursor.getString(2);
+            if (path == null || name == null) return null;
+            String root = volume == null || android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY.equals(volume)
+                    ? "primary" : volume.toUpperCase(Locale.ROOT);
+            return root + ":" + (path.endsWith("/") ? path : path + "/") + name;
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    /**
+     * Adds one saved file (e.g. a finished download) to the library when it lies inside an authorized
+     * music folder, without rescanning the folder. Ids match {@link #scan}, so a later full scan reuses
+     * the entry. Returns false when no authorized folder contains the file.
+     */
+    boolean ingest(Uri document) throws Exception {
+        if (document == null) return false;
+        String authority;
+        String documentId;
+        if (DocumentsContract.isDocumentUri(context, document)) {
+            authority = document.getAuthority();
+            documentId = DocumentsContract.getDocumentId(document);
+        } else {
+            authority = "com.android.externalstorage.documents";
+            documentId = externalStorageId(document);
+        }
+        if (documentId == null) return false;
+        Uri tree = null;
+        for (Uri root : folders()) {
+            if (authority != null && authority.equals(root.getAuthority())
+                    && covers(DocumentsContract.getTreeDocumentId(root), documentId)) {
+                tree = root;
+                break;
+            }
+        }
+        if (tree == null) return false;
+        Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, documentId);
+        long size = -1;
+        long modified = -1;
+        String name;
+        synchronized (fileOperations) {
+            try (Cursor cursor = context.getContentResolver().query(uri, new String[]{
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED}, null, null, null)) {
+                if (cursor == null || !cursor.moveToFirst()) return false;
+                name = cursor.getString(0);
+                if (!cursor.isNull(1)) size = cursor.getLong(1);
+                if (!cursor.isNull(2)) modified = cursor.getLong(2);
+            }
+            if (!audioName(name)) return false;
+            // Synced lyrics saved next to the song ("歌.lrc"), for path-style ids such as external storage.
+            String lrc = "";
+            int slash = documentId.lastIndexOf('/');
+            if (slash > 0) {
+                String lyricId = documentId.substring(0, slash + 1) + baseName(name) + ".lrc";
+                Uri lyric = DocumentsContract.buildDocumentUriUsingTree(tree, lyricId);
+                try (Cursor cursor = context.getContentResolver().query(lyric,
+                        new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID}, null, null, null)) {
+                    if (cursor != null && cursor.moveToFirst()) lrc = lyric.toString();
+                } catch (RuntimeException absent) {
+                    // No lyrics file.
+                }
+            }
+            TidalClient.Track inspected = inspect(context, uri, tree);
+            TidalClient.Track track = new TidalClient.Track(new JSONObject(inspected.payload.toString())
+                    .put("scan_size", size).put("scan_modified", modified).put("lrc_uri", lrc));
+            synchronized (this) {
+                if (!roots.contains(tree)) return false;
+                tracks.put(track.id, track);
+                save();
+            }
+        }
+        return true;
+    }
+
     synchronized TidalClient.Track latest(TidalClient.Track track) {
         TidalClient.Track current = tracks.get(track.id);
         return current == null ? track : current;

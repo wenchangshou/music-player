@@ -131,6 +131,15 @@ public final class PlaybackService extends MediaSessionService {
         settings = getSharedPreferences("tidal", MODE_PRIVATE);
         localLibrary = new LocalLibrary(this);
         DownloadTasks.get(this).attach(localLibrary);
+        // A finished download inside an authorized music folder joins the library right away,
+        // without waiting for 「更新音乐库」.
+        DownloadTasks.get(this).setSavedListener(document -> {
+            try {
+                if (localLibrary.ingest(document)) main.post(this::libraryChanged);
+            } catch (Exception unreadable) {
+                // Picked up by the next full scan instead.
+            }
+        });
         remoteSettings = getSharedPreferences("lan_remote", MODE_PRIVATE);
         remoteRequested = remoteSettings.getBoolean("enabled", false);
         remoteFiles = remoteSettings.getBoolean("files", false) && localLibrary.hasFolders();
@@ -1291,6 +1300,7 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     @Override public void onDestroy() {
+        DownloadTasks.get(this).setSavedListener(null);
         if (relay != null) relay.close();
         closeRemote();
         clearRemoteAuthorization();

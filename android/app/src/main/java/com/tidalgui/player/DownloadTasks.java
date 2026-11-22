@@ -256,6 +256,17 @@ final class DownloadTasks {
         return instance;
     }
 
+    /** Told about each finished download (after its cover and lyrics are saved), on the download thread. */
+    interface Saved {
+        void saved(Uri document);
+    }
+
+    private volatile Saved saved;
+
+    void setSavedListener(Saved listener) {
+        saved = listener;
+    }
+
     private final Context context;
     private final SharedPreferences preferences;
     private final DownloadManager system;
@@ -879,6 +890,8 @@ final class DownloadTasks {
             // Best effort: the song counts as downloaded either way.
             MusicDownload.saveExtras(context, job, audio.format, directory, result.document, resolve);
             synchronized (this) { revision++; }
+            Saved listener = saved;
+            if (listener != null && result.document != null) listener.saved(result.document);
         } catch (Exception error) {
             synchronized (this) {
                 if (!current(job, attempt)) return;
