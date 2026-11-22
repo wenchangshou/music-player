@@ -1,6 +1,7 @@
   // --- Init ---
   window.addEventListener("DOMContentLoaded", () => {
     startProgressTicker();
+    mountAiChat();
     if (sharedCode) {
       pair(sharedCode);
     } else if (!key) {

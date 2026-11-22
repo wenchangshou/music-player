@@ -56,6 +56,7 @@ public final class MainActivity extends UiKit {
     final ImportExport importExport = new ImportExport(this);
     final NowPlayingScreen nowPlaying = new NowPlayingScreen(this);
     final AiScreens aiScreens = new AiScreens(this);
+    final AiChatScreens aiChat = new AiChatScreens(this);
     final ForYouScreens forYou = new ForYouScreens(this);
 
     static final int IMPORT_SESSION = 1;
@@ -572,6 +573,7 @@ public final class MainActivity extends UiKit {
             case ACCOUNT: settingsScreens.tidalSettings(); break;
             default: break;
         }
+        aiChat.addFab(listStage);
         nowPlaying.buildMini();
         buildNav();
         root.requestApplyInsets();

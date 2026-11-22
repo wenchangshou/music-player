@@ -8,7 +8,7 @@
   const AI_CACHE_PREFIX = "tidal_ai_c1_";
   const AI_BUDGET_KEY = "tidal_ai_budget";
   // 每个场景每小时最多调用次数，防止自动触发的功能失控消耗额度。
-  const AI_BUDGETS = { autodj: 10, bubble: 20, notes: 30, album: 30, search: 20, mood: 20, genre: 80, dlrec: 10, profile: 6, test: 10, default: 30 };
+  const AI_BUDGETS = { autodj: 10, bubble: 20, notes: 30, album: 30, search: 20, mood: 20, genre: 80, dlrec: 10, profile: 6, chat: 120, test: 10, default: 30 };
 
   const PROVIDER_PRESETS = {
     ark: { endpoint: "https://ark.cn-beijing.volces.com/api/v3", model: "deepseek-v4-1-flash-261017" },
