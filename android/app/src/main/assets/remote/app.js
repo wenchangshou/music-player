@@ -7529,7 +7529,7 @@ ${lines.join("\n")}
     if (!cloudDevices.length) {
       const empty = document.createElement("p");
       empty.className = "modal-lead";
-      empty.textContent = "这个账号下还没有终端。请在播放器的「设置 › 设备与连接」里登录同一账号。";
+      empty.textContent = "这个账号下还没有终端。请在播放器的首页或「音源」页登录同一个播放器账号。";
       list.append(empty);
       return;
     }
