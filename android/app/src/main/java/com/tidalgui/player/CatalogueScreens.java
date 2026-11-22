@@ -236,13 +236,21 @@ final class CatalogueScreens {
         name.setPadding(0, ui.dp(2), 0, ui.dp(4));
         info.addView(name);
         if (!item.subtitle.isEmpty()) info.addView(ui.single(item.subtitle, 13, MUTED, false));
-        if (item.kind == TidalClient.Collection.Kind.ALBUM && !item.isNetease()) {
-            Button download = ui.withIcon(ui.secondary("下载专辑",
-                    () -> ui.downloadScreens.chooseTidalDownload(item, java.util.Collections.emptyList())), "download", ACCENT);
+        Button download = null;
+        if (item.kind == TidalClient.Collection.Kind.ALBUM) {
+            Button album = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadAlbum(item)), "download", ACCENT);
             ui.downloadScreens.mark(() -> {
                 int saved = ui.downloaded == null ? 0 : ui.downloaded.album(item);
-                download.setText(saved > 0 ? "已下载 " + saved + " 首 · 继续下载" : "下载专辑");
+                album.setText(saved > 0 ? "已下载 " + saved + " 首 · 继续下载" : "下载专辑");
             });
+            download = album;
+        } else if (item.kind == TidalClient.Collection.Kind.PLAYLIST && item.isNetease()) {
+            download = ui.withIcon(ui.secondary("下载歌单", () -> ui.downloadScreens.downloadPlaylist(item)), "download", ACCENT);
+        } else if (artist) {
+            download = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadArtistAlbums(item, artistAlbums(item))),
+                    "download", ACCENT);
+        }
+        if (download != null) {
             LinearLayout.LayoutParams chip = new LinearLayout.LayoutParams(-2, ui.dp(36));
             chip.topMargin = ui.dp(12);
             info.addView(download, chip);
@@ -258,6 +266,20 @@ final class CatalogueScreens {
                     : item.kind == TidalClient.Collection.Kind.PLAYLIST ? "歌单曲目"
                     : item.kind == TidalClient.Collection.Kind.MIX ? "混音曲目" : "专辑曲目");
         }
+    }
+
+    /** The artist's albums shown on its page: 网易云 lists them with the songs, TIDAL in its details. */
+    List<TidalClient.Collection> artistAlbums(TidalClient.Collection artist) {
+        List<TidalClient.Collection> albums = new ArrayList<>();
+        if (artist.isNetease()) {
+            for (TidalClient.Collection item : ui.collections) {
+                if (item.kind == TidalClient.Collection.Kind.ALBUM) albums.add(item);
+            }
+        } else if (artistDetails != null) {
+            albums.addAll(artistDetails.albums);
+            albums.addAll(artistDetails.singles);
+        }
+        return albums;
     }
 
     void artistSection(String title, List<TidalClient.Collection> items) {
@@ -321,12 +343,12 @@ final class CatalogueScreens {
     void showTracks(List<TidalClient.Track> source, boolean favoriteList, int maximumVisible) {
         List<TidalClient.Track> downloadable = new ArrayList<>();
         for (TidalClient.Track track : source) {
-            if (track.needsTidal()) downloadable.add(track);
+            if (DownloadScreens.downloadable(track)) downloadable.add(track);
         }
         Button all = ui.withIcon(ui.primary("全部播放", () -> playList(source, 0, false)), "play", BG);
         Button random = ui.withIcon(ui.secondary("随机", () -> playList(source, 0, true)), "shuffle", ACCENT);
         ui.content.addView(downloadable.size() > 1
-                ? ui.toolbar(all, random, ui.withIcon(ui.secondary("多选下载", () -> ui.downloadScreens.selectTidalDownloads(downloadable)), "download", ACCENT))
+                ? ui.toolbar(all, random, ui.withIcon(ui.secondary("多选下载", () -> ui.downloadScreens.selectDownloads(downloadable)), "download", ACCENT))
                 : ui.toolbar(all, random));
         boolean local = !source.isEmpty() && source.get(0).isLocal();
         int limit = Math.min(source.size(), maximumVisible);

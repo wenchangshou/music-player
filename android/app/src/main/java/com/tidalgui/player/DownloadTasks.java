@@ -177,6 +177,8 @@ final class DownloadTasks {
         long systemId;
         long bytes;
         long total = -1;
+        /** When the download last ended (completed, failed or cancelled), epoch millis; 0 while running. */
+        long finished;
         Uri document;
         Future<?> worker;
         int attempt;
@@ -216,6 +218,7 @@ final class DownloadTasks {
             batch = saved.optString("batch");
             order = saved.optInt("order", Integer.MAX_VALUE);
             hidden = saved.optBoolean("hidden");
+            finished = saved.optLong("finished");
         }
 
         JSONObject json() throws Exception {
@@ -226,7 +229,7 @@ final class DownloadTasks {
                     .put("albumId", albumId).put("albumTitle", albumTitle).put("batch", batch)
                     .put("albumArtist", albumArtist).put("version", version).put("cover", cover).put("totalTracks", totalTracks).put("date", date).put("resolution", resolution).put("verifiedLossless", verifiedLossless).put("checkedDash", checkedDash).put("number", number)
                     .put("disc", disc).put("volumes", volumes)
-                    .put("order", order).put("hidden", hidden).put("adopted", adopted);
+                    .put("order", order).put("hidden", hidden).put("adopted", adopted).put("finished", finished);
         }
 
         boolean active() {
@@ -743,6 +746,255 @@ final class DownloadTasks {
         save();
     }
 
+    /** Why a download failed, which decides the fix offered for it. */
+    enum Failure {
+        /** The chosen quality is not available: retry at a lower one. */
+        QUALITY("音质不满足"),
+        /** Needs a membership, a purchase or account rights: try the other source. */
+        MEMBER("需会员或权限"),
+        /** No copyright, taken down or not in this region: try the other source. */
+        UNAVAILABLE("无版权或不可用"),
+        /** Network and everything else: retry as is. */
+        OTHER("其他原因");
+
+        final String label;
+
+        Failure(String label) { this.label = label; }
+    }
+
+    static Failure failure(String error) {
+        if (error == null) return Failure.OTHER;
+        if (error.contains("曲目不可用") || error.contains("版权") || error.contains("下架")) return Failure.UNAVAILABLE;
+        if (error.contains("试听") || error.contains("会员") || error.contains("拒绝了当前会话")) return Failure.MEMBER;
+        if (error.contains("未满足所选") || error.contains("无损音源") || error.contains("只返回")
+                || error.contains("无法确认 Max")) return Failure.QUALITY;
+        return Failure.OTHER;
+    }
+
+    /** The next quality down (Max or 最高可用 → High → Low → Low 96k); -1 below the lowest. */
+    static int lowerQuality(int quality) {
+        switch (quality) {
+            case HIGHEST: return 1;
+            case 3: return 0;
+            case 0: return 1;
+            case 1: return 2;
+            default: return -1;
+        }
+    }
+
+    /** The other catalogue to look for a song in when this one cannot provide it. */
+    static String otherSource(String source) {
+        return "网易云".equals(source) ? "TIDAL" : "网易云";
+    }
+
+    /** A new download in place of a failed or cancelled one, keeping its album, folder and place in the album. */
+    private Job successor(Job from, long track, String title, String artist, String source, int quality) {
+        Job job = new Job(UUID.randomUUID().toString(), track, title, artist, source, quality, from.directory);
+        job.albumId = from.albumId;
+        job.albumTitle = from.albumTitle;
+        job.albumArtist = from.albumArtist;
+        job.version = from.version;
+        job.cover = from.cover;
+        job.number = from.number;
+        job.disc = from.disc;
+        job.volumes = from.volumes;
+        job.totalTracks = from.totalTracks;
+        job.date = from.date;
+        job.batch = from.batch;
+        job.order = from.order;
+        return job;
+    }
+
+    /** Download a failed song again at {@code quality}; false when it is not failed or cancelled. */
+    synchronized boolean retryAt(String id, int quality, Resolve resolve) {
+        Job old = jobs.get(id);
+        if (old == null || quality < 0 || (old.state != State.FAILED && old.state != State.CANCELLED)) return false;
+        Job job = successor(old, old.track, old.title, old.artist, old.source, quality);
+        jobs.remove(id);
+        jobs.put(job.id, job);
+        submit(job, resolve);
+        save();
+        return true;
+    }
+
+    /**
+     * Download {@code track} from {@code source} instead of the failed song {@code id}: the file
+     * keeps the failed one's album folder, track number and place in its album group.
+     */
+    synchronized boolean replace(String id, TidalClient.Track track, String source, Resolve resolve) {
+        Job old = jobs.get(id);
+        if (old == null || (old.state != State.FAILED && old.state != State.CANCELLED)) return false;
+        Job job = successor(old, track.id, track.title, track.artist, source, old.quality);
+        String version = track.payload.optString("version");
+        if (!version.isEmpty() && !"null".equals(version)) job.version = version.trim();
+        if (job.cover.isEmpty()) job.cover = track.cover;
+        jobs.remove(id);
+        jobs.put(job.id, job);
+        submit(job, resolve);
+        save();
+        return true;
+    }
+
+    synchronized Job job(String id) {
+        return jobs.get(id);
+    }
+
+    synchronized List<Job> batch(String batch) {
+        List<Job> result = new ArrayList<>();
+        if (batch == null || batch.isEmpty()) return result;
+        for (Job job : jobs.values()) if (batch.equals(job.batch)) result.add(job);
+        java.util.Collections.sort(result, (a, b) -> Integer.compare(a.order, b.order));
+        return result;
+    }
+
+    /** Problems found in a downloaded album by {@link #checkAlbum}. */
+    static final class AlbumCheck {
+        int total;
+        int complete;
+        int active;
+        final List<String> notSaved = new ArrayList<>();
+        final List<String> missingFiles = new ArrayList<>();
+        final List<String> incompleteTags = new ArrayList<>();
+        /** e.g. "第 1 碟缺 3、5 号" or "7 号重复". */
+        final List<String> numbering = new ArrayList<>();
+
+        boolean ok() {
+            return notSaved.isEmpty() && missingFiles.isEmpty() && incompleteTags.isEmpty() && numbering.isEmpty();
+        }
+
+        /** Something a repair can fix (numbering problems need a different download). */
+        boolean repairable() {
+            return !notSaved.isEmpty() || !missingFiles.isEmpty() || !incompleteTags.isEmpty();
+        }
+
+        String summary() {
+            if (active > 0) return "还有 " + active + " 首在下载，完成后再检查";
+            if (ok()) return "完整 · " + complete + "/" + total + " 首，标签与封面齐全";
+            StringBuilder text = new StringBuilder("已保存 " + complete + "/" + total + " 首");
+            part(text, "未下载", notSaved);
+            part(text, "文件丢失", missingFiles);
+            part(text, "标签或封面不完整", incompleteTags);
+            if (!numbering.isEmpty()) text.append("\n曲目号：").append(android.text.TextUtils.join("；", numbering));
+            return text.toString();
+        }
+
+        private static void part(StringBuilder text, String label, List<String> names) {
+            if (names.isEmpty()) return;
+            text.append("\n").append(label).append(" ").append(names.size()).append(" 首：");
+            int shown = Math.min(6, names.size());
+            for (int i = 0; i < shown; i++) text.append(i == 0 ? "" : "、").append(names.get(i));
+            if (names.size() > shown) text.append(" 等");
+        }
+
+        JSONObject json() throws org.json.JSONException {
+            return new JSONObject().put("total", total).put("complete", complete).put("active", active)
+                    .put("ok", ok()).put("repairable", repairable()).put("summary", summary())
+                    .put("notSaved", notSaved.size()).put("missingFiles", missingFiles.size())
+                    .put("incompleteTags", incompleteTags.size()).put("numbering", numbering.size());
+        }
+    }
+
+    /**
+     * Check a downloaded album: every song saved, its file still there with tags and cover, and
+     * track numbers without gaps or repeats on each disc. Reads the files: not on the main thread.
+     */
+    AlbumCheck checkAlbum(String batch) {
+        AlbumCheck check = new AlbumCheck();
+        List<Job> album = batch(batch);
+        check.total = album.size();
+        Map<Integer, java.util.TreeMap<Integer, Integer>> discs = new java.util.TreeMap<>();
+        Map<Integer, Integer> discTotals = new java.util.HashMap<>();
+        for (Job job : album) {
+            if (job.active()) {
+                check.active++;
+                continue;
+            }
+            if (job.state != State.COMPLETE) {
+                check.notSaved.add(job.title);
+                continue;
+            }
+            Uri file = available(job);
+            if (file == null) {
+                check.missingFiles.add(job.title);
+                continue;
+            }
+            check.complete++;
+            if (!job.adopted) {
+                try (java.io.InputStream input = context.getContentResolver().openInputStream(file)) {
+                    if (input != null && !AudioTags.complete(input)) check.incompleteTags.add(job.title);
+                } catch (Exception unreadable) {
+                    check.incompleteTags.add(job.title);
+                }
+            }
+            if (job.number > 0) {
+                int disc = Math.max(1, job.disc);
+                java.util.TreeMap<Integer, Integer> numbers = discs.get(disc);
+                if (numbers == null) discs.put(disc, numbers = new java.util.TreeMap<>());
+                Integer seen = numbers.get(job.number);
+                numbers.put(job.number, seen == null ? 1 : seen + 1);
+                if (job.totalTracks > 0) discTotals.put(disc, Math.max(job.totalTracks, discTotals.containsKey(disc) ? discTotals.get(disc) : 0));
+            }
+        }
+        boolean several = discs.size() > 1;
+        for (Map.Entry<Integer, java.util.TreeMap<Integer, Integer>> disc : discs.entrySet()) {
+            java.util.TreeMap<Integer, Integer> numbers = disc.getValue();
+            String prefix = several ? "第 " + disc.getKey() + " 碟" : "";
+            List<String> repeated = new ArrayList<>();
+            for (Map.Entry<Integer, Integer> number : numbers.entrySet()) {
+                if (number.getValue() > 1) repeated.add(String.valueOf(number.getKey()));
+            }
+            if (!repeated.isEmpty()) check.numbering.add(prefix + android.text.TextUtils.join("、", repeated) + " 号重复");
+            // Only songs that were never part of the download count as gaps: failed ones are listed above.
+            Integer last = discTotals.get(disc.getKey());
+            int end = Math.max(numbers.lastKey(), last == null ? 0 : last);
+            if (end - numbers.size() > 30) continue;
+            List<String> gaps = new ArrayList<>();
+            for (int n = 1; n <= end; n++) {
+                if (!numbers.containsKey(n) && !numberedIn(album, disc.getKey(), n)) gaps.add(String.valueOf(n));
+            }
+            if (!gaps.isEmpty()) check.numbering.add(prefix + "缺 " + android.text.TextUtils.join("、", gaps) + " 号");
+        }
+        return check;
+    }
+
+    private static boolean numberedIn(List<Job> album, int disc, int number) {
+        for (Job job : album) if (Math.max(1, job.disc) == disc && job.number == number) return true;
+        return false;
+    }
+
+    /**
+     * Fix what {@link #checkAlbum} finds: download failed, cancelled and missing songs again, and
+     * re-check saved ones, which redownloads untagged files and adds a missing cover or lyrics.
+     * {@code resolve} gives the source of each song; returns how many songs it acted on.
+     */
+    interface Sources {
+        /** The download source for "TIDAL" or "网易云"; null when it is not connected. */
+        Resolve of(String source);
+    }
+
+    int repairAlbum(String batch, Sources resolve) {
+        // Files are looked at outside the lock, as in checkFiles: storage can be slow.
+        List<Job> album = batch(batch);
+        java.util.Set<Job> missing = new java.util.HashSet<>();
+        for (Job job : album) if (job.state == State.COMPLETE && available(job) == null) missing.add(job);
+        int count = 0;
+        synchronized (this) {
+            for (Job job : album) {
+                if (jobs.get(job.id) != job || job.active()) continue;
+                Resolve source = resolve.of(job.source);
+                if (source == null) continue;
+                if (job.state == State.COMPLETE && !missing.contains(job)) verify(job, source);
+                else {
+                    job.document = null;
+                    reset(job, job.directory, source);
+                }
+                count++;
+            }
+            save();
+        }
+        return count;
+    }
+
     /** Release date from the album or the track's album, e.g. "2004-01-01"; "" when unknown. */
     private static String releaseDate(TidalClient.Track track, TidalClient.Collection album) {
         JSONObject release = track.payload.optJSONObject("album");
@@ -804,6 +1056,13 @@ final class DownloadTasks {
 
     private void submit(Job job, Resolve resolve) {
         int attempt = ++job.attempt;
+        if (PureLocal.on()) {
+            // No network in pure local mode: wait, and continue when it is turned off (see release).
+            job.state = State.CANCELLED;
+            job.error = HELD;
+            job.worker = null;
+            return;
+        }
         job.worker = queue.submit(() -> run(job, attempt, resolve));
     }
 
@@ -1006,6 +1265,61 @@ final class DownloadTasks {
         }
     }
 
+    /** The error of downloads paused by pure local mode; they continue when it is turned off. */
+    static final String HELD = "纯本地模式，已暂停";
+
+    /** The error of downloads the user paused with 「全部暂停」. */
+    static final String PAUSED = "已暂停";
+
+    /** Paused by the user or by pure local mode: not a failure, continues with 「全部继续」. */
+    static boolean paused(Job job) {
+        return job.state == State.CANCELLED && (PAUSED.equals(job.error) || HELD.equals(job.error));
+    }
+
+    /** Pause every unfinished download for pure local mode. Returns how many were paused. */
+    synchronized int hold() {
+        return hold(HELD);
+    }
+
+    /** 「全部暂停」: stop every unfinished download, to continue later with {@link #resumeAll}. */
+    synchronized int pauseAll() {
+        return hold(PAUSED);
+    }
+
+    private int hold(String reason) {
+        int held = 0;
+        for (Job job : jobs.values()) {
+            if (!job.active()) continue;
+            cancel(job.id);
+            job.error = reason;
+            held++;
+        }
+        if (held > 0) save();
+        return held;
+    }
+
+    /** Continue the downloads {@link #hold} paused, each from its own source when it is connected. */
+    synchronized int release(Sources sources) {
+        return release(HELD, sources);
+    }
+
+    /** 「全部继续」: continue every paused download (also those pure local mode paused). */
+    synchronized int resumeAll(Sources sources) {
+        return release(PAUSED, sources) + release(HELD, sources);
+    }
+
+    private int release(String reason, Sources sources) {
+        int resumed = 0;
+        for (Job job : new ArrayList<>(jobs.values())) {
+            if (job.state != State.CANCELLED || !reason.equals(job.error)) continue;
+            Resolve resolve = sources.of(job.source);
+            if (resolve == null) continue;
+            retry(job.id, job.directory, resolve);
+            resumed++;
+        }
+        return resumed;
+    }
+
     synchronized void cancel(String id) {
         Job job = jobs.get(id);
         if (job == null || !job.active()) return;
@@ -1109,6 +1423,8 @@ final class DownloadTasks {
             item.resolution = job.resolution;
             item.batch = job.batch;
             item.order = job.order;
+            item.finished = job.finished;
+            item.cover = job.cover;
             copy.add(0, item);
         }
         return copy;
@@ -1168,6 +1484,11 @@ final class DownloadTasks {
 
     private void save() {
         JSONArray data = new JSONArray();
+        long now = System.currentTimeMillis();
+        for (Job job : jobs.values()) {
+            if (job.active()) job.finished = 0;
+            else if (job.finished == 0) job.finished = now;
+        }
         try {
             for (Job job : jobs.values()) data.put(job.json());
             preferences.edit().putString("jobs", data.toString()).apply();

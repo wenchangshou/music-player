@@ -42,6 +42,10 @@ final class LocalLibraryScreens {
         }
         if (ui.playback == null) return;
         LocalLibrary library = ui.playback.localLibrary;
+        if (ui.localSmart != null) {
+            ui.libraryScreens.smartPage(library);
+            return;
+        }
         List<TidalClient.Track> tracks = library.search("", ui.localPlaylist);
         if (ui.localPlaylist != null || ui.localGroup != null) {
             if (ui.localGroup != null) {
@@ -85,6 +89,7 @@ final class LocalLibraryScreens {
         if (ui.localTab == 2) {
             ui.content.addView(ui.toolbar(ui.withIcon(ui.secondary("新建歌单", () -> newLocalPlaylist(null)), "plus", ACCENT),
                     ui.secondary("导入 M3U", ui.importExport::pickPlaylistSource)));
+            ui.libraryScreens.smartSection();
             for (String name : library.playlists()) {
                 ui.content.addView(ui.entry(name, library.search("", name).size() + " 首歌曲", "", () -> {
                     ui.localPlaylist = name;
@@ -95,6 +100,8 @@ final class LocalLibraryScreens {
             LinearLayout empty = ui.panel("添加本地音乐", "导入歌曲，或授权音乐目录扫描其中的音频文件。");
             empty.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder), "folder", BG),
                     ui.secondary("选择音频文件", ui.importExport::pickAudio)));
+        } else if (ui.localTab == LibraryScreens.FOLDER_TAB) {
+            ui.libraryScreens.folderTab(library, tracks);
         } else if (ui.localTab == 0) {
             sortLocal(tracks);
             ui.catalogueScreens.showTracks(tracks, false);
@@ -177,6 +184,8 @@ final class LocalLibraryScreens {
         labels.add("已下载");
         if (library != null && library.hasFolders()) labels.add(ui.localBusy ? "正在扫描…" : "更新音乐库");
         labels.add("补全歌词");
+        labels.add("聆听统计");
+        labels.add("重复歌曲");
         new AlertDialog.Builder(ui).setTitle("音乐库")
                 .setItems(labels.toArray(new String[0]), (dialog, which) -> {
                     String choice = labels.get(which);
@@ -185,6 +194,10 @@ final class LocalLibraryScreens {
                         ui.open(Page.OFFLINE);
                     } else if ("更新音乐库".equals(choice) && library != null) {
                         ui.importExport.scanDirectories(library.folders());
+                    } else if ("聆听统计".equals(choice)) {
+                        ui.openTool(Page.STATS);
+                    } else if ("重复歌曲".equals(choice)) {
+                        ui.openTool(Page.DUPLICATES);
                     } else if (choice.startsWith("正在")) {
                         ui.toast("正在扫描音乐…");
                     } else {

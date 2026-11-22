@@ -60,7 +60,10 @@ final class TrackExtras {
         if (ui.playback == null) return;
         String playlist = ui.page == Page.LOCAL ? ui.localPlaylist : null;
         String remove = playlist == null ? "从音乐库移除" : "从歌单移除";
-        String[] options = {"下一首播放", "追加到队列", "加入本地歌单", "下载/匹配歌词", remove};
+        // Pure local mode: no online lyrics search; the item reads as unavailable rather than vanishing,
+        // so the positions of the others stay the same.
+        String[] options = {"下一首播放", "追加到队列", "加入本地歌单",
+                PureLocal.on(ui) ? "下载/匹配歌词（纯本地模式下不可用）" : "下载/匹配歌词", remove};
         new AlertDialog.Builder(ui).setTitle(track.title)
                 .setItems(options, (dialog, choice) -> {
                     if (ui.playback == null) return;
@@ -80,7 +83,8 @@ final class TrackExtras {
                                     }
                                 }).show();
                     } else if (choice == 3) {
-                        downloadLyricsDialog(track);
+                        if (PureLocal.on(ui)) ui.toast("纯本地模式下不联网查找歌词");
+                        else downloadLyricsDialog(track);
                     } else {
                         ui.playback.localLibrary.remove(playlist, track.id);
                         if (playlist == null) ui.playback.fileDeleted(track.id);

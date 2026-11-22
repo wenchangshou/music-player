@@ -162,6 +162,7 @@ final class RemoteLibrary {
                 if (track == null || track.id != id) throw new IOException("当前歌曲已切换");
                 JSONObject words = track.isLocal()
                         ? LocalMusicFiles.lyrics(player.getContentResolver(), library.latest(track))
+                        : PureLocal.on() ? new JSONObject()
                         : track.isNetease()
                         ? player.netease().lyrics(id)
                         : account(player, main).lyrics(id);
@@ -211,6 +212,7 @@ final class RemoteLibrary {
 
     private static JSONObject tidal(PlaybackService player, Dispatcher main, JSONObject input,
             String action, String query, int offset, long id) throws Exception {
+        if (PureLocal.on()) throw new IOException("该设备处于纯本地模式，不使用网络");
         if (action.startsWith("netease-")) {
             NeteaseClient netease = player.netease();
             switch (action) {
