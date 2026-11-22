@@ -122,7 +122,8 @@ final class TidalClient {
         boolean isWebdav() { return !webdavUrl.isEmpty(); }
         boolean isSmb() { return !smbUrl.isEmpty(); }
         boolean isNetease() { return NeteaseClient.owns(id); }
-        boolean needsTidal() { return !isLocal() && !isNetease() && !isWebdav() && !isSmb(); }
+        boolean isQobuz() { return QobuzClient.owns(id); }
+        boolean needsTidal() { return !isLocal() && !isNetease() && !isQobuz() && !isWebdav() && !isSmb(); }
 
     }
 
@@ -142,6 +143,8 @@ final class TidalClient {
         final int volumes;
 
         enum Kind { ALBUM, PLAYLIST, ARTIST, MIX }
+
+        boolean isQobuz() { return QobuzClient.ownsCollection(id); }
 
         boolean isNetease() {
             try {

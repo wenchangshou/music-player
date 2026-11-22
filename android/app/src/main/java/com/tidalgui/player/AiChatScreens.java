@@ -233,7 +233,8 @@ final class AiChatScreens {
 
         LinearLayout text = ui.column();
         text.setPadding(ui.dp(12), 0, 0, 0);
-        int badge = "local".equals(item.source) ? GOLD : "netease".equals(item.source) ? 0xffff6b7a : ACCENT;
+        int badge = "local".equals(item.source) ? GOLD : "netease".equals(item.source) ? 0xffff6b7a
+                : "qobuz".equals(item.source) ? 0xff7fb2ff : ACCENT;
         TextView src = ui.text(AiChat.sourceName(item.source) + " · " + AiChat.kindName(item.type), 10, badge, true);
         text.addView(src);
         TextView name = ui.text(item.title, 14, INK, true);
@@ -464,6 +465,7 @@ final class AiChatScreens {
         item.album = t.album;
         item.cover = t.cover;
         item.duration = DownloadTasks.length(t);
+        item.year = t.payload.optString("year");
         item.track = t;
         return item;
     }
@@ -491,15 +493,18 @@ final class AiChatScreens {
         if (query == null || query.trim().isEmpty()) return "缺少 query";
         if (ui.playback == null) return "播放服务未就绪";
         boolean netease = "netease".equals(source);
-        String src = netease ? "netease" : "tidal";
+        boolean qobuz = "qobuz".equals(source);
+        String src = netease ? "netease" : qobuz ? "qobuz" : "tidal";
+        if (qobuz && !ui.playback.qobuz().signedIn()) return "尚未登录 Qobuz";
         List<AiChat.Item> out = new ArrayList<>();
         if ("track".equals(kind)) {
-            List<TidalClient.Track> tracks = netease ? ui.playback.netease().search(query, 0) : tidal().search(query, 0);
+            List<TidalClient.Track> tracks = netease ? ui.playback.netease().search(query, 0)
+                    : qobuz ? ui.playback.qobuz().search(query, 0) : tidal().search(query, 0);
             for (TidalClient.Track t : tracks.subList(0, Math.min(12, tracks.size()))) out.add(trackItem(t, src));
         } else {
             TidalClient.Collection.Kind k = "artist".equals(kind) ? TidalClient.Collection.Kind.ARTIST : TidalClient.Collection.Kind.ALBUM;
             List<TidalClient.Collection> list = netease ? ui.playback.netease().collections(query, k, 0)
-                    : tidal().collections(query, k, 0, false);
+                    : qobuz ? ui.playback.qobuz().collections(query, k, 0) : tidal().collections(query, k, 0, false);
             for (TidalClient.Collection c : list.subList(0, Math.min(10, list.size()))) out.add(collectionItem(c, src));
         }
         return AiChat.describeAll(out, "无结果");
@@ -511,6 +516,7 @@ final class AiChatScreens {
         if (item.collection == null) return new ArrayList<>();
         List<TidalClient.Track> tracks = "netease".equals(item.source)
                 ? ui.playback.netease().collectionTracks(item.collection, 0)
+                : "qobuz".equals(item.source) ? ui.playback.qobuz().collectionTracks(item.collection, 0)
                 : tidal().collectionTracks(item.collection, 0);
         item.tracks = tracks;
         item.count = tracks.size();
@@ -521,8 +527,8 @@ final class AiChatScreens {
         AiChat.Item item = chat.items.get(ref);
         if (item == null) return "未知编号 " + ref;
         if ("artist".equals(item.type)) {
-            List<TidalClient.Collection> albums = "netease".equals(item.source)
-                    ? ui.playback.netease().artistAlbums(item.id) : tidal().artistAlbums(item.id);
+            List<TidalClient.Collection> albums = "netease".equals(item.source) ? ui.playback.netease().artistAlbums(item.id)
+                    : "qobuz".equals(item.source) ? ui.playback.qobuz().artistAlbums(item.id) : tidal().artistAlbums(item.id);
             List<AiChat.Item> out = new ArrayList<>();
             for (TidalClient.Collection c : albums.subList(0, Math.min(20, albums.size()))) out.add(collectionItem(c, item.source));
             return AiChat.describeAll(out, "该艺人暂无专辑");
@@ -576,11 +582,13 @@ final class AiChatScreens {
             if ("artist".equals(item.type)) { out.append("艺人不能直接下载，请先查专辑"); continue; }
             try {
                 boolean netease = "netease".equals(item.source);
-                DownloadTasks.Resolve resolve = ui.downloadScreens.downloadResolver(netease ? "网易云" : "TIDAL");
-                if (resolve == null) throw new java.io.IOException(netease ? "网易云接口未配置" : "尚未登录 TIDAL");
+                boolean qobuz = "qobuz".equals(item.source);
+                String name = netease ? "网易云" : qobuz ? "Qobuz" : "TIDAL";
+                DownloadTasks.Resolve resolve = ui.downloadScreens.downloadResolver(name);
+                if (resolve == null) throw new java.io.IOException(netease ? "网易云接口未配置" : "尚未登录 " + name);
                 List<TidalClient.Track> items;
                 TidalClient.Collection metadata = null;
-                if (netease) {
+                if (netease || qobuz) {
                     items = tracksOf(item);
                 } else if ("album".equals(item.type)) {
                     TidalClient api = tidal();
@@ -590,7 +598,7 @@ final class AiChatScreens {
                     items = DownloadTasks.withAlbums(tidal(), java.util.Collections.singletonList(item.track));
                 }
                 if (items.isEmpty()) throw new java.io.IOException("暂无可下载的曲目");
-                int skipped = ui.downloadTasks.add(items, netease ? "网易云" : "TIDAL", DownloadTasks.HIGHEST, directory, resolve, metadata);
+                int skipped = ui.downloadTasks.add(items, name, DownloadTasks.HIGHEST, directory, resolve, metadata);
                 out.append("「").append(item.title).append("」已加入 ").append(items.size() - skipped).append(" 首");
                 if (skipped > 0) out.append("，").append(skipped).append(" 首已存在");
             } catch (Exception error) {

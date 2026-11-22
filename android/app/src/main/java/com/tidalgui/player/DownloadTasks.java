@@ -80,6 +80,20 @@ final class DownloadTasks {
         };
     }
 
+    static Resolve qobuz(QobuzClient api) {
+        if (api == null || !api.signedIn()) return null;
+        return (track, quality) -> {
+            QobuzClient.Audio audio = api.audio(track, QobuzClient.formatFor(quality));
+            if ((quality == 0 || quality == 3) && !"flac".equals(audio.format)) {
+                throw new QualityUnavailable("Qobuz 只返回了 " + audio.resolution() + "，未满足所选无损音质");
+            }
+            if (quality == 3 && audio.bitDepth <= 16) {
+                throw new QualityUnavailable("这首歌在 Qobuz 上没有 Hi-Res 版本（最高 " + audio.resolution() + "）");
+            }
+            return new Audio(audio.stream.uri, audio.format, "Qobuz · " + audio.resolution() + (audio.downgraded ? "（已降级）" : ""));
+        };
+    }
+
     /** The album with its full metadata, or the fallback when it cannot be read. */
     static TidalClient.Collection album(TidalClient api, String id, TidalClient.Collection fallback) {
         try { return api.downloadAlbum(id); }
@@ -292,7 +306,7 @@ final class DownloadTasks {
         private final Map<String, Integer> namedAlbums = new java.util.HashMap<>();
 
         private static String source(TidalClient.Track track) {
-            return track.isNetease() ? "网易云" : "TIDAL";
+            return track.isNetease() ? "网易云" : track.isQobuz() ? "Qobuz" : "TIDAL";
         }
 
         /** "已下载 · Max", "本地已有", or null when the song is on neither list. */
@@ -323,7 +337,7 @@ final class DownloadTasks {
 
         /** Songs of this album already downloaded, or found in the local music library. */
         int album(TidalClient.Collection album) {
-            Integer count = albums.get((album.isNetease() ? "网易云" : "TIDAL") + ":" + album.id);
+            Integer count = albums.get((album.isNetease() ? "网易云" : album.isQobuz() ? "Qobuz" : "TIDAL") + ":" + album.id);
             Integer local = album.kind == TidalClient.Collection.Kind.ALBUM
                     ? namedAlbums.get(albumKey(album.title, album.albumArtist.isEmpty() ? album.subtitle : album.albumArtist))
                     : null;

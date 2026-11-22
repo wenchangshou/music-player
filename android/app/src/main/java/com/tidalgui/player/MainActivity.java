@@ -57,6 +57,7 @@ public final class MainActivity extends UiKit {
     final NowPlayingScreen nowPlaying = new NowPlayingScreen(this);
     final AiScreens aiScreens = new AiScreens(this);
     final AiChatScreens aiChat = new AiChatScreens(this);
+    final QobuzScreens qobuzScreens = new QobuzScreens(this);
     final ForYouScreens forYou = new ForYouScreens(this);
 
     static final int IMPORT_SESSION = 1;
@@ -779,7 +780,7 @@ public final class MainActivity extends UiKit {
     void share(TidalClient.Track track) {
         Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
                 .putExtra(Intent.EXTRA_TEXT, track.title + " · " + track.artist
-                        + "\n" + (track.isNetease() ? NeteaseClient.songLink(track.id) : "https://tidal.com/browse/track/" + track.id));
+                        + "\n" + (track.isNetease() ? NeteaseClient.songLink(track.id) : track.isQobuz() ? QobuzClient.trackLink(track.id) : "https://tidal.com/browse/track/" + track.id));
         startActivity(Intent.createChooser(share, "分享歌曲"));
     }
 

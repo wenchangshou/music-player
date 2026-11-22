@@ -123,12 +123,20 @@ final class CatalogueScreens {
         boolean useNetease = ui.page == Page.SEARCH && ui.searchSource == SearchSource.NETEASE
                 || ui.page == Page.COLLECTION && ui.collection.isNetease();
         NeteaseClient netease = ui.playback == null ? null : ui.playback.netease();
+        boolean useQobuz = ui.page == Page.SEARCH && ui.searchSource == SearchSource.QOBUZ
+                || ui.page == Page.COLLECTION && ui.collection.isQobuz();
+        QobuzClient qobuz = ui.playback == null ? null : ui.playback.qobuz();
+        if (useQobuz && (qobuz == null || !qobuz.signedIn())) {
+            ui.notice = qobuz == null ? "播放器正在连接，请稍后重试" : "请先在 Qobuz 首页登录";
+            ui.render();
+            return;
+        }
         if (useNetease && netease == null) {
             ui.notice = "播放器正在连接，请稍后重试";
             ui.render();
             return;
         }
-        if (!useNetease && api == null) {
+        if (!useNetease && !useQobuz && api == null) {
             ui.notice = "请先登录 TIDAL";
             ui.render();
             return;
@@ -144,7 +152,7 @@ final class CatalogueScreens {
         ui.catalogue = ui.worker.submit(() -> {
             try {
                 if (requestedPage == Page.COLLECTION && selected.kind == TidalClient.Collection.Kind.ARTIST
-                        && !useNetease) {
+                        && !useNetease && !useQobuz) {
                     ArtistDetails details = new ArtistDetails(api, selected);
                     ui.runOnUiThread(() -> {
                         if (!current(request, requestedPage)) return;
@@ -159,7 +167,8 @@ final class CatalogueScreens {
                         case 3: kind = TidalClient.Collection.Kind.ARTIST; break;
                         default: kind = TidalClient.Collection.Kind.PLAYLIST;
                     }
-                    List<TidalClient.Collection> found = useNetease ? netease.collections(query, kind, offset) : api.collections(
+                    List<TidalClient.Collection> found = useQobuz ? qobuz.collections(query, kind, offset)
+                            : useNetease ? netease.collections(query, kind, offset) : api.collections(
                             requestedPage == Page.LIBRARY ? "" : query, kind, offset, requestedFilter == 4);
                     ui.runOnUiThread(() -> {
                         if (!current(request, requestedPage)) return;
@@ -171,10 +180,11 @@ final class CatalogueScreens {
                     List<TidalClient.Collection> releases = new ArrayList<>();
                     boolean artist = requestedPage == Page.COLLECTION && selected.kind == TidalClient.Collection.Kind.ARTIST;
                     if (requestedPage == Page.COLLECTION) {
-                        found = useNetease ? netease.collectionTracks(selected, offset) : api.collectionTracks(selected, offset);
+                        found = useQobuz ? qobuz.collectionTracks(selected, offset)
+                                : useNetease ? netease.collectionTracks(selected, offset) : api.collectionTracks(selected, offset);
                         if (artist && offset == 0) {
                             try {
-                                releases.addAll(netease.artistAlbums(selected.id));
+                                releases.addAll(useQobuz ? qobuz.artistAlbums(selected.id) : netease.artistAlbums(selected.id));
                             } catch (Exception ignored) {
                                 // The playable top tracks remain available if releases cannot be loaded.
                             }
@@ -182,7 +192,8 @@ final class CatalogueScreens {
                     } else if (requestedPage == Page.LIBRARY) {
                         found = api.favorites(offset);
                     } else {
-                        found = useNetease ? netease.search(query, offset) : api.search(query, offset);
+                        found = useQobuz ? qobuz.search(query, offset)
+                                : useNetease ? netease.search(query, offset) : api.search(query, offset);
                     }
                     ui.runOnUiThread(() -> {
                         if (!current(request, requestedPage)) return;
@@ -193,7 +204,7 @@ final class CatalogueScreens {
                                 ui.favoriteIds.add(track.id);
                             }
                         }
-                        boolean paged = !artist && (!useNetease || requestedPage != Page.COLLECTION
+                        boolean paged = !artist && (!(useNetease || useQobuz) || requestedPage != Page.COLLECTION
                                 || selected.kind == TidalClient.Collection.Kind.PLAYLIST);
                         finishLoad(paged && found.size() == PAGE_SIZE);
                     });
@@ -237,8 +248,10 @@ final class CatalogueScreens {
         info.addView(name);
         if (!item.subtitle.isEmpty()) info.addView(ui.single(item.subtitle, 13, MUTED, false));
         if (item.kind == TidalClient.Collection.Kind.ALBUM && !item.isNetease()) {
-            Button download = ui.withIcon(ui.secondary("下载专辑",
-                    () -> ui.downloadScreens.chooseTidalDownload(item, java.util.Collections.emptyList())), "download", ACCENT);
+            Button download = ui.withIcon(ui.secondary("下载专辑", () -> {
+                if (item.isQobuz()) ui.downloadScreens.chooseQobuzDownload(item, java.util.Collections.emptyList());
+                else ui.downloadScreens.chooseTidalDownload(item, java.util.Collections.emptyList());
+            }), "download", ACCENT);
             ui.downloadScreens.mark(() -> {
                 int saved = ui.downloaded == null ? 0 : ui.downloaded.album(item);
                 download.setText(saved > 0 ? "已下载 " + saved + " 首 · 继续下载" : "下载专辑");
@@ -253,7 +266,7 @@ final class CatalogueScreens {
             String albumBy = item.albumArtist.isEmpty() ? item.subtitle : item.albumArtist;
             ui.aiScreens.albumInsight(albumBy, item.title, new ArrayList<>(ui.tracks));
         }
-        if (item.kind != TidalClient.Collection.Kind.ARTIST || item.isNetease()) {
+        if (item.kind != TidalClient.Collection.Kind.ARTIST || item.isNetease() || item.isQobuz()) {
             ui.section(item.kind == TidalClient.Collection.Kind.ARTIST ? "热门歌曲"
                     : item.kind == TidalClient.Collection.Kind.PLAYLIST ? "歌单曲目"
                     : item.kind == TidalClient.Collection.Kind.MIX ? "混音曲目" : "专辑曲目");
@@ -435,6 +448,7 @@ final class CatalogueScreens {
 
         String sourceName = track.isLocal() ? "本地"
                 : track.isNetease() ? "网易云"
+                : track.isQobuz() ? "Qobuz"
                 : track.isWebdav() ? "WebDAV"
                 : track.isSmb() ? "SMB" : "TIDAL";
         TextView sView = ui.text(sourceName, 8, MUTED, false);
@@ -533,7 +547,7 @@ final class CatalogueScreens {
         boolean liked = favoriteList || ui.favoriteIds.contains(track.id);
         List<String> choices = new ArrayList<>();
         List<Runnable> actions = new ArrayList<>();
-        if (ui.remoteScreens.remoteMode() && !track.isNetease()) {
+        if (ui.remoteScreens.remoteMode() && track.needsTidal()) {
             String name = ui.devices.targetName();
             choices.add("在 " + name + " 播放");
             actions.add(() -> ui.remoteScreens.remoteTracks(java.util.Collections.singletonList(track), 0, false, "play"));
@@ -547,13 +561,28 @@ final class CatalogueScreens {
             choices.add("追加到队列");
             actions.add(() -> { ui.playback.enqueue(track, false); ui.toast("已加入队列"); });
         }
-        if (!track.isNetease()) {
+        if (track.needsTidal()) {
             choices.add(liked ? "取消收藏" : "收藏歌曲");
             actions.add(() -> ui.changeFavorite(track, !liked));
         }
         choices.add("分享歌曲");
         actions.add(() -> ui.share(track));
-        if (track.isNetease()) {
+        if (track.isQobuz()) {
+            choices.add("下载歌曲");
+            actions.add(() -> ui.downloadScreens.chooseQobuzDownload(null, java.util.Collections.singletonList(track)));
+            String album = track.payload.optString("qobuz_album");
+            if (!album.isEmpty()) {
+                choices.add("查看专辑");
+                actions.add(() -> {
+                    try {
+                        openCollection(new TidalClient.Collection(new JSONObject().put("id", QobuzClient.PREFIX + album)
+                                .put("title", track.album).put("cover", track.cover)
+                                .put("artist", new JSONObject().put("name", track.payload.optString("album_artist", track.artist))),
+                                TidalClient.Collection.Kind.ALBUM));
+                    } catch (org.json.JSONException ignored) {}
+                });
+            }
+        } else if (track.isNetease()) {
             choices.add("查看评论");
             actions.add(() -> ui.downloadScreens.showNeteaseComments(track));
             choices.add(ui.downloadScreens.downloadLabel(track));

@@ -124,6 +124,31 @@ final class DownloadScreens {
         });
     }
 
+    /** A Qobuz album (album != null) or songs, on this device with its Qobuz login. */
+    void chooseQobuzDownload(TidalClient.Collection album, List<TidalClient.Track> selected) {
+        DownloadTasks.Resolve resolve = downloadResolver("Qobuz");
+        if (resolve == null) {
+            ui.toast("请先登录 Qobuz");
+            return;
+        }
+        String title = album == null ? "下载 " + selected.size() + " 首" : "下载专辑";
+        downloadChoices(title, DownloadTasks.HIGHEST, MusicDownload.directory(ui), (quality, directory) -> {
+            ui.toast("正在读取曲目信息");
+            MainActivity.downloads.submit(() -> {
+                try {
+                    List<TidalClient.Track> items = album != null ? ui.playback.qobuz().collectionTracks(album, 0) : selected;
+                    if (items.isEmpty()) throw new IOException("暂无可下载的曲目");
+                    int skipped = ui.downloadTasks.add(items, "Qobuz", quality, directory, resolve);
+                    ui.handler.post(() -> showQueuedDownloads(skipped));
+                } catch (Exception error) {
+                    ui.handler.post(() -> {
+                        if (!ui.isDestroyed()) ui.toast("下载失败 · " + UiKit.readable(error));
+                    });
+                }
+            });
+        });
+    }
+
     static final String[] REMOTE_DOWNLOAD_QUALITIES = {"BEST", "HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "LOW"};
 
     /** Download on the controlled device, with its TIDAL login and into its download folder. */
@@ -388,6 +413,7 @@ final class DownloadScreens {
     DownloadTasks.Resolve downloadResolver(String source) {
         if (ui.playback == null) return null;
         if ("网易云".equals(source)) return DownloadTasks.netease(ui.playback.netease());
+        if ("Qobuz".equals(source)) return DownloadTasks.qobuz(ui.playback.qobuz());
         return ui.playback.client == null ? null : DownloadTasks.tidal(ui.playback.client);
     }
 
@@ -774,6 +800,7 @@ final class DownloadScreens {
         }
         DownloadTasks.Resolve tidal = action == DownloadBatch.RETRY ? downloadResolver("TIDAL") : null;
         DownloadTasks.Resolve netease = action == DownloadBatch.RETRY ? downloadResolver("网易云") : null;
+        DownloadTasks.Resolve qobuz = action == DownloadBatch.RETRY ? downloadResolver("Qobuz") : null;
         Uri destination = MusicDownload.directory(ui);
         for (DownloadTasks.Job job : targets) ui.selectedDownloads.remove(job.id);
         ui.worker.submit(() -> {
@@ -782,7 +809,7 @@ final class DownloadScreens {
                 switch (action) {
                     case CANCEL: ui.downloadTasks.cancel(job.id); break;
                     case RETRY:
-                        DownloadTasks.Resolve resolve = "网易云".equals(job.source) ? netease : tidal;
+                        DownloadTasks.Resolve resolve = "网易云".equals(job.source) ? netease : "Qobuz".equals(job.source) ? qobuz : tidal;
                         if (resolve == null) skipped++;
                         else ui.downloadTasks.retry(job.id, destination, resolve);
                         break;

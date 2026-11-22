@@ -158,6 +158,13 @@ abstract class UiKit extends ComponentActivity {
             }
             return new AudioBadge("极高", MUTED, 0x10ffffff, 0x20ffffff);
         }
+        if (track.isQobuz()) {
+            int depth = track.payload.optInt("bitDepth");
+            int rate = track.payload.optInt("sampleRate");
+            if (depth > 16) return new AudioBadge(String.format(Locale.ROOT, "Hi-Res %d/%s", depth,
+                    rate % 1000 == 0 ? String.valueOf(rate / 1000) : String.format(Locale.ROOT, "%.1f", rate / 1000.0)), GOLD, 0x22d4a359, GOLD);
+            return new AudioBadge("CD 无损", INK, 0x18ffffff, 0x33ffffff);
+        }
         // TIDAL
         String q = track.payload.optString("audioQuality", "");
         if ("HI_RES_LOSSLESS".equalsIgnoreCase(q) || "HI_RES".equalsIgnoreCase(q)) {
@@ -185,6 +192,7 @@ abstract class UiKit extends ComponentActivity {
             return track.payload.optBoolean("lossless", false) ? "FLAC" : "本地";
         }
         if (track.isNetease()) return "网易云";
+        if (track.isQobuz()) return "Qobuz";
         if (track.isWebdav()) return "WebDAV";
         if (track.isSmb()) return "SMB";
         return "TIDAL";

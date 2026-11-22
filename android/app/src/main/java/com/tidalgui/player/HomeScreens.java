@@ -417,6 +417,10 @@ final class HomeScreens {
     }
 
     void sourceHome(SearchSource source) {
+        if (source == SearchSource.QOBUZ) {
+            ui.qobuzScreens.home();
+            return;
+        }
         if (source == SearchSource.NETEASE) {
             neteaseHome();
             return;

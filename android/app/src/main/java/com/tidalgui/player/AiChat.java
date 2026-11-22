@@ -146,6 +146,7 @@ final class AiChat {
             case "local": return "本地";
             case "tidal": return "TIDAL";
             case "netease": return "网易云";
+            case "qobuz": return "Qobuz";
             default: return source;
         }
     }
@@ -183,10 +184,10 @@ final class AiChat {
                 + "{\"say\":\"给用户看的话\",\"actions\":[{\"tool\":\"工具名\",\"args\":{...}}],\"show\":[{\"ref\":\"r3\",\"note\":\"一句话介绍\"}]}\n\n"
                 + "工具：\n"
                 + "- search_local {\"query\":\"关键词\"}：搜机内本地曲库（离线可用，优先使用）。\n"
-                + "- search_online {\"query\":\"艺人 专辑名\",\"kind\":\"album|track|artist\",\"source\":\"tidal|netease\"}：在线搜索。TIDAL 音质最好。\n"
+                + "- search_online {\"query\":\"艺人 专辑名\",\"kind\":\"album|track|artist\",\"source\":\"tidal|qobuz|netease\"}：在线搜索。TIDAL 与 Qobuz 有 Hi-Res，古典和爵士优先试 Qobuz。\n"
                 + "- album_tracks {\"ref\":\"r3\"}：查看专辑曲目；对艺人编号则列出其专辑。\n"
                 + "- play {\"ref\":\"r3\",\"queue\":false}：播放专辑或单曲；queue=true 时排到下一首。\n"
-                + "- download {\"refs\":[\"r3\",\"r5\"]}：把 TIDAL 或网易云的专辑/单曲下载到播放器，最高音质。\n\n"
+                + "- download {\"refs\":[\"r3\",\"r5\"]}：把 TIDAL、Qobuz 或网易云的专辑/单曲下载到播放器，最高音质。\n\n"
                 + "规则：\n"
                 + "1. 需要信息时先只给 actions（say 可以简短说明在做什么），系统会把结果以「[工具结果]」发回给你，然后你再继续。\n"
                 + "2. 只能引用工具结果里出现过的编号，绝不编造编号、专辑或曲目。搜不到就换关键词（英文原名、艺人名）再搜，最多尝试几次后如实告诉用户。\n"

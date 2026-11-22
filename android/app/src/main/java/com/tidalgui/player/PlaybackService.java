@@ -563,6 +563,10 @@ public final class PlaybackService extends MediaSessionService {
         return new NeteaseClient(settings);
     }
 
+    QobuzClient qobuz() {
+        return new QobuzClient(this);
+    }
+
     void playAt(int at, long position, boolean autoPlay) {
         if (at < 0 || at >= queue.size()) return;
         TidalClient.Track track = queue.get(at);
@@ -665,8 +669,9 @@ public final class PlaybackService extends MediaSessionService {
         }
         request = network.submit(() -> {
             try {
-                TidalClient.Stream stream = track.isNetease()
-                        ? netease.audio(track.id, level).stream : api.stream(track.id, selected);
+                TidalClient.Stream stream = track.isNetease() ? netease.audio(track.id, level).stream
+                        : track.isQobuz() ? qobuz().audio(track.id, QobuzClient.formatFor(selectedQuality)).stream
+                        : api.stream(track.id, selected);
                 DashManifest dash = stream.dash == null ? null : new DashManifestParser().parse(
                         Uri.EMPTY, new ByteArrayInputStream(stream.dash));
                 if (dash != null && dash.dynamic) throw new IOException("暂不支持动态 DASH 清单");
@@ -1000,8 +1005,8 @@ public final class PlaybackService extends MediaSessionService {
         }
         JSONObject res = new JSONObject().put("id", track.id).put("title", track.title)
                 .put("artist", track.artist).put("album", track.album)
-                .put("source", track.isLocal() ? "本地音乐" : track.isWebdav() ? "WebDAV" : track.isSmb() ? "SMB" : track.isNetease() ? "网易云" : "TIDAL")
-                .put("kind", track.isLocal() ? "local" : track.isWebdav() ? "webdav" : track.isSmb() ? "smb" : track.isNetease() ? "netease" : "tidal")
+                .put("source", track.isLocal() ? "本地音乐" : track.isWebdav() ? "WebDAV" : track.isSmb() ? "SMB" : track.isNetease() ? "网易云" : track.isQobuz() ? "Qobuz" : "TIDAL")
+                .put("kind", track.isLocal() ? "local" : track.isWebdav() ? "webdav" : track.isSmb() ? "smb" : track.isNetease() ? "netease" : track.isQobuz() ? "qobuz" : "tidal")
                 .put("cover", coverUrl)
                 .put("duration", DownloadTasks.length(track))
                 .put("lyrics", track.isLocal() ? (track.payload.optString("lrc_uri").isEmpty()
