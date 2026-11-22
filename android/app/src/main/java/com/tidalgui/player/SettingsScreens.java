@@ -56,6 +56,9 @@ final class SettingsScreens {
     }
 
     void settings() {
+        // 局域网遥控放在设置页最上面：一眼看到地址，一下开关。
+        LinearLayout lan = ui.panel("局域网遥控", lanStatus());
+        lanRemoteControls(lan);
         String version = "";
         try {
             version = ui.getPackageManager().getPackageInfo(ui.getPackageName(), 0).versionName;
@@ -126,27 +129,9 @@ final class SettingsScreens {
         }
         ui.section("局域网遥控");
         boolean remoteEnabled = ui.playback != null && !ui.playback.remoteLink().isEmpty();
+        ui.content.addView(ui.text(lanStatus(), 13, MUTED, false));
+        lanRemoteControls(ui.content);
         if (remoteEnabled) {
-            TextView address = ui.text(ui.playback.remoteAddress(), 13, MUTED, false);
-            address.setTextIsSelectable(true);
-            ui.content.addView(address);
-            TextView code = ui.text(ui.playback.remoteCode(), 25, INK, true);
-            code.setTextIsSelectable(true);
-            ui.content.addView(code);
-            ui.content.addView(ui.text("认证码会保留。刷新认证码后，已配对的浏览器需要重新配对。", 13, MUTED, false));
-            ui.content.addView(ui.menuRow("复制配对码", "复制配对码", () -> ui.loginFlow.copyAuthorization(ui.playback.remoteCode())));
-            ui.content.addView(ui.menuRow("复制遥控链接", "复制遥控链接", () -> ui.loginFlow.copyAuthorization(ui.playback.remoteLink())));
-            ui.content.addView(ui.menuRow("刷新认证码", "刷新认证码", () ->
-                    new AlertDialog.Builder(ui).setTitle("刷新认证码？")
-                            .setMessage("已配对的浏览器需要用新码重新配对。")
-                            .setNegativeButton("取消", null).setPositiveButton("刷新", (dialog, button) -> {
-                                try {
-                                    ui.playback.refreshRemoteCode();
-                                } catch (IOException problem) {
-                                    ui.toast(UiKit.readable(problem));
-                                }
-                                ui.render();
-                            }).show()));
             android.widget.Switch routed = new android.widget.Switch(ui);
             routed.setText("允许其他私有网段");
             routed.setTextColor(INK);
@@ -156,27 +141,6 @@ final class SettingsScreens {
             });
             ui.content.addView(routed);
             ui.content.addView(ui.text("电脑与手机在不同私有网段时，且网络允许互访，可打开此项。", 13, MUTED, false));
-            ui.content.addView(ui.menuRow("关闭遥控", "关闭遥控", () -> {
-                ui.playback.disableRemote();
-                ui.render();
-            }));
-        } else if (ui.playback != null && ui.playback.remoteRequested()) {
-            ui.content.addView(ui.text(ui.playback.remoteIssue(), 14, MUTED, false));
-            ui.content.addView(ui.menuRow("关闭遥控", "关闭遥控", () -> {
-                ui.playback.disableRemote();
-                ui.render();
-            }));
-        } else {
-            ui.content.addView(ui.text("让同一 Wi-Fi 下的电脑通过浏览器登录、播放和编辑队列。", 14, MUTED, false));
-            ui.content.addView(ui.menuRow("启用局域网遥控", "启用局域网遥控", () -> {
-                if (ui.playback == null) return;
-                try {
-                    ui.playback.enableRemote();
-                } catch (Exception problem) {
-                    ui.toast(UiKit.readable(problem));
-                }
-                ui.render();
-            }));
         }
         ui.section("远程文件管理");
         android.widget.Switch files = new android.widget.Switch(ui);
@@ -350,5 +314,125 @@ final class SettingsScreens {
             updateState(false, message);
             if (ui.page != Page.SETTINGS) ui.toast(message);
         });
+    }
+
+    // --- 局域网遥控 ---
+
+    private android.content.SharedPreferences lanSettings() {
+        return ui.getSharedPreferences("lan_remote", android.content.Context.MODE_PRIVATE);
+    }
+
+    String lanStatus() {
+        if (ui.playback == null) return "播放服务正在启动";
+        if (!ui.playback.remoteLink().isEmpty()) return "已开启 · 同一 Wi-Fi 下用浏览器打开下面的地址即可遥控";
+        if (ui.playback.remoteRequested()) return ui.playback.remoteIssue();
+        return "已关闭 · 开启后，同一 Wi-Fi 下的电脑或手机用浏览器即可点歌、调音量、管理下载";
+    }
+
+    /** Switch, address, port and pairing options; used on the settings page and on 设备与连接. */
+    void lanRemoteControls(LinearLayout into) {
+        if (ui.playback == null) return;
+        boolean running = !ui.playback.remoteLink().isEmpty();
+        boolean wanted = ui.playback.remoteRequested();
+        android.widget.Switch power = new android.widget.Switch(ui);
+        power.setText("局域网遥控");
+        power.setTextColor(INK);
+        power.setTextSize(15);
+        power.setChecked(wanted);
+        power.setPadding(0, ui.dp(6), 0, ui.dp(6));
+        power.setOnCheckedChangeListener((view, on) -> {
+            if (ui.playback == null) return;
+            if (on) {
+                try {
+                    ui.playback.enableRemote();
+                } catch (Exception problem) {
+                    ui.toast(UiKit.readable(problem));
+                }
+            } else {
+                ui.playback.disableRemote();
+            }
+            ui.render();
+        });
+        into.addView(power);
+        if (running) {
+            TextView address = ui.text(ui.playback.remoteAddress(), 20, INK, true);
+            address.setTextIsSelectable(true);
+            address.setPadding(0, ui.dp(2), 0, ui.dp(4));
+            into.addView(address);
+            into.addView(ui.menuRow("复制遥控地址", "复制遥控地址", () -> ui.loginFlow.copyAuthorization(ui.playback.remoteLink())));
+        }
+        int port = LanRemote.port(lanSettings());
+        into.addView(ui.menuRow("端口 · " + (port == 0 ? "首次开启时自动分配" : port + "（固定不变）"),
+                "修改局域网遥控端口", this::editLanPort));
+        boolean codeRequired = LanRemote.codeRequired(lanSettings());
+        android.widget.Switch code = new android.widget.Switch(ui);
+        code.setText("需要配对码");
+        code.setTextColor(INK);
+        code.setChecked(codeRequired);
+        code.setOnCheckedChangeListener((view, on) -> {
+            lanSettings().edit().putBoolean("require_code", on).commit();
+            ui.render();
+        });
+        into.addView(code);
+        into.addView(ui.text(codeRequired
+                ? "浏览器首次打开时需输入下面的配对码。"
+                : "同一 Wi-Fi 下打开地址即可使用，无需配对码。在咖啡馆、酒店、公司等公共 Wi-Fi 时建议开启。",
+                12, MUTED, false));
+        if (running && codeRequired) {
+            TextView digits = ui.text(ui.playback.remoteCode(), 25, INK, true);
+            digits.setTextIsSelectable(true);
+            into.addView(digits);
+            into.addView(ui.menuRow("复制配对码", "复制配对码", () -> ui.loginFlow.copyAuthorization(ui.playback.remoteCode())));
+            into.addView(ui.menuRow("刷新认证码", "刷新认证码", () ->
+                    new AlertDialog.Builder(ui).setTitle("刷新认证码？")
+                            .setMessage("已配对的浏览器需要用新码重新配对。")
+                            .setNegativeButton("取消", null).setPositiveButton("刷新", (dialog, button) -> {
+                                try {
+                                    ui.playback.refreshRemoteCode();
+                                } catch (IOException problem) {
+                                    ui.toast(UiKit.readable(problem));
+                                }
+                                ui.render();
+                            }).show()));
+        }
+    }
+
+    /** Set the port by hand (1024–65535); a running remote restarts on it. */
+    void editLanPort() {
+        EditText input = new EditText(ui);
+        input.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        int current = LanRemote.port(lanSettings());
+        if (current > 0) input.setText(String.valueOf(current));
+        input.setHint(LanRemote.MIN_PORT + "–" + LanRemote.MAX_PORT);
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), 0);
+        box.addView(input);
+        new AlertDialog.Builder(ui).setTitle("局域网遥控端口")
+                .setMessage("端口固定后，浏览器书签里的地址一直有效。若提示端口被占用，换一个即可。")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", (dialog, which) -> {
+                    int port;
+                    try {
+                        port = Integer.parseInt(input.getText().toString().trim());
+                    } catch (NumberFormatException bad) {
+                        port = -1;
+                    }
+                    if (!LanRemote.setPort(lanSettings(), port)) {
+                        ui.toast("端口需在 " + LanRemote.MIN_PORT + " 到 " + LanRemote.MAX_PORT + " 之间");
+                        return;
+                    }
+                    if (ui.playback != null && ui.playback.remoteRequested()) {
+                        // Restart on the new port with the existing service methods.
+                        ui.playback.disableRemote();
+                        try {
+                            ui.playback.enableRemote();
+                            ui.toast("局域网遥控已改用端口 " + port);
+                        } catch (Exception problem) {
+                            ui.toast("端口 " + port + " 暂时无法使用：" + UiKit.readable(problem));
+                        }
+                    }
+                    ui.render();
+                }).show();
     }
 }

@@ -38,9 +38,8 @@ final class AiScreens {
     };
 
     final MainActivity ui;
-    /** Albums being generated now, and ones that failed this session (not retried on every render). */
+    /** Album insights and notes being generated now. */
     private final Set<String> inFlight = new HashSet<>();
-    private final Set<String> failed = new HashSet<>();
 
     AiScreens(MainActivity ui) {
         this.ui = ui;
@@ -153,7 +152,6 @@ final class AiScreens {
                     save.setEnabled(true);
                     result.setTextColor(success ? ACCENT : 0xffff6b6b);
                     result.setText(text);
-                    failed.clear();
                     if (ui.page == Page.SETTINGS) ui.render();
                 });
             });
@@ -243,8 +241,8 @@ final class AiScreens {
         if (album == null || album.trim().isEmpty()) return;
         JSONObject cached = AiNotes.cachedInsight(ui, artist, album);
         String key = AiNotes.insightKey(artist, album);
-        // 离线或未配置时不显示任何占位，浏览不受影响；缓存过的卡片离线照常显示。
-        if (cached == null && (!AiProxy.available(ui) || failed.contains(key))) return;
+        // 有缓存直接显示（离线也可以）；否则只在 AI 可用时给出入口，点了才请求。
+        if (cached == null && !AiProxy.available(ui)) return;
         LinearLayout card = ui.column();
         card.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
         card.setBackground(ui.shape(SURFACE, 12));
@@ -256,28 +254,49 @@ final class AiScreens {
             fillInsight(card, cached, tracks);
             return;
         }
+        if (inFlight.contains(key)) {
+            card.addView(ui.text("✨ AI 正在研读这张唱片的录音与编曲…", 13, MUTED, false));
+            return;
+        }
+        insightPrompt(card, artist, album, tracks, "✨ AI 鉴赏 · 点一下解读这张唱片");
+    }
+
+    /** The one-line entry: nothing is requested until it is tapped. */
+    private void insightPrompt(LinearLayout card, String artist, String album, List<TidalClient.Track> tracks, String label) {
+        card.removeAllViews();
+        card.addView(ui.text(label, 13, GOLD, true));
+        card.setContentDescription("让 AI 解读这张唱片");
+        card.setOnClickListener(view -> {
+            card.setOnClickListener(null);
+            generateInsight(card, artist, album, tracks);
+        });
+    }
+
+    private void generateInsight(LinearLayout card, String artist, String album, List<TidalClient.Track> tracks) {
+        String key = AiNotes.insightKey(artist, album);
+        card.removeAllViews();
         card.addView(ui.text("✨ AI 正在研读这张唱片的录音与编曲…", 13, MUTED, false));
         if (!inFlight.add(key)) return;
         List<String> titles = new ArrayList<>();
         for (TidalClient.Track track : tracks) titles.add(track.title);
         ui.worker.execute(() -> {
             JSONObject data = null;
-            boolean networkDown = false;
             try {
                 data = AiNotes.insight(ui, artist, album, titles);
             } catch (Exception problem) {
-                networkDown = !AiProxy.reachable(ui);
                 android.util.Log.i("AiScreens", "album insight unavailable: " + problem.getMessage());
             }
             JSONObject result = data;
-            // A network failure is retried once back online; other failures not again this session.
-            boolean retryLater = networkDown;
             ui.handler.post(() -> {
                 inFlight.remove(key);
-                if (result == null && !retryLater) failed.add(key);
-                if (ui.isDestroyed() || !card.isAttachedToWindow()) return;
-                if (result == null) card.setVisibility(View.GONE);
-                else fillInsight(card, result, tracks);
+                if (ui.isDestroyed()) return;
+                if (!card.isAttachedToWindow()) {
+                    // The page was redrawn meanwhile: draw it again so the new card shows the result.
+                    if (result != null && (ui.page == Page.LOCAL || ui.page == Page.COLLECTION)) ui.render();
+                    return;
+                }
+                if (result != null) fillInsight(card, result, tracks);
+                else insightPrompt(card, artist, album, tracks, "AI 鉴赏暂时无法生成 · 点一下重试");
             });
         });
     }

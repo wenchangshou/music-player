@@ -142,8 +142,32 @@ final class LanRemote implements AutoCloseable {
         acceptor.start();
     }
 
+    /** The address to open; it carries the pairing code only when one is required. */
     String link() {
-        return address() + "#" + code;
+        return codeRequired(settings) ? address() + "#" + code : address();
+    }
+
+    /**
+     * Whether browsers must enter the 6-digit code. Off by default: on the same (private) network the
+     * page pairs by itself. Turn it on for shared Wi-Fi such as cafés, hotels or offices.
+     */
+    static boolean codeRequired(SharedPreferences settings) {
+        return settings.getBoolean("require_code", false);
+    }
+
+    static final int MIN_PORT = 1024;
+    static final int MAX_PORT = 65535;
+
+    /** The fixed port (chosen once, then kept), or 0 before the first start. */
+    static int port(SharedPreferences settings) {
+        return settings.getInt("port", 0);
+    }
+
+    /** Sets the port used from the next start; returns false when it is out of range. */
+    static boolean setPort(SharedPreferences settings, int port) {
+        if (port < MIN_PORT || port > MAX_PORT) return false;
+        settings.edit().putInt("port", port).commit();
+        return true;
     }
 
     String address() {
@@ -169,6 +193,9 @@ final class LanRemote implements AutoCloseable {
 
     private synchronized boolean acceptCode(String candidate) {
         if (server.isClosed()) return false;
+        if (!codeRequired(settings)) return true;
+        // The page first tries without a code; that is not a wrong guess.
+        if (candidate == null || candidate.isEmpty()) return false;
         long now = System.currentTimeMillis();
         long start = settings.getLong("pair_window", 0);
         int failed = now >= start && now - start < RETRY_WINDOW ? settings.getInt("failed_pairs", 0) : 0;
