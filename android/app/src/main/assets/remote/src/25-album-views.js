@@ -41,7 +41,7 @@
     const modes = document.createElement("div");
     modes.className = "album-view-modes";
     modes.setAttribute("role", "group");
-    modes.setAttribute("aria-label", "专辑显示方式");
+    modes.setAttribute("aria-label", "显示方式");
     for (const [key, name] of ALBUM_VIEWS) {
       const button = document.createElement("button");
       button.type = "button";
@@ -67,7 +67,7 @@
     return bar;
   }
 
-  /** Call after filling {@code container}: albums take the chosen view, anything else the plain grid. */
+  /** Call after filling {@code container}: album, artist and playlist cards take the chosen view. */
   function applyAlbumView(container, isAlbums) {
     if (!container) return;
     let bar = container.previousElementSibling;
@@ -78,7 +78,8 @@
     }
     container.classList.toggle("album-view", isAlbums);
     for (const [key] of ALBUM_VIEWS) container.classList.toggle(`view-${key}`, isAlbums && albumView === key);
-    bar.classList.toggle("slides", albumView === "slides");
+    bar.hidden = !isAlbums;
+    bar.classList.toggle("slides", isAlbums && albumView === "slides");
     bar.querySelectorAll("[data-album-view]").forEach(button =>
       button.setAttribute("aria-pressed", String(button.dataset.albumView === albumView)));
     if (isAlbums) albumContainers.add(container);
@@ -90,7 +91,13 @@
   function setAlbumView(key) {
     albumView = key;
     try { localStorage.setItem(ALBUM_VIEW_KEY, key); } catch {}
-    for (const container of albumContainers) applyAlbumView(container, true);
+    for (const container of albumContainers) {
+      if (!container.isConnected) {
+        albumContainers.delete(container);
+        continue;
+      }
+      applyAlbumView(container, true);
+    }
   }
 
   function zoomCover(url, title) {

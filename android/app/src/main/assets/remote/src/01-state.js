@@ -6,9 +6,28 @@
   // --- State & Session ---
   const hashVal = location.hash.slice(1);
   let sharedCode = /^[0-9]{6}$/.test(hashVal) ? hashVal : "";
-  let key = (!sharedCode && !hashVal.startsWith("/") && hashVal.length > 10) ? hashVal : "";
-  const sessionKey = "tidal-lan-pair";
   const central = document.documentElement.dataset.central === "1";
+  let webPlayerMode = document.documentElement.dataset.webPlayer === "1";
+  let key = (!webPlayerMode && !sharedCode && !hashVal.startsWith("/") && hashVal.length > 10) ? hashVal : "";
+  const sessionKey = "tidal-lan-pair";
+  const webAuthStorageKey = "listening_room_web_auth";
+  const webClientIdStorageKey = "listening_room_client_id";
+  const webClientId = (() => {
+    const gen = () => "cli_" + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-6);
+    try {
+      let cid = sessionStorage.getItem(webClientIdStorageKey);
+      if (!cid || !/^[A-Za-z0-9_.:-]{6,64}$/.test(cid)) {
+        cid = gen();
+        sessionStorage.setItem(webClientIdStorageKey, cid);
+      }
+      return cid;
+    } catch {
+      return gen();
+    }
+  })();
+  function isStreamingServerMode() {
+    return webPlayerMode || Boolean(lastState?.streamingStatus) || lastState?.version === "web-2.0";
+  }
   let device = "";
   const adminSessionKey = "tidal-central-admin";
   const accountSessionKey = "tidal-player-account";
@@ -26,7 +45,7 @@
   let currentLyricsTrackId = null;
   let activeLyricIndex = -1;
   let isLyricsViewFs = false;
-  let currentSearchSource = "all";
+  let currentSearchSource = "local";
   let searchDebounceTimer = null;
   let libraryRevision = 0;
   let currentPlaylist = "";
@@ -44,11 +63,17 @@
 
   function readLanPair() {
     try {
+      if (webPlayerMode) return localStorage.getItem(webAuthStorageKey) || "";
       return localStorage.getItem(sessionKey) || sessionStorage.getItem(sessionKey) || "";
     } catch { return ""; }
   }
   function saveLanPair(val) {
     try {
+      if (webPlayerMode) {
+        if (val) localStorage.setItem(webAuthStorageKey, val);
+        else localStorage.removeItem(webAuthStorageKey);
+        return;
+      }
       if (val) localStorage.setItem(sessionKey, val);
       else localStorage.removeItem(sessionKey);
       if (val) sessionStorage.setItem(sessionKey, val);
@@ -69,7 +94,7 @@
   // 手机没有要求配对码时（默认），页面自己完成配对，无需输入；要求配对码时才显示输入框。
   let autoPairing = null;
   function autoPair() {
-    if (central) return Promise.resolve(false);
+    if (central || webPlayerMode) return Promise.resolve(false);
     if (autoPairing) return autoPairing;
     autoPairing = (async () => {
       try {
@@ -102,6 +127,10 @@
     ready = false;
     if (central) {
       cloudRequireLogin(message);
+      return;
+    }
+    if (webPlayerMode) {
+      if (typeof webRequireLogin === "function") webRequireLogin(message);
       return;
     }
     if (sharedCode) {
@@ -153,6 +182,15 @@
   });
 
   $("btnDevices").addEventListener("click", () => {
+    if (webPlayerMode) {
+      if (!key && typeof webRequireLogin === "function") {
+        webRequireLogin();
+      } else {
+        const who = (typeof webAuthUsername === "string" && webAuthUsername) ? webAuthUsername : (lastState?.username || "");
+        toast(who ? `当前账号：${who} · 独立无损播放端` : "当前为本机独立无损播放端", "i-music");
+      }
+      return;
+    }
     if (central) {
       if (!key) cloudRequireLogin();
       else if ($("adminPanel").hidden || $("cloudDeviceBox").hidden) openCloudDevices();

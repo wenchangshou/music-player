@@ -6,6 +6,7 @@
   const CLOUD_DEVICE_KEY = "tidal-central-device";
   let cloudDevices = [];
   let cloudDeviceName = "";
+  let cloudDeviceMirror = null;
   let cloudPolling = false;
   let cloudRefreshTimer = null;
 
@@ -48,6 +49,7 @@
   function cloudRequireLogin(message) {
     ready = false;
     device = "";
+    clearSearchResults();
     cloudDeviceName = "";
     $("status").textContent = message || "请登录播放器账号";
     $("status").classList.remove("ok");
@@ -113,11 +115,14 @@
       row.innerHTML = `<span class="dot"></span>
         <span class="info"><span class="name"></span><span class="meta"></span><span class="np"></span></span>
         <span class="pick"></span>`;
+      const mirrorText = d.mirror && d.mirror.tracks > 0
+        ? `云端曲库 ${d.mirror.tracks} 首 / ${d.mirror.albums || 0} 张专辑`
+        : "";
       row.querySelector(".name").textContent = d.name;
-      row.querySelector(".meta").textContent = [d.platform === "android" ? "Android 播放器" : "桌面端", state, d.version ? "v" + d.version : ""].filter(Boolean).join(" · ");
+      row.querySelector(".meta").textContent = [d.platform === "android" ? "Android 播放器" : "桌面端", state, d.version ? "v" + d.version : "", mirrorText].filter(Boolean).join(" · ");
       row.querySelector(".np").textContent = playing;
       row.querySelector(".np").hidden = !playing;
-      row.querySelector(".pick").textContent = d.id === device ? "当前" : "遥控";
+      row.querySelector(".pick").textContent = d.id === device ? "当前" : (d.online ? "遥控" : (mirrorText ? "浏览曲库" : "遥控"));
       row.addEventListener("click", () => chooseCloudDevice(d));
       list.append(row);
     }
@@ -142,22 +147,35 @@
 
   function chooseCloudDevice(d) {
     const switching = device && device !== d.id;
+    if (device !== d.id) clearSearchResults();
     device = d.id;
     cloudDeviceName = d.name;
+    cloudDeviceMirror = d.mirror || null;
     cloudSaveDevice(d.id);
     lastState = null;
+    resetQueueStore();
     clearInterval(cloudRefreshTimer);
     $("adminPanel").hidden = true;
     cloudLock(false);
-    $("status").textContent = d.online ? `正在连接「${d.name}」…` : `「${d.name}」当前离线，上线后自动同步`;
+    const hasMirror = Boolean(cloudDeviceMirror && cloudDeviceMirror.tracks > 0);
+    $("status").textContent = d.online
+      ? `正在连接「${d.name}」…`
+      : (hasMirror ? `「${d.name}」离线 · 可浏览云端曲库（${cloudDeviceMirror.tracks} 首）` : `「${d.name}」当前离线，上线后自动同步`);
     $("status").classList.remove("ok");
     if (switching) toast(`已切换到「${d.name}」`, "i-devices");
+    pollFailures = 0;
     if (!cloudPolling) {
       cloudPolling = true;
-      pollState();
+      pollNow();
+    } else {
+      pollNow();
     }
-    loadDownloads();
-    applyRouteFromHash(location.hash);
+    if (d.online) loadDownloads();
+    if (!d.online && hasMirror && (!location.hash || location.hash === "#" || location.hash === "#/player")) {
+      showView("library");
+    } else {
+      applyRouteFromHash(location.hash);
+    }
   }
 
   /** 云端模式启动：未登录 → 登录框；已登录 → 恢复上次的终端，或只有一台在线时自动选中，否则让用户选。 */
@@ -191,26 +209,29 @@
     if (!central) return;
     const style = document.createElement("style");
     style.textContent = `
-body.cloud-locked main > section:not(#adminPanel), body.cloud-locked .nav-pills, body.cloud-locked #miniPlayer,
-body.cloud-locked .ai-chat-fab, body.cloud-locked #btnAiSettings { display: none !important; }
-#adminPanel { max-width: 560px; margin: 24px auto; }
-#adminPanel h2 { margin: 0 0 6px; }
+body.cloud-locked .app-shell { grid-template-columns: minmax(0, 1fr) !important; min-height: 100dvh; align-items: center; }
+body.cloud-locked { padding-bottom: 0 !important; }
+body.cloud-locked main > section:not(#adminPanel), body.cloud-locked .app-sidebar, body.cloud-locked .mobile-tabbar,
+body.cloud-locked #miniPlayer, body.cloud-locked #rightDrawer, body.cloud-locked #rightDrawerBackdrop,
+body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud-locked #btnMobileSettings { display: none !important; }
+#adminPanel { max-width: 520px; margin: 32px auto; }
+#adminPanel h2 { margin: 0 0 6px; font-size: 21px; }
 #accountForm input { flex: 1 1 160px; }
 .cloud-device-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
-.cloud-device { display: grid; grid-template-columns: 12px 1fr auto; align-items: center; gap: 12px; width: 100%; text-align: left;
+.cloud-device { display: grid; grid-template-columns: 10px 1fr auto; align-items: center; gap: 12px; width: 100%; text-align: left;
   padding: 12px 14px; border-radius: var(--radius-md); border: 1px solid var(--border); background: var(--surface-raised);
   color: var(--ink); font: inherit; cursor: pointer; }
 .cloud-device:hover { border-color: var(--border-focus); }
-.cloud-device.current { border-color: var(--accent); }
-.cloud-device .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+.cloud-device.current { border-color: var(--accent); background: var(--accent-tint); }
+.cloud-device .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--success); box-shadow: 0 0 0 3px var(--success-bg); }
 .cloud-device.offline .dot { background: var(--dim); box-shadow: none; }
 .cloud-device .info { display: flex; flex-direction: column; min-width: 0; }
-.cloud-device .name { font-weight: 600; }
-.cloud-device .meta, .cloud-device .np { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.cloud-device .np { color: var(--ink); opacity: .8; }
-.cloud-device .pick { font-size: 12.5px; color: var(--accent); }
+.cloud-device .name { font-weight: 650; }
+.cloud-device .meta, .cloud-device .np { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cloud-device .np { color: var(--ink); opacity: .85; margin-top: 2px; }
+.cloud-device .pick { font-size: 12px; font-weight: 650; color: var(--accent); }
 .cloud-actions { display: flex; gap: 8px; justify-content: space-between; margin-top: 14px; flex-wrap: wrap; }
-.cloud-actions button { font: inherit; padding: 6px 14px; border-radius: var(--radius-full); border: 1px solid var(--border);
+.cloud-actions button { font: inherit; font-size: 12.5px; padding: 6px 14px; border-radius: var(--radius-full); border: 1px solid var(--border);
   background: transparent; color: var(--muted); cursor: pointer; }
 .cloud-actions button:hover { color: var(--ink); border-color: var(--border-focus); }
 `;

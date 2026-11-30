@@ -147,38 +147,115 @@
       return `开始播放「${item.title}」`;
     },
 
-    async download({ refs }) {
+    async download({ refs, target = "" }) {
       const list = (Array.isArray(refs) ? refs : [refs]).map(r => chat.items[r]).filter(Boolean);
       if (!list.length) return "没有有效编号";
+      let targetSourceId = "";
+      let targetDesc = "";
+      if (target) {
+        try {
+          const dlCfg = await call("downloads", { action: "settings" });
+          const sources = dlCfg?.settings?.sources || [];
+          const needle = String(target).trim().toLowerCase();
+          const hit = sources.find(s =>
+            s.id.toLowerCase() === needle ||
+            s.name.toLowerCase().includes(needle) ||
+            (needle.includes("古典") || needle === "classical" ? s.libraryType === "classical" : false) ||
+            (needle.includes("本地") || needle === "local" ? s.kind === "local" : false)
+          );
+          if (hit) {
+            targetSourceId = hit.id;
+            targetDesc = `（目标：${hit.name}）`;
+          }
+        } catch (_) {}
+      }
       const lines = [];
-      const trackIds = [];
+      const tidalTrackIds = [];
+      const neteaseTracks = [];
       for (const item of list.slice(0, 10)) {
-        if (item.source !== "tidal" && item.source !== "qobuz") {
-          lines.push(`${item.ref}：${item.source === "local" ? "已在本地，无需下载" : "网易云暂不支持远程下载"}`);
+        if (item.source === "local") {
+          lines.push(`${item.ref}：已在本地曲库中，无需下载`);
           continue;
         }
-        if (item.type === "track" && item.source === "tidal") { trackIds.push(Number(item.id)); continue; }
-        if (item.type === "artist") { lines.push(`${item.ref}：艺人不能直接下载，请先查专辑`); continue; }
+        if (item.type === "artist") {
+          lines.push(`${item.ref}：艺人不能直接下载，请先用 album_tracks 查专辑`);
+          continue;
+        }
+        if (item.type === "track" && item.source === "tidal") {
+          tidalTrackIds.push(Number(item.id));
+          continue;
+        }
+        if (item.type === "track" && item.source === "netease") {
+          neteaseTracks.push({
+            id: Number(item.id),
+            kind: "netease",
+            source: "网易云",
+            title: item.title || "",
+            artist: item.artist || "",
+            album: item.album || "",
+            cover: item.cover || "",
+          });
+          continue;
+        }
         try {
-          const req = item.source === "qobuz"
-            ? (item.type === "track" ? { source: "qobuz", ids: [Number(item.id)] } : { source: "qobuz", album: item.id })
-            : { album: item.id };
+          let req;
+          if (item.source === "qobuz") {
+            req = item.type === "track"
+              ? { source: "qobuz", ids: [Number(item.id)] }
+              : { source: "qobuz", album: item.id };
+          } else if (item.source === "netease") {
+            req = { source: "netease", album: item.id };
+          } else {
+            req = { album: item.id };
+          }
+          if (targetSourceId) req.targetSourceId = targetSourceId;
           const res = await call("download", { ...req, quality: "BEST" });
-          lines.push(`${item.ref}：「${item.title}」已加入 ${res.queued ?? 0} 首${res.skipped ? `，${res.skipped} 首已存在` : ""}`);
+          lines.push(`${item.ref}：「${item.title}」已加入 ${res.queued ?? 0} 首${res.skipped ? `，${res.skipped} 首已存在` : ""}${targetDesc}`);
         } catch (err) {
           lines.push(`${item.ref}：下载失败（${err.message}）`);
         }
       }
-      if (trackIds.length) {
+      if (tidalTrackIds.length) {
         try {
-          const res = await call("download", { ids: trackIds, quality: "BEST" });
-          lines.push(`单曲已加入 ${res.queued ?? 0} 首${res.skipped ? `，${res.skipped} 首已存在` : ""}`);
+          const req = { ids: tidalTrackIds, quality: "BEST" };
+          if (targetSourceId) req.targetSourceId = targetSourceId;
+          const res = await call("download", req);
+          lines.push(`TIDAL 单曲已加入 ${res.queued ?? 0} 首${res.skipped ? `，${res.skipped} 首已存在` : ""}${targetDesc}`);
         } catch (err) {
-          lines.push(`单曲下载失败（${err.message}）`);
+          lines.push(`TIDAL 单曲下载失败（${err.message}）`);
+        }
+      }
+      if (neteaseTracks.length) {
+        try {
+          const req = { source: "netease", netease: neteaseTracks, quality: "BEST" };
+          if (targetSourceId) req.targetSourceId = targetSourceId;
+          const res = await call("download", req);
+          lines.push(`网易云单曲已加入 ${res.queued ?? 0} 首${res.skipped ? `，${res.skipped} 首已存在` : ""}${targetDesc}`);
+        } catch (err) {
+          lines.push(`网易云单曲下载失败（${err.message}）`);
         }
       }
       toast("AI 已提交下载任务", "i-download");
       return lines.join("\n");
+    },
+
+    async release_radar({ artists, scan = false } = {}) {
+      const action = scan || (Array.isArray(artists) && artists.length) ? "release-radar-scan" : "release-radar";
+      const res = await call("library", {
+        action,
+        artists: Array.isArray(artists) ? artists : undefined,
+        sync: Boolean(scan || (Array.isArray(artists) && artists.length)),
+      });
+      const items = (res.items || []).slice(0, 12).map(a => chatRegister({
+        id: a.id,
+        title: a.title,
+        artist: a.artist,
+        year: a.year || "",
+        cover: a.cover || "",
+        tracks: a.tracks || 0,
+      }, "album", a.source || "qobuz"));
+      if (!items.length) return "新碟雷达暂未发现库外近期新发行专辑（可传入 scan=true 或指定艺人名重新扫描）";
+      return items.map(chatDescribe).join("\n");
     }
   };
 
@@ -199,11 +276,12 @@ ${playing}。
 {"say":"给用户看的话","actions":[{"tool":"工具名","args":{...}}],"show":[{"ref":"r3","note":"一句话介绍"}]}
 
 工具：
-- search_local {"query":"关键词"}：搜机内本地曲库（离线可用，优先使用）。
-- search_online {"query":"艺人 专辑名","kind":"album|track|artist","source":"tidal|qobuz|netease"}：在线搜索。TIDAL 与 Qobuz 有 Hi-Res 且可下载，古典和爵士优先试 Qobuz。
+- search_local {"query":"关键词"}：搜机内/云端已有曲库（优先查重）。
+- search_online {"query":"艺人 专辑名","kind":"album|track|artist","source":"tidal|qobuz|netease"}：在线搜索。TIDAL 与 Qobuz 有 Hi-Res，古典和爵士优先试 Qobuz；中文/华语可搜 netease。
 - album_tracks {"ref":"r3"}：查看专辑曲目；对艺人编号则列出其专辑。
 - play {"ref":"r3","queue":false}：播放专辑或单曲；queue=true 时单曲排到下一首。
-- download {"refs":["r3","r5"]}：把 TIDAL 或 Qobuz 的专辑/单曲下载到播放器，最高音质。
+- download {"refs":["r3","r5"],"target":""}：把 TIDAL / Qobuz / 网易云 的专辑或单曲以最高无损音质加入下载队列；若用户指定落盘位置（如“古典馆”“本地缓存”），把关键词填到 target。
+- release_radar {"artists":[],"scan":false}：查看或扫描常听艺人/作曲家近期新发行的库外 Hi-Res 专辑。
 
 规则：
 1. 需要信息时先只给 actions（say 可以简短说明在做什么），系统会把结果以「[工具结果]」发回给你，然后你再继续。
@@ -286,6 +364,7 @@ ${playing}。
       case "album_tracks": return "正在查看曲目…";
       case "play": return "正在播放…";
       case "download": return "正在提交下载…";
+      case "release_radar": return "正在扫描新碟雷达…";
       default: return "处理中…";
     }
   }
@@ -328,24 +407,19 @@ ${playing}。
 
   // --- 界面 ---
   const CHAT_CSS = `
-.ai-chat-fab { position: fixed; right: 20px; bottom: 96px; z-index: 60; width: 52px; height: 52px; border-radius: 50%;
-  border: 1px solid var(--border-focus); background: var(--surface-raised); color: var(--accent); display: grid; place-items: center;
-  box-shadow: 0 8px 28px rgba(0,0,0,.45), 0 0 0 4px var(--accent-glow); cursor: pointer; transition: transform .2s; }
-.ai-chat-fab:hover { transform: scale(1.06); }
-.ai-chat-fab .icon { width: 24px; height: 24px; }
-body.ai-chat-open .ai-chat-fab { display: none; }
-.ai-chat-drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 120; width: min(440px, 100vw); display: flex; flex-direction: column;
-  background: var(--surface); border-left: 1px solid var(--border); box-shadow: -16px 0 48px rgba(0,0,0,.5);
-  transform: translateX(100%); transition: transform .28s cubic-bezier(.2,0,0,1); }
+.ai-chat-fab { display: none !important; }
+.ai-chat-drawer { position: fixed; top: 0; right: 0; bottom: 0; z-index: 160; width: min(440px, 100vw); display: flex; flex-direction: column;
+  background: var(--surface); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow-lg);
+  transform: translateX(100%); transition: transform .26s cubic-bezier(.2,0,0,1); }
 body.ai-chat-open .ai-chat-drawer { transform: none; }
 .ai-chat-head { display: flex; align-items: center; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
-.ai-chat-head h2 { margin: 0; font-size: 16px; flex: 1; display: flex; align-items: center; gap: 8px; }
+.ai-chat-head h2 { margin: 0; font-size: 15.5px; font-weight: 700; flex: 1; display: flex; align-items: center; gap: 8px; }
 .ai-chat-head h2 .icon { color: var(--accent); width: 18px; height: 18px; }
-.ai-chat-head button { background: none; border: 0; color: var(--muted); padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font: inherit; }
+.ai-chat-head button { background: none; border: 0; color: var(--muted); padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font: inherit; font-size: 13px; }
 .ai-chat-head button:hover { color: var(--ink); background: var(--surface-hover); }
 .ai-chat-log { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; overscroll-behavior: contain; }
-.ai-chat-msg { max-width: 92%; line-height: 1.55; overflow-wrap: anywhere; }
-.ai-chat-msg.user { align-self: flex-end; background: var(--accent); color: var(--accent-ink); padding: 8px 12px; border-radius: 14px 14px 4px 14px; }
+.ai-chat-msg { max-width: 92%; line-height: 1.55; overflow-wrap: anywhere; font-size: 13.5px; }
+.ai-chat-msg.user { align-self: flex-end; background: var(--accent); color: var(--accent-ink); font-weight: 550; padding: 8px 13px; border-radius: 14px 14px 4px 14px; }
 .ai-chat-msg.assistant { align-self: stretch; max-width: 100%; color: var(--ink); }
 .ai-chat-msg.assistant p { margin: 0 0 8px; }
 .ai-chat-status { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 8px; }
@@ -353,30 +427,29 @@ body.ai-chat-open .ai-chat-drawer { transform: none; }
 @keyframes aiChatPulse { from { opacity: .25; } to { opacity: 1; } }
 .ai-chat-note { font-size: 12.5px; color: var(--muted); background: var(--surface-raised); border-radius: var(--radius-sm); padding: 6px 10px; margin: 6px 0; white-space: pre-line; }
 .ai-chat-cards { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
-.ai-chat-card { display: grid; grid-template-columns: 64px 1fr; gap: 12px; padding: 8px; border-radius: var(--radius-md);
+.ai-chat-card { display: grid; grid-template-columns: 60px 1fr; gap: 12px; padding: 8px; border-radius: var(--radius-md);
   background: var(--surface-raised); border: 1px solid var(--border); }
-.ai-chat-card img, .ai-chat-card .ph { width: 64px; height: 64px; border-radius: var(--radius-sm); object-fit: cover; background: var(--surface-hover); display: grid; place-items: center; color: var(--dim); }
+.ai-chat-card img, .ai-chat-card .ph { width: 60px; height: 60px; border-radius: var(--radius-sm); object-fit: cover; background: var(--surface-hover); display: grid; place-items: center; color: var(--dim); }
 .ai-chat-card.artist img { border-radius: 50%; }
-.ai-chat-card .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ai-chat-card .s { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ai-chat-card .n { font-size: 12.5px; color: var(--ink); opacity: .85; margin-top: 2px; }
-.ai-chat-card .b { display: inline-block; font-size: 10.5px; padding: 0 6px; border-radius: var(--radius-full); border: 1px solid var(--border-focus); color: var(--accent); margin-right: 6px; vertical-align: 1px; }
-.ai-chat-card .b.netease { color: #ff6b7a; border-color: rgba(255,107,122,.4); }
-.ai-chat-card .b.qobuz { color: #7fb2ff; border-color: rgba(127,178,255,.4); }
-.ai-chat-card .b.local { color: var(--gold); border-color: rgba(245,197,66,.4); }
-.ai-chat-card .acts { display: flex; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
+.ai-chat-card .t { font-weight: 640; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ai-chat-card .s { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ai-chat-card .n { font-size: 12px; color: var(--ink); opacity: .85; margin-top: 2px; }
+.ai-chat-card .b { display: inline-block; font-size: 10px; font-weight: 650; padding: 0 6px; border-radius: 4px; border: 1px solid var(--border-focus); color: var(--accent); margin-right: 6px; vertical-align: 1px; }
+.ai-chat-card .b.netease { color: var(--danger); border-color: rgba(255,123,123,.35); }
+.ai-chat-card .b.qobuz { color: #7fb2ff; border-color: rgba(127,178,255,.35); }
+.ai-chat-card .b.local { color: var(--gold); border-color: rgba(var(--accent-rgb),.35); }
+.ai-chat-card .acts { display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap; }
 .ai-chat-card .acts button { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: var(--radius-full); border: 1px solid var(--border); background: transparent; color: var(--ink); cursor: pointer; }
 .ai-chat-card .acts button:hover { border-color: var(--border-focus); color: var(--accent); }
 .ai-chat-suggest { display: flex; flex-wrap: wrap; gap: 6px; }
-.ai-chat-suggest button { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: var(--radius-full); border: 1px solid var(--border); background: var(--surface-raised); color: var(--ink); cursor: pointer; }
-.ai-chat-suggest button:hover { border-color: var(--border-focus); }
+.ai-chat-suggest button { font: inherit; font-size: 12.5px; padding: 6px 12px; border-radius: var(--radius-full); border: 1px solid var(--border); background: var(--surface-raised); color: var(--ink); cursor: pointer; }
+.ai-chat-suggest button:hover { border-color: var(--border-focus); color: var(--accent); }
 .ai-chat-input { display: flex; gap: 8px; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--border); }
 .ai-chat-input textarea { flex: 1; resize: none; font: inherit; color: var(--ink); background: var(--surface-raised); border: 1px solid var(--border);
-  border-radius: var(--radius-md); padding: 10px 12px; max-height: 120px; outline: none; }
-.ai-chat-input textarea:focus { border-color: var(--border-focus); }
-.ai-chat-input button { border: 0; border-radius: var(--radius-md); background: var(--accent); color: var(--accent-ink); font: inherit; font-weight: 600; padding: 0 16px; cursor: pointer; }
+  border-radius: var(--radius-sm); padding: 9px 12px; max-height: 120px; outline: none; }
+.ai-chat-input textarea:focus { border-color: var(--accent); }
+.ai-chat-input button { border: 0; border-radius: var(--radius-sm); background: var(--accent); color: var(--accent-ink); font: inherit; font-weight: 650; padding: 0 16px; cursor: pointer; }
 .ai-chat-input button:disabled { opacity: .5; cursor: default; }
-@media (max-width: 720px) { .ai-chat-fab { right: 16px; bottom: 92px; } }
 `;
 
   const CHAT_SUGGESTIONS = ["帮我找卡拉扬 1963 年的贝多芬交响曲全集", "本地有哪些 Keith Jarrett 的专辑？", "推荐几张录音特别好的后摇专辑", "下载 Radiohead 的 OK Computer"];
@@ -432,7 +505,7 @@ body.ai-chat-open .ai-chat-drawer { transform: none; }
     };
     if (item.type !== "artist") add("播放", () => CHAT_TOOLS.play({ ref: item.ref }));
     if (item.type === "track") add("下一首", () => CHAT_TOOLS.play({ ref: item.ref, queue: true }));
-    if ((item.source === "tidal" || item.source === "qobuz") && item.type !== "artist") add("下载", () => CHAT_TOOLS.download({ refs: [item.ref] }));
+    if ((item.source === "tidal" || item.source === "qobuz" || item.source === "netease") && item.type !== "artist") add("下载", () => CHAT_TOOLS.download({ refs: [item.ref] }));
     if (item.source !== "local" && item.type !== "track") add("详情", () => {
       closeChat();
       showView("search");
@@ -537,6 +610,8 @@ body.ai-chat-open .ai-chat-drawer { transform: none; }
         <button type="submit" id="aiChatSend">发送</button>
       </form>`;
     document.body.append(fab, drawer);
+    $("btnOpenAiChat")?.addEventListener("click", openChat);
+    $("btnMobileAiChat")?.addEventListener("click", openChat);
 
     $("aiChatClose").addEventListener("click", closeChat);
     $("aiChatClear").addEventListener("click", () => {

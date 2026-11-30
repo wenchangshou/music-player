@@ -24,7 +24,11 @@
       ...cur,
       view: activeView,
       player: { mode: isLyricsViewStage ? "lyrics" : "cover" },
-      library: { tab: libraryTab, sub: localSubCat, playlist: currentPlaylist },
+      library: {
+        tab: libraryTab,
+        sub: libraryTab === "classical" && typeof classicalWebState !== "undefined" ? classicalWebState.tab : localSubCat,
+        playlist: currentPlaylist
+      },
       files: { root: fileCurrentRoot, path: fileCurrentPath },
       downloads: { filter: dlFilter, grouped: dlGrouped },
       scrolls: { ...(cur.scrolls || {}) }
@@ -75,8 +79,14 @@
     if (viewId === "library") {
       const p = new URLSearchParams();
       if (libraryTab) p.set("tab", libraryTab);
-      if (localSubCat && localSubCat !== "songs") p.set("sub", localSubCat);
-      if (currentPlaylist) p.set("playlist", currentPlaylist);
+      if (libraryTab === "classical") {
+        if (typeof classicalWebState !== "undefined" && classicalWebState.tab && classicalWebState.tab !== "composers") {
+          p.set("sub", classicalWebState.tab);
+        }
+      } else {
+        if (localSubCat && localSubCat !== "songs") p.set("sub", localSubCat);
+        if (currentPlaylist) p.set("playlist", currentPlaylist);
+      }
       const qs = p.toString();
       return qs ? `#/library?${qs}` : "#/library";
     }
@@ -98,7 +108,8 @@
       const q = $("globalSearchInput")?.value?.trim();
       const p = new URLSearchParams();
       if (q) p.set("q", q);
-      if (currentSearchSource && currentSearchSource !== "all") p.set("src", currentSearchSource);
+      if (currentSearchSource && currentSearchSource !== "local") p.set("src", currentSearchSource);
+      if (currentSearchKind !== "TRACK") p.set("kind", currentSearchKind);
       const qs = p.toString();
       return qs ? `#/search?${qs}` : "#/search";
     }
@@ -142,13 +153,19 @@
       switchStageMode(mode === "lyrics");
     } else if (viewId === "library") {
       const tab = params.get("tab") || "local";
-      const sub = params.get("sub") || "songs";
+      const sub = params.get("sub") || "";
       const pl = params.get("playlist") || "";
       libraryTab = tab;
-      localSubCat = sub;
-      currentPlaylist = pl;
+      if (tab === "classical") {
+        if (typeof classicalWebState !== "undefined" && ["composers", "albums", "works", "performers"].includes(sub)) {
+          classicalWebState.tab = sub;
+        }
+      } else {
+        localSubCat = sub || "songs";
+        currentPlaylist = pl;
+        document.querySelectorAll("[data-local-cat]").forEach(b => b.setAttribute("aria-current", String(b.dataset.localCat === localSubCat)));
+      }
       document.querySelectorAll("[data-lib]").forEach(b => b.setAttribute("aria-current", String(b.dataset.lib === tab)));
-      document.querySelectorAll("[data-local-cat]").forEach(b => b.setAttribute("aria-current", String(b.dataset.localCat === sub)));
       showView("library", false);
     } else if (viewId === "files") {
       const root = params.get("root");
@@ -165,9 +182,16 @@
       showView("downloads", false);
     } else if (viewId === "search") {
       const q = params.get("q") || "";
-      const src = params.get("src") || "all";
-      if (q && $("globalSearchInput")) $("globalSearchInput").value = q;
+      const src = params.get("src") || "local";
+      const requestedKind = params.get("kind");
+      const kind = Object.prototype.hasOwnProperty.call(KIND_NAMES, requestedKind) ? requestedKind : "TRACK";
+      if (q !== $("globalSearchInput").value.trim() || src !== currentSearchSource || kind !== currentSearchKind) clearSearchResults();
+      $("globalSearchInput").value = q;
       currentSearchSource = src;
+      currentSearchKind = kind;
+      document.querySelectorAll("[data-search-kind]").forEach(button =>
+        button.setAttribute("aria-current", String(button.dataset.searchKind === kind)));
+      syncSearchSourceControls();
       showView("search", false);
     } else {
       showView(viewId, false);
@@ -188,7 +212,12 @@
     }
     if (snapshot.library) {
       libraryTab = snapshot.library.tab || "local";
-      localSubCat = snapshot.library.sub || "songs";
+      if (libraryTab === "classical" && typeof classicalWebState !== "undefined"
+          && ["composers", "albums", "works", "performers"].includes(snapshot.library.sub)) {
+        classicalWebState.tab = snapshot.library.sub;
+      } else {
+        localSubCat = snapshot.library.sub || "songs";
+      }
       currentPlaylist = snapshot.library.playlist || "";
       document.querySelectorAll("[data-lib]").forEach(b => b.setAttribute("aria-current", String(b.dataset.lib === libraryTab)));
       document.querySelectorAll("[data-local-cat]").forEach(b => b.setAttribute("aria-current", String(b.dataset.localCat === localSubCat)));
@@ -218,7 +247,40 @@
   });
 
   // --- Navigation & View Switching ---
-  function showView(viewId, updateHash = true) {
+  function syncNavSelection(viewId = activeView) {
+    $("tabNavPlayer")?.setAttribute("aria-current", String(viewId === "player"));
+    $("tabNavSearch")?.setAttribute("aria-current", String(viewId === "search"));
+    $("tabNavFiles")?.setAttribute("aria-current", String(viewId === "files"));
+    $("tabNavDownloads")?.setAttribute("aria-current", String(viewId === "downloads"));
+
+    document.querySelectorAll(".app-sidebar [data-lib]").forEach(btn => {
+      btn.setAttribute("aria-current", String(viewId === "library" && btn.dataset.lib === libraryTab));
+    });
+    document.querySelectorAll("#mobileLibSources [data-lib]").forEach(btn => {
+      btn.setAttribute("aria-current", String(btn.dataset.lib === libraryTab));
+    });
+    document.querySelectorAll("[data-mob-nav]").forEach(btn => {
+      const target = btn.dataset.mobNav;
+      const active =
+        (target === "local" && viewId === "library" && libraryTab !== "classical") ||
+        (target === "classical" && viewId === "library" && libraryTab === "classical") ||
+        (target === "search" && viewId === "search") ||
+        (target === "downloads" && viewId === "downloads") ||
+        (target === "files" && viewId === "files");
+      btn.setAttribute("aria-current", String(active));
+    });
+  }
+
+  function showView(viewId, updateHash = true, skipLoad = false) {
+    if (webPlayerMode) {
+      if (viewId === "files") viewId = "library";
+      if (viewId === "downloads" && (typeof webAuthPerms !== "object" || !webAuthPerms?.allowDownload)) {
+        viewId = "library";
+      }
+      if (viewId === "library" && typeof isWebLibraryTabAllowed === "function" && !isWebLibraryTabAllowed(libraryTab)) {
+        libraryTab = "local";
+      }
+    }
     if (activeView && activeView !== viewId) {
       recordCurrentScroll();
     }
@@ -230,23 +292,15 @@
     $("viewFiles").hidden = viewId !== "files";
     $("viewDownloads").hidden = viewId !== "downloads";
 
-    $("tabNavPlayer").setAttribute("aria-current", String(viewId === "player"));
-    $("tabNavLibrary").setAttribute("aria-current", String(viewId === "library"));
-    $("tabNavSearch").setAttribute("aria-current", String(viewId === "search"));
-    $("tabNavFiles").setAttribute("aria-current", String(viewId === "files"));
-    $("tabNavDownloads").setAttribute("aria-current", String(viewId === "downloads"));
-
-    // 处于播放主界面时，隐藏底部迷你播放条，避免高度重复与溢出
-    const miniEl = $("miniPlayer");
-    if (miniEl) miniEl.hidden = (viewId === "player");
+    syncNavSelection(viewId);
 
     if (updateHash) {
       syncRouteToHash();
     }
 
-    if (viewId === "library") {
+    if (viewId === "library" && !skipLoad) {
       loadLibrary();
-      pollFill();
+      if (!webPlayerMode) pollFill();
       renderAiMoodRadioChips("aiMoodRadioChipsLib");
     }
     if (viewId === "search") {
@@ -255,15 +309,43 @@
     if (viewId === "files") loadFiles();
     if (viewId === "downloads") loadDownloads();
     if (viewId === "player") {
+      if (typeof syncStageViewportLayout === "function") syncStageViewportLayout();
+      const curTrack = lastState?.nowPlaying || lastState?.queue?.[lastState.index];
+      if (curTrack && (isLyricsViewStage || window.innerWidth >= 960)) {
+        fetchAndRenderLyrics(curTrack);
+      }
       restoreScrollForView("player");
     }
   }
 
   $("tabNavPlayer").addEventListener("click", () => showView("player"));
-  $("tabNavLibrary").addEventListener("click", () => showView("library"));
   $("tabNavSearch").addEventListener("click", () => {
     showView("search");
     setTimeout(() => $("globalSearchInput").focus(), 100);
   });
   $("tabNavFiles").addEventListener("click", () => showView("files"));
+
+  document.querySelectorAll("[data-mob-nav]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.mobNav;
+      if (target === "local") {
+        if (libraryTab === "classical") libraryTab = "local";
+        detailStack = [];
+        currentCollection = null;
+        showView("library");
+      } else if (target === "classical") {
+        libraryTab = "classical";
+        classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "" };
+        detailStack = [];
+        currentCollection = null;
+        $("librarySearchInput").value = "";
+        showView("library");
+      } else if (target === "search") {
+        showView("search");
+        setTimeout(() => $("globalSearchInput").focus(), 100);
+      } else {
+        showView(target);
+      }
+    });
+  });
 

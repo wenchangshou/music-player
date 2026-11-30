@@ -1,13 +1,47 @@
   // --- Downloads (the device's download tasks) ---
   const DL_ACTIVE = new Set(["queued", "preparing", "transferring", "waiting"]);
+  const DL_RUNNING = new Set(["transferring", "preparing"]);
   const DL_LABELS = { queued: "排队中", preparing: "准备中", transferring: "下载中", waiting: "等待网络",
     complete: "已完成", failed: "失败", cancelled: "已取消" };
+
+  function dlJobRank(job) {
+    if (job.state === "transferring") return 0;
+    if (job.state === "preparing") return 1;
+    if (job.state === "queued" || job.state === "waiting") return 2;
+    if (job.state === "failed" || job.state === "cancelled") return 3;
+    return 4;
+  }
+
+  function dlJobPriority(job) {
+    return job.state === "queued" ? (Number(job.priority) || 0) : 0;
+  }
+
+  function dlGroupRank(members) {
+    let best = 4;
+    for (const job of members) {
+      const rank = dlJobRank(job);
+      if (rank < best) best = rank;
+      if (best === 0) break;
+    }
+    return best;
+  }
+
+  function dlGroupPriority(members) {
+    let best = 0;
+    for (const job of members) {
+      const pri = dlJobPriority(job);
+      if (pri > best) best = pri;
+    }
+    return best;
+  }
   // Why a download failed, as the phone classifies it ("failure"), and the fix each suggests.
   const DL_FAILURES = { quality: "音质不满足", member: "需会员或权限", unavailable: "无版权或不可用", other: "其他原因" };
   let dlFilter = "all";
-  let dlLimit = 300;
+  let dlLimit = webPlayerMode ? 2000 : 300;
+  let dlFlatRenderCap = 250;
   let dlData = null;
   let dlBusy = false;
+  let dlPendingReload = false;
   let dlTimer = null;
   const dlSelected = new Set();
 
@@ -35,26 +69,68 @@
     return job.error && job.state === "waiting" ? `${label}：${job.error}` : label;
   }
 
+  let dlAutoRefresh = true;
+  try { dlAutoRefresh = localStorage.getItem("dl-auto-refresh") !== "0"; } catch (_) {}
+
+  function syncDlAutoRefreshBtn() {
+    const btn = $("btnDlAutoRefresh");
+    if (!btn) return;
+    btn.setAttribute("aria-pressed", String(dlAutoRefresh));
+    const txt = $("dlAutoRefreshText");
+    if (txt) txt.textContent = dlAutoRefresh ? "自动刷新: 开" : "自动刷新: 关";
+  }
+
   function scheduleDownloads() {
     clearTimeout(dlTimer);
-    const busy = dlData && dlData.jobs.some(job => DL_ACTIVE.has(job.state));
-    // Fast while the page is open and something downloads, slow otherwise (only the badge).
-    const delay = activeView === "downloads" ? (busy ? 2000 : 8000) : 30000;
+    dlTimer = null;
+    if (!dlAutoRefresh) return;
+    const busy = Boolean(lastState?.downloadsActive) || Boolean(dlData && dlData.jobs.some(job => DL_ACTIVE.has(job.state)));
+    if (document.hidden && !busy) return;
+    // 进行中任务：在下载管理页 1.2s 高频刷新实时速率与进度条，后台 3.5s 刷新角标；
+    // 空闲时若停留在 Web 端下载管理页，每 3.5s 轻量轮询以便实时感知 MCP / 跨端新增任务。
+    const watchIdleView = isStreamingServerMode() && activeView === "downloads" && !document.hidden;
+    if (!busy && !watchIdleView) return;
+    const delay = busy
+      ? (activeView === "downloads" ? (isStreamingServerMode() ? 1200 : 2000) : 3500)
+      : 3500;
     dlTimer = setTimeout(() => loadDownloads(), delay);
   }
 
   async function downloadsCall(action, fields = {}) {
+    if (Array.isArray(fields.ids) && fields.ids.length > 80) {
+      const allIds = fields.ids;
+      let lastReply = null;
+      let totalSkipped = 0;
+      let totalQueued = 0;
+      let totalRepaired = 0;
+      for (let i = 0; i < allIds.length; i += 80) {
+        const chunk = allIds.slice(i, i + 80);
+        lastReply = await call("downloads", { action, limit: dlLimit, ...fields, ids: chunk });
+        if (lastReply) {
+          totalSkipped += lastReply.skipped || 0;
+          totalQueued += lastReply.queued || 0;
+          totalRepaired += lastReply.repaired || 0;
+        }
+      }
+      return lastReply ? { ...lastReply, skipped: totalSkipped, queued: totalQueued, repaired: totalRepaired } : {};
+    }
     return call("downloads", { action, limit: dlLimit, ...fields });
   }
 
   async function loadDownloads(reply) {
-    if (!reply && dlBusy) return;
+    if (!reply && dlBusy) {
+      dlPendingReload = true;
+      return;
+    }
     try {
       if (!reply) {
         dlBusy = true;
         reply = await downloadsCall("list");
       }
       dlData = { ...reply, jobs: reply.jobs || [] };
+      if (reply.settings && typeof syncWebDownloadSettingsUI === "function") {
+        syncWebDownloadSettingsUI(reply.settings);
+      }
       trackSpeeds(dlData.jobs);
       renderDownloads();
     } catch (err) {
@@ -63,7 +139,12 @@
       }
     } finally {
       dlBusy = false;
-      scheduleDownloads();
+      if (dlPendingReload) {
+        dlPendingReload = false;
+        setTimeout(() => loadDownloads(), 150);
+      } else {
+        scheduleDownloads();
+      }
     }
   }
 
@@ -108,11 +189,30 @@
     return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   }
 
+  function dlStageLabel(job) {
+    if (job.state === "preparing") return "准备解析中";
+    if (job.state === "transferring") {
+      if (job.stage === "uploading") return "上传入库中";
+      if (job.stage === "tagging") return "写入标签中";
+      if (job.stage === "remuxing") return "封装无损中";
+      return "下载中";
+    }
+    return DL_LABELS[job.state] || job.state;
+  }
+
+  function dlJobSpeed(job) {
+    if (job.state !== "transferring") return null;
+    if (job.stage && job.stage !== "downloading" && job.stage !== "uploading") return null;
+    if (Number(job.speedBps) > 0) return Number(job.speedBps);
+    const local = dlSpeeds.get(job.id)?.rate;
+    return local != null && local > 0 ? local : null;
+  }
+
   function dlProgressText(job) {
-    const rate = dlSpeeds.get(job.id)?.rate;
+    const rate = dlJobSpeed(job);
     const parts = [];
     if (job.total > 0) {
-      parts.push(`${Math.floor(job.bytes * 100 / job.total)}%`, `${mb(job.bytes)} / ${mb(job.total)} MB`);
+      parts.push(`${Math.min(100, Math.max(0, Math.round(job.bytes * 100 / job.total)))}%`, `${mb(job.bytes)} / ${mb(job.total)} MB`);
     } else if (job.bytes > 0) parts.push(`已下载 ${mb(job.bytes)} MB`);
     if (rate != null) parts.push(speedText(rate));
     if (rate > 0 && job.total > job.bytes) parts.push(`剩余 ${durationText((job.total - job.bytes) / rate)}`);
@@ -122,8 +222,10 @@
   function dlStatusText(job) {
     if (job.state === "transferring") {
       const progress = dlProgressText(job);
-      return progress ? `下载中 · ${progress}` : "下载中";
+      const lbl = dlStageLabel(job);
+      return progress ? `${lbl} · ${progress}` : lbl;
     }
+    if (job.state === "queued" && Number(job.priority) > 0) return "排队中 · 已置顶";
     return dlStatus(job);
   }
 
@@ -327,6 +429,18 @@
         record.actions.appendChild(b);
       };
       if (DL_ACTIVE.has(job.state)) {
+        if (job.state === "queued") {
+          const pin = document.createElement("button");
+          pin.type = "button";
+          pin.className = "ghost";
+          pin.textContent = "置顶";
+          pin.title = "优先下载此曲目";
+          pin.addEventListener("click", e => {
+            e.stopPropagation();
+            prioritizeDownload(job.id, "");
+          });
+          record.actions.appendChild(pin);
+        }
         btn("取消", "cancel");
       } else {
         if (job.state !== "complete") btn("重试", "retry");
@@ -424,7 +538,7 @@
     const running = album.filter(j => DL_ACTIVE.has(j.state));
     const failed = album.filter(j => j.state === "failed" || j.state === "cancelled");
     const batch = (album[0] && album[0].batch) || "";
-    const rate = running.reduce((sum, j) => sum + (dlSpeeds.get(j.id)?.rate || 0), 0);
+    const rate = running.reduce((sum, j) => sum + (dlJobSpeed(j) || 0), 0);
     const open = dlGroupOpen.has(groupKey) ? dlGroupOpen.get(groupKey) : (running.length > 0 || failed.length > 0);
 
     record.root.classList.toggle("closed", !open);
@@ -461,9 +575,10 @@
       renderDownloads();
     };
 
+    const queued = album.filter(j => j.state === "queued");
     const lowerable = failed.filter(j => j.failure === "quality" && j.canLower);
     const elsewhere = failed.filter(j => j.failure === "member" || j.failure === "unavailable");
-    const sig = `${failed.length}:${running.length}:${done === album.length}:${lowerable.length}:${elsewhere.length}`;
+    const sig = `${failed.length}:${running.length}:${queued.length}:${batch}:${done === album.length}:${lowerable.length}:${elsewhere.length}`;
     if (record.lastActionSig !== sig) {
       record.actions.replaceChildren();
       const btn = (label, action, ids, cls = "ghost") => {
@@ -477,6 +592,18 @@
         });
         record.actions.appendChild(b);
       };
+      if (batch && queued.length) {
+        const pin = document.createElement("button");
+        pin.type = "button";
+        pin.className = "ghost";
+        pin.textContent = "专辑置顶";
+        pin.title = "优先下载此专辑";
+        pin.addEventListener("click", e => {
+          e.stopPropagation();
+          prioritizeDownload("", batch);
+        });
+        record.actions.appendChild(pin);
+      }
       if (failed.length) btn("重试失败", "retry", failed.map(j => j.id));
       if (lowerable.length) btn(`降低音质 ${lowerable.length} 首`, "lower", lowerable.map(j => j.id));
       if (elsewhere.length) btn(`改用其他音源 ${elsewhere.length} 首`, "fallback", elsewhere.map(j => j.id));
@@ -520,13 +647,18 @@
   function renderDownloads() {
     if (!dlData) return;
     const jobs = dlData.jobs;
-    const active = jobs.filter(job => DL_ACTIVE.has(job.state)).length;
-    const failed = jobs.filter(job => job.state === "failed" || job.state === "cancelled").length;
-    const done = jobs.filter(job => job.state === "complete").length;
-    const total = dlData.total ?? jobs.length;
+    const cts = dlData.counts || null;
+    const active = cts ? cts.active : jobs.filter(job => DL_ACTIVE.has(job.state)).length;
+    const failed = cts ? cts.failed : jobs.filter(job => job.state === "failed" || job.state === "cancelled").length;
+    const done = cts ? cts.complete : jobs.filter(job => job.state === "complete").length;
+    const total = cts ? cts.all : (dlData.total ?? jobs.length);
 
     $("dlNavBadge").hidden = active === 0;
     $("dlNavBadge").textContent = String(active);
+    if ($("dlMobBadge")) {
+      $("dlMobBadge").hidden = active === 0;
+      $("dlMobBadge").textContent = String(active);
+    }
     if (activeView !== "downloads") return;
 
     const known = new Set(jobs.map(job => job.id));
@@ -554,13 +686,17 @@
 
     if ($("btnDlRetryAllFailed")) $("btnDlRetryAllFailed").hidden = failed === 0;
 
-    const rate = [...dlSpeeds.values()].reduce((sum, item) => sum + (item.rate || 0), 0);
+    const hasTransferring = jobs.some(job => job.state === "transferring" || job.state === "preparing");
+    const rate = jobs.reduce((sum, job) => sum + (dlJobSpeed(job) || 0), 0) || Number(dlData.speedBps || 0);
     const speedBadge = $("dlSpeedBadge");
     const speedTextEl = $("dlSpeedText");
     if (speedBadge && speedTextEl) {
       if (rate > 0) {
         speedBadge.classList.add("active");
         speedTextEl.textContent = speedText(rate);
+      } else if (hasTransferring) {
+        speedBadge.classList.add("active");
+        speedTextEl.textContent = "正在下载传输…";
       } else if (active > 0) {
         speedBadge.classList.add("active");
         speedTextEl.textContent = "排队准备中";
@@ -570,10 +706,9 @@
       }
     }
 
-    $("btnDlMore").hidden = !(total > jobs.length && dlLimit < 2000);
-
     const list = $("dlList");
     const shown = jobs.filter(dlMatches);
+    $("btnDlMore").hidden = !((total > jobs.length && dlLimit < 5000) || (!dlGrouped && shown.length > dlFlatRenderCap));
 
     if (!shown.length) {
       list.replaceChildren();
@@ -606,9 +741,20 @@
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(job);
       }
-      const groupEntries = [...groups.entries()];
+      const groupEntries = [...groups.entries()].map(([key, members], order) => ({
+        key,
+        members: members.map((job, idx) => ({ job, idx }))
+          .sort((a, b) => (dlJobRank(a.job) - dlJobRank(b.job))
+            || (dlJobPriority(b.job) - dlJobPriority(a.job))
+            || (a.idx - b.idx))
+          .map(x => x.job),
+        rank: dlGroupRank(members),
+        priority: dlGroupPriority(members),
+        order,
+      }));
+      groupEntries.sort((a, b) => (a.rank - b.rank) || (b.priority - a.priority) || (a.order - b.order));
       for (let i = 0; i < groupEntries.length; i++) {
-        const [key, members] = groupEntries[i];
+        const { key, members } = groupEntries[i];
         let groupRec = dlGroupDOM.get(key);
         if (!groupRec) {
           groupRec = createDlGroupRow(key);
@@ -623,8 +769,14 @@
         list.lastElementChild.remove();
       }
     } else {
-      for (let i = 0; i < shown.length; i++) {
-        const job = shown[i];
+      const ordered = shown.map((job, idx) => ({ job, idx }))
+        .sort((a, b) => (dlJobRank(a.job) - dlJobRank(b.job))
+          || (dlJobPriority(b.job) - dlJobPriority(a.job))
+          || (a.idx - b.idx))
+        .map(x => x.job)
+        .slice(0, dlFlatRenderCap);
+      for (let i = 0; i < ordered.length; i++) {
+        const job = ordered[i];
         let itemRec = dlTrackDOM.get(job.id);
         if (!itemRec) {
           itemRec = createDlTrackRow(job);
@@ -635,7 +787,7 @@
           list.insertBefore(itemRec.root, list.children[i] || null);
         }
       }
-      while (list.children.length > shown.length) {
+      while (list.children.length > ordered.length) {
         list.lastElementChild.remove();
       }
     }
@@ -649,18 +801,32 @@
     $("dlSelCount").textContent = `已选 ${dlSelected.size} 项`;
   }
 
+  async function prioritizeDownload(id, batch) {
+    try {
+      const fields = batch ? { batch } : { ids: [id] };
+      const reply = await downloadsCall("prioritize", fields);
+      const moved = reply.prioritized || 0;
+      toast(moved > 0 ? `已置顶 ${moved} 首，将优先下载` : "没有排队中的下载", "i-download");
+      loadDownloads(reply);
+    } catch (err) {
+      const old = /无效的下载操作/.test(err.message) ? "：手机上的听音室版本较旧，请先更新" : `：${err.message}`;
+      toast(`置顶失败${old}`, "i-trash");
+    }
+  }
+
   async function downloadAction(action, ids) {
     const names = { cancel: "取消", retry: "重试", remove: "移除", lower: "降低音质重试", fallback: "改用其他音源" };
-    if (action === "fallback") toast(`正在另一音源查找 ${ids.length} 首…`, "i-download");
+    const capped = ids.slice(0, action === "fallback" ? 100 : 2000);
+    if (action === "fallback") toast(`正在另一音源查找 ${capped.length} 首…`, "i-download");
     try {
-      const reply = await downloadsCall(action, { ids: ids.slice(0, action === "fallback" ? 100 : 500) });
+      const reply = await downloadsCall(action, { ids: capped });
       if (reply.fallback) {
         toast(reply.fallback.summary, "i-download");
       } else {
         const skipped = reply.skipped ? `，${reply.skipped} 项未处理${action === "lower" ? "（已是最低音质或未连接音源）" : "（正在下载的任务需先取消）"}` : "";
-        toast(`已${names[action]} ${ids.length - (reply.skipped || 0)} 项${skipped}`, "i-download");
+        toast(`已${names[action]} ${capped.length - (reply.skipped || 0)} 项${skipped}`, "i-download");
       }
-      if (action === "remove") ids.forEach(id => dlSelected.delete(id));
+      if (action === "remove") capped.forEach(id => dlSelected.delete(id));
       loadDownloads(reply);
     } catch (err) {
       const old = /无效的下载操作/.test(err.message) ? "：手机上的听音室版本较旧，请先更新" : `：${err.message}`;
@@ -682,7 +848,7 @@
       }
     }
     const start = async skipUnavailable => {
-      toast("正在向手机发送下载请求…");
+      toast(webPlayerMode ? "正在加入无损下载队列…" : "正在向手机发送下载请求…");
       try {
         const res = await call("download", { quality: "BEST", ...fields, ...(skipUnavailable ? { skipUnavailable: true } : {}) });
         const skipped = res.skipped ? `，${res.skipped} 首已在下载队列或已下载` : "";
@@ -759,7 +925,32 @@
   }
 
   $("tabNavDownloads").addEventListener("click", () => showView("downloads"));
-  $("btnDlRefresh").addEventListener("click", () => loadDownloads());
+  $("btnDlRefresh").addEventListener("click", () => {
+    invalidateRemoteCacheGroup("downloads");
+    loadDownloads();
+    toast("已刷新下载队列", "i-check");
+  });
+  syncDlAutoRefreshBtn();
+  $("btnDlAutoRefresh")?.addEventListener("click", () => {
+    dlAutoRefresh = !dlAutoRefresh;
+    try { localStorage.setItem("dl-auto-refresh", dlAutoRefresh ? "1" : "0"); } catch (_) {}
+    syncDlAutoRefreshBtn();
+    if (dlAutoRefresh) {
+      invalidateRemoteCacheGroup("downloads");
+      loadDownloads();
+      toast("已开启下载自动刷新", "i-check");
+    } else {
+      clearTimeout(dlTimer);
+      dlTimer = null;
+      toast("已暂停下载自动刷新");
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && dlAutoRefresh && (activeView === "downloads" || lastState?.downloadsActive)) {
+      invalidateRemoteCacheGroup("downloads");
+      loadDownloads();
+    }
+  });
   $("btnDlGroup").addEventListener("click", () => {
     dlGrouped = !dlGrouped;
     try { localStorage.setItem("dl-grouped", dlGrouped ? "1" : "0"); } catch (_) {}
@@ -767,7 +958,8 @@
     renderDownloads();
   });
   $("btnDlMore").addEventListener("click", () => {
-    dlLimit = Math.min(2000, dlLimit + 300);
+    dlFlatRenderCap += 300;
+    dlLimit = Math.min(5000, dlLimit + 500);
     loadDownloads();
   });
   document.querySelectorAll("[data-dl-filter]").forEach(btn => {
@@ -781,7 +973,7 @@
   });
   document.querySelectorAll("[data-dl-batch]").forEach(btn => {
     btn.addEventListener("click", () => {
-      if (dlSelected.size) downloadAction(btn.dataset.dlBatch, [...dlSelected].slice(0, 500));
+      if (dlSelected.size) downloadAction(btn.dataset.dlBatch, [...dlSelected].slice(0, 2000));
     });
   });
   $("btnDlSelectAll").addEventListener("click", () => {
@@ -807,7 +999,7 @@
       if (!dlData) return;
       const failedJobs = dlData.jobs.filter(j => j.state === "failed" || j.state === "cancelled");
       if (failedJobs.length) {
-        downloadAction("retry", failedJobs.map(j => j.id).slice(0, 500));
+        downloadAction("retry", failedJobs.map(j => j.id).slice(0, 2000));
       }
     });
   }

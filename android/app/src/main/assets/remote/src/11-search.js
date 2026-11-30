@@ -1,26 +1,58 @@
   // --- Global Search System ---
-  const searchSourceButtons = document.querySelectorAll("[data-search-src]");
-  searchSourceButtons.forEach(btn => {
-    btn.addEventListener("click", () => {
-      searchSourceButtons.forEach(b => b.setAttribute("aria-current", "false"));
-      btn.setAttribute("aria-current", "true");
-      currentSearchSource = btn.dataset.searchSrc;
-      const isAi = currentSearchSource === "ai";
-      if ($("aiInspirationChips")) {
-        $("aiInspirationChips").hidden = !isAi;
-        if (isAi) renderAiMoodRadioChips("aiMoodRadioChipsSearch");
-      }
-      if ($("searchKindTabs")) {
-        $("searchKindTabs").hidden = false;
-        const playlistBtn = document.querySelector('[data-search-kind="PLAYLIST"]');
-        if (playlistBtn) playlistBtn.hidden = isAi;
-      }
-      updateAiNowPlayingSeed();
-      updateSearchPlaceholder();
-      if (!isAi || $("globalSearchInput").value.trim()) {
-        executeGlobalSearch();
-      }
+  const searchPlatforms = [...document.querySelectorAll("[data-search-platform]")];
+  const aiSearchButton = document.querySelector('[data-search-src="ai"]');
+
+  function isSearchPlatformAllowed(plat) {
+    if (!webPlayerMode || plat === "local") return true;
+    if (typeof webAuthPerms !== "object" || !webAuthPerms) return true;
+    if (plat === "tidal") return Boolean(webAuthPerms.allowTidal);
+    if (plat === "qobuz") return Boolean(webAuthPerms.allowQobuz);
+    if (plat === "netease") return Boolean(webAuthPerms.allowNetease);
+    return true;
+  }
+
+  function allowedSearchInputs() {
+    return searchPlatforms.filter(input => isSearchPlatformAllowed(input.dataset.searchPlatform));
+  }
+
+  function syncSearchSourceControls() {
+    const isAi = currentSearchSource === "ai";
+    const allowed = allowedSearchInputs();
+    const selected = new Set(isAi ? [] : searchSources());
+    searchPlatforms.forEach(input => {
+      const ok = isSearchPlatformAllowed(input.dataset.searchPlatform);
+      input.disabled = !ok;
+      input.checked = ok && selected.has(input.dataset.searchPlatform);
     });
+    $("searchAllSources").checked = allowed.length > 0 && selected.size === allowed.length;
+    $("searchAllSources").indeterminate = selected.size > 0 && selected.size < allowed.length;
+    aiSearchButton.setAttribute("aria-current", String(isAi));
+    $("aiInspirationChips").hidden = !isAi;
+    $("searchKindTabs").hidden = false;
+    document.querySelector('[data-search-kind="PLAYLIST"]').hidden = isAi;
+    updateSearchPlaceholder();
+  }
+
+  function selectSearchPlatforms() {
+    const allowed = allowedSearchInputs();
+    const selected = allowed.filter(input => input.checked).map(input => input.dataset.searchPlatform);
+    currentSearchSource = selected.length === allowed.length ? "all" : selected.join(",") || "none";
+    syncSearchSourceControls();
+    clearSearchResults();
+    syncRouteToHash(true);
+  }
+
+  searchPlatforms.forEach(input => input.addEventListener("change", selectSearchPlatforms));
+  $("searchAllSources").addEventListener("change", event => {
+    allowedSearchInputs().forEach(input => { input.checked = event.target.checked; });
+    selectSearchPlatforms();
+  });
+  aiSearchButton.addEventListener("click", () => {
+    currentSearchSource = "ai";
+    syncSearchSourceControls();
+    renderAiMoodRadioChips("aiMoodRadioChipsSearch");
+    updateAiNowPlayingSeed();
+    executeGlobalSearch();
   });
 
   // Like the app: songs, albums, playlists and artists, from TIDAL, NetEase and the local library.
@@ -30,7 +62,7 @@
   const KIND_NAMES = { TRACK: "歌曲", ALBUM: "专辑", PLAYLIST: "歌单", ARTIST: "艺人" };
   const SOURCE_NAMES = { tidal: "TIDAL", qobuz: "Qobuz", netease: "网易云", local: "本地" };
   // 播放器未登录 Qobuz 时，「全部源」静默跳过它，只在单独选 Qobuz 时提示。
-  const QOBUZ_SIGNED_OUT = /登录 Qobuz/;
+  const QOBUZ_SIGNED_OUT = /请先.*(?:登录\s*Qobuz|Qobuz.*登录)/i;
 
   function updateSearchPlaceholder() {
     const input = $("globalSearchInput");
@@ -45,7 +77,7 @@
         input.placeholder = "AI 寻唱片（专辑）：描述母带录音、编曲风格或听音场景（如：ECM空间感爵士名盘、80年代模拟磁带录音）…";
       }
     } else {
-      input.placeholder = `搜索${KIND_NAMES[currentSearchKind] || "音乐"}…`;
+      input.placeholder = `搜索${KIND_NAMES[currentSearchKind] || "音乐"}（支持流派、国家/地区、年代，如「日本 后摇」）…`;
     }
   }
 
@@ -65,8 +97,20 @@
     executeGlobalSearch();
   });
 
+  function clearSearchResults() {
+    ++searchRevision;
+    searchDetail = null;
+    resetSearchLayout();
+  }
+
+  $("globalSearchInput").addEventListener("input", clearSearchResults);
+
   function searchSources() {
-    return currentSearchSource === "all" ? ["tidal", "qobuz", "netease", "local"] : [currentSearchSource];
+    const platforms = Object.keys(SOURCE_NAMES).filter(isSearchPlatformAllowed);
+    if (currentSearchSource === "all") return platforms;
+    const selected = currentSearchSource.split(",");
+    const out = platforms.filter(platform => selected.includes(platform));
+    return out.length ? out : (currentSearchSource === "none" ? [] : (platforms.includes("local") ? ["local"] : platforms));
   }
 
   function searchMessage(text, danger = false) {
@@ -80,6 +124,10 @@
   }
 
   function resetSearchLayout() {
+    $("searchSourceStatus").replaceChildren();
+    $("searchResultFilter").hidden = true;
+    $("searchResultSource").onchange = null;
+    $("searchAlbumAiCuratorCard").hidden = true;
     $("searchDetailBar").hidden = !searchDetail;
     $("btnSearchDownloadAlbum").hidden = true;
     $("searchCardsTitle").hidden = true;
@@ -97,79 +145,175 @@
 
   // Albums, artists and local playlists of the local library that match the search.
   async function localCollections(kind, q) {
-    const res = await call("library", { action: "local", query: q });
     if (kind === "PLAYLIST") {
+      const res = await call("library", { action: "local", query: q, limit: 1 });
       const term = q.toLowerCase();
       return (res.playlists || []).filter(name => name.toLowerCase().includes(term))
         .map(name => ({ id: name, title: name, subtitle: "本地歌单", playlist: name }));
     }
-    const groups = new Map();
-    for (const track of res.tracks || []) {
-      const name = kind === "ALBUM" ? track.album : track.artist;
-      if (!name) continue;
-      if (!groups.has(name)) {
-        groups.set(name, { id: name, title: name, subtitle: kind === "ALBUM" ? track.artist || "" : "",
-          coverUrl: getArtworkUrl(track, 320), tracks: [] });
-      }
-      groups.get(name).tracks.push(track);
+    if (kind === "ALBUM") {
+      const res = await call("library", { action: "local", category: 1, query: q, limit: 100 });
+      return (res.groups || []).map(g => {
+        const subParts = [];
+        if (g.detail) subParts.push(g.detail);
+        if (g.year) subParts.push(g.year);
+        if (g.count) subParts.push(`${g.count}首`);
+        return {
+          id: g.id,
+          groupId: g.id,
+          title: g.title,
+          artist: g.detail || "",
+          subtitle: subParts.join(" · "),
+          cover: g.cover,
+          artwork_id: g.artwork_id,
+          year: g.year || "",
+          genre: g.genre || "",
+          country: g.country || "",
+          count: g.count || 0,
+          isLocal: true,
+        };
+      });
     }
-    for (const group of groups.values()) {
-      if (kind === "ARTIST") group.subtitle = `${group.tracks.length} 首本地歌曲`;
+    if (kind === "ARTIST") {
+      const res = await call("library", { action: "local", category: 3, query: q, limit: 100 });
+      return (res.groups || []).map(g => ({
+        id: g.id,
+        title: g.title,
+        subtitle: `${g.count || 0} 首本地歌曲`,
+        cover: g.cover,
+        artwork_id: g.artwork_id,
+        isLocal: true,
+      }));
     }
-    return [...groups.values()];
+    return [];
   }
 
   async function executeGlobalSearch() {
     const q = $("globalSearchInput").value.trim();
-    if (!q) return;
     const rev = ++searchRevision;
     searchDetail = null;
     resetSearchLayout();
+    if (!q) return;
 
     if (currentSearchSource === "ai") {
       await executeAiSearch(q, rev);
       return;
     }
 
-    searchMessage("正在全网检索…");
     const kind = currentSearchKind;
-    const failures = [];
+    const sources = searchSources();
+    if (!sources.length) {
+      searchMessage("请至少勾选一个搜索平台");
+      return;
+    }
+    const allSources = sources.length > 1;
+    const queue = [];
+    const batches = new Map();
+    const status = $("searchSourceStatus");
+    const trackList = $("searchTrackList");
+    const cardGrid = $("searchCardsGrid");
+    const filter = $("searchResultSource");
+    filter.replaceChildren(new Option("全部来源", ""), ...sources.map(source => new Option(SOURCE_NAMES[source], source)));
+    $("searchResultFilter").hidden = !allSources;
 
-    const jobs = searchSources().map(async source => {
+    function appendResults(items, append) {
+      if (kind === "TRACK") {
+        queue.push(...items);
+        renderTrackRows(items, trackList, append, queue);
+      } else {
+        trackList.hidden = true;
+        cardGrid.hidden = false;
+        renderCollectionCards(items, kind, cardGrid, item => openSearchCollection(item, kind), append);
+      }
+    }
+
+    function renderEmptyIfDone() {
+      if (trackList.childElementCount && !trackList.hidden || cardGrid.childElementCount && !cardGrid.hidden) return;
+      if (Array.from(status.children).some(row => row.dataset.pending === "true")) return;
+      searchMessage(filter.value ? `${SOURCE_NAMES[filter.value]}没有相关${KIND_NAMES[kind]}`
+        : `没有找到相关${KIND_NAMES[kind]}`);
+    }
+
+    filter.onchange = () => {
+      trackList.replaceChildren();
+      trackList.hidden = false;
+      cardGrid.replaceChildren();
+      cardGrid.hidden = true;
+      queue.length = 0;
+      const visible = filter.value ? (batches.get(filter.value) || []) : [...batches.values()].flat();
+      if (visible.length) appendResults(visible, false);
+      else renderEmptyIfDone();
+    };
+
+    // Each source keeps its own retry control. Completed batches append after the visible rows,
+    // so late results cannot move a song under a pointer or reset the current album slide.
+    async function loadSource(source, row) {
+      if (rev !== searchRevision) return;
+      row.dataset.pending = "true";
+      row.textContent = `${SOURCE_NAMES[source]} 检索中…`;
+      let items;
       try {
         if (kind === "TRACK") {
           const action = source === "local" ? "local" : `${source}-search`;
-          return (await call("library", { action, query: q })).tracks || [];
+          items = (await call("library", { action, query: q })).tracks || [];
+        } else {
+          items = source === "local" ? await localCollections(kind, q)
+            : (await call("library", { action: `${source}-collections`, kind, query: q })).collections || [];
         }
-        const items = source === "local"
-          ? await localCollections(kind, q)
-          : (await call("library", { action: `${source}-collections`, kind, query: q })).collections || [];
-        return items.map(item => ({ ...item, source, sourceName: currentSearchSource === "all" ? SOURCE_NAMES[source] : "" }));
       } catch (err) {
-        if (source === "qobuz" && currentSearchSource === "all" && QOBUZ_SIGNED_OUT.test(err.message)) return [];
-        failures.push(`${SOURCE_NAMES[source]}：${err.message}`);
-        return [];
+        if (rev !== searchRevision) return;
+        row.dataset.pending = "false";
+        if (source !== "qobuz" || !allSources || !QOBUZ_SIGNED_OUT.test(err.message)) {
+          row.textContent = `${SOURCE_NAMES[source]} · ${err.message}`;
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.className = "ghost";
+          retry.textContent = "重试";
+          retry.setAttribute("aria-label", `重试 ${SOURCE_NAMES[source]}`);
+          retry.addEventListener("click", () => loadSource(source, row), { once: true });
+          row.appendChild(retry);
+          return;
+        }
+        items = [];
       }
-    });
-    const results = (await Promise.all(jobs)).flat();
-    if (rev !== searchRevision) return;
+      if (rev !== searchRevision) return;
+      row.remove();
+      const tagged = items.map(item => ({ ...item, searchSourceName: SOURCE_NAMES[source],
+        ...(kind === "TRACK" ? {} : { source, sourceName: SOURCE_NAMES[source] }) }));
+      batches.set(source, tagged);
+      const option = Array.from(filter.options).find(item => item.value === source);
+      option.textContent = `${SOURCE_NAMES[source]}（${tagged.length}）`;
+      if (tagged.length && (!filter.value || filter.value === source)) {
+        const append = kind === "TRACK" ? queue.length > 0 : cardGrid.childElementCount > 0;
+        appendResults(tagged, append);
+      } else {
+        renderEmptyIfDone();
+      }
+    }
 
-    resetSearchLayout();
-    if (!results.length) {
-      searchMessage(failures.length ? failures.join("；") : `没有找到相关${KIND_NAMES[kind]}`, failures.length > 0);
-      return;
-    }
-    if (failures.length) toast(failures.join("；"), "i-trash");
-    if (kind === "TRACK") {
-      renderTrackRows(results, $("searchTrackList"), false);
-    } else {
-      $("searchTrackList").hidden = true;
-      $("searchCardsGrid").hidden = false;
-      renderCollectionCards(results, kind, $("searchCardsGrid"), item => openSearchCollection(item, kind));
-    }
+    await Promise.all(sources.map(source => {
+      const row = document.createElement("div");
+      row.dataset.searchStatus = source;
+      status.appendChild(row);
+      return loadSource(source, row);
+    }));
   }
 
   async function openSearchCollection(item, kind) {
+    if (kind === "ARTIST") {
+      const source = item.source || "local";
+      const sourceName = item.searchSourceName || (source === "netease" ? "网易云" : source === "qobuz" ? "Qobuz" : source === "tidal" ? "TIDAL" : "本地音乐");
+      detailStack = [];
+      showView("library", false, true);
+      openArtistDetail({
+        ...item,
+        source,
+        kind: source,
+        sourceName,
+        isLocal: source === "local"
+      }, { fromSearch: true });
+      return;
+    }
     const rev = ++searchRevision;
     searchDetail = { item, kind };
     resetSearchLayout();
@@ -177,10 +321,11 @@
     $("searchDetailTitle").textContent = `${KIND_NAMES[kind]} · ${item.title || item.name || ""}`;
     // Whole albums (TIDAL, Qobuz and 网易云), 网易云 playlists and an artist's albums download on the device, as in the app.
     const online = item.source === "tidal" || item.source === "netease" || item.source === "qobuz";
+    const dstSuffix = webPlayerMode ? "到媒体库" : "到手机";
     const downloadLabel = !online ? ""
-      : kind === "ALBUM" ? "下载整张专辑到手机"
-      : kind === "PLAYLIST" && item.source === "netease" ? "下载整个歌单到手机"
-      : kind === "ARTIST" ? "下载该艺人的专辑到手机" : "";
+      : kind === "ALBUM" ? `下载整张专辑${dstSuffix}`
+      : kind === "PLAYLIST" && (item.source === "netease" || webPlayerMode) ? `下载整个歌单${dstSuffix}`
+      : kind === "ARTIST" ? `下载该艺人的专辑${dstSuffix}` : "";
     $("btnSearchDownloadAlbum").hidden = !downloadLabel;
     if (downloadLabel) $("btnSearchDownloadAlbum").innerHTML = `<svg class="icon"><use href="#i-download"/></svg> ${downloadLabel}`;
     window.scrollTo({ top: 0 });
@@ -189,7 +334,13 @@
       let tracks = [];
       let albums = [];
       if (item.source === "local") {
-        tracks = item.tracks || (await call("library", { action: "local", playlist: item.playlist, query: "" })).tracks || [];
+        if (item.tracks) {
+          tracks = item.tracks;
+        } else if (kind === "ALBUM" && item.groupId) {
+          tracks = (await call("library", { action: "local", category: 1, group: item.groupId, limit: 500 })).tracks || [];
+        } else {
+          tracks = (await call("library", { action: "local", playlist: item.playlist, query: "" })).tracks || [];
+        }
       } else {
         const id = String(item.id || item.uuid);
         const requests = [call("library", { action: `${item.source}-collection`, kind, collection: id })];
@@ -213,9 +364,14 @@
         $("searchTracksTitle").textContent = "热门歌曲";
         $("searchTracksTitle").hidden = false;
       }
-      if (tracks.length || !albums.length) renderTrackRows(tracks, $("searchTrackList"), false);
+      if (kind === "ALBUM") {
+        tracks = albumTrackOrder(tracks);
+        renderAlbumTracks(tracks, $("searchTrackList"));
+      } else if (tracks.length || !albums.length) {
+        renderTrackRows(tracks, $("searchTrackList"), false);
+      }
       if (kind === "ALBUM" && typeof renderAlbumDetailCurator === "function") {
-        renderAlbumDetailCurator(item, tracks, "searchAlbum");
+        renderAlbumDetailCurator(item, tracks, "searchAlbum", () => rev === searchRevision);
       }
     } catch (err) {
       if (rev === searchRevision) searchMessage(err.message, true);

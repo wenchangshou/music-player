@@ -97,8 +97,8 @@ ${lines.join("\n")}
     if (!banner) {
       banner = document.createElement("div");
       banner.id = "libraryAiBanner";
+      banner.className = "library-ai-banner";
       banner.hidden = true;
-      banner.style.cssText = "display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:0 0 12px; padding:10px 14px; border-radius:var(--radius-md); border:1px solid rgba(245,197,66,0.22); background:linear-gradient(135deg, rgba(45,226,171,0.06), rgba(245,197,66,0.06)); font-size:13px;";
       $("libraryTrackList").before(banner);
     }
     return banner;

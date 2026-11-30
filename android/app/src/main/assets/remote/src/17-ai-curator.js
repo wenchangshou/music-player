@@ -6,14 +6,19 @@
     return `${AI_NOTES_PREFIX}${artist}_${album}`.toLowerCase();
   }
 
-  // 手札随播放自动更新：手札面板可见时，切到新专辑就加载（有缓存秒开，无缓存且 AI 可用则自动生成）。
+  function getNoteRenderKey(track) {
+    return track?.kind === "local" ? `local:${track.id}` : getNoteCacheKey(track);
+  }
+
+  // Local tracks on the same album can belong to different folders.
   let notesRenderedKey = null;
+  let notesRenderVersion = 0;
   const notesInflight = new Map();
 
   function maybeRefreshSideNotes(state) {
     const pane = $("sideNotesContent");
     if (!pane || pane.hidden) return;
-    const key = getNoteCacheKey(state?.queue?.[state.index]);
+    const key = getNoteRenderKey(state?.queue?.[state.index]);
     if (key !== notesRenderedKey) renderSideNotes();
   }
 
@@ -21,7 +26,8 @@
     const container = $("sideNotesContainer");
     if (!container) return;
     const track = lastState?.queue?.[lastState.index];
-    notesRenderedKey = getNoteCacheKey(track);
+    notesRenderedKey = getNoteRenderKey(track);
+    const version = ++notesRenderVersion;
 
     if (!track) {
       container.innerHTML = `
@@ -33,7 +39,21 @@
       return;
     }
 
-    const key = notesRenderedKey;
+    if (track.kind === "local") {
+      container.textContent = "正在读取播放器上的手札…";
+      try {
+        const saved = await call("library", { action: "album-notes", id: track.id });
+        if (notesRenderVersion !== version) return;
+        if (saved.text?.trim()) {
+          renderCachedNote(track, saved.text, true);
+          return;
+        }
+      } catch {
+        if (notesRenderVersion !== version) return;
+      }
+    }
+
+    const key = getNoteCacheKey(track);
     let cached = null;
     try { cached = localStorage.getItem(key); } catch {}
 
@@ -42,7 +62,7 @@
       return;
     }
     await refreshAiStatus();
-    if (notesRenderedKey !== key) return;
+    if (notesRenderVersion !== version) return;
     if (aiReady()) generateNotesForTrack(track, false);
     else renderNotePromptCard(track);
   }
@@ -74,6 +94,7 @@
 
   async function generateNotesForTrack(track, interactive = true, refresh = false) {
     const container = $("sideNotesContainer");
+    const version = ++notesRenderVersion;
     const key = getNoteCacheKey(track);
     const albumName = track.album || track.title;
     container.innerHTML = `
@@ -85,6 +106,11 @@
         <div style="font-size:12px; color:var(--muted); margin-top:10px;">《${escapeHtml(albumName)}》</div>
       </div>`;
 
+    // Facts the song carries (tags, source); the model may cite these, nothing else specific.
+    const noteFacts = [["year", "年份"], ["releaseDate", "发行日期"], ["genre", "流派"], ["albumArtist", "专辑艺人"],
+      ["album_artist", "专辑艺人"], ["composer", "作曲"], ["label", "厂牌"], ["copyright", "版权"]]
+      .filter(([field]) => track[field] && String(track[field]).trim() && String(track[field]) !== "0")
+      .map(([field, name]) => `${name}：${String(track[field]).slice(0, 80)}`).join("；");
     const prompt = `你是一位精通高保真音响工程、母带制作与唱片艺术的高级音乐鉴赏家。
 请为专辑《${albumName}》（艺人：${track.artist || "群星"}，当前参考曲目：${track.title || ""}）撰写一份专业的高保真唱片手札。
 必须包含以下三部分（条理清晰，使用 Markdown 格式）：
@@ -100,24 +126,28 @@
 ### 🎵 亮点曲目与鉴赏要点
 - 精选 2-3 首高光曲目在 Hi-Fi 设备上的重点品味细节
 
-请以沉稳、专业、富有洞见的行文风格撰写，适合发烧友阅读，避免空洞废话。`;
+请以沉稳、专业、富有洞见的行文风格撰写，适合发烧友阅读，避免空洞废话。只用小标题和列表，不要使用表格。
+${noteFacts ? `\n已知资料（来自音乐文件标签或音源，可信）：${noteFacts}` : ""}
+年份、厂牌、录音师、制作人等具体事实，只能写已知资料里有的或你非常确定的；拿不准的一律不写，改为描述可以听到的声音特点。不要编造获奖、销量或轶事。若对这张专辑不了解，请如实说明。`;
 
     try {
       if (refresh || !notesInflight.has(key)) {
         notesInflight.set(key, callAiChat({
           messages: [{ role: "user", content: prompt }],
-          temperature: 0.65,
+          temperature: 0.4,
           scene: "notes",
           interactive
         }).finally(() => notesInflight.delete(key)));
       }
-      const markdown = await notesInflight.get(key);
+      const markdown = (await notesInflight.get(key)) + (noteFacts
+        ? "\n\n> 资料依据：音乐文件标签 / 音源信息；其余内容由 AI 撰写，仅供参考"
+        : "\n\n> 未查到资料，本文由 AI 根据常识撰写，仅供参考");
       try { localStorage.setItem(key, markdown); } catch {}
       // 生成期间已经切到别的专辑，就只缓存不渲染。
-      if (notesRenderedKey !== key) return;
+      if (notesRenderVersion !== version) return;
       renderCachedNote(track, markdown);
     } catch (err) {
-      if (notesRenderedKey !== key) return;
+      if (notesRenderVersion !== version) return;
       if (err instanceof AiUnavailableError) {
         renderNotePromptCard(track);
         return;
@@ -132,17 +162,57 @@
     }
   }
 
-  function renderCachedNote(track, markdown) {
+  /**
+   * The model's Markdown as HTML, line by line: headings, lists, quotes and tables (shown as one
+   * entry per row, since a wide table does not fit the side panel). Escaped first: the text may
+   * repeat song metadata that contains HTML.
+   */
+  function notesHtml(markdown) {
+    const inline = text => escapeHtml(text)
+      .replace(/\*\*(.+?)\*\*/g, '<strong style="color:var(--ink);">$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    const cells = line => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+    const out = [];
+    let header = null;
+    let paragraph = [];
+    const flush = () => {
+      if (paragraph.length) out.push(`<p class="notes-p">${paragraph.join("<br>")}</p>`);
+      paragraph = [];
+    };
+    // Some models put a whole table on one line ("| a | b | |---|---| | c | d |"): split the rows.
+    const lines = String(markdown || "").replace(/\|[ \t]+\|(?=[ \t]*[^|\s])/g, "|\n|").split(/\r?\n/);
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) { flush(); header = null; continue; }
+      if (/^\|.*\|$/.test(line)) {
+        flush();
+        const row = cells(line);
+        if (row.every(c => /^:?-{2,}:?$/.test(c))) continue;
+        if (!header) { header = row; continue; }
+        const [first, ...rest] = row;
+        const detail = rest.map((c, i) => (rest.length > 1 && header[i + 1]
+          ? `<span class="notes-label">${inline(header[i + 1])}：</span>` : "") + inline(c)).join("<br>");
+        out.push(`<div class="notes-item"><div class="notes-item-title">${inline(first)}</div><div>${detail}</div></div>`);
+        continue;
+      }
+      header = null;
+      let m;
+      if ((m = line.match(/^#{1,6}\s*(.+)$/))) { flush(); out.push(`<div class="notes-section-title">${inline(m[1])}</div>`); }
+      else if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) flush();
+      else if ((m = line.match(/^(?:[-*·•]|\d+[.、)])\s+(.+)$/))) { flush(); out.push(`<div class="notes-li">${inline(m[1])}</div>`); }
+      else if ((m = line.match(/^>\s?(.*)$/))) { flush(); out.push(`<div class="notes-quote">${inline(m[1])}</div>`); }
+      else paragraph.push(inline(line));
+    }
+    flush();
+    return out.join("");
+  }
+
+  function renderCachedNote(track, markdown, fromPlayer = false) {
     const container = $("sideNotesContainer");
     const albumName = track.album || track.title;
     const qualityTag = track.audioQuality || (track.lossless ? "Hi-Res" : "无损");
 
-    // AI 输出可能复述带 HTML 的曲目元数据：先转义再套格式。
-    const formattedHtml = escapeHtml(markdown)
-      .replace(/###\s*(.+)/g, '<div class="notes-section-title">$1</div>')
-      .replace(/\*\*(.+?)\*\*/g, '<strong style="color:var(--ink);">$1</strong>')
-      .replace(/^-\s+(.+)/gm, '<div style="margin-left:12px; margin-bottom:6px; color:var(--ink); position:relative; padding-left:12px;"><span style="position:absolute; left:0; color:var(--accent);">•</span>$1</div>')
-      .replace(/\n\n/g, '<div style="height:12px;"></div>');
+    const formattedHtml = notesHtml(markdown);
 
     container.innerHTML = `
       <div class="notes-content-box">
@@ -159,10 +229,10 @@
 
         <div class="notes-meta-badges">
           <span class="notes-badge gold">${escapeHtml(qualityTag)}</span>
-          <span class="notes-badge accent">✓ AI 发烧手札已缓存</span>
+          <span class="notes-badge accent">${fromPlayer ? "✓ 已读取播放器手札" : "✓ AI 发烧手札已缓存"}</span>
         </div>
 
-        <div style="line-height:1.75; font-size:13px; color:rgba(240,246,244,0.92);">
+        <div class="notes-body">
           ${formattedHtml}
         </div>
       </div>`;
@@ -185,7 +255,7 @@
     return `ai_curator_album_${art}_${alb}`.replace(/[^a-z0-9_\u4e00-\u9fa5]/g, "");
   }
 
-  async function renderAlbumDetailCurator(album, tracks, prefix = "album") {
+  async function renderAlbumDetailCurator(album, tracks, prefix = "album", isCurrent = () => true) {
     const card = $(`${prefix}AiCuratorCard`);
     if (!card || !album || !album.title) return;
 
@@ -204,7 +274,14 @@
     const applyCuratorData = (data) => {
       card.hidden = false;
       if (tagEl) tagEl.textContent = data.acoustic_highlight || data.genre || "发烧推荐";
-      if (textEl) textEl.textContent = data.review || data.audiophile_review || data.summary || "";
+      if (textEl) {
+        textEl.textContent = data.review || data.audiophile_review || data.summary || "";
+        const note = document.createElement("div");
+        note.className = "ai-source-note";
+        note.textContent = data.savedFile ? "读取自播放器的已保存手札" : "AI 根据常识撰写，未核对资料，仅供参考";
+        textEl.style.whiteSpace = data.savedFile ? "pre-wrap" : "";
+        textEl.appendChild(note);
+      }
       if (gearBox && gearText) {
         if (data.gear_tip || data.gearTip) {
           gearText.textContent = data.gear_tip || data.gearTip;
@@ -215,7 +292,10 @@
       }
       if (keyTracksEl) {
         keyTracksEl.replaceChildren();
-        const keyList = data.key_tracks || data.keyTracks || [];
+        // Only songs that are really on the album: the model sometimes names ones that are not.
+        const onAlbum = name => tracks?.some(t => t.title && (t.title.includes(name) || name.includes(t.title)));
+        const keyList = (data.key_tracks || data.keyTracks || [])
+          .filter(name => typeof name === "string" && name && (!tracks?.length || onAlbum(name)));
         if (Array.isArray(keyList) && keyList.length > 0) {
           const lbl = document.createElement("span");
           lbl.style.fontSize = "11.5px";
@@ -236,7 +316,7 @@
               } else {
                 toast(`正在全网检索播放「${artName} - ${trkTit}」…`);
                 call("library", { action: "tidal-search", query: `${artName} ${trkTit}` }).then(r => {
-                  if (r.tracks?.length) playTracks(r.tracks);
+                  if (isCurrent() && r.tracks?.length) playTracks(r.tracks);
                 });
               }
             });
@@ -246,37 +326,36 @@
       }
     };
 
-    if (cachedRaw) {
-      try {
-        const parsed = JSON.parse(cachedRaw);
-        applyCuratorData(parsed);
-      } catch {
-        localStorage.removeItem(cacheKey);
-      }
-    } else {
-      await refreshAiStatus();
-      if (!aiReady()) {
-        card.hidden = true;
-        return;
-      }
-      card.hidden = false;
-      if (tagEl) tagEl.textContent = "研判中…";
-      if (textEl) textEl.innerHTML = `<span style="color:var(--muted);"><svg class="icon" style="width:14px;height:14px;vertical-align:-2px;"><use href="#i-sparkles"/></svg> AI 音乐总监正在研判本张唱片的录音动态、编曲器乐与发烧要点…</span>`;
-      if (gearBox) gearBox.hidden = true;
-      if (keyTracksEl) keyTracksEl.replaceChildren();
+    card.hidden = false;
+    if (refreshBtn) { refreshBtn.onclick = null; refreshBtn.disabled = false; }
+    if (tagEl) tagEl.textContent = "唱片手札";
+    if (textEl) textEl.textContent = "正在读取已保存的手札…";
+    if (gearBox) gearBox.hidden = true;
+    if (keyTracksEl) keyTracksEl.replaceChildren();
 
-      generateAndCacheAlbumCurator(album, tracks, cacheKey).then(data => {
-        if (data) applyCuratorData(data);
-      }).catch(err => {
-        // AI 未配置或预算用尽时静默隐藏，不打扰浏览。
-        if (err instanceof AiUnavailableError) card.hidden = true;
-        else if (textEl) textEl.textContent = `导赏生成暂不可用: ${err.message}`;
-      });
+    let displayed = null;
+    const localTrack = tracks?.find(track => track.kind === "local");
+    if (localTrack) {
+      try {
+        const saved = await call("library", { action: "album-notes", id: localTrack.id });
+        if (!isCurrent()) return;
+        if (saved.text?.trim()) displayed = { review: saved.text, genre: "唱片手札", savedFile: true };
+      } catch {
+        if (!isCurrent()) return;
+      }
     }
+    if (!displayed && cachedRaw) {
+      try { displayed = JSON.parse(cachedRaw); }
+      catch { localStorage.removeItem(cacheKey); }
+    }
+    if (displayed) applyCuratorData(displayed);
+    else if (textEl) textEl.textContent = "暂无已保存的导赏，点击生成。";
 
     if (refreshBtn) {
       refreshBtn.onclick = (e) => {
         e.stopPropagation();
+        if (!isCurrent() || refreshBtn.disabled) return;
+        refreshBtn.disabled = true;
         card.hidden = false;
         if (tagEl) tagEl.textContent = "重新分析…";
         if (textEl) textEl.innerHTML = `<span style="color:var(--muted);"><svg class="icon" style="width:14px;height:14px;vertical-align:-2px;"><use href="#i-sparkles"/></svg> 正在重新深度剖析母带与声学表现…</span>`;
@@ -284,11 +363,14 @@
         if (keyTracksEl) keyTracksEl.replaceChildren();
 
         generateAndCacheAlbumCurator(album, tracks, cacheKey).then(data => {
-          if (data) applyCuratorData(data);
+          if (!isCurrent()) return;
+          if (data) { displayed = data; applyCuratorData(data); }
           toast("发烧导赏已更新！");
         }).catch(err => {
-          if (textEl) textEl.textContent = `生成失败: ${err.message}`;
-        });
+          if (!isCurrent()) return;
+          if (displayed) { applyCuratorData(displayed); toast(`生成失败：${err.message}`, "i-trash"); }
+          else if (textEl) textEl.textContent = `生成失败: ${err.message}`;
+        }).finally(() => { if (isCurrent()) refreshBtn.disabled = false; });
       };
     }
   }
@@ -312,7 +394,7 @@
 
     const reply = await callAiChat({
       messages: [{ role: "user", content: prompt }],
-      temperature: 0.6,
+      temperature: 0.4,
       scene: "album",
       interactive: false
     });

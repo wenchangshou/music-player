@@ -6,6 +6,9 @@
     if (key && !headers["Authorization"]) {
       headers["Authorization"] = `Bearer ${key}`;
     }
+    if (webPlayerMode && webClientId && !headers["X-Client-ID"]) {
+      headers["X-Client-ID"] = webClientId;
+    }
     try {
       const res = await fetch(path, { ...options, headers, signal: controller.signal });
       const json = await res.json().catch(() => ({}));
@@ -31,8 +34,19 @@
     if (!command) throw new Error("中转服务器未返回指令编号");
     const deadline = Date.now() + 65000;
     const sep = suffix ? "&" : "?";
+    let transientErrors = 0;
     while (Date.now() < deadline) {
-      const res = await fetchJson(`/api/receipt${suffix}${sep}command=${encodeURIComponent(command)}&wait=1`, {}, 15000);
+      let res;
+      try {
+        res = await fetchJson(`/api/receipt${suffix}${sep}command=${encodeURIComponent(command)}&wait=1`, {}, 15000);
+        transientErrors = 0;
+      } catch (err) {
+        if (err && (err.status === 401 || err.status === 404 || err.status === 400)) throw err;
+        transientErrors++;
+        if (transientErrors >= 6 || Date.now() + 600 >= deadline) throw err;
+        await new Promise(r => setTimeout(r, 500 * transientErrors));
+        continue;
+      }
       if (res && res.result !== undefined) {
         const payload = res.result || {};
         if (payload.error) throw new Error(payload.error);
@@ -43,21 +57,371 @@
     throw new Error("播放器响应超时，请确认它在线");
   }
 
-  async function call(op, fields = {}) {
+  const SLIM_CONTROL_OPS = new Set([
+    "toggle", "next", "previous", "seek", "shuffle", "repeat",
+    "play", "remove", "move", "volume", "clear", "quality"
+  ]);
+
+  // =========================================================================
+  // 版本一致性双层缓存（Memory + IndexedDB）
+  // 只请求一次并持久化缓存；后续直接从缓存读取，仅当设备上报的 revision / filesRevision
+  // 不一致或本端执行了写操作时精准失效对应分组，消除云端重复 /api/receipt 长轮询。
+  // =========================================================================
+  const CACHE_DB_NAME = "tidal_remote_cache_v3";
+  const CACHE_STORE = "entries";
+  const CACHE_REVS_KEY = "tidal_remote_revs_v1";
+  const ONLINE_TTL_MS = 30 * 60 * 1000;
+  const CONFIG_TTL_MS = 10 * 60 * 1000;
+  const LOCAL_READ_LIBRARY_ACTIONS = new Set([
+    "local", "classical", "recent", "lyrics", "lyrics-missing", "album-notes"
+  ]);
+  const ONLINE_READ_LIBRARY_ACTIONS = new Set([
+    "tidal-search", "qobuz-search", "netease-search",
+    "tidal-collections", "qobuz-collections", "netease-collections",
+    "tidal-collection", "qobuz-collection", "netease-collection",
+    "tidal-artist-albums", "qobuz-artist-albums", "netease-artist-albums",
+    "tidal-favorites", "netease-recommended", "tidal-audio-spec", "tidal-radio"
+  ]);
+  const MUTATING_LIBRARY_ACTIONS = new Set([
+    "create", "delete", "playlist-add", "playlist-remove",
+    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill"
+  ]);
+
+  const remoteCacheMem = new Map();
+  const remoteInflight = new Map();
+  let remoteCacheDbPromise = null;
+  let remoteSavedRevs = {};
+  try {
+    remoteSavedRevs = JSON.parse(localStorage.getItem(CACHE_REVS_KEY) || "{}") || {};
+  } catch {
+    remoteSavedRevs = {};
+  }
+
+  function cloneCacheValue(val) {
+    if (val == null || typeof val !== "object") return val;
+    if (typeof structuredClone === "function") {
+      try { return structuredClone(val); } catch {}
+    }
+    return JSON.parse(JSON.stringify(val));
+  }
+
+  function stableCacheKey(obj) {
+    if (obj === null || typeof obj !== "object") return JSON.stringify(obj);
+    if (Array.isArray(obj)) return "[" + obj.map(stableCacheKey).join(",") + "]";
+    const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
+    return "{" + keys.map(k => JSON.stringify(k) + ":" + stableCacheKey(obj[k])).join(",") + "}";
+  }
+
+  function remoteCacheNs() {
+    if (central) return device ? "cloud:" + device : "";
+    if (webPlayerMode) return "web:" + (location.host || "local") + ":" + webClientId;
+    return "lan:" + (location.host || "local");
+  }
+
+  function currentKnownRevs(ns) {
+    const saved = (ns && remoteSavedRevs[ns]) || {};
+    const queueRev = lastState && (lastState.revision ?? lastState.queueRevision) !== undefined
+      ? String(lastState.revision ?? lastState.queueRevision)
+      : (saved.queueRev || null);
+    const filesRev = lastState && lastState.filesRevision
+      ? String(lastState.filesRevision)
+      : (saved.filesRev || null);
+    return { queueRev, filesRev };
+  }
+
+  function saveKnownRevs(ns, queueRev, filesRev, downloadsRev, downloadsActive) {
+    if (!ns) return;
+    remoteSavedRevs[ns] = { queueRev, filesRev, downloadsRev, downloadsActive };
+    try { localStorage.setItem(CACHE_REVS_KEY, JSON.stringify(remoteSavedRevs)); } catch {}
+  }
+
+  function openRemoteCacheDb() {
+    if (remoteCacheDbPromise) return remoteCacheDbPromise;
+    if (typeof indexedDB === "undefined") return Promise.resolve(null);
+    remoteCacheDbPromise = new Promise(resolve => {
+      try {
+        const req = indexedDB.open(CACHE_DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(CACHE_STORE)) {
+            const store = db.createObjectStore(CACHE_STORE, { keyPath: "k" });
+            store.createIndex("ns_group", ["ns", "group"], { unique: false });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return remoteCacheDbPromise;
+  }
+
+  async function readRemoteCacheEntry(fullKey, expectedRev) {
+    const now = Date.now();
+    const memHit = remoteCacheMem.get(fullKey);
+    if (memHit) {
+      if (memHit.rev === expectedRev && (!memHit.expires || memHit.expires > now)) {
+        // Refresh LRU order
+        remoteCacheMem.delete(fullKey);
+        remoteCacheMem.set(fullKey, memHit);
+        return cloneCacheValue(memHit.value);
+      }
+      remoteCacheMem.delete(fullKey);
+    }
+    const db = await openRemoteCacheDb();
+    if (!db) return undefined;
+    return new Promise(resolve => {
+      try {
+        const tx = db.transaction(CACHE_STORE, "readonly");
+        const req = tx.objectStore(CACHE_STORE).get(fullKey);
+        req.onsuccess = () => {
+          const rec = req.result;
+          if (rec && rec.rev === expectedRev && (!rec.expires || rec.expires > now)) {
+            setRemoteCacheMem(fullKey, { rev: rec.rev, expires: rec.expires || 0, value: rec.value });
+            resolve(cloneCacheValue(rec.value));
+          } else {
+            resolve(undefined);
+          }
+        };
+        req.onerror = () => resolve(undefined);
+      } catch {
+        resolve(undefined);
+      }
+    });
+  }
+
+  function setRemoteCacheMem(fullKey, entry) {
+    if (remoteCacheMem.has(fullKey)) remoteCacheMem.delete(fullKey);
+    remoteCacheMem.set(fullKey, entry);
+    while (remoteCacheMem.size > 600) {
+      const oldest = remoteCacheMem.keys().next().value;
+      remoteCacheMem.delete(oldest);
+    }
+  }
+
+  async function writeRemoteCacheEntry(ns, group, fullKey, rev, value, ttlMs = 0) {
+    const expires = ttlMs > 0 ? Date.now() + ttlMs : 0;
+    const stored = cloneCacheValue(value);
+    setRemoteCacheMem(fullKey, { rev, expires, value: stored });
+    const db = await openRemoteCacheDb();
+    if (!db) return;
+    try {
+      const tx = db.transaction(CACHE_STORE, "readwrite");
+      tx.objectStore(CACHE_STORE).put({ k: fullKey, ns, group, rev, expires, t: Date.now(), value: stored });
+    } catch {}
+  }
+
+  function invalidateRemoteCacheGroup(group, targetNs = remoteCacheNs()) {
+    if (!targetNs) return;
+    const prefix = `${targetNs}|${group}|`;
+    for (const k of Array.from(remoteCacheMem.keys())) {
+      if (k.startsWith(prefix)) remoteCacheMem.delete(k);
+    }
+    openRemoteCacheDb().then(db => {
+      if (!db) return;
+      try {
+        const tx = db.transaction(CACHE_STORE, "readwrite");
+        const store = tx.objectStore(CACHE_STORE);
+        const idx = store.index("ns_group");
+        const req = idx.openKeyCursor(IDBKeyRange.only([targetNs, group]));
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (cursor) {
+            store.delete(cursor.primaryKey);
+            cursor.continue();
+          }
+        };
+      } catch {}
+    });
+  }
+
+  function reconcileRemoteCache(state) {
+    const ns = remoteCacheNs();
+    if (!ns || !state) return;
+    const prev = remoteSavedRevs[ns] || {};
+    const nextQueueRev = (state.revision ?? state.queueRevision) !== undefined
+      ? String(state.revision ?? state.queueRevision)
+      : (prev.queueRev || null);
+    const nextFilesRev = state.filesRevision ? String(state.filesRevision) : (prev.filesRev || null);
+    const nextDlRev = state.downloadsRevision !== undefined ? String(state.downloadsRevision) : (prev.downloadsRev || null);
+    const nextDlActive = Boolean(state.downloadsActive);
+    const queueChanged = Boolean(prev.queueRev && nextQueueRev && prev.queueRev !== nextQueueRev);
+    const filesChanged = Boolean(prev.filesRev && nextFilesRev && prev.filesRev !== nextFilesRev);
+    const dlChanged = Boolean(
+      (prev.downloadsRev && nextDlRev && prev.downloadsRev !== nextDlRev) ||
+      (prev.downloadsActive !== undefined && prev.downloadsActive !== nextDlActive)
+    );
+    saveKnownRevs(ns, nextQueueRev, nextFilesRev, nextDlRev, nextDlActive);
+    if (queueChanged) {
+      invalidateRemoteCacheGroup("queue", ns);
+    }
+    if (filesChanged || dlChanged) {
+      if (filesChanged) invalidateRemoteCacheGroup("files", ns);
+      invalidateRemoteCacheGroup("downloads", ns);
+      setTimeout(() => {
+        if (typeof loadDownloads === "function") loadDownloads();
+        if (filesChanged && !state.downloadsActive && activeView === "files" && typeof fileCurrentRoot !== "undefined" && fileCurrentRoot && typeof loadCurrentDirectory === "function") {
+          loadCurrentDirectory();
+        }
+      }, 0);
+    } else if (state.downloadsActive && typeof scheduleDownloads === "function") {
+      scheduleDownloads();
+    }
+  }
+
+  function classifyRemoteCache(op, fields) {
+    const ns = remoteCacheNs();
+    if (!ns) return null;
+    const { queueRev, filesRev } = currentKnownRevs(ns);
+    if (op === "queue") {
+      if (!queueRev) return null;
+      const aroundBucket = fields.aroundCurrent ? Math.floor(Math.max(0, lastState?.rawIndex ?? 0) / 50) : null;
+      return {
+        ns, group: "queue", rev: queueRev, ttl: 0,
+        key: `${ns}|queue|${stableCacheKey({ offset: fields.offset || 0, limit: fields.limit || 100, aroundBucket })}`,
+        validateHit(hit) {
+          if (!fields.aroundCurrent) return true;
+          const idx = lastState?.rawIndex ?? -1;
+          return idx < 0 || !hit.total || (idx >= (hit.offset || 0) && idx < (hit.offset || 0) + (hit.items?.length || 0));
+        }
+      };
+    }
+    if (op === "downloads" && fields.action === "list") {
+      if (webPlayerMode || !filesRev || lastState?.downloadsActive) return null;
+      return {
+        ns, group: "downloads", rev: filesRev, ttl: 0,
+        key: `${ns}|downloads|${stableCacheKey({ limit: fields.limit || 300 })}`,
+        shouldStore(res) {
+          return !(res?.jobs || []).some(j => j.state === "queued" || j.state === "preparing" || j.state === "transferring" || j.state === "waiting");
+        }
+      };
+    }
+    if (op === "files" || op === "file-directory") {
+      if (!filesRev) return null;
+      return { ns, group: "files", rev: filesRev, ttl: 0, key: `${ns}|files|${op}|${stableCacheKey(fields)}` };
+    }
+    if (op === "library") {
+      const action = fields.action || "";
+      if (LOCAL_READ_LIBRARY_ACTIONS.has(action)) {
+        if (!filesRev) return null;
+        const libPrefix = action === "classical" ? "classical-v18|" : (fields.category === 1 ? "album-v4|" : "");
+        return { ns, group: "files", rev: filesRev, ttl: 0, key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}` };
+      }
+      if (action === "listening-guide" && !fields.generate && !fields.job) {
+        if (!filesRev) return null;
+        return {
+          ns, group: "files", rev: filesRev, ttl: 0,
+          key: `${ns}|files|guide|${stableCacheKey(fields)}`,
+          shouldStore(res) { return Boolean(res && !res.pending && !res.job); }
+        };
+      }
+      if (ONLINE_READ_LIBRARY_ACTIONS.has(action)) {
+        return { ns, group: "online", rev: "v1", ttl: ONLINE_TTL_MS, key: `${ns}|online|lib|${stableCacheKey(fields)}` };
+      }
+    }
+    if (op === "ai-config" && !fields.save) {
+      return { ns, group: "config", rev: "v1", ttl: CONFIG_TTL_MS, key: `${ns}|config|ai-config` };
+    }
+    return null;
+  }
+
+  function invalidateCacheAfterMutation(op, fields) {
+    if (op === "download") {
+      invalidateRemoteCacheGroup("downloads");
+      return;
+    }
+    if (op === "downloads" && fields.action && fields.action !== "list" && fields.action !== "preview" && fields.action !== "album-check") {
+      invalidateRemoteCacheGroup("downloads");
+      if (fields.action === "album-repair") invalidateRemoteCacheGroup("files");
+      return;
+    }
+    if (op.startsWith("file-") && op !== "file-directory" && op !== "file-upload-check") {
+      invalidateRemoteCacheGroup("files");
+      return;
+    }
+    if (op === "library-scan") {
+      invalidateRemoteCacheGroup("files");
+      return;
+    }
+    if (op === "library") {
+      const action = fields.action || "";
+      if (MUTATING_LIBRARY_ACTIONS.has(action) || (action === "listening-guide" && fields.generate)) {
+        invalidateRemoteCacheGroup("files");
+      }
+      if (action === "tidal-favorite") {
+        invalidateRemoteCacheGroup("online");
+      }
+      if (action === "play-list" || action === "song") {
+        invalidateRemoteCacheGroup("queue");
+      }
+      return;
+    }
+    if (op === "ai-config" && fields.save) {
+      invalidateRemoteCacheGroup("config");
+      return;
+    }
+    if (op === "add" || op === "remove" || op === "move" || op === "clear" || op === "shuffle" || op === "tracks") {
+      invalidateRemoteCacheGroup("queue");
+    }
+  }
+
+  async function callNetwork(op, fields) {
     const headers = { "Content-Type": "application/json" };
     const suffix = central && device ? "?device=" + encodeURIComponent(device) : "";
+    const payload = SLIM_CONTROL_OPS.has(op) && fields.slim === undefined
+      ? { op, slim: true, ...fields }
+      : { op, ...fields };
     let res;
     if (!central) {
-      res = await fetchJson("/api/control", { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
+      res = await fetchJson("/api/control", { method: "POST", headers, body: JSON.stringify(payload) });
     } else {
       if (!device) throw new Error("请先选择要遥控的终端");
-      // 中转服务器只排队转发：先拿到指令编号，再等播放器回报结果。
-      const queued = await fetchJson("/api/control" + suffix, { method: "POST", headers, body: JSON.stringify({ op, ...fields }) });
-      res = await cloudReceipt(queued.command, suffix);
+      // 中转服务器若已从云端镜像直接返回 result，则跳过 /api/receipt 长轮询。
+      const queued = await fetchJson("/api/control" + suffix, { method: "POST", headers, body: JSON.stringify(payload) });
+      res = queued && queued.result !== undefined ? queued.result : await cloudReceipt(queued.command, suffix);
     }
-    if (res && res.queue && Array.isArray(res.queue)) {
+    if (res && (res.slim || Array.isArray(res.queue))) {
       renderPlayback(res);
     }
+    return res;
+  }
+
+  async function call(op, fields = {}) {
+    let spec = classifyRemoteCache(op, fields);
+    if (!spec && !lastState && typeof waitInitialState === "function"
+        && (op === "queue" || op === "downloads" || op === "files" || op === "file-directory" || op === "library")) {
+      await waitInitialState(2000);
+      spec = classifyRemoteCache(op, fields);
+    }
+    if (spec) {
+      const hit = await readRemoteCacheEntry(spec.key, spec.rev);
+      if (hit !== undefined && (!spec.validateHit || spec.validateHit(hit))) {
+        return hit;
+      }
+      const inflightKey = `${spec.key}@${spec.rev}`;
+      if (remoteInflight.has(inflightKey)) {
+        return cloneCacheValue(await remoteInflight.get(inflightKey));
+      }
+      const reqPromise = (async () => {
+        const res = await callNetwork(op, fields);
+        if (res && (!spec.shouldStore || spec.shouldStore(res))) {
+          const latest = classifyRemoteCache(op, fields);
+          if (latest?.key === spec.key && latest.rev === spec.rev) {
+            await writeRemoteCacheEntry(spec.ns, spec.group, spec.key, spec.rev, res, spec.ttl);
+          }
+        }
+        return res;
+      })();
+      remoteInflight.set(inflightKey, reqPromise);
+      try {
+        return cloneCacheValue(await reqPromise);
+      } finally {
+        remoteInflight.delete(inflightKey);
+      }
+    }
+    const res = await callNetwork(op, fields);
+    invalidateCacheAfterMutation(op, fields);
     return res;
   }
 

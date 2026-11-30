@@ -179,6 +179,7 @@
     if (!mood) return;
 
     activeMoodRadioId = moodId;
+    $("moodRadioModal")?.classList.remove("active");
     recordMoodLaunch(moodId);
     document.querySelectorAll(".ai-mood-chip").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.moodId === moodId);
@@ -206,6 +207,7 @@
     document.querySelectorAll("[data-nav]").forEach(b => b.setAttribute("aria-current", String(b.dataset.nav === "viewSearch")));
     document.querySelectorAll("[data-search-src]").forEach(b => b.setAttribute("aria-current", String(b.dataset.searchSrc === "ai")));
     currentSearchSource = "ai";
+    syncSearchSourceControls();
     if ($("aiInspirationChips")) $("aiInspirationChips").hidden = false;
     if ($("globalSearchInput")) $("globalSearchInput").value = mood.query;
 
@@ -344,6 +346,7 @@
           b.setAttribute("aria-current", String(b.dataset.searchSrc === "ai"));
         });
         currentSearchSource = "ai";
+        syncSearchSourceControls();
         if ($("aiInspirationChips")) $("aiInspirationChips").hidden = false;
         if ($("searchKindTabs")) $("searchKindTabs").hidden = true;
         updateAiNowPlayingSeed();

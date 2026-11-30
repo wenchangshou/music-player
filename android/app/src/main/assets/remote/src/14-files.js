@@ -4,16 +4,18 @@
   let fileCurrentPath = "";
   let fileCurrentDirectoryData = { directories: [], files: [] };
   let fileCurrentTracks = [];
+  let fileDirRevision = 0;
 
   async function loadFiles() {
     try {
-      if (!fileRoots.length) {
+      if (!fileRoots.length || (fileCurrentRoot && !fileRoots.some(r => r.id === fileCurrentRoot))) {
         const res = await call("files", { rootsOnly: true });
         fileRoots = res.folders || [];
       }
-      if (!fileCurrentRoot && fileRoots.length > 0) {
+      if ((!fileCurrentRoot || !fileRoots.some(r => r.id === fileCurrentRoot)) && fileRoots.length > 0) {
         const pref = fileRoots.find(r => (r.name || "").toLowerCase().includes("external") || (r.id || "").toLowerCase().includes("external"));
         fileCurrentRoot = pref ? pref.id : fileRoots[0].id;
+        fileCurrentPath = "";
       }
       renderStorageRoots();
       if (fileCurrentRoot) {
@@ -68,8 +70,49 @@
     });
   }
 
+  function addFilePreview(parent, label, title, fields) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ghost";
+    button.textContent = label;
+    const location = { root: fileCurrentRoot, path: fileCurrentPath };
+    button.addEventListener("click", event => {
+      event.stopPropagation();
+      showFilePreview(`${label} · ${title}`, { ...location, ...fields });
+    });
+    parent.appendChild(button);
+  }
+
+  async function showFilePreview(title, fields) {
+    const dialog = $("filePreviewDialog");
+    const content = $("filePreviewContent");
+    $("filePreviewTitle").textContent = title;
+    content.textContent = "正在读取文件…";
+    if (!dialog.open) dialog.showModal();
+    const request = Symbol();
+    dialog.previewRequest = request;
+    try {
+      const result = await call("file-directory", fields);
+      if (!dialog.open || dialog.previewRequest !== request) return;
+      if (typeof result.image === "string" && /^[A-Za-z0-9+/]+={0,2}$/.test(result.image)) {
+        const image = document.createElement("img");
+        image.src = "data:image/jpeg;base64," + result.image;
+        image.alt = title;
+        image.style.cssText = "display:block;max-width:100%;max-height:60vh;margin:auto";
+        content.replaceChildren(image);
+      } else if (typeof result.text === "string") {
+        content.textContent = result.text;
+      } else {
+        content.textContent = "播放器未返回预览内容，请确认手机已升级。";
+      }
+    } catch (error) {
+      if (dialog.open && dialog.previewRequest === request) content.textContent = `读取失败：${error.message}`;
+    }
+  }
+
   async function loadCurrentDirectory() {
     if (!fileCurrentRoot) return;
+    const rev = ++fileDirRevision;
     $("fileSummaryText").textContent = "正在读取文件夹内容…";
     $("folderEmptyMessage").hidden = true;
     $("subfoldersGrid").replaceChildren();
@@ -81,8 +124,12 @@
 
     try {
       const res = await call("file-directory", { root: fileCurrentRoot, path: fileCurrentPath });
+      if (rev !== fileDirRevision) return;
       fileCurrentDirectoryData = res;
       renderBreadcrumbs();
+      $("subfoldersGrid").replaceChildren();
+      $("filesItemList").replaceChildren();
+      $("folderAttachmentsList").replaceChildren();
 
       const dirs = (res.directories || []).sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
       const allFiles = res.files || [];
@@ -200,8 +247,9 @@
           btnPlay.appendChild(pSvg);
           btnPlay.addEventListener("click", e => {
             e.stopPropagation();
-            call("add", { id: file.id, next: true });
-            call("next");
+            call("library", { action: "song", id: file.id, mode: "play" }).then(r => {
+              if (r && r.queue) renderPlayback(r);
+            });
             toast(`正在播放：${file.name}`, "i-play");
           });
           actionsDiv.appendChild(btnPlay);
@@ -218,16 +266,23 @@
           btnAdd.appendChild(aSvg);
           btnAdd.addEventListener("click", e => {
             e.stopPropagation();
-            call("add", { id: file.id, next: true });
+            call("library", { action: "song", id: file.id, mode: "next" }).then(r => {
+              if (r && r.queue) renderPlayback(r);
+            });
             toast(`已加入下一首播放：${file.name}`);
           });
           actionsDiv.appendChild(btnAdd);
 
+          addFilePreview(actionsDiv, "封面", file.name, { preview: "cover", id: file.id });
+          addFilePreview(actionsDiv, "歌词", file.name, { preview: "lyrics", id: file.id });
+          if (file.notes) addFilePreview(actionsDiv, "唱片手札", file.name, { preview: "notes", id: file.id });
+          if (file.guide) addFilePreview(actionsDiv, "聆听导览", file.name, { preview: "guide", id: file.id });
           li.appendChild(actionsDiv);
 
           li.addEventListener("click", () => {
-            call("add", { id: file.id, next: true });
-            call("next");
+            call("library", { action: "song", id: file.id, mode: "play" }).then(r => {
+              if (r && r.queue) renderPlayback(r);
+            });
             toast(`正在播放：${file.name}`, "i-play");
           });
 
@@ -276,6 +331,10 @@
           infoDiv.appendChild(subDiv);
           li.appendChild(infoDiv);
 
+          const actions = document.createElement("div");
+          actions.className = "track-actions";
+          addFilePreview(actions, isImg ? "查看封面" : "查看歌词", att.name, { preview: "attachment", name: att.name });
+          li.appendChild(actions);
           fragAtt.appendChild(li);
         });
         $("folderAttachmentsList").appendChild(fragAtt);
@@ -292,6 +351,7 @@
       $("fileSummaryText").textContent = sumParts.length ? sumParts.join(" · ") : "此文件夹为空";
       restoreScrollForView("files");
     } catch (err) {
+      if (rev !== fileDirRevision) return;
       toast(`读取目录失败：${err.message}`, "i-trash");
       $("fileSummaryText").textContent = err.message;
     }
@@ -361,7 +421,8 @@
     if (!fileCurrentTracks.length) return;
     try {
       const trackIds = fileCurrentTracks.map(t => ({ id: t.id }));
-      await call("library", { action: "play-list", tracks: trackIds });
+      const r = await call("library", { action: "play-list", tracks: trackIds });
+      if (r && r.queue) renderPlayback(r);
       toast(`开始播放文件夹：${trackIds.length} 首音乐`, "i-play");
     } catch (err) {
       toast(`播放失败：${err.message}`, "i-trash");
@@ -371,9 +432,8 @@
   $("btnAddFolderToQueue").addEventListener("click", async () => {
     if (!fileCurrentTracks.length) return;
     try {
-      for (const t of fileCurrentTracks) {
-        await call("add", { id: t.id, next: false });
-      }
+      const r = await call("add", { ids: fileCurrentTracks.map(t => t.id), next: false });
+      if (r && r.queue) renderPlayback(r);
       toast(`已将 ${fileCurrentTracks.length} 首音乐加入队列`, "i-queue");
     } catch (err) {
       toast(`加入队列失败：${err.message}`, "i-trash");
@@ -803,6 +863,7 @@
     }
 
     isUploading = false;
+    if (uploadAnySuccess) invalidateRemoteCacheGroup("files");
     $("btnUploadAbort").hidden = true;
     $("btnUploadFinish").hidden = false;
     $("uploadProgressFill").style.width = "100%";

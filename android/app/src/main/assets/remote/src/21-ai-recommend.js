@@ -94,26 +94,56 @@
     return Array.from(genreMap.values());
   }
 
+  async function fetchAllLocalAlbums(onPage) {
+    const all = [];
+    const seen = new Set();
+    let offset = 0;
+    let total = 0;
+    for (let page = 0; page < 200; page++) {
+      const res = await call("library", { action: "local", category: 1, offset });
+      const groups = res.groups || [];
+      if (typeof res.total === "number" && res.total > 0) total = res.total;
+      if (!groups.length) break;
+      for (const g of groups) {
+        const k = g.key || g.title;
+        if (!seen.has(k)) {
+          seen.add(k);
+          all.push(g);
+        }
+      }
+      offset += groups.length;
+      if (onPage) onPage(all.length, total || all.length);
+      if (total && offset >= total) break;
+      if (groups.length < 50 && !total) break;
+    }
+    return all;
+  }
+
   async function openAiGenreModal() {
     $("aiGenreModal")?.classList.add("active");
+    if (isClassifying) return;
     if ($("aiGenreProgressBox")) $("aiGenreProgressBox").hidden = true;
     if ($("aiGenreLogList")) $("aiGenreLogList").innerHTML = `<div style="color:var(--dim); text-align:center; padding:20px;">正在扫描本地曲库…</div>`;
 
     try {
-      const res = await call("library", { action: "local", category: 1, offset: 0 });
-      const albums = res.groups || [];
+      const albums = await fetchAllLocalAlbums((loaded, total) => {
+        if ($("aiGenreStats")) $("aiGenreStats").textContent = `扫描中 ${loaded} / ${total} 张…`;
+        if ($("aiGenreLogList")) {
+          $("aiGenreLogList").innerHTML = `<div style="color:var(--dim); text-align:center; padding:20px;">正在扫描全部本地专辑…（已读取 ${loaded} / ${total} 张）</div>`;
+        }
+      });
       const cached = getCachedAiGenres();
-      const cachedKeys = Object.keys(cached);
+      const unmapped = albums.filter(a => !cached[a.title]);
+      const mappedCount = albums.length - unmapped.length;
 
       if ($("aiGenreStats")) $("aiGenreStats").textContent = `${albums.length} 张专辑`;
-      if ($("aiGenreCachedCount")) $("aiGenreCachedCount").textContent = `${cachedKeys.length} 个已归类`;
+      if ($("aiGenreCachedCount")) $("aiGenreCachedCount").textContent = `${mappedCount} 个已归类`;
 
-      const unmapped = albums.filter(a => !cached[a.title]);
       if ($("aiGenreLogList")) {
         $("aiGenreLogList").innerHTML = `
           <div style="font-size:12.5px; color:var(--muted); line-height:1.6;">
             本地共发现 <strong>${albums.length}</strong> 张专辑。<br>
-            已建档精准流派：<strong style="color:var(--accent);">${cachedKeys.length}</strong> 张。<br>
+            已建档精准流派：<strong style="color:var(--accent);">${mappedCount}</strong> 张。<br>
             待整理流派：<strong style="color:var(--gold);">${unmapped.length}</strong> 张。<br><br>
             点击下方「开始智能归类」，AI 将结合音乐史与发烧音响体系自动规范分类。
           </div>`;
@@ -124,29 +154,62 @@
   }
 
   let isClassifying = false;
+  function aiGenreTime() {
+    const d = new Date();
+    const p = n => String(n).padStart(2, "0");
+    return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
+
+  function aiGenreLog(message, tone = "") {
+    const logList = $("aiGenreLogList");
+    if (!logList) return null;
+    const row = document.createElement("div");
+    row.style.cssText = "padding:3px 0; border-bottom:1px solid var(--border); line-height:1.45;"
+      + (tone === "ok" ? " color:var(--accent);" : tone === "err" ? " color:var(--danger);" : tone === "muted" ? " color:var(--muted);" : " color:var(--ink);");
+    row.textContent = `[${aiGenreTime()}] ${message}`;
+    logList.prepend(row);
+    return row;
+  }
+
+  function aiGenreProgress(message, percent) {
+    if ($("aiGenreProgressBox")) $("aiGenreProgressBox").hidden = false;
+    if ($("aiGenreProgressText")) $("aiGenreProgressText").textContent = message;
+    if ($("aiGenreProgressPct")) $("aiGenreProgressPct").textContent = `${percent}%`;
+    if ($("aiGenreProgressBar")) $("aiGenreProgressBar").style.width = `${percent}%`;
+  }
+
   async function runAiGenreBatch() {
     if (isClassifying) return;
     isClassifying = true;
 
-    if ($("btnStartAiGenre")) $("btnStartAiGenre").disabled = true;
-    if ($("aiGenreProgressBox")) $("aiGenreProgressBox").hidden = false;
+    const startBtn = $("btnAiGenreStart");
+    if (startBtn) startBtn.disabled = true;
     const logList = $("aiGenreLogList");
-    logList.innerHTML = "";
+    if (logList) logList.replaceChildren();
+    aiGenreProgress("正在读取曲库并检查已有分类…", 0);
+    aiGenreLog("开始读取本地专辑列表…", "muted");
 
     try {
-      const res = await call("library", { action: "local", category: 1, offset: 0 });
-      const albums = res.groups || [];
+      const albums = await fetchAllLocalAlbums((loaded, total) => {
+        aiGenreProgress(`正在分页读取本地专辑（${loaded}/${total}）…`, 0);
+      });
       const cached = getCachedAiGenres();
       const unmapped = albums.filter(a => !cached[a.title]);
+      const alreadyCached = albums.length - unmapped.length;
 
+      if ($("aiGenreStats")) $("aiGenreStats").textContent = `${albums.length} 张专辑`;
+      if ($("aiGenreCachedCount")) $("aiGenreCachedCount").textContent = `${alreadyCached} 个已归类`;
+      aiGenreLog(`读到 ${albums.length} 张专辑，已有缓存 ${alreadyCached} 张，待归类 ${unmapped.length} 张`);
       if (!unmapped.length) {
-        logList.innerHTML = `<div style="color:var(--accent); text-align:center; padding:20px;">所有本地专辑均已完成发烧流派归类！</div>`;
+        aiGenreProgress(albums.length ? "所有专辑均已分类" : "曲库暂无专辑", 100);
         return;
       }
 
       const BATCH_SIZE = 12;
       const total = unmapped.length;
       let processed = 0;
+      let classified = 0;
+      const totalBatches = Math.ceil(total / BATCH_SIZE);
 
       for (let i = 0; i < unmapped.length; i += BATCH_SIZE) {
         const batch = unmapped.slice(i, i + BATCH_SIZE);
@@ -167,62 +230,72 @@ ${albumListStr}
   ]
 }`;
 
+        const batchName = `第 ${i / BATCH_SIZE + 1}/${totalBatches} 批`;
+        const startedAt = Date.now();
+        const pctBefore = Math.round(processed / total * 100);
+        const batchLog = aiGenreLog(`${batchName} · 正在发送 ${batch.length} 张专辑给 AI：${batch.map(album => album.title).join("、")}`, "muted");
+        aiGenreProgress(`${batchName} · 等待 AI 返回（0s · 已处理 ${processed}/${total}）`, pctBefore);
+        const tick = setInterval(() => {
+          const sec = Math.max(1, Math.floor((Date.now() - startedAt) / 1000));
+          aiGenreProgress(`${batchName} · 等待 AI 返回（${sec}s · 已处理 ${processed}/${total}）`, pctBefore);
+        }, 1000);
         try {
           const aiReply = await callAiChat({
             messages: [{ role: "user", content: prompt }],
             temperature: 0.2,
             scene: "genre"
           });
+          clearInterval(tick);
+          const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
 
           const parsed = extractJson(aiReply);
-          if (parsed && Array.isArray(parsed.results)) {
-            parsed.results.forEach(item => {
-              if (item.album && item.primary) {
-                cached[item.album] = {
-                  primary: item.primary,
-                  sub: item.sub || ""
-                };
-                const itemDiv = document.createElement("div");
-                itemDiv.style.fontSize = "12px";
-                itemDiv.style.padding = "3px 0";
-                itemDiv.innerHTML = `✓ <strong>${escapeHtml(item.album)}</strong> → <span style="color:var(--accent); font-weight:600;">${escapeHtml(item.primary)}</span>${item.sub ? ` <span style="color:var(--muted); font-size:11px;">(${escapeHtml(item.sub)})</span>` : ""}`;
-                logList.prepend(itemDiv);
-              }
-            });
-            saveCachedAiGenres(cached);
+          if (!Array.isArray(parsed?.results)) throw new Error("AI 返回的分类格式无效");
+          aiGenreProgress(`${batchName} · 正在保存分类结果…`, pctBefore);
+          const results = new Map(parsed.results.filter(item => item && typeof item.primary === "string"
+            && item.primary.trim()).map(item => [item.album, item]));
+          const updates = [];
+          for (const album of batch) {
+            const item = results.get(album.title);
+            if (item) updates.push([album.title, { primary: item.primary.trim(), sub: typeof item.sub === "string" ? item.sub.trim() : "" }]);
           }
+          saveCachedAiGenres({ ...cached, ...Object.fromEntries(updates) });
+          for (const [album, info] of updates) {
+            cached[album] = info;
+            aiGenreLog(`✓ ${album} → ${info.primary}${info.sub ? ` · ${info.sub}` : ""}`, "ok");
+          }
+          classified += updates.length;
+          if ($("aiGenreCachedCount")) $("aiGenreCachedCount").textContent = `${alreadyCached + classified} 个已归类`;
+          if (batchLog) batchLog.textContent = `[${aiGenreTime()}] ${batchName} 完成（${elapsed}s）：已归类 ${updates.length}/${batch.length} 张`;
         } catch (err) {
-          const errDiv = document.createElement("div");
-          errDiv.style.color = "var(--danger)";
-          errDiv.style.fontSize = "12px";
-          errDiv.textContent = `批次处理异常: ${err.message}`;
-          logList.prepend(errDiv);
+          clearInterval(tick);
+          if (batchLog) {
+            batchLog.style.color = "var(--danger)";
+            batchLog.textContent = `[${aiGenreTime()}] ${batchName} 失败：${err.message}`;
+          }
         }
-
         processed += batch.length;
-        const pct = Math.min(100, Math.round((processed / total) * 100));
-        if ($("aiGenreProgressBar")) $("aiGenreProgressBar").style.width = `${pct}%`;
-        if ($("aiGenreProgressText")) $("aiGenreProgressText").textContent = `进度: ${processed}/${total} (${pct}%)`;
+        aiGenreProgress(`已处理 ${processed}/${total} 张（成功 ${classified} 张）`, Math.round(processed / total * 100));
       }
 
-      toast("本地曲库流派智能归类已完成！");
+      const remaining = total - classified;
+      const summary = `归类完成：成功 ${classified}/${total} 张${remaining ? `，${remaining} 张未匹配可重试` : ""}`;
+      if ($("aiGenreCachedCount")) $("aiGenreCachedCount").textContent = `${albums.length - remaining} 个已归类`;
+      aiGenreProgress(summary, 100);
+      aiGenreLog(summary, classified ? "ok" : "err");
+      toast(summary, classified ? "i-info" : "i-trash");
       if (activeView === "library") loadLibrary();
 
     } catch (err) {
+      aiGenreProgress("归类失败", 0);
+      aiGenreLog(`归类失败：${err.message}`, "err");
       toast(`归类失败: ${err.message}`, "i-trash");
     } finally {
       isClassifying = false;
-      if ($("btnStartAiGenre")) $("btnStartAiGenre").disabled = false;
+      if (startBtn) startBtn.disabled = false;
     }
   }
 
-  $("btnOpenAiGenreModal")?.addEventListener("click", openAiGenreModal);
-  $("btnCloseAiGenreModal")?.addEventListener("click", () => {
-    $("aiGenreModal")?.classList.remove("active");
-  });
-  $("btnStartAiGenre")?.addEventListener("click", runAiGenreBatch);
-
-  $("btnSyncAiGenreToLibrary")?.addEventListener("click", async () => {
+  async function syncAiGenreToLibrary() {
     const cached = getCachedAiGenres();
     const genreUpdates = {};
     Object.entries(cached).forEach(([album, info]) => {
@@ -234,14 +307,46 @@ ${albumListStr}
       toast("暂无已归类的流派缓存");
       return;
     }
+    const syncBtn = $("btnAiGenreSync");
+    if (syncBtn) syncBtn.disabled = true;
+    aiGenreProgress(`正在将 ${totalAlbums} 张专辑流派写入曲库…`, 40);
+    aiGenreLog(`开始同步 ${totalAlbums} 张专辑流派到设备曲库…`, "muted");
     toast(`正在将 ${totalAlbums} 张专辑流派同步至曲库…`);
     try {
       const res = await call("library", { action: "genre-update", genres: genreUpdates });
-      toast(`成功同步 ${res.updated || 0} 首歌曲流派到曲库`);
+      const msg = `成功同步 ${res.updated || 0} 首歌曲流派到曲库`;
+      aiGenreProgress(msg, 100);
+      aiGenreLog(`✓ ${msg}`, "ok");
+      toast(msg);
       if (activeView === "library") loadLibrary();
     } catch (err) {
+      aiGenreProgress("同步失败", 0);
+      aiGenreLog(`同步失败：${err.message}`, "err");
       toast(`同步失败: ${err.message}`, "i-trash");
+    } finally {
+      if (syncBtn) syncBtn.disabled = false;
     }
+  }
+
+  const closeAiGenreModal = () => $("aiGenreModal")?.classList.remove("active");
+  $("btnAiGenreTag")?.addEventListener("click", openAiGenreModal);
+  $("btnOpenAiGenreModal")?.addEventListener("click", openAiGenreModal);
+  $("btnAiGenreClose")?.addEventListener("click", closeAiGenreModal);
+  $("btnAiGenreCancel")?.addEventListener("click", closeAiGenreModal);
+  $("btnCloseAiGenreModal")?.addEventListener("click", closeAiGenreModal);
+  $("btnAiGenreStart")?.addEventListener("click", runAiGenreBatch);
+  $("btnStartAiGenre")?.addEventListener("click", runAiGenreBatch);
+  $("btnAiGenreSync")?.addEventListener("click", syncAiGenreToLibrary);
+  $("btnSyncAiGenreToLibrary")?.addEventListener("click", syncAiGenreToLibrary);
+  $("btnAiGenreClear")?.addEventListener("click", () => {
+    if (isClassifying) return;
+    localStorage.removeItem(AI_GENRES_KEY);
+    if ($("aiGenreCachedCount")) $("aiGenreCachedCount").textContent = "0 个已归类";
+    if ($("aiGenreProgressBox")) $("aiGenreProgressBox").hidden = true;
+    aiGenreLog("已清除本地 AI 流派映射缓存", "muted");
+    toast("已清除流派映射缓存");
+    openAiGenreModal();
+    if (activeView === "library") loadLibrary();
   });
 
   // --- Feature 3 Part B: 猜你喜欢 (基于曲库的个性化推荐) ---

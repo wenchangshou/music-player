@@ -3,7 +3,7 @@
     if (!text) return [];
     const lines = text.split("\n");
     const result = [];
-    const timeRegex = /\[(\d{2}):(\d{2})(?:\.(\d{2,3}))?\]/g;
+    const timeRegex = /\[(\d{1,4}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
     for (const raw of lines) {
       let match;
       const times = [];
@@ -38,7 +38,10 @@
       const div = document.createElement("div");
       div.className = "lyric-line";
       div.dataset.index = idx;
-      div.textContent = item.text;
+      const orig = document.createElement("span");
+      orig.className = "lyric-orig";
+      orig.textContent = item.text;
+      div.appendChild(orig);
       if (item.translation) {
         const translation = document.createElement("span");
         translation.className = "lyric-tr";
@@ -53,18 +56,220 @@
     return frag;
   }
 
-  async function fetchAndRenderLyrics(track) {
-    if (!track) return;
-    if (currentLyricsTrackId === track.id && currentLyrics.length > 0) {
-      if (!$("stageLyricsList").hasChildNodes()) {
+  let guideMode = false;
+  let lyricsRequest = 0;
+  let guideBusy = false;
+  let guideAvailable = false;
+  let aiTranslateBusy = false;
+  let currentRawLyricsText = "";
+  let currentLyricsHasTr = false;
+  let currentLyricsTrSource = "";
+  let showLyricTranslation = true;
+  try {
+    const savedTr = localStorage.getItem("lr_show_lyric_tr");
+    if (savedTr === "0") showLyricTranslation = false;
+  } catch (_) {}
+
+  function applyLyricTranslationVisibility() {
+    document.body.classList.toggle("hide-lyric-tr", !showLyricTranslation);
+    document.querySelectorAll("[data-lyrics-tr-toggle]").forEach(btn => {
+      btn.textContent = showLyricTranslation ? "译文: 开" : "译文: 关";
+      btn.setAttribute("aria-pressed", String(showLyricTranslation));
+      btn.style.opacity = showLyricTranslation ? "1" : "0.62";
+    });
+  }
+  applyLyricTranslationVisibility();
+
+  function updateGuideControls() {
+    document.querySelectorAll("[data-guide-toggle]").forEach(button => {
+      button.textContent = guideMode ? "返回歌词" : "聆听指南";
+      button.setAttribute("aria-pressed", String(guideMode));
+    });
+    document.querySelectorAll("[data-guide-generate]").forEach(button => {
+      button.hidden = !guideMode || !guideAvailable;
+      button.disabled = guideBusy;
+      button.textContent = guideBusy ? "正在生成…" : currentLyrics.length ? "重新生成" : "生成指南";
+    });
+    const hasLyrics = !guideMode && currentLyrics.length > 0;
+    const canReplace = !guideMode && !!lyricsTrack && (lyricsTrack.kind === "local" || Number(lyricsTrack.id) < 0);
+    document.querySelectorAll("[data-lyrics-tr-toggle]").forEach(button => {
+      button.hidden = !hasLyrics || !currentLyricsHasTr;
+    });
+    document.querySelectorAll("[data-lyrics-ai-translate]").forEach(button => {
+      button.hidden = !hasLyrics;
+      button.disabled = aiTranslateBusy;
+      button.textContent = aiTranslateBusy
+        ? "AI 翻译中…"
+        : currentLyricsTrSource === "ai"
+          ? "✨ 重译"
+          : "✨ AI 翻译";
+    });
+    document.querySelectorAll("[data-lyrics-replace]").forEach(button => {
+      button.hidden = !canReplace;
+      button.textContent = currentLyrics.length ? "更换歌词" : "匹配歌词";
+    });
+    applyLyricTranslationVisibility();
+  }
+
+  function renderCurrentLyricsToAllPanes() {
+    const emptyHidden = currentLyrics.length > 0;
+    $("fsLyricsEmpty").hidden = emptyHidden;
+    $("stageLyricsEmpty").hidden = emptyHidden;
+    if ($("sideLyricsEmpty")) $("sideLyricsEmpty").hidden = emptyHidden;
+    $("fsLyricsList").replaceChildren();
+    $("stageLyricsList").replaceChildren();
+    if ($("sideLyricsList")) $("sideLyricsList").replaceChildren();
+    if (!currentLyrics.length) return;
+    $("fsLyricsList").appendChild(buildLyricsFragment(currentLyrics));
+    $("stageLyricsList").appendChild(buildLyricsFragment(currentLyrics));
+    if ($("sideLyricsList")) $("sideLyricsList").appendChild(buildLyricsFragment(currentLyrics));
+    activeLyricIndex = -1;
+    if (lastState) {
+      syncLyricsPosition((lastState.position || 0) / 1000);
+    }
+  }
+
+  document.querySelectorAll("[data-lyrics-tr-toggle]").forEach(button => {
+    button.addEventListener("click", () => {
+      showLyricTranslation = !showLyricTranslation;
+      try { localStorage.setItem("lr_show_lyric_tr", showLyricTranslation ? "1" : "0"); } catch (_) {}
+      applyLyricTranslationVisibility();
+      toast(showLyricTranslation ? "已开启双语译文显示" : "已隐藏歌词译文（仅显示原文）", "i-lyrics");
+    });
+  });
+
+  document.querySelectorAll("[data-lyrics-replace]").forEach(button => {
+    button.addEventListener("click", () => {
+      if (lyricsTrack) openLyricsPicker(lyricsTrack);
+    });
+  });
+
+  document.querySelectorAll("[data-lyrics-ai-translate]").forEach(button => {
+    button.addEventListener("click", async () => {
+      if (guideMode || aiTranslateBusy || !lyricsTrack || !currentRawLyricsText) return;
+      const track = lyricsTrack;
+      const revision = lyricsRequest;
+      const force = currentLyricsTrSource === "ai";
+      aiTranslateBusy = true;
+      updateGuideControls();
+      toast(force ? "正在使用 AI 重新翻译歌词…" : "正在使用 AI 逐行翻译歌词，请稍候…", "i-sparkles");
+      try {
+        const res = await call("library", {
+          action: "lyrics-translate",
+          id: track.id,
+          lyrics: currentRawLyricsText,
+          force,
+        });
+        if (revision !== lyricsRequest) return;
+        const merged = res.subtitles || res.lyrics || "";
+        if (!merged) throw new Error("未返回译文");
+        currentRawLyricsText = merged;
+        currentLyrics = parseLrc(merged);
+        currentLyricsHasTr = currentLyrics.some(l => Boolean(l.translation));
+        currentLyricsTrSource = res.translationSource || "ai";
+        if (!showLyricTranslation) {
+          showLyricTranslation = true;
+          try { localStorage.setItem("lr_show_lyric_tr", "1"); } catch (_) {}
+        }
+        renderCurrentLyricsToAllPanes();
+        toast(
+          res.cached
+            ? "已加载缓存的 AI 双语译文"
+            : `AI 歌词翻译完成（共 ${res.translatedCount || currentLyrics.filter(l => l.translation).length} 行，已云端缓存）`,
+          "i-sparkles"
+        );
+      } catch (err) {
+        if (revision === lyricsRequest) toast(`AI 翻译失败：${err.message}`, "i-trash");
+      } finally {
+        if (revision === lyricsRequest) {
+          aiTranslateBusy = false;
+          updateGuideControls();
+        }
+      }
+    });
+  });
+
+  function renderGuideMessage(message) {
+    for (const prefix of ["fs", "stage", "side"]) {
+      $(`${prefix}LyricsEmpty`).textContent = message;
+      $(`${prefix}LyricsEmpty`).hidden = false;
+    }
+  }
+
+  document.querySelectorAll("[data-guide-toggle]").forEach(button => {
+    button.addEventListener("click", () => {
+      guideMode = !guideMode;
+      guideAvailable = false;
+      guideBusy = false;
+      currentLyricsTrackId = null;
+      updateGuideControls();
+      const track = lastState?.queue?.[lastState.index];
+      if (track) fetchAndRenderLyrics(track);
+    });
+  });
+
+  document.querySelectorAll("[data-guide-generate]").forEach(button => {
+    button.addEventListener("click", async () => {
+      if (!guideMode || !guideAvailable || guideBusy || !lyricsTrack) return;
+      const track = lyricsTrack;
+      const revision = lyricsRequest;
+      guideBusy = true;
+      updateGuideControls();
+      try {
+        const reply = await call("library", { action: "listening-guide", id: track.id, generate: true });
+        if (!reply.job) throw new Error("播放器未返回生成任务");
+        const deadline = Date.now() + 120000;
+        while (revision === lyricsRequest && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          if (revision !== lyricsRequest) return;
+          const result = await call("library", { action: "listening-guide", id: track.id, job: reply.job });
+          if (result.pending) continue;
+          if (revision !== lyricsRequest) return;
+          if (!result.lyrics) throw new Error("未返回聆听指南");
+          currentLyricsTrackId = null;
+          await fetchAndRenderLyrics(track);
+          return;
+        }
+        if (revision === lyricsRequest) throw new Error("等待生成超时");
+      } catch (error) {
+        if (revision === lyricsRequest) toast(`聆听指南生成失败：${error.message}`, "i-trash");
+      } finally {
+        if (revision === lyricsRequest) { guideBusy = false; updateGuideControls(); }
+      }
+    });
+  });
+
+  async function fetchAndRenderLyrics(track, forceFetch = false) {
+    if (!track) {
+      if (currentLyricsTrackId !== null || currentLyrics.length) {
+        currentLyricsTrackId = null;
+        lyricsTrack = null;
+        currentLyrics = [];
+        currentRawLyricsText = "";
+        currentLyricsHasTr = false;
+        currentLyricsTrSource = "";
+        activeLyricIndex = -1;
+        updateGuideControls();
+        $("fsLyricsList").replaceChildren();
+        $("stageLyricsList").replaceChildren();
+        if ($("sideLyricsList")) $("sideLyricsList").replaceChildren();
+        renderGuideMessage("暂无播放曲目");
+        $("btnFsLyricsDownload").hidden = true;
+        $("btnStageLyricsDownload").hidden = true;
+        if ($("btnSideLyricsDownload")) $("btnSideLyricsDownload").hidden = true;
+      }
+      return;
+    }
+    if (!forceFetch && currentLyricsTrackId === track.id) {
+      if (currentLyrics.length && !$("stageLyricsList").hasChildNodes()) {
         $("stageLyricsList").appendChild(buildLyricsFragment(currentLyrics));
         $("stageLyricsEmpty").hidden = true;
       }
-      if ($("sideLyricsList") && !$("sideLyricsList").hasChildNodes()) {
+      if (currentLyrics.length && $("sideLyricsList") && !$("sideLyricsList").hasChildNodes()) {
         $("sideLyricsList").appendChild(buildLyricsFragment(currentLyrics));
         $("sideLyricsEmpty").hidden = true;
       }
-      if (!$("fsLyricsList").hasChildNodes()) {
+      if (currentLyrics.length && !$("fsLyricsList").hasChildNodes()) {
         $("fsLyricsList").appendChild(buildLyricsFragment(currentLyrics));
         $("fsLyricsEmpty").hidden = true;
       }
@@ -74,7 +279,16 @@
     lyricsTrack = track;
     activeLyricIndex = -1;
 
-    const loadingText = "正在读取动态歌词…";
+    const revision = ++lyricsRequest;
+    currentLyrics = [];
+    currentRawLyricsText = "";
+    currentLyricsHasTr = false;
+    currentLyricsTrSource = "";
+    aiTranslateBusy = false;
+    guideAvailable = false;
+    guideBusy = false;
+    updateGuideControls();
+    const loadingText = guideMode ? "正在读取已保存的聆听指南…" : "正在读取动态歌词…";
     $("btnFsLyricsDownload").hidden = true;
     $("btnStageLyricsDownload").hidden = true;
     if ($("btnSideLyricsDownload")) $("btnSideLyricsDownload").hidden = true;
@@ -88,11 +302,35 @@
     $("stageLyricsList").replaceChildren();
     if ($("sideLyricsList")) $("sideLyricsList").replaceChildren();
 
+    // Local tracks already report lyrics status ("none" / "missing" / "saved") in /api/state:
+    // skip the round-trip when there is definitely no local lyrics file yet (unless forceFetch after save).
+    if (!forceFetch && !guideMode && track.kind === "local" && (track.lyrics === "none" || track.lyrics === "missing")) {
+      const noFileText = "这首歌还没有歌词文件";
+      $("fsLyricsEmpty").textContent = noFileText;
+      $("stageLyricsEmpty").textContent = noFileText;
+      if ($("sideLyricsEmpty")) $("sideLyricsEmpty").textContent = noFileText;
+      $("fsLyricsEmpty").hidden = false;
+      $("stageLyricsEmpty").hidden = false;
+      if ($("sideLyricsEmpty")) $("sideLyricsEmpty").hidden = false;
+      $("btnFsLyricsDownload").hidden = false;
+      $("btnStageLyricsDownload").hidden = false;
+      if ($("btnSideLyricsDownload")) $("btnSideLyricsDownload").hidden = false;
+      return;
+    }
+
     try {
-      const res = await call("library", { action: "lyrics", id: track.id });
-      const lrcText = res.lyrics || "";
+      const res = await call("library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
+      if (revision !== lyricsRequest) return;
+      guideAvailable = guideMode && res.canGenerate === true;
+      const lrcText = res.subtitles || res.lyrics || "";
+      if (lrcText && !guideMode) track.lyrics = "synced";
+      currentRawLyricsText = lrcText;
       currentLyrics = parseLrc(lrcText);
+      currentLyricsHasTr = !guideMode && (Boolean(res.hasTranslation) || currentLyrics.some(l => Boolean(l.translation)));
+      currentLyricsTrSource = !guideMode ? (res.translationSource || (currentLyricsHasTr ? "lrc" : "")) : "";
+      updateGuideControls();
       if (!currentLyrics.length) {
+        if (guideMode) { renderGuideMessage(lrcText || "这首歌暂无已保存的聆听指南"); return; }
         const emptyText = lrcText ? lrcText : "暂无动态歌词，轻触屏幕欣赏音乐";
         $("fsLyricsEmpty").textContent = emptyText;
         $("stageLyricsEmpty").textContent = emptyText;
@@ -117,7 +355,11 @@
         let pos = (lastState.position || 0) / 1000;
         syncLyricsPosition(pos);
       }
-    } catch {
+    } catch (error) {
+      if (revision !== lyricsRequest) return;
+      if (guideMode) { renderGuideMessage(`未能读取聆听指南：${error.message}`); return; }
+      // Keep currentLyricsTrackId set to track.id so the 1.8s state poll does not loop forever
+      // re-fetching lyrics for a song that has none.
       const errText = track.kind === "local" ? "这首歌还没有歌词文件" : "未能获取歌词";
       $("fsLyricsEmpty").textContent = errText;
       $("stageLyricsEmpty").textContent = errText;
@@ -137,10 +379,15 @@
     if (lyricsTrack) openLyricsPicker(lyricsTrack);
   });
 
+  function isStageLyricsVisible() {
+    return activeView === "player" && (isLyricsViewStage || window.innerWidth >= 960);
+  }
+
   function syncLyricsPosition(currentTime) {
     if (!currentLyrics.length) return;
-    const isSideVisible = $("sideLyricsContent") && !$("sideLyricsContent").hidden;
-    if (!isLyricsViewStage && !isLyricsViewFs && !isSideVisible) return;
+    const isSideVisible = document.body.classList.contains("right-drawer-open") && $("sideLyricsContent") && !$("sideLyricsContent").hidden;
+    const stageVisible = isStageLyricsVisible();
+    if (!stageVisible && !isLyricsViewFs && !isSideVisible) return;
     let newIndex = -1;
     for (let i = 0; i < currentLyrics.length; i++) {
       if (currentLyrics[i].time <= currentTime + 0.25) newIndex = i;
@@ -157,20 +404,25 @@
     if (newIndex === activeLyricIndex) return;
     activeLyricIndex = newIndex;
 
-    function highlightContainer(container) {
-      if (!container) return;
+    function highlightContainer(container, scroller) {
+      if (!container || !scroller || !scroller.getClientRects().length) return;
       const lines = container.children;
       for (let i = 0; i < lines.length; i++) {
         const isActive = i === activeLyricIndex;
         lines[i].classList.toggle("active", isActive);
         if (isActive) {
-          lines[i].scrollIntoView({ behavior: "smooth", block: "center" });
+          const line = lines[i].getBoundingClientRect();
+          const pane = scroller.getBoundingClientRect();
+          scroller.scrollTo({
+            top: scroller.scrollTop + line.top - pane.top - (scroller.clientHeight - line.height) / 2,
+            behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"
+          });
         }
       }
     }
 
-    if (isLyricsViewStage) highlightContainer($("stageLyricsList"));
-    if (isSideVisible) highlightContainer($("sideLyricsList"));
-    if (isLyricsViewFs) highlightContainer($("fsLyricsList"));
+    if (stageVisible) highlightContainer($("stageLyricsList"), $("stageLyricsWrap"));
+    if (isSideVisible) highlightContainer($("sideLyricsList"), $("sideLyricsContent"));
+    if (isLyricsViewFs) highlightContainer($("fsLyricsList"), $("fsLyricsScroll"));
   }
 
