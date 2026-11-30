@@ -8,6 +8,11 @@
 /android-session.json
 
 /backend/__pycache__/
+/backend/.pytest_cache/
+/.pytest_cache/
+/admin-web/node_modules/
+/backend/admin_ui/dist/
+/release-staging/
 
 # Local data and credentials
 /GUI_HANDOVER.md

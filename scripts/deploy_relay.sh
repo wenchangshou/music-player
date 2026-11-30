@@ -13,7 +13,7 @@ DEST=/opt/tidal-relay
 ASSETS=$DEST/assets
 
 echo "== 本地测试 =="
-(cd "$ROOT/backend" && python3 -m unittest -q test_server test_netease_gateway)
+(cd "$ROOT/backend" && python3 -m unittest -q test_server test_netease_gateway test_classical_catalogue test_classical_grouping)
 # The web remote is public: refuse to ship anything that looks like a hard-coded API key.
 if grep -nE 'apiKey[[:space:]]*:[[:space:]]*"[^"]+"|sk-[A-Za-z0-9]{16,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
     "$ROOT/android/app/src/main/assets/remote/src/"*.js "$ROOT/android/app/src/main/assets/remote/index.html"; then
@@ -30,25 +30,26 @@ ssh "$HOST" "test -f $DEST/server.py && test -f $DEST/accounts.py && test -f $DE
   exit 1
 }
 
-FILES="$DEST/server.py $DEST/accounts.py $DEST/netease_gateway.py $DEST/ai_gateway.py $ASSETS/app.js $ASSETS/index.html"
+FILES="$DEST/server.py $DEST/accounts.py $DEST/library_mirror.py $DEST/classical_catalogue.py $DEST/netease_gateway.py $DEST/ai_gateway.py $ASSETS/app.js $ASSETS/index.html"
+STAGE="/tmp/tidal-relay-stage-$STAMP"
 
 echo "== 备份 =="
-# Files added in this release (such as ai_gateway.py on its first deploy) have nothing to back up.
-ssh "$HOST" "for f in $FILES; do if test -f \$f; then cp -a \$f \$f.bak-$STAMP; fi; done"
+# Files added in this release have nothing to back up. Supports both root and sudoers (e.g. ubuntu@...).
+ssh "$HOST" "SUDO=\$([ \"\$(id -u)\" = 0 ] && echo '' || echo 'sudo'); for f in $FILES; do if \$SUDO test -f \$f; then \$SUDO cp -a \$f \$f.bak-$STAMP; fi; done; mkdir -p $STAGE/assets"
 
 rollback() {
   echo "!! 正在回滚到 $STAMP 备份"
-  ssh "$HOST" "for f in $FILES; do if test -f \$f.bak-$STAMP; then cp -a \$f.bak-$STAMP \$f; fi; done; systemctl restart tidal-relay; journalctl -u tidal-relay -n 30 --no-pager"
+  ssh "$HOST" "SUDO=\$([ \"\$(id -u)\" = 0 ] && echo '' || echo 'sudo'); rm -rf $STAGE; for f in $FILES; do if \$SUDO test -f \$f.bak-$STAMP; then \$SUDO cp -a \$f.bak-$STAMP \$f; fi; done; \$SUDO systemctl restart tidal-relay; \$SUDO journalctl -u tidal-relay -n 30 --no-pager"
   exit 1
 }
 
 echo "== 上传 =="
-scp "$ROOT/backend/server.py" "$ROOT/backend/accounts.py" "$ROOT/backend/netease_gateway.py" "$ROOT/backend/ai_gateway.py" "$HOST:$DEST/"
-scp "$ROOT/android/app/src/main/assets/remote/index.html" "$HOST:$ASSETS/index.html"
-scp "$ROOT/android/app/src/main/assets/remote/app.js" "$HOST:$ASSETS/app.js"
+scp "$ROOT/backend/server.py" "$ROOT/backend/accounts.py" "$ROOT/backend/library_mirror.py" "$ROOT/backend/classical_catalogue.py" "$ROOT/backend/netease_gateway.py" "$ROOT/backend/ai_gateway.py" "$HOST:$STAGE/"
+scp "$ROOT/android/app/src/main/assets/remote/index.html" "$ROOT/android/app/src/main/assets/remote/app.js" "$HOST:$STAGE/assets/"
+ssh "$HOST" "SUDO=\$([ \"\$(id -u)\" = 0 ] && echo '' || echo 'sudo'); \$SUDO install -m 0644 $STAGE/*.py $DEST/ && \$SUDO install -m 0644 $STAGE/assets/index.html $STAGE/assets/app.js $ASSETS/ && rm -rf $STAGE" || rollback
 
 echo "== 重启服务 =="
-ssh "$HOST" "systemctl restart tidal-relay && sleep 2 && systemctl is-active tidal-relay" || rollback
+ssh "$HOST" "SUDO=\$([ \"\$(id -u)\" = 0 ] && echo '' || echo 'sudo'); \$SUDO systemctl restart tidal-relay && sleep 2 && \$SUDO systemctl is-active tidal-relay" || rollback
 
 echo "== 验证 =="
 # Check the relay routes and compare the served script to the release source.
