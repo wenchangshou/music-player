@@ -25,6 +25,18 @@ class AiError(Exception):
         self.status = status
 
 
+# Models from abroad tend to answer in English; every request asks for Chinese.
+CHINESE = "语言要求：无论你平时使用什么语言，所有回答、说明和推荐理由一律用简体中文书写。歌曲、专辑、艺人名称保持原文，不要翻译；要求输出 JSON 时，键名和格式照旧，名称字段只写原文。"
+
+
+def in_chinese(messages):
+    """The messages with the language rule added to the first system message, or as one."""
+    for index, item in enumerate(messages):
+        if item["role"] == "system":
+            return messages[:index] + [{"role": "system", "content": item["content"] + "\n\n" + CHINESE}] + messages[index + 1:]
+    return [{"role": "system", "content": CHINESE}] + messages
+
+
 def reply_text(data):
     """The assistant text of an OpenAI-compatible chat completion, or ''."""
     choice = (data.get("choices") or [{}])[0] if isinstance(data, dict) else {}
@@ -84,7 +96,7 @@ class AiGateway:
             clean.append({"role": item["role"], "content": item["content"]})
         if total > MAX_CHARS:
             raise AiError(413, "AI 请求内容过长")
-        body = {"model": model, "messages": clean}
+        body = {"model": model, "messages": in_chinese(clean)}
         tokens = payload.get("max_tokens", 2048)
         body["max_tokens"] = min(MAX_TOKENS, tokens) if isinstance(tokens, int) and tokens > 0 else 2048
         temperature = payload.get("temperature")

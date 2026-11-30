@@ -13,6 +13,7 @@ from collections import deque
 from contextlib import closing
 
 NAME = re.compile(r"[a-zA-Z0-9_.-]{1,48}")
+DEVICE_UID = re.compile(r"[a-zA-Z0-9_.:-]{8,64}")
 SESSION_AGE = 90 * 86400
 
 
@@ -34,9 +35,12 @@ class Accounts:
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES users(username),
                     digest BLOB NOT NULL UNIQUE, platform TEXT NOT NULL, name TEXT NOT NULL,
-                    expires INTEGER NOT NULL
+                    expires INTEGER NOT NULL, device_uid TEXT NOT NULL DEFAULT ''
                 );
             """)
+            cols = {row[1] for row in db.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "device_uid" not in cols:
+                db.execute("ALTER TABLE sessions ADD COLUMN device_uid TEXT NOT NULL DEFAULT ''")
 
     def connect(self):
         db = sqlite3.connect(self.path)
@@ -79,14 +83,41 @@ class Accounts:
                 raise PermissionError("用户名或密码错误")
         finally:
             self.slots.release()
-        identifier = secrets.token_hex(16)
+        raw_uid = data.get("device_uid")
+        device_uid = ""
+        if raw_uid is not None and raw_uid != "":
+            if not (isinstance(raw_uid, str) and DEVICE_UID.fullmatch(raw_uid)):
+                raise ValueError("设备唯一标识格式无效")
+            device_uid = raw_uid
         key = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(key.encode()).digest()
         expiry = int(time.time()) + SESSION_AGE
         with closing(self.connect()) as db, db:
             db.execute("DELETE FROM sessions WHERE expires<=?", (int(time.time()),))
-            db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)",
-                       (identifier, username, hashlib.sha256(key.encode()).digest(),
-                        platform, name.strip(), expiry))
+            if platform != "web" and device_uid:
+                existing = db.execute(
+                    "SELECT id FROM sessions WHERE username=? AND device_uid=? AND platform=?",
+                    (username, device_uid, platform),
+                ).fetchone()
+                identifier = existing["id"] if existing else hashlib.sha256(
+                    f"{username}\0{platform}\0{device_uid}".encode("utf-8")
+                ).hexdigest()[:32]
+                db.execute(
+                    """INSERT INTO sessions (id, username, digest, platform, name, expires, device_uid)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(id) DO UPDATE SET
+                         digest=excluded.digest,
+                         name=excluded.name,
+                         expires=excluded.expires,
+                         device_uid=excluded.device_uid""",
+                    (identifier, username, digest, platform, name.strip(), expiry, device_uid),
+                )
+            else:
+                identifier = secrets.token_hex(16)
+                db.execute(
+                    "INSERT INTO sessions (id, username, digest, platform, name, expires, device_uid) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (identifier, username, digest, platform, name.strip(), expiry, device_uid),
+                )
         return {"username": username, "id": identifier, "key": key}
 
     def session(self, auth):

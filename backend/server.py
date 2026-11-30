@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """TIDAL GUI device relay. Run behind an HTTPS reverse proxy."""
 import base64
+import gzip
 import hmac
 import json
 import os
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from accounts import Accounts
 from ai_gateway import AiError, AiGateway
+from library_mirror import LibraryMirror
 from netease_gateway import GatewayError, NeteaseGateway, PATH_PREFIX
 from tidal_auth import TidalBroker, TidalError
 from tidal_browser import CALLBACK, TidalBrowser
@@ -24,15 +26,19 @@ ASSETS = Path(os.environ.get("TIDAL_REMOTE_ASSETS", ROOT.parent / "android/app/s
 ID = re.compile(r"[a-zA-Z0-9_-]{1,64}\Z")
 COMMANDS = {"library", "search", "add", "toggle", "next", "previous", "seek", "shuffle", "repeat", "play", "remove", "move",
             "tracks", "volume", "clear", "quality", "tidal", "netease", "download", "downloads", "library-scan", "files", "file-directory",
-            "ai", "ai-config"}
+            "ai", "ai-config", "queue", "sources", "streaming-auth", "mcp-config"}
 MAX_JSON = 1024 * 1024
 # Long polling: a device poll waits this long for a command, a receipt request for its result.
 # Short enough that device state stays fresh and request slots are freed quickly.
 POLL_HOLD = 2.5
 RECEIPT_HOLD = 5.0
+# Generous liveness/queue windows so transient mobile network blips don't mark devices offline.
+ONLINE_TIMEOUT = 25.0
+PENDING_TTL = 25.0
 # Cover thumbnails a device uploads for local files that viewers cannot open themselves.
 ARTWORK_KEY = re.compile(r"[A-Za-z0-9:._-]{1,128}\Z")
 ARTWORK_TOKEN = re.compile(r"/artwork/([A-Za-z0-9_-]{24})\.jpg\Z")
+MIRROR_ARTWORK_TOKEN = re.compile(r"/artwork/m/([A-Za-z0-9_-]{24})\.jpg\Z")
 MAX_ARTWORK = 96 * 1024
 
 
@@ -79,9 +85,15 @@ class Relay:
         self.signal = threading.Condition(self.lock)
         self.desktop_sessions = {}
         self.artworks = {}
+        self.artwork_inflight = {}
         self.account_devices = {}
         account_db = config.get("account_db") or os.environ.get("TIDAL_ACCOUNT_DB")
         self.accounts = Accounts(account_db) if account_db else None
+        library_db = config.get("library_db") or os.environ.get("TIDAL_LIBRARY_DB")
+        if not library_db and account_db:
+            library_db = str(Path(account_db).with_name("library_mirror.db"))
+        self.library = LibraryMirror(library_db or ":memory:")
+        threading.Thread(target=self.library.warm, name="library-warm", daemon=True).start()
         self.netease = NeteaseGateway(config.get("netease_api_url", ""))
         self.tidal = TidalBroker(config.get("tidal_device"), config.get("tidal_hires"))
         self.browser = TidalBrowser(config.get("tidal_browser"), self.origin)
@@ -110,19 +122,21 @@ class Relay:
                 self.forget_account_device(username, identifier)
             self.signal.notify_all()
 
-    def revoke_account_device(self, username, identifier):
+    def revoke_account_device(self, username, identifier, drop_mirror=True):
         with self.lock:
             if not self.accounts.revoke(username, identifier):
                 raise APIError(404, "设备不存在")
-            self.forget_account_device(username, identifier)
+            self.forget_account_device(username, identifier, drop_mirror=drop_mirror)
 
-    def forget_account_device(self, username, identifier):
+    def forget_account_device(self, username, identifier, drop_mirror=True):
         """Drop a revoked session's live state. The caller holds the lock."""
         device = self.account_devices.pop(identifier, None)
         if device is not None:
             device.revoked = True
             self.drop_artwork(device)
             self.signal.notify_all()
+        if drop_mirror:
+            self.library.delete_device(identifier)
         published = self.desktop_sessions.get(username)
         if published and published[0].id == identifier:
             del self.desktop_sessions[username]
@@ -140,7 +154,7 @@ class Relay:
 
     @staticmethod
     def online(device):
-        return device.last_seen is not None and time.monotonic() - device.last_seen < 12
+        return device.last_seen is not None and time.monotonic() - device.last_seen < ONLINE_TIMEOUT
 
     @staticmethod
     def now_playing(device):
@@ -173,6 +187,7 @@ class Relay:
                     entry["lastSeenAgo"] = (None if device.last_seen is None
                                             else int(time.monotonic() - device.last_seen))
                     entry["nowPlaying"] = self.now_playing(device) if online else None
+                    entry["mirror"] = self.library.summary(device.id)
                 listing.append(entry)
             return {"devices": listing}
 
@@ -202,24 +217,109 @@ class Relay:
             raise APIError(404, "设备不存在")
         return device
 
-    def snapshot(self, device):
+    def snapshot(self, device, since_rev=None, since_idx=None, slim=False):
         with self.lock:
             if not self.online(device):
                 raise APIError(409, "设备离线")
-            return device.state
+            state = device.state
+            if slim:
+                compact = {k: v for k, v in state.items() if k not in ("queue", "queueOffset")}
+                compact["slim"] = True
+                queue = state.get("queue")
+                idx = state.get("index")
+                now_playing = state.get("nowPlaying")
+                if not isinstance(now_playing, dict) and isinstance(queue, list) and type(idx) is int and 0 <= idx < len(queue):
+                    if isinstance(queue[idx], dict):
+                        now_playing = queue[idx]
+                compact["nowPlaying"] = now_playing if isinstance(now_playing, dict) else None
+                raw_idx = state.get("rawIndex", idx if type(idx) is int else -1)
+                compact["rawIndex"] = raw_idx
+                compact["index"] = raw_idx
+                compact["queueTotal"] = state.get("queueTotal", len(queue) if isinstance(queue, list) else 0)
+                return compact
+            if (since_rev is not None and since_idx is not None
+                    and str(state.get("revision")) == since_rev
+                    and str(state.get("rawIndex", state.get("index"))) == since_idx
+                    and isinstance(state.get("queue"), list)):
+                compact = {k: v for k, v in state.items() if k != "queue"}
+                compact["queueUnchanged"] = True
+                idx = state.get("index")
+                if type(idx) is int and 0 <= idx < len(state["queue"]) and isinstance(state["queue"][idx], dict):
+                    cover = state["queue"][idx].get("cover")
+                    if isinstance(cover, str):
+                        compact["currentCover"] = cover
+                return compact
+            return state
+
+    @staticmethod
+    def cached_queue_page(state, command):
+        queue = state.get("queue")
+        if not isinstance(queue, list):
+            return None
+        total = state.get("queueTotal", len(queue))
+        # Only answer from relay memory when the full queue is already held here (desktop / legacy
+        # clients without queueOffset, or queues small enough not to be windowed).
+        if "queueOffset" in state and total != len(queue):
+            return None
+        raw_limit = command.get("limit", 100)
+        limit = max(1, min(raw_limit if type(raw_limit) is int and raw_limit > 0 else 100, 200))
+        idx = state.get("rawIndex", state.get("index", -1))
+        if type(idx) is not int:
+            idx = -1
+        if command.get("aroundCurrent") is True and total > limit and idx >= 0:
+            anchor = min(idx, total - 1)
+            start = max(0, min(anchor - limit // 4, total - limit))
+        else:
+            raw_off = command.get("offset", 0)
+            start = max(0, min(raw_off if type(raw_off) is int else 0, total))
+        end = min(total, start + limit)
+        return {
+            "items": queue[start:end],
+            "offset": start,
+            "limit": limit,
+            "total": total,
+            "hasPrev": start > 0,
+            "hasMore": end < total,
+            "index": idx,
+            "revision": state.get("revision", state.get("queueRevision", 0)),
+        }
 
     def control(self, device, command):
-        if command.get("op") not in COMMANDS:
+        op = command.get("op")
+        if op not in COMMANDS:
             raise APIError(400, "未知遥控操作")
+        # Serve mirrored local library queries directly from cloud SQLite (even when device is asleep/offline).
+        if op == "library":
+            action = command.get("action")
+            mirrored = None
+            if action == "local":
+                mirrored = self.library.query_local(device.id, command)
+            elif action == "classical":
+                mirrored = self.library.query_classical(device.id, command)
+            elif action == "lyrics-missing":
+                mirrored = self.library.query_lyrics_missing(device.id, command)
+            if mirrored is not None:
+                with self.lock:
+                    now = time.monotonic()
+                    self.cleanup(device, now)
+                    command_id = uuid.uuid4().hex
+                    device.completed[command_id] = (now + 30, mirrored)
+                return {"command": command_id, "result": mirrored}
         with self.lock:
             if not self.online(device):
                 raise APIError(409, "设备离线")
             now = time.monotonic()
             self.cleanup(device, now)
+            command_id = uuid.uuid4().hex
+            if op == "queue":
+                cached = self.cached_queue_page(device.state, command)
+                if cached is not None:
+                    device.completed[command_id] = (now + 30, cached)
+                    self.signal.notify_all()
+                    return {"command": command_id, "result": cached}
             if len(device.pending) + len(device.inflight) >= 16:
                 raise APIError(429, "设备命令过多，请稍后重试")
-            command_id = uuid.uuid4().hex
-            device.pending.append((now + 12, command_id, command))
+            device.pending.append((now + PENDING_TTL, command_id, command))
             self.signal.notify_all()
         return {"command": command_id}
 
@@ -286,10 +386,92 @@ class Relay:
             return {"desktop_session": payload}
         return {}
 
+    def fetch_mirror_artwork(self, token):
+        """Return cached album JPEG bytes, or lazily ask the online edge device once (singleflight)."""
+        kind, payload = self.library.lookup_artwork(token)
+        if kind == "hit":
+            return payload
+        if kind != "miss":
+            raise APIError(404, "封面不存在")
+        device_id, track_id = payload
+        # Coalesce concurrent requests for the same album cover into a single device fetch.
+        leader = False
+        with self.lock:
+            event = self.artwork_inflight.get(token)
+            if event is None:
+                event = threading.Event()
+                self.artwork_inflight[token] = event
+                leader = True
+        if not leader:
+            event.wait(7.0)
+            kind, data = self.library.lookup_artwork(token)
+            if kind == "hit":
+                return data
+            raise APIError(404, "封面不存在")
+        try:
+            with self.lock:
+                device = self.account_devices.get(device_id) or self.devices.get(device_id)
+                if device is None or not self.online(device):
+                    raise APIError(404, "封面不存在")
+                now = time.monotonic()
+                self.cleanup(device, now)
+                if len(device.pending) + len(device.inflight) >= 48:
+                    raise APIError(404, "封面暂不可用")
+                command_id = uuid.uuid4().hex
+                device.pending.append((now + 10.0, command_id, {"op": "artwork", "id": track_id}))
+                self.signal.notify_all()
+                deadline = time.monotonic() + 6.5
+                result = None
+                while True:
+                    self.cleanup(device, time.monotonic())
+                    if command_id in device.completed:
+                        result = device.completed.pop(command_id)[1]
+                        break
+                    if not (command_id in device.inflight or any(item[1] == command_id for item in device.pending)):
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.signal.wait(remaining)
+            if not isinstance(result, dict) or result.get("error"):
+                raise APIError(404, "封面不存在")
+            data = None
+            if isinstance(result.get("jpeg"), str) and len(result["jpeg"]) <= MAX_ARTWORK * 4 // 3 + 4:
+                try:
+                    data = base64.b64decode(result["jpeg"], validate=True)
+                except ValueError:
+                    data = None
+            if data and len(data) <= MAX_ARTWORK and data.startswith(b"\xff\xd8\xff"):
+                self.library.store_artwork(token, data)
+                return data
+            if result.get("none") is True:
+                self.library.store_artwork(token, None)
+            raise APIError(404, "封面不存在")
+        finally:
+            with self.lock:
+                self.artwork_inflight.pop(token, None)
+            event.set()
+
     def drop_artwork(self, device):
         if device.artwork and device.artwork[1]:
             self.artworks.pop(device.artwork[1], None)
         device.artwork = None
+
+    def stamp_viewer_cover(self, device, payload):
+        """Seek and volume receipts carry the device's raw cover. Viewers already have the
+        relay thumbnail, so put that same address on the receipt instead of /api/artwork/id."""
+        if not isinstance(payload, dict) or not device.artwork or not device.artwork[1]:
+            return payload if isinstance(payload, dict) else {}
+        now = payload.get("nowPlaying")
+        if not isinstance(now, dict):
+            return payload
+        track_id = str(device.artwork[0]).split(":", 1)[0]
+        if str(now.get("id", "")) != track_id:
+            return payload
+        if str(now.get("cover", "")).startswith("https://"):
+            return payload
+        cover_url = f"{self.origin}/artwork/{device.artwork[1]}.jpg"
+        return {**payload, "nowPlaying": {**now, "cover": cover_url}}
 
     def sync_artwork(self, device, message, state, reply):
         """Store a cover the device uploaded and link it from the current track. The caller holds
@@ -316,14 +498,35 @@ class Relay:
             reply["artwork_needed"] = key
             return state
         token = device.artwork[1]
-        queue, index = state.get("queue"), state.get("index")
-        if (token and isinstance(queue, list) and type(index) is int and 0 <= index < len(queue)
-                and isinstance(queue[index], dict)
-                and not str(queue[index].get("cover", "")).startswith("https://")):
-            queue = list(queue)
-            queue[index] = {**queue[index], "cover": f"{self.origin}/artwork/{token}.jpg"}
-            state = {**state, "queue": queue}
+        if token:
+            cover_url = f"{self.origin}/artwork/{token}.jpg"
+            queue, index = state.get("queue"), state.get("index")
+            if (isinstance(queue, list) and type(index) is int and 0 <= index < len(queue)
+                    and isinstance(queue[index], dict)
+                    and not str(queue[index].get("cover", "")).startswith("https://")):
+                queue = list(queue)
+                queue[index] = {**queue[index], "cover": cover_url}
+                state = {**state, "queue": queue}
+            now_playing = state.get("nowPlaying")
+            if isinstance(now_playing, dict) and not str(now_playing.get("cover", "")).startswith("https://"):
+                state = {**state, "nowPlaying": {**now_playing, "cover": cover_url}}
         return state
+
+    def report_receipt(self, device, result):
+        if not isinstance(result, dict):
+            raise APIError(400, "设备回执无效")
+        with self.lock:
+            if device.revoked:
+                raise APIError(401, "设备已移除，请重新登录")
+            now = time.monotonic()
+            self.cleanup(device, now)
+            device.last_seen = now
+            identifier = result.get("id")
+            if isinstance(identifier, str) and identifier in device.inflight:
+                del device.inflight[identifier]
+                device.completed[identifier] = (now + 30, self.stamp_viewer_cover(device, result.get("payload", {})))
+                self.signal.notify_all()
+            return {"ok": True}
 
     def poll(self, device, message):
         state = message.get("state")
@@ -336,21 +539,35 @@ class Relay:
             self.cleanup(device, now)
             device.last_seen = now
             reply = self.sync_session(device, message)
+            lib_rev = message.get("library_rev")
+            if lib_rev is not None and self.library.needs_sync(device.id, str(lib_rev)):
+                reply["library_sync_needed"] = True
+            if state.get("queueUnchanged"):
+                if isinstance(device.state.get("queue"), list):
+                    state = {
+                        **state,
+                        "queue": device.state["queue"],
+                        "queueOffset": device.state.get("queueOffset", 0),
+                        "queueTotal": device.state.get("queueTotal", len(device.state["queue"])),
+                    }
+                    state.pop("queueUnchanged", None)
+                else:
+                    reply["queue_needed"] = True
             device.state = self.sync_artwork(device, message, state, reply)
             result = message.get("result")
             if isinstance(result, dict):
                 identifier = result.get("id")
                 if isinstance(identifier, str) and identifier in device.inflight:
                     del device.inflight[identifier]
-                    device.completed[identifier] = (now + 30, result.get("payload", {}))
+                    device.completed[identifier] = (now + 30, self.stamp_viewer_cover(device, result.get("payload", {})))
                     self.signal.notify_all()
             long_poll = message.get("wait") is True
             if long_poll:
                 # ``wait`` in the reply tells the device this relay holds polls, so it may poll
                 # again right away instead of pausing.
                 reply["wait"] = True
-            # A receipt heartbeat only acknowledges the last command. The next heartbeat requests work.
-            if result is not None:
+            # If another command is already queued, dispatch it right away instead of forcing an extra RTT.
+            if result is not None and not device.pending:
                 return reply
             if long_poll:
                 # Long poll: answer as soon as a command arrives.
@@ -374,10 +591,16 @@ class Server(ThreadingHTTPServer):
         super().__init__(address, Handler)
         self.relay = relay
         # Each online device keeps one long poll open, so leave room for controllers and pages.
-        self.slots = threading.BoundedSemaphore(64)
+        self.slots = threading.BoundedSemaphore(128)
 
     def service_actions(self):
         self.relay.browser.expire()
+
+    def server_close(self):
+        try:
+            self.relay.library.close()
+        finally:
+            super().server_close()
 
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
@@ -398,7 +621,7 @@ class Server(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
-        self.request.settimeout(10)
+        self.request.settimeout(15)
         super().setup()
 
     def log_message(self, *args):
@@ -410,31 +633,39 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_api(True)
 
-    def payload(self, limit=MAX_JSON):
+    def payload(self, limit=MAX_JSON, allow_gzip=False):
         length = int(self.headers.get("Content-Length", "0"))
         if not 0 < length <= limit or self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/json":
             raise APIError(400, "请求格式无效")
-        data = json.loads(self.rfile.read(length))
+        raw = self.rfile.read(length)
+        if allow_gzip and (self.headers.get("Content-Encoding") or "").lower() == "gzip":
+            try:
+                raw = gzip.decompress(raw)
+            except OSError as error:
+                raise APIError(400, "压缩数据无效") from error
+            if len(raw) > 32 * 1024 * 1024:
+                raise APIError(400, "请求数据过大")
+        data = json.loads(raw)
         if not isinstance(data, dict):
             raise APIError(400, "请求格式无效")
         return data
 
-    def headers_for(self, mime, size, status=200):
+    def headers_for(self, mime, size, status=200, cache="no-store"):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(size))
         if mime == "application/vnd.android.package-archive":
             self.send_header("Content-Disposition", 'attachment; filename="listening-room-release.apk"')
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data: https: http: https://resources.tidal.com; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
 
-    def respond(self, body, mime="application/json; charset=utf-8", status=200):
+    def respond(self, body, mime="application/json; charset=utf-8", status=200, cache="no-store"):
         if isinstance(body, dict):
             body = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
-        self.headers_for(mime, len(body), status)
+        self.headers_for(mime, len(body), status, cache)
         self.wfile.write(body)
 
     def handle_api(self, post):
@@ -459,6 +690,11 @@ class Handler(BaseHTTPRequestHandler):
                 if photo.is_file():
                     self.respond(photo.read_bytes(), "image/webp")
                     return
+            mirror_art = MIRROR_ARTWORK_TOKEN.fullmatch(path)
+            if not post and mirror_art:
+                data = relay.fetch_mirror_artwork(mirror_art.group(1))
+                self.respond(data, "image/jpeg", cache="public, max-age=604800, immutable")
+                return
             artwork = ARTWORK_TOKEN.fullmatch(path)
             if not post and artwork:
                 with relay.lock:
@@ -522,7 +758,8 @@ class Handler(BaseHTTPRequestHandler):
                         identifier = self.payload(1024).get("id")
                         if not isinstance(identifier, str) or not ID.fullmatch(identifier):
                             raise APIError(400, "设备标识无效")
-                    relay.revoke_account_device(session["username"], identifier)
+                    relay.revoke_account_device(session["username"], identifier,
+                                                drop_mirror=(path == "/account/remove-device"))
                     self.respond({})
                     return
                 raise APIError(404, "接口不存在")
@@ -537,7 +774,16 @@ class Handler(BaseHTTPRequestHandler):
                 identifier = self.headers.get("X-Device-ID", "")
                 device = relay.device_access(identifier, auth)
                 if post and path == "/device/poll":
-                    self.respond(relay.poll(device, self.payload()))
+                    self.respond(relay.poll(device, self.payload(4 * MAX_JSON)))
+                    return
+                if post and path == "/device/receipt":
+                    self.respond(relay.report_receipt(device, self.payload(4 * MAX_JSON)))
+                    return
+                if post and path == "/device/library-sync":
+                    body = self.payload(8 * MAX_JSON, allow_gzip=True)
+                    self.respond(relay.library.sync(
+                        device.id, body.get("revision"), body.get("tracks"), body.get("playlists")
+                    ))
                     return
                 if not post and device.platform == "android" and path in ("/device/android/latest", "/device/android/apk"):
                     self.release(path)
@@ -573,15 +819,20 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     device = relay.get(identifier)
                 if not post and path == "/api/state":
-                    self.respond(relay.snapshot(device))
+                    since_rev = query.get("rev", [None])[0]
+                    since_idx = query.get("idx", [None])[0]
+                    slim = query.get("slim") == ["1"]
+                    self.respond(relay.snapshot(device, since_rev, since_idx, slim))
                     return
                 if post and path == "/api/pairing" and not account:
                     self.respond(relay.issue_pairing(device))
                     return
                 if post and path == "/api/control":
-                    # AI conversations are larger than ordinary commands; the player limits them itself.
+                    # AI conversations and batch download/library actions are larger than ordinary commands.
                     command = self.payload(65536)
-                    if command.get("op") != "ai" and int(self.headers.get("Content-Length", "0")) > 4096:
+                    op = command.get("op")
+                    max_size = 65536 if op == "ai" else (32768 if op in ("downloads", "download", "library", "play-list") else 4096)
+                    if int(self.headers.get("Content-Length", "0")) > max_size:
                         raise APIError(400, "请求格式无效")
                     self.respond(relay.control(device, command))
                     return

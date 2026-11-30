@@ -1,0 +1,727 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>听音室 · 流媒体管理后台</title>
+  <link rel="stylesheet" href="/admin/admin.css">
+</head>
+<body>
+  <!-- AUTH / FORBIDDEN GATE -->
+  <div id="gateWrap" class="gate-wrap" hidden>
+    <div class="gate-card">
+      <div class="gate-brand">
+        <div class="brand-badge">
+          <svg class="icon" style="width:22px;height:22px;"><use href="#i-shield"/></svg>
+        </div>
+        <div>
+          <h1 id="gateTitle">流媒体管理后台</h1>
+          <div style="font-size:12px; color:var(--muted);">听音室 · Listening Room Admin</div>
+        </div>
+      </div>
+      <p id="gateSub" class="gate-sub">请使用管理员账号登录以管理音源、流媒体账号、下载任务与用户权限。</p>
+
+      <form id="gateForm" class="gate-form">
+        <div class="field">
+          <label for="gateUser">管理员用户名</label>
+          <input id="gateUser" type="text" required maxlength="48" autocomplete="username" placeholder="例如：wcs">
+        </div>
+        <div class="field">
+          <label for="gatePass">密码</label>
+          <input id="gatePass" type="password" required maxlength="256" autocomplete="current-password" placeholder="请输入密码">
+        </div>
+        <div id="gateErr" class="gate-err"></div>
+        <button id="gateSubmit" type="submit" class="primary" style="width:100%; padding:10px;">登录管理后台</button>
+      </form>
+
+      <div id="gateForbidden" hidden style="display:flex; flex-direction:column; gap:12px;">
+        <div class="badge danger" style="align-self:flex-start;">权限不足</div>
+        <p style="margin:0; font-size:13px; color:var(--muted);">
+          当前登录账号 <strong id="gateCurUser"></strong> 为普通听众角色，无法访问管理后台。请返回前台听音室，或退出后使用管理员账号登录。
+        </p>
+        <div class="row-inline">
+          <a href="/" class="front-link" style="flex:1;">返回听音室前台</a>
+          <button type="button" id="btnGateSwitch" class="danger">切换账号</button>
+        </div>
+      </div>
+
+      <div style="margin-top:16px; padding-top:12px; border-top:1px solid var(--border); text-align:center; font-size:12.5px;">
+        <a href="/">← 返回听音室前台</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- MOBILE HEADER -->
+  <div id="mobileBar" class="mobile-bar" hidden>
+    <button type="button" id="btnMobileMenu" class="ghost">☰ 菜单</button>
+    <strong>听音室 · 管理后台</strong>
+    <a href="/" style="font-size:12.5px;">前台 ↗</a>
+  </div>
+
+  <!-- ADMIN CONSOLE SHELL -->
+  <div id="adminShell" class="admin-shell" hidden>
+    <aside id="adminSidebar" class="admin-sidebar">
+      <div class="sidebar-head">
+        <div class="brand-badge" style="width:34px;height:34px;border-radius:10px;">
+          <svg class="icon"><use href="#i-shield"/></svg>
+        </div>
+        <div>
+          <h1>听音室后台</h1>
+          <small>Streaming Admin</small>
+        </div>
+      </div>
+
+      <div class="user-pill">
+        <span>👤 <strong id="sideUser">-</strong></span>
+        <span class="badge gold">管理员</span>
+      </div>
+
+      <nav class="nav-list" id="adminNav">
+        <button type="button" class="nav-btn active" data-tab="overview">
+          <svg class="icon"><use href="#i-dashboard"/></svg>
+          <span>总览仪表盘</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="sources">
+          <svg class="icon"><use href="#i-cloud"/></svg>
+          <span>音源与存储</span>
+          <span class="nav-badge" id="navSourcesCount" hidden>0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="streaming">
+          <svg class="icon"><use href="#i-globe"/></svg>
+          <span>流媒体与代理</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="downloads">
+          <svg class="icon"><use href="#i-download"/></svg>
+          <span>下载任务中心</span>
+          <span class="nav-badge" id="navDlActive" hidden>0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="users">
+          <svg class="icon"><use href="#i-users"/></svg>
+          <span>用户与会话</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="integrations">
+          <svg class="icon"><use href="#i-sliders"/></svg>
+          <span>AI · 云中枢 · MCP</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <a href="/" class="front-link">
+          <svg class="icon"><use href="#i-music"/></svg>
+          <span>打开前台听音室 ↗</span>
+        </a>
+        <div class="foot-row">
+          <button type="button" id="btnThemeToggle">明暗切换</button>
+          <button type="button" id="btnAdminLogout" class="danger">退出登录</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="admin-main">
+      <!-- TAB 1: OVERVIEW -->
+      <section id="tab-overview" class="admin-tab">
+        <div class="page-head">
+          <div>
+            <h2>系统总览</h2>
+            <p id="ovServerMeta">加载运行状态中…</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="btnOvScanAll" class="primary"><svg class="icon"><use href="#i-refresh"/></svg> 扫描全部音源</button>
+            <button type="button" id="btnOvClearCache">清理音频缓存</button>
+            <button type="button" id="btnOvRefresh" class="ghost">刷新</button>
+          </div>
+        </div>
+
+        <div id="ovScanBanner" class="banner" hidden>
+          <span id="ovScanText">正在后台扫描…</span>
+          <span class="badge gold">索引中</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">曲库总曲目</div>
+            <div class="kpi-val" id="kpiTracks">-</div>
+            <div class="kpi-sub" id="kpiAlbums">- 张专辑</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">古典音乐馆</div>
+            <div class="kpi-val" id="kpiClassicalWorks">-</div>
+            <div class="kpi-sub" id="kpiClassicalSub">- 位作曲家 · - 张唱片</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">已挂载音源</div>
+            <div class="kpi-val" id="kpiSources">-</div>
+            <div class="kpi-sub" id="kpiSourcesSub">WebDAV / SMB / 本地</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">下载队列</div>
+            <div class="kpi-val" id="kpiDownloads">-</div>
+            <div class="kpi-sub" id="kpiDownloadsSub">已完成 - · 失败 -</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">独立用户 / 活跃播放端</div>
+            <div class="kpi-val" id="kpiUsers">-</div>
+            <div class="kpi-sub" id="kpiPlayersSub">- 个在线浏览器播放端</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">音频磁盘缓存</div>
+            <div class="kpi-val" id="kpiCache">-</div>
+            <div class="kpi-sub" id="kpiCacheSub">- 个缓存文件</div>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title">服务接入状态</h3>
+              <button type="button" class="sm ghost" data-jump-tab="streaming">去配置 →</button>
+            </div>
+            <div id="ovServiceStatus" class="item-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title">活跃播放端监控</h3>
+              <span class="badge" id="ovPlayerCountBadge">0 端</span>
+            </div>
+            <div id="ovActivePlayers" class="table-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SOURCES & STORAGE -->
+      <section id="tab-sources" class="admin-tab" hidden>
+        <div class="page-head">
+          <div>
+            <h2>音源与存储管理</h2>
+            <p>配置 WebDAV（OpenList / AList / CloudDrive2）、Samba/SMB 与本地目录，管理索引与浏览文件。</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="btnSrcScanAll"><svg class="icon"><use href="#i-refresh"/></svg> 扫描全部音源</button>
+            <button type="button" id="btnSrcOpenAdd" class="primary"><svg class="icon"><use href="#i-plus"/></svg> 添加存储源</button>
+          </div>
+        </div>
+
+        <div id="srcScanBanner" class="banner" hidden>
+          <span id="srcScanBannerText">正在扫描…</span>
+          <span class="badge gold">后台索引中</span>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">已配置音源列表</h3>
+            <span id="srcCountBadge" class="badge">0 个音源</span>
+          </div>
+          <div id="sourcesList" class="item-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">存储目录浏览器</h3>
+            <button type="button" id="btnExplorerRefresh" class="sm">刷新目录</button>
+          </div>
+          <div class="explorer-grid">
+            <div id="explorerRoots" class="root-list"></div>
+            <div>
+              <div class="row-inline" style="justify-content:space-between; margin-bottom:8px;">
+                <div id="explorerCrumbs" class="crumb-bar">请选择左侧存储源目录</div>
+                <button type="button" id="btnExplorerUp" class="sm" hidden>↑ 返回上一级</button>
+              </div>
+              <div id="explorerList"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: STREAMING & PROXY -->
+      <section id="tab-streaming" class="admin-tab" hidden>
+        <div class="page-head">
+          <div>
+            <h2>流媒体平台与海外代理</h2>
+            <p>仅 TIDAL 与 Qobuz 经由下方海外代理访问；网易云音乐、WebDAV 及局域网 SMB 保持国内高速直连。</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="btnStmRefresh">刷新状态</button>
+          </div>
+        </div>
+
+        <!-- Overseas Proxy -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">🌐 海外网络代理（TIDAL / Qobuz 专用）</h3>
+            <label class="row-inline" style="font-size:13px; cursor:pointer;">
+              <input type="checkbox" id="stmProxyEnabled">
+              <span>启用海外代理</span>
+            </label>
+          </div>
+          <div class="row-inline">
+            <input id="stmProxyUrl" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" style="flex:1; min-width:240px;">
+            <button type="button" id="btnStmProxyTest">测试连通性</button>
+            <button type="button" id="btnStmProxySave" class="primary">保存代理</button>
+          </div>
+          <div id="stmProxyMsg" style="margin-top:8px; font-size:12.5px; color:var(--muted);" hidden></div>
+        </div>
+
+        <div class="two-col">
+          <!-- TIDAL -->
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title">TIDAL · Max Hi-Res 无损</h3>
+              <span id="stmTidalBadge" class="badge">未登录</span>
+            </div>
+            <div class="row-inline" style="margin-bottom:10px;">
+              <button type="button" id="btnStmTidalDevice" class="primary">扫码 / 设备码网页授权</button>
+              <button type="button" id="btnStmTidalLogout" class="danger sm" hidden>退出登录</button>
+            </div>
+            <div id="stmTidalDeviceBox" class="qr-box" hidden>
+              <img id="stmTidalQrImg" class="qr-img" alt="TIDAL QR">
+              <div style="flex:1; min-width:170px; font-size:12.5px; line-height:1.6;">
+                <div>打开：<a id="stmTidalVerifyLink" href="https://link.tidal.com" target="_blank" rel="noopener">link.tidal.com</a></div>
+                <div>授权码：<strong id="stmTidalUserCode" style="font-size:16px; color:var(--accent); letter-spacing:1px;"></strong></div>
+                <div id="stmTidalPollStatus" style="color:var(--muted);">等待确认授权…</div>
+              </div>
+            </div>
+            <details style="margin-top:10px;">
+              <summary style="cursor:pointer; font-size:12.5px; color:var(--muted);">高级：手动粘贴 Access Token / Refresh Token</summary>
+              <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
+                <input id="stmTidalAccessToken" type="password" placeholder="TIDAL Access Token" autocomplete="off">
+                <div class="row-inline">
+                  <input id="stmTidalRefreshToken" type="password" placeholder="Refresh Token（可选，用于自动续期）" style="flex:1;" autocomplete="off">
+                  <button type="button" id="btnStmTidalSaveToken" class="sm">验证保存</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <!-- NetEase -->
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title">网易云音乐 · 黑胶 VIP / 母带</h3>
+              <span id="stmNeteaseBadge" class="badge">免登推荐 · 未绑 VIP</span>
+            </div>
+            <div class="row-inline" style="margin-bottom:10px;">
+              <button type="button" id="btnStmNeteaseQr" class="primary">网易云 App 扫码登录</button>
+              <button type="button" id="btnStmNeteaseLogout" class="danger sm" hidden>退出登录</button>
+            </div>
+            <div id="stmNeteaseQrBox" class="qr-box" hidden>
+              <img id="stmNeteaseQrImg" class="qr-img" alt="NetEase QR">
+              <div style="flex:1; min-width:170px; font-size:12.5px; line-height:1.6;">
+                <div><strong>请用手机「网易云音乐」扫一扫</strong></div>
+                <div id="stmNeteasePollStatus" style="color:var(--muted);">等待扫码确认…</div>
+              </div>
+            </div>
+            <details style="margin-top:10px;">
+              <summary style="cursor:pointer; font-size:12.5px; color:var(--muted);">高级：手动粘贴 MUSIC_U Cookie</summary>
+              <div class="row-inline" style="margin-top:8px;">
+                <input id="stmNeteaseCookie" type="password" placeholder="MUSIC_U=... 或完整 Cookie" style="flex:1;" autocomplete="off">
+                <button type="button" id="btnStmNeteaseSaveCookie" class="sm">保存 Cookie</button>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <!-- Qobuz Pool -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">🎯 Qobuz · Studio 多账号防封轮询池</h3>
+            <span id="stmQobuzBadge" class="badge">未配置号池</span>
+          </div>
+          <div id="stmQobuzPoolList" class="item-list" style="margin-bottom:12px;"></div>
+          <div style="padding:12px; border-radius:var(--radius-sm); background:var(--surface-raised); border:1px dashed rgba(var(--accent-rgb), 0.35);">
+            <div class="row-inline" style="justify-content:space-between; margin-bottom:8px;">
+              <strong style="font-size:13px; color:var(--accent);">➕ 添加 Qobuz 账号至轮询池（支持多行批量导入）</strong>
+              <div class="row-inline">
+                <a href="https://www.qobuz.com/signin/oauth?ext_app_id=798273057&amp;redirect_url=https%3A%2F%2Fplay.qobuz.com%2Fdiscover" target="_blank" rel="noopener" style="font-size:12px;">1. 打开 Qobuz 登录 ↗</a>
+                <button type="button" id="btnStmQobuzCopyCmd" class="sm">2. 复制提取命令</button>
+                <button type="button" id="btnStmQobuzPurgeDead" class="sm" hidden>清理失效号</button>
+                <button type="button" id="btnStmQobuzLogout" class="sm danger" hidden>清空号池</button>
+              </div>
+            </div>
+            <div class="row-inline" style="align-items:stretch;">
+              <textarea id="stmQobuzToken" rows="3" style="flex:1; min-width:220px;" placeholder="粘贴 localuser JSON 或 X-User-Auth-Token（每行一个可批量导入）"></textarea>
+              <button type="button" id="btnStmQobuzSaveToken" class="primary">+ 添加账号入池</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: DOWNLOADS -->
+      <section id="tab-downloads" class="admin-tab" hidden>
+        <div class="page-head">
+          <div>
+            <h2>下载任务中心</h2>
+            <p>管理无损音频落盘目录、Qobuz 防封策略，并可直接在后台检索云端唱片加入下载队列。</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="btnDlAutoRefresh" class="sm">自动刷新: 开</button>
+            <button type="button" id="btnDlRetryFailed" class="sm danger" hidden>重试全部失败</button>
+            <button type="button" id="btnDlClearDone" class="sm">清理已结束</button>
+            <button type="button" id="btnDlRefresh" class="sm">立即刷新</button>
+          </div>
+        </div>
+
+        <!-- Storage Routing & Concurrency -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">落盘策略与并发配置</h3>
+            <span id="dlSpeedText" class="badge">空闲</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="dlTargetSourceSelect">默认下载落盘存储源</label>
+              <select id="dlTargetSourceSelect"></select>
+            </div>
+            <div class="field">
+              <label for="dlQobuzSafeSelect">Qobuz 防封护航策略</label>
+              <select id="dlQobuzSafeSelect">
+                <option value="balanced">🛡️ 均衡保号 (90首/h · 推荐)</option>
+                <option value="strict">🔒 严格保号 (45首/h)</option>
+                <option value="fast">⚡ 极速模式 (小批量)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="dlParallelSelect">最大并发任务数</label>
+              <select id="dlParallelSelect">
+                <option value="1">1 并发</option>
+                <option value="2">2 并发</option>
+                <option value="3">3 并发</option>
+                <option value="4">4 并发</option>
+              </select>
+            </div>
+            <div class="field" style="justify-content:flex-end;">
+              <label class="row-inline" style="cursor:pointer; padding:8px 0;">
+                <input type="checkbox" id="dlAutoRouteClassicalChk" checked>
+                <span>古典专辑自动分流至「古典音乐馆」音源目录</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Search & Archive Download -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">快速检索并下载无损专辑 / 单曲</h3>
+          </div>
+          <form id="adminDlSearchForm" class="row-inline">
+            <select id="adminDlSearchPlatform">
+              <option value="qobuz">Qobuz</option>
+              <option value="tidal">TIDAL</option>
+              <option value="netease">网易云音乐</option>
+            </select>
+            <select id="adminDlSearchKind">
+              <option value="ALBUM">专辑</option>
+              <option value="TRACK">单曲</option>
+              <option value="PLAYLIST">歌单</option>
+            </select>
+            <input id="adminDlSearchInput" type="search" placeholder="输入专辑名、艺人或曲名…" style="flex:1; min-width:220px;" required>
+            <button type="submit" id="btnAdminDlSearch" class="primary">检索</button>
+          </form>
+          <div id="adminDlSearchResults" style="margin-top:12px;"></div>
+        </div>
+
+        <!-- Queue Progress & Jobs -->
+        <div class="card">
+          <div class="card-head">
+            <div class="tabs" id="dlFilterTabs">
+              <button type="button" class="tab-btn active" data-dl-filter="all">全部 <span id="dlCntAll">0</span></button>
+              <button type="button" class="tab-btn" data-dl-filter="active">进行中 <span id="dlCntActive">0</span></button>
+              <button type="button" class="tab-btn" data-dl-filter="failed">失败 <span id="dlCntFailed">0</span></button>
+              <button type="button" class="tab-btn" data-dl-filter="complete">已完成 <span id="dlCntComplete">0</span></button>
+            </div>
+            <span id="dlProgressText" style="font-size:12.5px; color:var(--muted);">0 / 0 完成</span>
+          </div>
+          <div class="prog-track" style="margin-bottom:14px;">
+            <div id="dlProgressFill" class="prog-fill" style="width:0%;"></div>
+          </div>
+          <div id="dlJobsList" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 5: USERS & SESSIONS -->
+      <section id="tab-users" class="admin-tab" hidden>
+        <div class="page-head">
+          <div>
+            <h2>用户与会话管理</h2>
+            <p>支持创建普通听众账号（仅使用纯净前台）与管理员账号（可登录本后台）；支持随时踢出任意会话。</p>
+          </div>
+          <div class="head-actions">
+            <button type="button" id="btnUsersRefresh">刷新</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">新增用户 / 重置密码</h3>
+          </div>
+          <form id="userCreateForm" class="row-inline">
+            <input id="newUserName" type="text" placeholder="用户名 (字母/数字/下划线)" required maxlength="48" autocomplete="off" style="flex:1; min-width:170px;">
+            <input id="newUserPass" type="password" placeholder="密码 (至少 4 位)" required maxlength="256" autocomplete="new-password" style="flex:1; min-width:160px;">
+            <select id="newUserRole">
+              <option value="user">普通听众 (仅前台)</option>
+              <option value="admin">管理员 (可进后台)</option>
+            </select>
+            <button type="submit" class="primary">保存账号</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">账号列表</h3>
+            <span id="usersCountBadge" class="badge">0 个账号</span>
+          </div>
+          <div id="usersTableWrap" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">活跃登录会话</h3>
+            <span id="sessionsCountBadge" class="badge">0 个会话</span>
+          </div>
+          <div id="sessionsTableWrap" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB 6: AI, CENTRAL RELAY & MCP -->
+      <section id="tab-integrations" class="admin-tab" hidden>
+        <div class="page-head">
+          <div>
+            <h2>AI 大模型 · 云中枢 · MCP 接口</h2>
+            <p>集中管理服务端 AI 助理密钥、多端云控中枢接入及智能体 MCP 协议。</p>
+          </div>
+        </div>
+
+        <!-- AI Config -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">✦ AI 音乐助理大模型配置</h3>
+            <span id="aiStatusBadge" class="badge">未配置</span>
+          </div>
+          <form id="aiConfigForm" class="form-grid">
+            <div class="field">
+              <label for="aiProviderSelect">模型服务商预设</label>
+              <select id="aiProviderSelect">
+                <option value="deepseek">DeepSeek</option>
+                <option value="openai">OpenAI</option>
+                <option value="openrouter">OpenRouter</option>
+                <option value="custom">自定义 OpenAI 兼容接口</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="aiModelInput">模型名称 (Model)</label>
+              <input id="aiModelInput" type="text" placeholder="deepseek-chat / gpt-4o-mini">
+            </div>
+            <div class="field full">
+              <label for="aiEndpointInput">API Endpoint (Base URL)</label>
+              <input id="aiEndpointInput" type="text" placeholder="https://api.deepseek.com/v1">
+            </div>
+            <div class="field full">
+              <label for="aiKeyInput">API Key（留空保持已有密钥不变）</label>
+              <input id="aiKeyInput" type="password" placeholder="sk-..." autocomplete="new-password">
+            </div>
+            <div class="field full">
+              <div class="row-inline">
+                <button type="button" id="btnAiTest">测试连通性</button>
+                <button type="submit" class="primary">保存 AI 配置</button>
+                <span id="aiTestMsg" style="font-size:12.5px; color:var(--muted);"></span>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Central Relay -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">☁️ 多端云控中枢接入 (music.5ifly.art)</h3>
+            <span id="centralStatusBadge" class="badge">未接入</span>
+          </div>
+          <div class="form-grid" style="margin-bottom:10px;">
+            <div class="field">
+              <label for="centralOriginInput">中枢地址</label>
+              <input id="centralOriginInput" type="text" value="https://music.5ifly.art">
+            </div>
+            <div class="field">
+              <label for="centralDeviceInput">设备显示名称</label>
+              <input id="centralDeviceInput" type="text" value="流媒体无损服务器" maxlength="64">
+            </div>
+            <div class="field">
+              <label for="centralUserInput">中枢账号</label>
+              <input id="centralUserInput" type="text" placeholder="用户名">
+            </div>
+            <div class="field">
+              <label for="centralPassInput">中枢密码</label>
+              <input id="centralPassInput" type="password" placeholder="输入密码以登录上线">
+            </div>
+          </div>
+          <div class="row-inline">
+            <button type="button" id="btnCentralConnect" class="primary">登录并上线</button>
+            <button type="button" id="btnCentralDisconnect" class="danger" hidden>断开中枢</button>
+          </div>
+        </div>
+
+        <!-- MCP -->
+        <div class="card">
+          <div class="card-head">
+            <h3 class="card-title">🤖 MCP 智能体控制接口 (Streamable HTTP)</h3>
+            <span id="mcpStatusBadge" class="badge ok">已就绪</span>
+          </div>
+          <div class="row-inline" style="margin-bottom:10px;">
+            <input id="mcpUrlInput" type="text" readonly style="flex:1; min-width:240px;">
+            <button type="button" id="btnMcpCopyUrl">复制 URL</button>
+            <button type="button" id="btnMcpCopyJson" class="primary">复制 mcpServers JSON</button>
+            <button type="button" id="btnMcpRotate" class="danger">重置 Token</button>
+          </div>
+          <details>
+            <summary style="cursor:pointer; font-size:12.5px; color:var(--muted);">查看可用 MCP 工具列表 (<span id="mcpToolsCount">0</span>)</summary>
+            <div id="mcpToolsList" style="margin-top:8px; display:flex; flex-wrap:wrap; gap:6px;"></div>
+          </details>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- SOURCE ADD / EDIT MODAL -->
+  <div id="sourceModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="card-head">
+        <h3 class="card-title" id="srcModalTitle">添加存储源</h3>
+        <button type="button" id="btnSrcModalClose" class="ghost sm">✕</button>
+      </div>
+      <form id="srcEditForm" style="display:flex; flex-direction:column; gap:12px;">
+        <input type="hidden" id="srcEditId">
+        <div class="form-grid">
+          <div class="field">
+            <label for="srcKindSelect">存储协议</label>
+            <select id="srcKindSelect">
+              <option value="webdav">WebDAV (OpenList / AList / CloudDrive2)</option>
+              <option value="smb">Samba / SMB 共享</option>
+              <option value="local">服务器本地目录</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="srcLibTypeSelect">归属音乐馆（严格隔离）</label>
+            <select id="srcLibTypeSelect">
+              <option value="standard">🎵 本地曲库（标准音乐源）</option>
+              <option value="classical">🎻 古典音乐馆（作曲家/作品/版本）</option>
+            </select>
+          </div>
+          <div class="field full">
+            <label for="srcNameInput">音源名称</label>
+            <input id="srcNameInput" type="text" placeholder="例如：家庭 NAS 无损库 / 115 古典馆" maxlength="80">
+          </div>
+        </div>
+
+        <div id="srcFieldsWebdav" class="form-grid">
+          <div class="field full">
+            <label for="srcDavUrl">WebDAV 服务地址</label>
+            <input id="srcDavUrl" type="text" placeholder="http://127.0.0.1:5244/dav">
+          </div>
+          <div class="field full">
+            <label for="srcDavSubpath">子目录路径（可选）</label>
+            <input id="srcDavSubpath" type="text" placeholder="/115/音乐下载">
+          </div>
+          <div class="field">
+            <label for="srcDavUser">用户名（可选）</label>
+            <input id="srcDavUser" type="text" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="srcDavPass">密码（编辑留空则保持不变）</label>
+            <input id="srcDavPass" type="password" autocomplete="new-password">
+          </div>
+          <div class="field full">
+            <label class="check-box-card">
+              <input type="checkbox" id="srcDavDirect302Chk" checked>
+              <span>
+                <strong>⚡ 开启 OpenList / WebDAV 302 网盘直连分流</strong>
+                <small>播放时客户端直连 115 / 阿里云盘 / OneDrive 等网盘 CDN，流媒体服务器零带宽占用；受限网盘自动平滑回退代理。</small>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div id="srcFieldsSmb" class="form-grid" hidden>
+          <div class="field">
+            <label for="srcSmbHost">NAS / 主机 IP 或域名</label>
+            <input id="srcSmbHost" type="text" placeholder="192.168.11.10">
+          </div>
+          <div class="field">
+            <label for="srcSmbPort">端口</label>
+            <input id="srcSmbPort" type="number" value="445">
+          </div>
+          <div class="field">
+            <label for="srcSmbShare">共享文件夹名</label>
+            <input id="srcSmbShare" type="text" placeholder="music">
+          </div>
+          <div class="field">
+            <label for="srcSmbSubpath">子目录路径（可选）</label>
+            <input id="srcSmbSubpath" type="text" placeholder="FLAC">
+          </div>
+          <div class="field">
+            <label for="srcSmbUser">用户名（匿名可留空）</label>
+            <input id="srcSmbUser" type="text" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="srcSmbPass">密码</label>
+            <input id="srcSmbPass" type="password" autocomplete="new-password">
+          </div>
+        </div>
+
+        <div id="srcFieldsLocal" class="form-grid" hidden>
+          <div class="field full">
+            <label for="srcLocalPath">服务器本地绝对路径</label>
+            <input id="srcLocalPath" type="text" placeholder="/hdd-data/music">
+          </div>
+        </div>
+
+        <label class="check-box-card">
+          <input type="checkbox" id="srcRateLimitedChk">
+          <span>
+            <strong>🛡️ 网盘防风控模式（百度网盘 / 115 / 云盘挂载推荐）</strong>
+            <small>扫描时仅读取目录列表秒级建库，避免触发云盘风控；播放或浏览专辑时按需补齐内嵌标签。</small>
+          </span>
+        </label>
+
+        <div id="srcTestMsg" style="font-size:12.5px; padding:8px 10px; border-radius:var(--radius-sm); background:var(--surface-raised);" hidden></div>
+
+        <div class="row-inline" style="justify-content:space-between; margin-top:4px;">
+          <button type="button" id="btnSrcTest">测试连接</button>
+          <div class="row-inline">
+            <button type="button" id="btnSrcCancel" class="ghost">取消</button>
+            <button type="submit" id="btnSrcSave" class="primary">保存并扫描</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- FILE PREVIEW MODAL -->
+  <div id="previewModal" class="modal-backdrop" hidden>
+    <div class="modal-card">
+      <div class="card-head">
+        <h3 class="card-title" id="previewTitle">文件预览</h3>
+        <button type="button" id="btnPreviewClose" class="ghost sm">✕</button>
+      </div>
+      <img id="previewImg" alt="Preview" hidden style="max-width:100%; max-height:65vh; border-radius:var(--radius-sm); display:block; margin:0 auto;">
+      <pre id="previewContent" style="margin:0; white-space:pre-wrap; word-break:break-word; max-height:65vh; overflow:auto; font-size:12.5px; line-height:1.6; background:var(--bg); padding:12px; border-radius:var(--radius-sm); border:1px solid var(--border);"></pre>
+    </div>
+  </div>
+
+  <!-- TOAST STACK -->
+  <div id="toastStack" class="toast-stack"></div>
+
+  <!-- SVG ICONS -->
+  <svg xmlns="http://www.w3.org/2000/svg" hidden>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></symbol>
+    <symbol id="i-dashboard" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></symbol>
+    <symbol id="i-music" viewBox="0 0 24 24"><circle cx="5.5" cy="17.5" r="2.5"/><circle cx="17.5" cy="15.5" r="2.5"/><path d="M8 17.5V6.5l12-2v11"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></symbol>
+  </svg>
+
+  <script src="/admin/admin.js?v=20261127082" defer></script>
+</body>
+</html>

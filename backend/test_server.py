@@ -109,7 +109,7 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(status, 200)
         _, reply = self.poll(self.phone)
         self.assertEqual(reply["command"], chat)
-        status, _ = self.call("/api/control?device=" + phone, {"op": "library", "query": "x" * 8000}, self.desktop)
+        status, _ = self.call("/api/control?device=" + phone, {"op": "search", "query": "x" * 8000}, self.desktop)
         self.assertEqual(status, 400)
         status, _ = self.call("/api/control?device=" + phone, {"op": "ai-config"}, self.desktop)
         self.assertEqual(status, 200)
@@ -237,6 +237,24 @@ class RelayTest(unittest.TestCase):
         _, reply = self.call("/device/poll", {"state": local, "artwork_key": "-6:1:1"}, self.phone, device=True)
         self.assertNotIn("artwork_needed", reply, "a track without a cover is not asked for again")
 
+    def test_seek_receipt_keeps_the_relay_cover(self):
+        import base64
+        jpeg = b"\xff\xd8\xff\xe0" + b"cover" * 10
+        local = {**self.state, "nowPlaying": {"id": -5, "title": "Local", "cover": ""},
+                 "queue": [{"id": -5, "title": "Local", "cover": ""}]}
+        self.call("/device/poll", {"state": local, "artwork_key": "-5:100:200",
+                                   "artwork": {"key": "-5:100:200", "jpeg": base64.b64encode(jpeg).decode()}},
+                  self.phone, device=True)
+        _, state = self.call("/api/state?device=" + self.phone["id"], session=self.desktop)
+        cover = state["nowPlaying"]["cover"]
+        self.assertTrue(cover.startswith("https://relay.example.com/artwork/"))
+        _, sent = self.call("/api/control?device=" + self.phone["id"], {"op": "seek", "ms": 1000}, self.desktop)
+        _, reply = self.poll(self.phone)
+        raw = {"slim": True, "nowPlaying": {"id": -5, "title": "Local", "cover": "/api/artwork/-5"}, "position": 1000}
+        self.poll(self.phone, local, {"id": reply["id"], "payload": raw})
+        _, receipt = self.call(f"/api/receipt?device={self.phone['id']}&command={sent['command']}", session=self.desktop)
+        self.assertEqual(receipt["result"]["nowPlaying"]["cover"], cover)
+
     def test_cover_upload_rejects_non_jpeg(self):
         import base64
         local = {**self.state, "queue": [{"id": -5, "title": "Local", "cover": ""}]}
@@ -305,6 +323,219 @@ class RelayTest(unittest.TestCase):
         self.assertNotIn("server-secret", json.dumps(body))
         status, _ = self.call("/api/ai", {"messages": [{"role": "tool", "content": "x"}]}, self.desktop)
         self.assertEqual(status, 400)
+
+    def test_state_delta_omits_unchanged_queue(self):
+        # First poll without a cached queue asks the device for the queue.
+        status, reply = self.poll(self.phone, {"revision": 7, "index": 0, "rawIndex": 0, "queueUnchanged": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(reply.get("queue_needed"))
+        # Full state establishes the cached queue.
+        full = {
+            "revision": 7,
+            "index": 0,
+            "rawIndex": 0,
+            "queueOffset": 0,
+            "queueTotal": 4005,
+            "playing": True,
+            "position": 1000,
+            "queue": [{"id": 1, "title": "Song", "artist": "Band", "cover": "https://example.com/c.jpg"}],
+        }
+        status, reply = self.poll(self.phone, full)
+        self.assertEqual(status, 200)
+        self.assertNotIn("queue_needed", reply)
+        # Subsequent device heartbeat omits queue; relay preserves it and updates position.
+        status, reply = self.poll(self.phone, {"revision": 7, "index": 0, "rawIndex": 0, "playing": True, "position": 2500, "queueUnchanged": True})
+        self.assertEqual(status, 200)
+        self.assertNotIn("queue_needed", reply)
+        # Viewer without rev/idx gets full queue.
+        status, body = self.call(f"/api/state?device={self.phone['id']}", session=self.desktop)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["position"], 2500)
+        self.assertEqual(len(body["queue"]), 1)
+        # Viewer with matching rev & idx gets compact delta without queue.
+        status, delta = self.call(f"/api/state?device={self.phone['id']}&rev=7&idx=0", session=self.desktop)
+        self.assertEqual(status, 200)
+        self.assertTrue(delta["queueUnchanged"])
+        self.assertNotIn("queue", delta)
+        self.assertEqual(delta["currentCover"], "https://example.com/c.jpg")
+        # Viewer requesting slim=1 gets O(1) state with nowPlaying and no queue array.
+        status, slim = self.call(f"/api/state?device={self.phone['id']}&slim=1", session=self.desktop)
+        self.assertEqual(status, 200)
+        self.assertTrue(slim["slim"])
+        self.assertNotIn("queue", slim)
+        self.assertEqual(slim["queueTotal"], 4005)
+        self.assertEqual(slim["rawIndex"], 0)
+        self.assertEqual(slim["nowPlaying"]["title"], "Song")
+        # Paginated queue command is accepted by relay and delivered immediately via /device/receipt.
+        status, queued = self.call(f"/api/control?device={self.phone['id']}",
+                                   {"op": "queue", "offset": 0, "limit": 100, "aroundCurrent": True},
+                                   session=self.desktop)
+        self.assertEqual(status, 200)
+        cmd_id = queued["command"]
+        status, polled = self.poll(self.phone, {"revision": 7, "index": 0, "rawIndex": 0, "queueUnchanged": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(polled["id"], cmd_id)
+        status, ack = self.call("/device/receipt",
+                                {"id": cmd_id, "payload": {"items": [], "offset": 0, "total": 0, "revision": 7}},
+                                self.phone, device=True)
+        self.assertEqual((status, ack), (200, {"ok": True}))
+        status, got = self.call(f"/api/receipt?device={self.phone['id']}&command={cmd_id}", session=self.desktop)
+        self.assertEqual(status, 200)
+        self.assertEqual(got["result"]["revision"], 7)
+
+    def test_cloud_library_mirror_sync_and_direct_query(self):
+        import base64
+        import gzip
+        # 1. Poll with library_rev triggers library_sync_needed when relay has no mirror yet.
+        status, reply = self.call("/device/poll", {"state": self.state, "library_rev": "42"}, self.phone, device=True)
+        self.assertEqual(status, 200)
+        self.assertTrue(reply.get("library_sync_needed"))
+
+        # 2. Device uploads gzipped library metadata to /device/library-sync.
+        payload = json.dumps({
+            "revision": "42",
+            "tracks": [
+                {"id": -101, "title": "Track B", "artist": "pg.lost~MONO", "album": "Yes I Am",
+                 "year": "2020", "genre": "Post-Rock",
+                 "duration": 210, "trackNumber": 2, "discNumber": 1, "lossless": True, "lyrics": "none"},
+                {"id": -102, "title": "Track A", "artist": "pg.lost", "album": "Yes I Am",
+                 "year": "2020", "genre": "Post-Rock",
+                 "duration": 180, "trackNumber": 1, "discNumber": 1, "lossless": True, "lyrics": "synced",
+                 "audioFormat": "FLAC", "audioBadge": "Hi-Res FLAC",
+                 "audioSummary": "Hi-Res FLAC · 24 bit / 96 kHz · 2814 kbps",
+                 "bitDepth": 24, "sampleRate": 96000, "bitrate": 2814000},
+                {"id": -103, "title": "Halcyon", "artist": "MONO", "album": "Hymn",
+                 "year": "2009", "genre": "Post-Rock", "duration": 420, "trackNumber": 1, "lossless": False},
+            ],
+            "playlists": {"夜晚": [-103, -102]},
+        }).encode()
+        req = urllib.request.Request(
+            f"{self.base}/device/library-sync",
+            data=gzip.compress(payload),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.phone['key']}",
+                "X-Device-ID": self.phone["id"],
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            synced = json.loads(resp.read())
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(synced, {"ok": True, "revision": "42", "count": 3})
+
+        # 3. Matching library_rev no longer asks to sync.
+        status, reply = self.call("/device/poll", {"state": self.state, "library_rev": "42"}, self.phone, device=True)
+        self.assertEqual(status, 200)
+        self.assertFalse(reply.get("library_sync_needed"))
+
+        # 4. Mark device offline and verify cloud mirror still serves local library queries directly.
+        self.server.relay.account_devices[self.phone["id"]].last_seen = 0
+        status, albums = self.call(f"/api/control?device={self.phone['id']}",
+                                   {"op": "library", "action": "local", "category": 1, "offset": 0},
+                                   session=self.desktop)
+        self.assertEqual(status, 200)
+        self.assertEqual(albums["result"]["total"], 2)
+        self.assertEqual(albums["result"]["playlists"], ["夜晚"])
+
+        # Album tracks sorted by trackNumber (Track A before Track B).
+        yes_i_am = next(g for g in albums["result"]["groups"] if g["id"].startswith("yes i am"))
+        status, album_tracks = self.call(f"/api/control?device={self.phone['id']}",
+                                         {"op": "library", "action": "local", "category": 1, "group": yes_i_am["id"]},
+                                         session=self.desktop)
+        self.assertEqual([t["title"] for t in album_tracks["result"]["tracks"]], ["Track A", "Track B"])
+        self.assertEqual(yes_i_am.get("audioBadge"), "Hi-Res FLAC")
+        track_a = album_tracks["result"]["tracks"][0]
+        self.assertEqual(track_a["audioBadge"], "Hi-Res FLAC")
+        self.assertEqual(track_a["bitDepth"], 24)
+        self.assertEqual(track_a["sampleRate"], 96000)
+        self.assertEqual(track_a["bitrate"], 2814000)
+
+        # Split artist ("pg.lost~MONO") matches MONO with 2 tracks.
+        status, mono_tracks = self.call(f"/api/control?device={self.phone['id']}",
+                                        {"op": "library", "action": "local", "artist": "MONO"},
+                                        session=self.desktop)
+        self.assertEqual(mono_tracks["result"]["total"], 2)
+
+        # Playlist preserves order.
+        status, pl_tracks = self.call(f"/api/control?device={self.phone['id']}",
+                                      {"op": "library", "action": "local", "playlist": "夜晚"},
+                                      session=self.desktop)
+        self.assertEqual([t["id"] for t in pl_tracks["result"]["tracks"]], [-103, -102])
+
+        # Missing lyrics query served directly from mirror.
+        status, missing = self.call(f"/api/control?device={self.phone['id']}",
+                                    {"op": "library", "action": "lyrics-missing"},
+                                    session=self.desktop)
+        self.assertEqual(missing["result"]["total"], 2)
+
+        # 5. Bumped library_rev triggers resync again.
+        status, reply = self.call("/device/poll", {"state": self.state, "library_rev": "43"}, self.phone, device=True)
+        self.assertEqual(status, 200)
+        self.assertTrue(reply.get("library_sync_needed"))
+
+        # 6. Lazy album artwork fetch caches in cloud and serves even after device goes offline.
+        cover_path = yes_i_am["cover"]
+        self.assertTrue(cover_path.startswith("/artwork/m/"))
+        sample_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 32 + b"\xff\xd9"
+        fetched = []
+
+        def device_responder():
+            st, polled = self.call("/device/poll", {"state": self.state, "wait": True}, self.phone, device=True)
+            if st == 200 and polled.get("command", {}).get("op") == "artwork":
+                self.call("/device/receipt",
+                          {"id": polled["id"], "payload": {"jpeg": base64.b64encode(sample_jpeg).decode()}},
+                          self.phone, device=True)
+
+        worker = threading.Thread(target=device_responder)
+        worker.start()
+        with urllib.request.urlopen(self.base + cover_path, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("immutable", resp.headers.get("Cache-Control", ""))
+            fetched.append(resp.read())
+        worker.join(3)
+        self.assertEqual(fetched[0], sample_jpeg)
+
+        # Device goes offline: cached album artwork is still served directly from cloud.
+        self.server.relay.account_devices[self.phone["id"]].last_seen = 0
+        with urllib.request.urlopen(self.base + cover_path, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.read(), sample_jpeg)
+
+        # Device listing exposes mirror summary even while offline.
+        status, listing = self.call("/api/devices", session=self.desktop)
+        self.assertEqual(status, 200)
+        phone_entry = next(d for d in listing["devices"] if d["id"] == self.phone["id"])
+        self.assertFalse(phone_entry["online"])
+        self.assertEqual(phone_entry["mirror"]["tracks"], 3)
+        self.assertEqual(phone_entry["mirror"]["albums"], 2)
+
+        # Stable device_uid: logging in again reuses the exact same device id and keeps the mirror.
+        status, first_uid = self.call("/account/login", {
+            "username": "alice", "password": "password1",
+            "platform": "android", "name": "M7-Stable", "device_uid": "and-abc123456789",
+        })
+        self.assertEqual(status, 200)
+        status, second_uid = self.call("/account/login", {
+            "username": "alice", "password": "password1",
+            "platform": "android", "name": "M7-Stable", "device_uid": "and-abc123456789",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(first_uid["id"], second_uid["id"])
+        self.assertNotEqual(first_uid["key"], second_uid["key"])
+
+
+class ChineseRuleTest(unittest.TestCase):
+    def test_every_request_asks_for_chinese(self):
+        import ai_gateway
+        alone = ai_gateway.AiGateway.request_body({"messages": [{"role": "user", "content": "hi"}]}, "m", "https://x")
+        self.assertEqual(alone["messages"][0], {"role": "system", "content": ai_gateway.CHINESE})
+        self.assertEqual(len(alone["messages"]), 2)
+        joined = ai_gateway.AiGateway.request_body({"messages": [
+            {"role": "system", "content": "你是音乐助理"}, {"role": "user", "content": "hi"}]}, "m", "https://x")
+        self.assertEqual(joined["messages"][0]["content"], "你是音乐助理\n\n" + ai_gateway.CHINESE)
+        self.assertEqual(len(joined["messages"]), 2)
 
 if __name__ == "__main__":
     unittest.main()
