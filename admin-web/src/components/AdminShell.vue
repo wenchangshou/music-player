@@ -6,7 +6,7 @@
       bordered
       collapse-mode="width"
       :collapsed-width="64"
-      :width="240"
+      :width="244"
       :collapsed="collapsed"
       show-trigger
       @collapse="collapsed = true"
@@ -15,18 +15,45 @@
       <div class="sider-inner">
         <div class="sider-brand" :class="{ compact: collapsed }">
           <div class="brand-badge">
-            <n-icon size="20"><ShieldCheckmarkOutline /></n-icon>
+            <n-icon size="20">
+              <MusicalNotesOutline v-if="activeWorkspace === 'listen'" />
+              <ShieldCheckmarkOutline v-else />
+            </n-icon>
           </div>
           <div v-if="!collapsed" class="brand-text">
-            <strong>听音室后台</strong>
-            <small>Streaming Admin</small>
+            <strong>听音室</strong>
+            <small>{{ activeWorkspace === "listen" ? "无损音乐听音室" : "统一管理控制台" }}</small>
           </div>
+        </div>
+
+        <!-- Unified Workspace Mode Switcher (Zero-reload: music never stops!) -->
+        <div v-if="!collapsed && store.isAdmin" class="ws-switcher">
+          <n-button
+            size="small"
+            :type="activeWorkspace === 'listen' ? 'primary' : 'default'"
+            :secondary="activeWorkspace !== 'listen'"
+            style="flex: 1"
+            @click="switchWorkspace('listen')"
+          >
+            🎵 听音室
+          </n-button>
+          <n-button
+            size="small"
+            :type="activeWorkspace === 'admin' ? 'primary' : 'default'"
+            :secondary="activeWorkspace !== 'admin'"
+            style="flex: 1"
+            @click="switchWorkspace('admin')"
+          >
+            ⚙️ 管理台
+          </n-button>
         </div>
 
         <div v-if="!collapsed" class="user-card">
           <n-space align="center" justify="space-between" style="width: 100%">
-            <span class="user-name">👤 {{ store.username || "admin" }}</span>
-            <n-tag size="small" type="warning" :bordered="false" round>管理员</n-tag>
+            <span class="user-name">👤 {{ store.username || "user" }}</span>
+            <n-tag size="small" :type="store.isAdmin ? 'warning' : 'info'" :bordered="false" round>
+              {{ store.isAdmin ? "管理员" : "听众" }}
+            </n-tag>
           </n-space>
         </div>
 
@@ -42,18 +69,17 @@
 
         <div class="sider-footer">
           <n-button
+            v-if="!collapsed"
             tag="a"
-            href="/"
-            type="primary"
-            secondary
+            href="/classic"
+            quaternary
+            size="tiny"
             block
-            :size="collapsed ? 'small' : 'medium'"
-            title="打开前台听音室"
+            style="margin-bottom: 6px; opacity: 0.7"
           >
-            <template #icon><n-icon><MusicalNotesOutline /></n-icon></template>
-            <span v-if="!collapsed">打开前台听音室</span>
+            切换经典版听音室 (/classic) ↗
           </n-button>
-          <n-space v-if="!collapsed" :size="8" style="margin-top: 8px">
+          <n-space v-if="!collapsed" :size="8">
             <n-button size="small" secondary style="flex: 1" @click="store.toggleTheme()">
               <template #icon>
                 <n-icon><SunnyOutline v-if="store.darkMode" /><MoonOutline v-else /></n-icon>
@@ -70,13 +96,27 @@
     </n-layout-sider>
 
     <!-- Mobile Drawer Menu -->
-    <n-drawer v-model:show="mobileDrawer" placement="left" :width="250">
-      <n-drawer-content title="听音室 · 管理后台" closable>
-        <div class="user-card" style="margin-bottom: 10px">
-          <n-space align="center" justify="space-between" style="width: 100%">
-            <span class="user-name">👤 {{ store.username || "admin" }}</span>
-            <n-tag size="small" type="warning" :bordered="false" round>管理员</n-tag>
-          </n-space>
+    <n-drawer v-model:show="mobileDrawer" placement="left" :width="256">
+      <n-drawer-content title="听音室 · 统一平台" closable>
+        <div v-if="store.isAdmin" class="ws-switcher" style="margin-bottom: 10px">
+          <n-button
+            size="small"
+            :type="activeWorkspace === 'listen' ? 'primary' : 'default'"
+            :secondary="activeWorkspace !== 'listen'"
+            style="flex: 1"
+            @click="mobileDrawer = false; switchWorkspace('listen')"
+          >
+            🎵 听音室
+          </n-button>
+          <n-button
+            size="small"
+            :type="activeWorkspace === 'admin' ? 'primary' : 'default'"
+            :secondary="activeWorkspace !== 'admin'"
+            style="flex: 1"
+            @click="mobileDrawer = false; switchWorkspace('admin')"
+          >
+            ⚙️ 管理台
+          </n-button>
         </div>
         <n-menu
           :options="menuOptions"
@@ -85,7 +125,7 @@
         />
         <template #footer>
           <n-space vertical style="width: 100%">
-            <n-button tag="a" href="/" type="primary" secondary block>打开前台听音室 ↗</n-button>
+            <n-button tag="a" href="/classic" quaternary size="small" block>经典版听音室 (/classic) ↗</n-button>
             <n-space justify="space-between">
               <n-button size="small" secondary @click="store.toggleTheme()">
                 {{ store.darkMode ? "切换亮色" : "切换暗色" }}
@@ -103,13 +143,23 @@
         <n-button quaternary size="small" @click="mobileDrawer = true">
           <template #icon><n-icon size="20"><MenuOutline /></n-icon></template>
         </n-button>
-        <strong>听音室 · 管理后台</strong>
-        <n-button tag="a" href="/" size="tiny" type="primary" secondary>前台 ↗</n-button>
+        <strong>{{ activeWorkspace === "listen" ? "听音室 · 无损音乐" : "听音室 · 管理后台" }}</strong>
+        <n-button
+          v-if="store.isAdmin"
+          size="tiny"
+          type="primary"
+          secondary
+          @click="switchWorkspace(activeWorkspace === 'listen' ? 'admin' : 'listen')"
+        >
+          {{ activeWorkspace === "listen" ? "⚙️ 管理台" : "🎵 听音室" }}
+        </n-button>
       </n-layout-header>
 
-      <n-layout-content content-style="padding: 22px clamp(16px, 2.8vw, 34px) 48px; max-width: 1380px; margin: 0 auto;">
+      <n-layout-content
+        :content-style="`padding: 22px clamp(16px, 2.8vw, 34px) ${player.currentTrack ? '110px' : '48px'}; max-width: 1400px; margin: 0 auto;`"
+      >
         <n-alert
-          v-if="store.scanActive"
+          v-if="store.isAdmin && store.scanActive"
           type="warning"
           style="margin-bottom: 16px"
           :title="store.overview?.library?.scan?.message || '正在后台扫描音源目录…'"
@@ -120,11 +170,15 @@
         <router-view />
       </n-layout-content>
     </n-layout>
+
+    <!-- Persistent Lossless Player Bar & 10-Band PEQ Modal (alive across Listening Room & Admin Console!) -->
+    <PlayerBar />
+    <PeqModal />
   </n-layout>
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref, type Component } from "vue";
+import { computed, h, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   NAlert,
@@ -146,6 +200,7 @@ import {
 import {
   CloudOutline,
   CloudDownloadOutline,
+  DiscOutline,
   GlobeOutline,
   GridOutline,
   LibraryOutline,
@@ -154,13 +209,19 @@ import {
   MoonOutline,
   MusicalNotesOutline,
   PeopleOutline,
+  RadioOutline,
+  SearchOutline,
   SettingsOutline,
   ShieldCheckmarkOutline,
   SunnyOutline,
 } from "@vicons/ionicons5";
 import { useAdminStore } from "../stores/admin";
+import { usePlayerStore } from "../stores/player";
+import PlayerBar from "./PlayerBar.vue";
+import PeqModal from "./PeqModal.vue";
 
 const store = useAdminStore();
+const player = usePlayerStore();
 const router = useRouter();
 const route = useRoute();
 const message = useMessage();
@@ -173,8 +234,24 @@ function onResize() {
   isMobile.value = window.innerWidth < 880;
 }
 
-onMounted(() => window.addEventListener("resize", onResize));
+onMounted(() => {
+  window.addEventListener("resize", onResize);
+  void player.hydrateFromServer();
+  // Guard non-admin users away from admin routes
+  if (!store.isAdmin && route.meta?.adminOnly) {
+    void router.replace({ name: "listen-library" });
+  }
+});
 onUnmounted(() => window.removeEventListener("resize", onResize));
+
+watch(
+  () => route.fullPath,
+  () => {
+    if (!store.isAdmin && route.meta?.adminOnly) {
+      void router.replace({ name: "listen-library" });
+    }
+  }
+);
 
 function renderIcon(icon: Component) {
   return () => h(NIcon, null, { default: () => h(icon) });
@@ -189,25 +266,51 @@ function renderLabelWithBadge(text: string, count: number) {
     ]);
 }
 
-const currentRouteName = computed(() => String(route.name || "overview"));
+const activeWorkspace = computed<"listen" | "admin">(() => {
+  if (!store.isAdmin) return "listen";
+  return route.meta?.workspace === "admin" ? "admin" : "listen";
+});
 
-const menuOptions = computed<MenuOption[]>(() => [
-  { label: "总览仪表盘", key: "overview", icon: renderIcon(GridOutline) },
-  { label: "曲库治理", key: "library", icon: renderIcon(LibraryOutline) },
-  { label: renderLabelWithBadge("音源与存储", store.sourcesCount), key: "sources", icon: renderIcon(CloudOutline) },
-  { label: renderLabelWithBadge("下载任务中心", store.activeDownloads), key: "downloads", icon: renderIcon(CloudDownloadOutline) },
-  { label: "流媒体与代理", key: "streaming", icon: renderIcon(GlobeOutline) },
-  { label: "用户与会话", key: "users", icon: renderIcon(PeopleOutline) },
-  { label: "AI · 集成 · 日志", key: "system", icon: renderIcon(SettingsOutline) },
-]);
+const currentRouteName = computed(() => String(route.name || "listen-library"));
+
+const menuOptions = computed<MenuOption[]>(() => {
+  if (activeWorkspace.value === "listen") {
+    return [
+      { label: "正在播放 & 歌词", key: "listen-now", icon: renderIcon(DiscOutline) },
+      { label: "标准无损曲库", key: "listen-library", icon: renderIcon(MusicalNotesOutline) },
+      { label: "古典音乐馆", key: "listen-classical", icon: renderIcon(LibraryOutline) },
+      { label: "全平台无损检索", key: "listen-search", icon: renderIcon(SearchOutline) },
+      { label: "多端云控 & OTA", key: "listen-devices", icon: renderIcon(RadioOutline) },
+    ];
+  }
+  return [
+    { label: "总览仪表盘", key: "overview", icon: renderIcon(GridOutline) },
+    { label: "曲库治理 & 体检", key: "library", icon: renderIcon(LibraryOutline) },
+    { label: renderLabelWithBadge("音源与存储", store.sourcesCount), key: "sources", icon: renderIcon(CloudOutline) },
+    { label: renderLabelWithBadge("下载与归档", store.activeDownloads), key: "downloads", icon: renderIcon(CloudDownloadOutline) },
+    { label: "流媒体与代理", key: "streaming", icon: renderIcon(GlobeOutline) },
+    { label: "用户与会话", key: "users", icon: renderIcon(PeopleOutline) },
+    { label: "AI · 集成 · 日志", key: "system", icon: renderIcon(SettingsOutline) },
+  ];
+});
+
+function switchWorkspace(ws: "listen" | "admin") {
+  if (ws === "admin" && !store.isAdmin) return;
+  if (ws === "admin") {
+    if (!store.overview) void store.refreshOverview();
+    void router.push({ name: "overview" });
+  } else {
+    void router.push({ name: player.currentTrack ? "listen-now" : "listen-library" });
+  }
+}
 
 function handleMenuSelect(key: string) {
-  router.push({ name: key });
+  void router.push({ name: key });
 }
 
 async function handleLogout() {
   await store.logout();
-  message.info("已退出管理后台");
+  message.info("已退出登录");
 }
 </script>
 
@@ -228,7 +331,7 @@ async function handleLogout() {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 4px 6px 6px;
+  padding: 4px 6px 4px;
 }
 .sider-brand.compact {
   justify-content: center;
@@ -255,19 +358,29 @@ async function handleLogout() {
   color: #e5b869;
   font-weight: 600;
 }
+.ws-switcher {
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 10px;
+  background: rgba(128, 128, 128, 0.08);
+}
 .user-card {
   padding: 8px 10px;
   border-radius: 10px;
   background: rgba(128, 128, 128, 0.08);
-  border: 1px solid rgba(128, 128, 128, 0.14);
+  font-size: 12.5px;
 }
 .user-name {
-  font-size: 13px;
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .sider-footer {
-  padding-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid rgba(128, 128, 128, 0.15);
+  margin-bottom: 72px;
 }
 .mobile-header {
   display: flex;
@@ -276,6 +389,6 @@ async function handleLogout() {
   padding: 10px 14px;
   position: sticky;
   top: 0;
-  z-index: 40;
+  z-index: 20;
 }
 </style>

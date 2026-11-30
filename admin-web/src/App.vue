@@ -9,9 +9,9 @@
     <n-message-provider>
       <n-dialog-provider>
         <div v-if="!store.initialized" class="boot-spin">
-          <n-spin size="large" description="正在连接流媒体管理后台…" />
+          <n-spin size="large" description="正在连接听音室无损平台…" />
         </div>
-        <AdminShell v-else-if="store.authenticated && store.isAdmin" />
+        <AdminShell v-else-if="store.authenticated" />
         <LoginGate v-else />
       </n-dialog-provider>
     </n-message-provider>

@@ -6,56 +6,44 @@
           <n-icon size="24"><ShieldCheckmarkOutline /></n-icon>
         </div>
         <div>
-          <h2>{{ store.needsSetup ? "初始化流媒体管理员" : "听音室 · 管理后台" }}</h2>
-          <div class="brand-sub">Listening Room Streaming Admin</div>
+          <h2>{{ store.needsSetup ? "初始化听音室管理员" : "听音室 · 统一无损平台" }}</h2>
+          <div class="brand-sub">Listening Room Unified SSO · 听音室 & 管理台</div>
         </div>
       </div>
 
-      <template v-if="store.authenticated && !store.isAdmin">
-        <n-alert type="error" title="权限不足" style="margin-bottom: 16px">
-          当前账号 <strong>{{ store.username }}</strong> 为普通听众角色，无权访问管理后台。请返回纯净听音前台，或退出后使用管理员账号登录。
-        </n-alert>
-        <n-space justify="space-between">
-          <n-button tag="a" href="/" type="primary">返回听音室前台</n-button>
-          <n-button type="error" secondary @click="handleLogout">切换账号</n-button>
-        </n-space>
-      </template>
+      <p class="gate-desc">
+        {{
+          store.needsSetup
+            ? "首次部署请创建首位管理员账号，完成后即可畅听无损曲库并管理音源与流媒体。"
+            : "统一单点登录（SSO）：登录后自动进入无损听音室，管理员可一键无缝切至管理后台且不中断播放。"
+        }}
+      </p>
 
-      <template v-else>
-        <p class="gate-desc">
-          {{
-            store.needsSetup
-              ? "首次部署请创建首位管理员账号，完成后即可管理音源、流媒体账号与普通听众。"
-              : "请使用管理员账号登录以管理曲库、存储源、流媒体号池、下载队列与用户权限。"
-          }}
-        </p>
+      <n-alert v-if="errMsg || store.authMessage" type="error" style="margin-bottom: 14px" :bordered="false">
+        {{ errMsg || store.authMessage }}
+      </n-alert>
 
-        <n-alert v-if="errMsg || store.authMessage" type="error" style="margin-bottom: 14px" :bordered="false">
-          {{ errMsg || store.authMessage }}
-        </n-alert>
-
-        <n-form @submit.prevent="handleSubmit">
-          <n-form-item label="管理员用户名">
-            <n-input v-model:value="formUser" placeholder="例如：wcs" autocomplete="username" autofocus />
-          </n-form-item>
-          <n-form-item label="密码">
-            <n-input
-              v-model:value="formPass"
-              type="password"
-              show-password-on="click"
-              placeholder="请输入密码"
-              autocomplete="current-password"
-              @keyup.enter="handleSubmit"
-            />
-          </n-form-item>
-          <n-button type="primary" attr-type="submit" block size="large" :loading="submitting">
-            {{ store.needsSetup ? "创建管理员并进入后台" : "登录管理后台" }}
-          </n-button>
-        </n-form>
-      </template>
+      <n-form @submit.prevent="handleSubmit">
+        <n-form-item label="账号用户名">
+          <n-input v-model:value="formUser" placeholder="例如：wcs" autocomplete="username" autofocus />
+        </n-form-item>
+        <n-form-item label="密码">
+          <n-input
+            v-model:value="formPass"
+            type="password"
+            show-password-on="click"
+            placeholder="请输入密码"
+            autocomplete="current-password"
+            @keyup.enter="handleSubmit"
+          />
+        </n-form-item>
+        <n-button type="primary" attr-type="submit" block size="large" :loading="submitting">
+          {{ store.needsSetup ? "创建管理员并进入" : "登录听音室" }}
+        </n-button>
+      </n-form>
 
       <div class="gate-footer">
-        <a href="/">← 返回听音室前台</a>
+        <a href="/classic">经典版听音室 (/classic) ↗</a>
       </div>
     </n-card>
   </div>

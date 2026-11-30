@@ -95,6 +95,38 @@ export async function fetchOverview(): Promise<AdminOverview> {
   return requestJson<AdminOverview>("/admin/api/overview");
 }
 
+export async function fetchPlayerState<T = Record<string, unknown>>(slim = false, deviceId = ""): Promise<T> {
+  const params = new URLSearchParams();
+  if (slim) params.set("slim", "1");
+  if (deviceId) params.set("device", deviceId);
+  const qs = params.toString();
+  return requestJson<T>(`/api/state${qs ? `?${qs}` : ""}`);
+}
+
+export async function fetchRelayDevices<T = { devices: Array<Record<string, unknown>> }>(): Promise<T> {
+  return requestJson<T>("/api/devices");
+}
+
+export async function fetchAndroidOtaLatest<T = Record<string, unknown>>(): Promise<T | null> {
+  try {
+    return await requestJson<T>("/updates/android/latest.json", {}, true);
+  } catch {
+    return null;
+  }
+}
+
+export async function callDeviceControl<T = Record<string, unknown>>(
+  deviceId: string,
+  op: string,
+  extra: Record<string, unknown> = {}
+): Promise<T> {
+  return requestJson<T>(`/api/control?device=${encodeURIComponent(deviceId)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ op, ...extra }),
+  });
+}
+
 export async function callControl<T = Record<string, unknown>>(
   op: string,
   extra: Record<string, unknown> = {}
