@@ -63,13 +63,30 @@ sudo journalctl -u listening-room-web -n 30 --no-pager"
 }
 
 echo "== 4. 上传新版本文件 =="
-scp -q "$ROOT/backend/web_player_server.py" "$ROOT/backend/library_mirror.py" "$HOST:$STAGE/backend/" || rollback
+BACKEND_MODS=(
+  web_player_server.py
+  library_mirror.py
+  network_sources.py
+  download_manager.py
+  audio_probe.py
+  peq_service.py
+  library_health.py
+  archive_manager.py
+  lyrics_ai.py
+  central_bridge.py
+  streaming_services.py
+  album_labels.py
+)
+for f in "${BACKEND_MODS[@]}"; do
+  [ -f "$ROOT/backend/$f" ] && scp -q "$ROOT/backend/$f" "$HOST:$STAGE/backend/" || rollback
+done
 scp -q -r "$ROOT/backend/admin_ui/dist/"* "$HOST:$STAGE/backend/admin_ui/dist/" || rollback
 scp -q "$ROOT/android/app/src/main/assets/remote/index.html" "$ROOT/android/app/src/main/assets/remote/app.js" "$HOST:$STAGE/assets/" || rollback
 
 ssh "$HOST" "set -e
-install -m 0644 '$STAGE/backend/web_player_server.py' '$BACKEND_DEST/web_player_server.py'
-install -m 0644 '$STAGE/backend/library_mirror.py' '$BACKEND_DEST/library_mirror.py'
+for f in '$STAGE/backend/'*.py; do
+  install -m 0644 \"\$f\" '$BACKEND_DEST/'\"\$(basename \"\$f\")\"
+done
 rm -rf '$BACKEND_DEST/admin_ui/dist'
 mkdir -p '$BACKEND_DEST/admin_ui/dist/assets'
 install -m 0644 '$STAGE/backend/admin_ui/dist/index.html' '$BACKEND_DEST/admin_ui/dist/index.html'

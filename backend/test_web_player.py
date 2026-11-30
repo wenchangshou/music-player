@@ -1640,3 +1640,195 @@ def test_admin_library_genre_country_filter_and_batch_meta():
             if engine.central:
                 engine.central.stop_worker()
             store.close()
+
+
+def test_peq_cloud_profile_and_listening_stats():
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        store = NetworkLibraryStore(td / "data")
+        engine = WebPlayerEngine(store, td / "data")
+        try:
+            src_dir = td / "music"
+            src_dir.mkdir()
+            f1 = src_dir / "01.flac"
+            f1.write_bytes(b"fLaC" + b"\x00" * 4096)
+            s1 = store.save_source({"name": "主曲库", "kind": "local", "libraryType": "classical", "config": {"path": str(src_dir)}})
+            t1 = store.ingest_downloaded_track(s1["id"], "01.flac", f1.stat().st_size, "", "", {
+                "title": "Goldberg Variations", "artist": "Glenn Gould", "composer": "Johann Sebastian Bach",
+                "album": "Bach: Goldberg Variations", "duration": 240, "sampleRate": 96000, "bitDepth": 24, "format": "FLAC",
+            })
+
+            # PEQ save / get / custom preset / delete preset
+            saved = engine.handle_control({
+                "op": "peq", "action": "save", "enabled": True, "presetId": "classical_hall", "preampDb": -2.0,
+                "gains": [1.5, 1.2, 0.4, -0.3, 0.0, 0.4, 0.8, 1.4, 2.0, 1.8],
+            }, username="alice")
+            assert saved["profile"]["enabled"] is True and saved["profile"]["bands"][8]["gainDb"] == 2.0
+
+            custom = engine.handle_control({
+                "op": "peq", "action": "save-preset", "name": "我的 HD800S",
+                "preampDb": -1.5, "gains": [2.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, -2.0, 0.5, 1.0],
+            }, username="alice")
+            assert len(custom["profile"]["customPresets"]) == 1
+            pid = custom["profile"]["customPresets"][0]["id"]
+            deleted = engine.handle_control({"op": "peq", "action": "delete-preset", "presetId": pid}, username="alice")
+            assert deleted["profile"]["customPresets"] == []
+
+            # Listening stats recording & aggregation
+            engine.handle_control({"op": "listening-stats", "action": "record", "trackId": t1, "playedMs": 200000, "device": "M7"}, username="alice")
+            stats = engine.handle_admin_action({"action": "listening-stats", "days": 30}, current_user="admin")
+            assert stats["totalPlays"] == 1
+            assert stats["hiresRatio"] == 100.0
+            assert stats["topArtists"][0]["name"] == "Glenn Gould"
+            assert stats["topComposers"][0]["name"] == "Johann Sebastian Bach"
+        finally:
+            if engine.central:
+                engine.central.stop_worker()
+            store.close()
+
+
+def test_cross_device_profile_sync_and_handoff():
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        store = NetworkLibraryStore(td / "data")
+        engine = WebPlayerEngine(store, td / "data")
+        try:
+            src_dir = td / "music"
+            src_dir.mkdir()
+            f1 = src_dir / "a.flac"
+            f1.write_bytes(b"fLaC" + b"\x00" * 4096)
+            s1 = store.save_source({"name": "标准库", "kind": "local", "libraryType": "standard", "config": {"path": str(src_dir)}})
+            t1 = store.ingest_downloaded_track(s1["id"], "a.flac", f1.stat().st_size, "", "", {
+                "title": "Blue in Green", "artist": "Miles Davis", "album": "Kind of Blue", "duration": 327,
+            })
+
+            # Bidirectional profile sync
+            ps = engine.handle_control({
+                "op": "profile-sync",
+                "favoritesAdd": [t1],
+                "playlists": {"深夜爵士": [t1]},
+                "history": [{"trackId": t1, "playedMs": 180000}],
+                "device": "Android",
+            }, username="alice")
+            assert t1 in ps["favorites"]
+            assert ps["playlists"]["深夜爵士"] == [t1]
+
+            # Cross-device handoff push -> get -> resume
+            engine.handle_control({
+                "op": "handoff", "action": "push", "trackId": t1, "title": "Blue in Green",
+                "queueIds": [t1], "index": 0, "positionMs": 65000, "playing": True, "deviceName": "Shanling M7",
+            }, username="alice")
+            got = engine.handle_control({"op": "handoff", "action": "get"}, username="alice")
+            assert got["handoff"]["trackId"] == t1 and got["handoff"]["positionMs"] == 65000
+            resumed = engine.handle_control({"op": "handoff", "action": "resume"}, username="alice", session_key="alice:web")
+            assert resumed["nowPlaying"]["id"] == t1
+        finally:
+            if engine.central:
+                engine.central.stop_worker()
+            store.close()
+
+
+def test_library_health_dedupe_and_local_archive_migration():
+    import time
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        src_local = td / "local_cache"
+        src_cloud = td / "cloud_target"
+        (src_local / "Beethoven - Sym 9").mkdir(parents=True)
+        (src_cloud / "Dup").mkdir(parents=True)
+
+        f1 = src_local / "Beethoven - Sym 9" / "01 Allegro.flac"
+        f2 = src_local / "Beethoven - Sym 9" / "03 Adagio.flac"
+        f1.write_bytes(b"fLaC" + b"\x00" * 8192)
+        f2.write_bytes(b"fLaC" + b"\x00" * 16384)
+        (src_local / "Beethoven - Sym 9" / "01 Allegro.lrc").write_text("[00:01.00]Allegro\n", encoding="utf-8")
+        fdup = src_cloud / "Dup" / "01 Allegro.mp3"
+        fdup.write_bytes(b"ID3" + b"\x00" * 4096)
+
+        store = NetworkLibraryStore(td / "data")
+        engine = WebPlayerEngine(store, td / "data")
+        try:
+            s1 = store.save_source({"name": "本地缓存", "kind": "local", "libraryType": "classical", "config": {"path": str(src_local)}})
+            s2 = store.save_source({"name": "云端网盘", "kind": "local", "libraryType": "classical", "config": {"path": str(src_cloud)}})
+            t1 = store.ingest_downloaded_track(s1["id"], "Beethoven - Sym 9/01 Allegro.flac", f1.stat().st_size, "", "Beethoven - Sym 9/01 Allegro.lrc", {
+                "title": "Allegro", "artist": "Karajan", "album": "Symphony No. 9", "composer": "Beethoven",
+                "duration": 900, "trackNumber": 1, "totalTracks": 4, "sampleRate": 96000, "bitDepth": 24, "format": "FLAC",
+                "losslessCheck": {"verdict": "hires_verified"},
+            })
+            store.ingest_downloaded_track(s1["id"], "Beethoven - Sym 9/03 Adagio.flac", f2.stat().st_size, "", "", {
+                "title": "Adagio", "artist": "Karajan", "album": "Symphony No. 9", "composer": "",
+                "duration": 800, "trackNumber": 3, "totalTracks": 4, "sampleRate": 96000, "bitDepth": 24, "format": "FLAC",
+            })
+            tdup = store.ingest_downloaded_track(s2["id"], "Dup/01 Allegro.mp3", fdup.stat().st_size, "", "", {
+                "title": "Allegro", "artist": "Karajan", "album": "Symphony No. 9 (MP3)",
+                "duration": 902, "sampleRate": 44100, "bitDepth": 16, "format": "MP3", "bitrate": 128000,
+            })
+            store.toggle_favorite(t1, True)
+
+            # Library Health Center: cross-source dedupe + album missing-track detection
+            hl = engine.handle_admin_action({"action": "library-health-scan"}, current_user="admin")
+            assert hl["summary"]["duplicateGroups"] == 1
+            assert hl["duplicateGroups"][0]["keepId"] == t1
+            assert hl["duplicateGroups"][0]["dropIds"] == [tdup]
+            assert hl["incompleteAlbums"][0]["missingNumbers"] == [2, 4]
+
+            ded = engine.handle_admin_action({"action": "library-dedupe-delete", "ids": [tdup], "deleteFiles": True}, current_user="admin")
+            assert ded["removed"] == 1 and ded["deletedFiles"] == 1 and not fdup.exists()
+
+            # Local Cache -> Cloud Archive with zero-loss index migration
+            arc = engine.handle_admin_action({"action": "archive-status", "sourceId": s1["id"]}, current_user="admin")
+            assert len(arc["albums"]) == 1 and arc["albums"][0]["trackCount"] == 2
+            engine.handle_admin_action({
+                "action": "archive-start", "sourceId": s1["id"], "targetSourceId": s2["id"],
+                "folders": ["Beethoven - Sym 9"], "deleteLocal": True, "maxMbps": 50,
+            }, current_user="admin")
+            for _ in range(50):
+                if not engine.archive.state["running"]:
+                    break
+                time.sleep(0.05)
+            assert engine.archive.state["completedTracks"] == 2 and engine.archive.state["failedTracks"] == 0
+            assert (src_cloud / "Beethoven - Sym 9" / "01 Allegro.flac").is_file()
+            assert (src_cloud / "Beethoven - Sym 9" / "01 Allegro.lrc").is_file()
+            assert not f1.exists()
+            rec1 = store.get_track_record(t1)
+            assert rec1["source_id"] == s2["id"]
+            assert rec1["meta"]["losslessCheck"]["verdict"] == "hires_verified"
+            assert t1 in store.sync_profile()["favorites"]
+        finally:
+            if engine.central:
+                engine.central.stop_worker()
+            store.close()
+
+
+def test_ai_lyrics_translation_cache_merge_and_retranslate():
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        store = NetworkLibraryStore(td / "data")
+        engine = WebPlayerEngine(store, td / "data")
+        try:
+            calls = {"n": 0}
+            def fake_ai(_body):
+                calls["n"] += 1
+                return {"content": "1|你好，世界\n2|再见，黑夜"}
+            engine._execute_ai_completion = fake_ai
+
+            sample_lrc = "[00:05.00]Hello world\n[00:10.50]Goodbye night\n[00:20.00]Hello world"
+            r1 = engine.handle_control({"op": "library", "action": "lyrics-translate", "id": -777, "lyrics": sample_lrc})
+            assert r1["ok"] and r1["hasTranslation"] and not r1["cached"] and calls["n"] == 1
+            assert "[00:05.00]你好，世界" in r1["subtitles"] and "[00:20.00]你好，世界" in r1["subtitles"]
+
+            # Cache hit skips AI call
+            r2 = engine.handle_control({"op": "library", "action": "lyrics-translate", "id": -777, "lyrics": sample_lrc})
+            assert r2["cached"] is True and calls["n"] == 1
+
+            # Auto-attach cached translation on normal lyrics payload
+            attached = engine._attach_cached_lyrics_translation(-777, {"lyrics": sample_lrc, "subtitles": sample_lrc})
+            assert attached["hasTranslation"] is True and attached["translationSource"] == "ai"
+
+            # Force re-translate strips old translations and invokes AI cleanly
+            r3 = engine.handle_control({"op": "library", "action": "lyrics-translate", "id": -777, "lyrics": attached["subtitles"], "force": True})
+            assert r3["cached"] is False and calls["n"] == 2
+        finally:
+            if engine.central:
+                engine.central.stop_worker()
+            store.close()
