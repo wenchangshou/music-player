@@ -20,7 +20,7 @@ enum SearchSource {
             case TIDAL: return track.needsTidal();
             case QOBUZ: return track.isQobuz();
             case NETEASE: return track.isNetease();
-            default: return track.isLocal();
+            default: return (track.isLocal() || track.isWebdav() || track.isSmb()) && !ClassicalMeta.isClassical(track);
         }
     }
 }

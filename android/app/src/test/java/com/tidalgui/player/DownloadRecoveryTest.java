@@ -16,6 +16,34 @@ public class DownloadRecoveryTest {
     private static final long NETEASE = 1L << 52;
 
     @Test
+    public void singleDownloadDefaultsAreScopedToTheStableDeviceId() {
+        java.util.Set<String> keys = new java.util.HashSet<>(Arrays.asList(
+                DownloadScreens.qualityKey(null), DownloadScreens.qualityKey("phone-a"),
+                DownloadScreens.qualityKey("phone-b"), DownloadScreens.qualityKey("single_download_quality")));
+        assertEquals(4, keys.size());
+    }
+
+    @Test
+    public void onlyConfiguredSinglesWithAWritableDestinationSkipTheDialog() {
+        assertTrue(DownloadScreens.canQuickDownload(false, DownloadTasks.HIGHEST, true));
+        assertTrue(DownloadScreens.canQuickDownload(false, 0, true));
+        assertFalse(DownloadScreens.canQuickDownload(false, -1, true));
+        assertFalse(DownloadScreens.canQuickDownload(false, 99, true));
+        assertFalse(DownloadScreens.canQuickDownload(false, 0, false));
+        assertFalse(DownloadScreens.canQuickDownload(true, 0, true));
+    }
+
+    @Test
+    public void downloadReceiptDistinguishesAddedDuplicateAndDisconnectedTracks() {
+        assertEquals("已加入下载 1 首", DownloadScreens.receiptMessage(1, 0, 0));
+        assertEquals("2 首已下载或在队列中", DownloadScreens.receiptMessage(0, 2, 0));
+        assertEquals("已加入下载 2 首，3 首已下载或在队列中，1 首未加入，请连接对应音源",
+                DownloadScreens.receiptMessage(2, 3, 1));
+        assertEquals("已加入下载", DownloadScreens.receiptMessage(-1, 0, 0));
+        assertEquals("没有新下载", DownloadScreens.receiptMessage(0, 0, 0));
+    }
+
+    @Test
     public void classifiesFailureMessages() {
         assertEquals(DownloadTasks.Failure.UNAVAILABLE, DownloadTasks.failure("网易云曲目不可用，可能需要登录、会员或地区授权"));
         // 最高可用 falls back to High and reports both: the song itself is unavailable.

@@ -12,8 +12,20 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 
-/** How songs with no download record are recognised as already saved. */
+/** How download records and scanned library files are matched to catalogue songs. */
 public class DownloadMatchTest {
+    @Test public void playbackMatchesProviderAndRecordingAcrossQobuzIdFormats() throws Exception {
+        long qobuz = QobuzClient.catalogueId(42);
+        long legacy = (1L << 53) + 42;
+        DownloadTasks.Job saved = new DownloadTasks.Job("old", legacy, "Same title", "", "Qobuz", 3, null);
+        assertTrue(saved.matchesCatalogue(qobuz));
+        assertFalse(saved.matchesCatalogue(qobuz + 1));
+        assertFalse(saved.matchesCatalogue(42));
+        assertFalse(saved.matchesCatalogue(NeteaseClient.catalogueId(42)));
+        assertTrue(new DownloadTasks.Job("new", qobuz, "", "", "Qobuz", 0, null).matchesCatalogue(legacy));
+        assertFalse(new DownloadTasks.Job("other", qobuz, "", "", "TIDAL", 0, null).matchesCatalogue(qobuz));
+    }
+
     private static TidalClient.Track tidal(long id, String title, String artist, String version, long seconds) throws Exception {
         JSONObject data = new JSONObject().put("id", id).put("title", title).put("duration", seconds)
                 .put("artists", new JSONArray().put(new JSONObject().put("name", artist)))

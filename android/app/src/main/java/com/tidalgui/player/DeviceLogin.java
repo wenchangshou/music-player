@@ -232,7 +232,7 @@ final class DeviceLogin {
     }
 
     private JSONObject request(String url, String type, byte[] payload, boolean authenticate) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(url));
         try {
             connection.setRequestMethod("POST");
             connection.setDoOutput(true);

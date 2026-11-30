@@ -29,11 +29,20 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class ArtworkLoader {
     private static final long DISK_LIMIT = 48 * 1024 * 1024;
     private static final long MISSING_RETRY_MS = 5 * 60 * 1000;
+    private static final long TOUCH_INTERVAL_MS = 60 * 60 * 1000;
     private final Context context;
     private final File thumbnails;
-    private final ExecutorService localRows = Executors.newFixedThreadPool(2);
-    private final ExecutorService localDetails = Executors.newSingleThreadExecutor();
-    private final ExecutorService network = Executors.newFixedThreadPool(3);
+    private final ExecutorService localRows = Executors.newFixedThreadPool(3, task -> {
+        Thread thread = new Thread(task, "artwork-local-grid");
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        return thread;
+    });
+    private final ExecutorService localDetails = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "artwork-local-detail");
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        return thread;
+    });
+    private final ExecutorService network = Executors.newFixedThreadPool(6);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicInteger diskWrites = new AtomicInteger();
     private final Map<String, List<ImageView>> pending = new HashMap<>();
@@ -80,13 +89,30 @@ final class ArtworkLoader {
     private void loadTrack(ImageView image, TidalClient.Track track, int size) {
         if (track != null && track.isLocal()) {
             String revision = track.payload.optLong("scan_modified") + ":" + track.payload.optLong("scan_size");
-            load(image, track.localUri, size, revision);
+            String cacheId = localCacheId(track);
+            load(image, track.localUri, size, cacheId == null ? revision : cacheId, cacheId != null);
         } else {
             load(image, track == null ? "" : track.cover, size);
         }
     }
 
+    /**
+     * Tracks from the same album in the same directory share one cached thumbnail so lists and
+     * album grids do not decode and store 15-20 copies of the same cover.
+     */
+    private static String localCacheId(TidalClient.Track track) {
+        if (track.localUri == null || track.album == null || track.album.isEmpty()) return null;
+        String raw = track.localUri.toString();
+        int slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf("%2F"));
+        if (slash <= 0) return null;
+        return "album:" + raw.substring(0, slash) + "\n" + track.album;
+    }
+
     private void load(ImageView image, Uri uri, int size, String revision) {
+        load(image, uri, size, revision, false);
+    }
+
+    private void load(ImageView image, Uri uri, int size, String revisionOrKey, boolean customKey) {
         if (uri == null) {
             if (!"".equals(image.getTag())) {
                 image.setTag("");
@@ -94,7 +120,7 @@ final class ArtworkLoader {
             }
             return;
         }
-        String key = uri + "\n" + size + "\n" + revision;
+        String key = customKey ? (revisionOrKey + "\n" + size) : (uri + "\n" + size + "\n" + revisionOrKey);
         if (key.equals(image.getTag())) return;
         image.setTag(key);
         Bitmap existing = cache.get(key);
@@ -114,9 +140,9 @@ final class ArtworkLoader {
         waiting.add(image);
         pending.put(key, waiting);
         boolean local = "content".equals(uri.getScheme());
-        ExecutorService executor = local ? (size <= 160 ? localRows : localDetails) : network;
+        ExecutorService executor = local ? (size <= 320 ? localRows : localDetails) : network;
         executor.submit(() -> {
-            Bitmap bitmap = local ? localThumbnail(uri, size, key) : remoteArtwork(uri, size);
+            Bitmap bitmap = local ? localThumbnail(uri, size, key) : remoteArtwork(uri, size, key);
             main.post(() -> {
                 List<ImageView> targets = pending.remove(key);
                 if (targets == null) return;
@@ -147,11 +173,24 @@ final class ArtworkLoader {
     private Bitmap localThumbnail(Uri uri, int size, String key) {
         File file = thumbnailFile(key);
         if (file != null && file.isFile()) {
-            if (file.length() == 0 && System.currentTimeMillis() - file.lastModified() < MISSING_RETRY_MS) return null;
-            Bitmap saved = BitmapFactory.decodeFile(file.getPath());
+            long now = System.currentTimeMillis();
+            if (file.length() == 0 && now - file.lastModified() < MISSING_RETRY_MS) return null;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            if (size <= 320) opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap saved = BitmapFactory.decodeFile(file.getPath(), opts);
             if (saved != null) {
-                file.setLastModified(System.currentTimeMillis());
+                if (now - file.lastModified() > TOUCH_INTERVAL_MS) file.setLastModified(now);
                 return saved;
+            }
+        }
+        if (key.startsWith("album:")) {
+            byte[] sidecar = siblingCoverBytes(context, uri);
+            if (sidecar != null) {
+                Bitmap bitmap = thumbnail(sidecar, size);
+                if (bitmap != null) {
+                    if (file != null) saveThumbnail(file, bitmap);
+                    return bitmap;
+                }
             }
         }
         android.media.MediaMetadataRetriever reader = new android.media.MediaMetadataRetriever();
@@ -169,26 +208,62 @@ final class ArtworkLoader {
     }
 
     /**
+     * Reads a standalone cover.jpg in the same album subfolder as {@code uri}, avoiding a costly
+     * MediaMetadataRetriever open on large Hi-Res FLAC files when possible.
+     */
+    private static byte[] siblingCoverBytes(Context context, Uri uri) {
+        try {
+            if (uri == null || !android.provider.DocumentsContract.isDocumentUri(context, uri)) return null;
+            String treeId = android.provider.DocumentsContract.getTreeDocumentId(uri);
+            String docId = android.provider.DocumentsContract.getDocumentId(uri);
+            if (docId == null || treeId == null) return null;
+            int slash = docId.lastIndexOf('/');
+            // Only read cover.jpg inside a subfolder below the authorized root, never at the root itself.
+            if (slash <= treeId.length()) return null;
+            Uri sibling = android.provider.DocumentsContract.buildDocumentUriUsingTree(
+                    uri, docId.substring(0, slash + 1) + "cover.jpg");
+            try (InputStream input = context.getContentResolver().openInputStream(sibling)) {
+                return input == null ? null : readLimited(input, 16 * 1024 * 1024);
+            }
+        } catch (Exception absent) {
+            return null;
+        }
+    }
+
+    /**
      * The embedded cover of a local file as a small JPEG for other devices, or null when the file
      * has none. Kept under {@code limit} bytes by lowering the quality.
      */
     static byte[] localJpeg(Context context, Uri uri, int size, int limit) {
+        byte[] sidecar = siblingCoverBytes(context, uri);
+        if (sidecar != null) {
+            byte[] encoded = previewJpeg(sidecar, size, limit);
+            if (encoded != null) return encoded;
+        }
         android.media.MediaMetadataRetriever reader = new android.media.MediaMetadataRetriever();
         try {
             reader.setDataSource(context, uri);
             byte[] cover = reader.getEmbeddedPicture();
-            Bitmap bitmap = cover == null || cover.length > 16 * 1024 * 1024 ? null : thumbnail(cover, size);
-            if (bitmap == null) return null;
+            return cover == null || cover.length > 16 * 1024 * 1024 ? null : previewJpeg(cover, size, limit);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            try { reader.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    static byte[] previewJpeg(byte[] data, int size, int limit) {
+        Bitmap bitmap = thumbnail(data, size);
+        if (bitmap == null) return null;
+        try {
             for (int quality = 85; quality >= 40; quality -= 15) {
                 java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
                 bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out);
                 if (out.size() <= limit) return out.toByteArray();
             }
             return null;
-        } catch (Exception ignored) {
-            return null;
         } finally {
-            try { reader.release(); } catch (Exception ignored) {}
+            bitmap.recycle();
         }
     }
 
@@ -201,6 +276,7 @@ final class ArtworkLoader {
         options.inSampleSize = 1;
         while (maximum / (options.inSampleSize * 2) >= size) options.inSampleSize *= 2;
         options.inJustDecodeBounds = false;
+        if (size <= 320) options.inPreferredConfig = Bitmap.Config.RGB_565;
         Bitmap bitmap = BitmapFactory.decodeByteArray(cover, 0, cover.length, options);
         if (bitmap == null) return null;
         int edge = Math.max(bitmap.getWidth(), bitmap.getHeight());
@@ -257,16 +333,30 @@ final class ArtworkLoader {
         }
     }
 
-    private Bitmap remoteArtwork(Uri uri, int size) {
+    private Bitmap remoteArtwork(Uri uri, int size, String key) {
+        File cachedFile = thumbnailFile(key);
+        if (cachedFile != null && cachedFile.isFile() && cachedFile.length() > 0) {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            if (size <= 320) opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            Bitmap saved = BitmapFactory.decodeFile(cachedFile.getPath(), opts);
+            if (saved != null) return saved;
+        }
         if (PureLocal.on()) return null; // pure local mode: only covers already cached
         HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URL(uri.toString()).openConnection();
-            connection.setConnectTimeout(8000);
-            connection.setReadTimeout(10000);
+            String urlStr = uri.toString();
+            connection = (HttpURLConnection) PlayerNetwork.open(new URL(urlStr));
+            String mediaAuth = MediaServerClient.authHeaderForUrl(context, urlStr);
+            if (mediaAuth != null && !mediaAuth.isEmpty()) {
+                connection.setRequestProperty("Authorization", mediaAuth);
+            }
+            connection.setConnectTimeout(6000);
+            connection.setReadTimeout(8000);
             try (InputStream input = connection.getInputStream()) {
                 byte[] data = readLimited(input, 8 * 1024 * 1024);
-                return data == null ? null : thumbnail(data, Math.max(1, size));
+                Bitmap bmp = data == null ? null : thumbnail(data, Math.max(1, size));
+                if (bmp != null && cachedFile != null) saveThumbnail(cachedFile, bmp);
+                return bmp;
             }
         } catch (Exception ignored) {
             return null;

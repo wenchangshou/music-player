@@ -2,6 +2,9 @@ package com.tidalgui.player;
 
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.UriPermission;
 import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.text.TextUtils;
@@ -117,6 +120,21 @@ final class DownloadScreens {
             else if (track.isQobuz()) qobuz.add(track);
             else if (track.needsTidal()) tidal.add(track);
         }
+        if (ui.remoteScreens.remoteDownloads()) {
+            if (tidal.isEmpty() && netease.isEmpty() && qobuz.isEmpty()) {
+                ui.toast("没有可下载的歌曲");
+                return;
+            }
+            try {
+                JSONObject command = new JSONObject();
+                if (!tidal.isEmpty()) command.put("ids", ids(tidal));
+                if (!netease.isEmpty()) command.put("netease", payloads(netease));
+                if (!qobuz.isEmpty()) command.put("qobuz", payloads(qobuz));
+                int count = tidal.size() + netease.size() + qobuz.size();
+                remoteSend(count + " 首歌曲", command, count > 1);
+            } catch (org.json.JSONException ignored) {}
+            return;
+        }
         if (!qobuz.isEmpty()) {
             if (tidal.isEmpty() && netease.isEmpty()) chooseQobuzDownload(null, qobuz);
             else ui.toast("Qobuz 歌曲请单独下载");
@@ -124,15 +142,6 @@ final class DownloadScreens {
         }
         if (tidal.isEmpty() && netease.isEmpty()) {
             ui.toast("没有可下载的歌曲");
-            return;
-        }
-        if (ui.remoteScreens.remoteDownloads()) {
-            try {
-                JSONObject command = new JSONObject();
-                if (!tidal.isEmpty()) command.put("ids", ids(tidal));
-                if (!netease.isEmpty()) command.put("netease", payloads(netease));
-                remoteSend(tidal.size() + netease.size() + " 首歌曲", command, false);
-            } catch (org.json.JSONException ignored) {}
             return;
         }
         TidalClient api = ui.playback == null ? null : ui.playback.client;
@@ -323,7 +332,7 @@ final class DownloadScreens {
                 JSONObject command = new JSONObject().put("source", "qobuz");
                 if (album != null) command.put("album", album.id);
                 else command.put("ids", ids(selected));
-                remoteSend(album != null ? "专辑「" + album.title + "」" : selected.size() + " 首歌曲", command, album != null);
+                remoteSend(album != null ? "专辑「" + album.title + "」" : selected.size() + " 首歌曲", command, album != null || selected.size() > 1);
             } catch (org.json.JSONException ignored) {}
             return;
         }
@@ -341,11 +350,11 @@ final class DownloadScreens {
 
     /** Choose quality and folder, read the songs, show what will happen (when {@code preview}), then queue them. */
     void startDownload(String title, boolean preview, Planner planner) {
-        downloadChoices(title, DownloadTasks.HIGHEST, MusicDownload.directory(ui), (quality, directory) -> {
+        chooseForDownload(title, preview, null, (quality, directory) -> {
             DownloadTasks.Resolve tidal = downloadResolver("TIDAL");
             DownloadTasks.Resolve netease = downloadResolver("网易云");
             long libraryRevision = ui.playback == null ? 0 : ui.playback.localRevision;
-            ui.toast("正在读取曲目信息");
+            if (preview) ui.toast("正在读取曲目信息");
             MainActivity.downloads.submit(() -> {
                 try {
                     List<DownloadPreview.Plan> plans = planner.plan();
@@ -354,7 +363,7 @@ final class DownloadScreens {
                     DownloadPreview summary = preview
                             ? DownloadPreview.of(all, ui.downloadTasks.downloaded(libraryRevision), quality) : null;
                     ui.handler.post(() -> {
-                        if (ui.isDestroyed()) return;
+                        if (ui.isDestroyed() || !onTarget(null)) return;
                         if (summary == null || !summary.worthShowing()) queuePlans(plans, null, quality, directory, tidal, netease);
                         else showPreview(title, summary, plans, quality, directory, tidal, netease);
                     });
@@ -381,17 +390,16 @@ final class DownloadScreens {
 
     void queuePlans(List<DownloadPreview.Plan> plans, DownloadPreview skip, int quality, Uri directory,
                     DownloadTasks.Resolve tidal, DownloadTasks.Resolve netease) {
+        if (!onTarget(null)) return;
         MainActivity.downloads.submit(() -> {
             int[] result = DownloadPreview.queue(ui.downloadTasks, plans, skip, quality, directory, tidal, netease);
             ui.handler.post(() -> {
                 if (ui.isDestroyed()) return;
-                if (result[2] > 0) ui.toast(result[2] + " 首未加入：请先连接对应音源");
-                showQueuedDownloads(result[1]);
+                if (ui.page == Page.DOWNLOADS && currentTarget() == null) refreshDownloads();
+                showReceipt(null, "本机", result[0], result[1], result[2]);
             });
         });
     }
-
-    static final String[] REMOTE_DOWNLOAD_QUALITIES = {"BEST", "HI_RES_LOSSLESS", "LOSSLESS", "HIGH", "LOW"};
 
     /** The download command for an album or a 网易云 playlist on the controlled device. */
     private static JSONObject remoteCollection(TidalClient.Collection item) {
@@ -410,77 +418,90 @@ final class DownloadScreens {
      * that download straight away.
      */
     void remoteSend(String what, JSONObject command, boolean preview) {
+        String target = ui.devices.target;
         String device = ui.devices.targetName();
-        String[] names = {"最高可用（Max 或 High）", "Max", "High", "Low", "Low 96k"};
-        int[] choice = {0};
-        new AlertDialog.Builder(ui).setTitle("在「" + device + "」下载" + what)
-                .setSingleChoiceItems(names, 0, (dialog, which) -> choice[0] = which)
-                .setNegativeButton("取消", null)
-                .setPositiveButton(preview ? "继续" : "开始下载", (dialog, button) -> {
-                    try {
-                        command.put("op", "download").put("quality", REMOTE_DOWNLOAD_QUALITIES[choice[0]]);
-                        if (!preview) {
-                            remoteQueue(device, command);
-                            return;
-                        }
-                        JSONObject ask = new JSONObject(command.toString()).put("op", "downloads").put("action", "preview");
-                        ui.toast("正在读取曲目信息");
-                        ui.devices.query(ask, (result, error) -> {
-                            if (ui.isDestroyed()) return;
-                            JSONObject summary = result == null ? null : result.optJSONObject("preview");
-                            if (!error.isEmpty() || summary == null) {
-                                // Older devices have no preview: download as before.
-                                if (error.contains("无效的下载操作") || error.isEmpty()) remoteQueue(device, command);
-                                else ui.toast("下载失败 · " + error);
-                                return;
-                            }
-                            AlertDialog.Builder box = new AlertDialog.Builder(ui).setTitle("在「" + device + "」下载" + what)
-                                    .setMessage(summary.optString("summary")).setNegativeButton("取消", null)
-                                    .setPositiveButton(summary.optInt("queue") > 0 ? "下载 " + summary.optInt("queue") + " 首" : "检查已下载文件",
-                                            (d, b) -> remoteQueue(device, command));
-                            JSONArray unavailable = summary.optJSONArray("unavailable");
-                            int failing = unavailable == null ? 0 : unavailable.length();
-                            if (failing > 0 && summary.optInt("queue") > failing) {
-                                box.setNeutralButton("跳过可能失败的", (d, b) -> {
-                                    try { remoteQueue(device, new JSONObject(command.toString()).put("skipUnavailable", true)); }
-                                    catch (org.json.JSONException ignored) {}
-                                });
-                            }
-                            box.show();
+        String title = "在「" + device + "」下载" + what;
+        chooseForDownload(title, preview, target, (quality, directory) -> {
+            if (!onTarget(target)) return;
+            try {
+                command.put("op", "download").put("quality", RemoteTidal.qualityName(quality));
+                if (!preview) {
+                    remoteQueue(target, device, command);
+                    return;
+                }
+                JSONObject ask = new JSONObject(command.toString()).put("op", "downloads").put("action", "preview");
+                ui.toast("正在读取曲目信息");
+                ui.devices.query(ask, (result, error) -> {
+                    if (ui.isDestroyed() || !onTarget(target)) return;
+                    JSONObject summary = result == null ? null : result.optJSONObject("preview");
+                    if (!error.isEmpty() || summary == null) {
+                        // Older devices cannot preview their download.
+                        if (error.contains("无效的下载操作") || error.isEmpty()) remoteQueue(target, device, command);
+                        else ui.toast("下载失败 · " + error);
+                        return;
+                    }
+                    AlertDialog.Builder box = new AlertDialog.Builder(ui).setTitle(title)
+                            .setMessage(summary.optString("summary")).setNegativeButton("取消", null)
+                            .setPositiveButton(summary.optInt("queue") > 0 ? "下载 " + summary.optInt("queue") + " 首" : "检查已下载文件",
+                                    (d, b) -> remoteQueue(target, device, command));
+                    JSONArray unavailable = summary.optJSONArray("unavailable");
+                    int failing = unavailable == null ? 0 : unavailable.length();
+                    if (failing > 0 && summary.optInt("queue") > failing) {
+                        box.setNeutralButton("跳过可能失败的", (d, b) -> {
+                            try { remoteQueue(target, device, new JSONObject(command.toString()).put("skipUnavailable", true)); }
+                            catch (org.json.JSONException ignored) {}
                         });
-                    } catch (org.json.JSONException ignored) {}
-                }).show();
+                    }
+                    box.show();
+                });
+            } catch (org.json.JSONException ignored) {}
+        });
     }
 
-    private void remoteQueue(String device, JSONObject command) {
-        ui.toast("正在发送到 " + device);
+    private String currentTarget() {
+        return ui.remoteScreens.remoteDownloads() ? ui.devices.target : null;
+    }
+
+    private boolean onTarget(String target) {
+        if (java.util.Objects.equals(target, currentTarget())) return true;
+        ui.toast("下载设备已切换，请重新选择");
+        return false;
+    }
+
+    private void remoteQueue(String target, String device, JSONObject command) {
+        if (!onTarget(target)) return;
         ui.devices.query(command, (result, error) -> {
             if (ui.isDestroyed()) return;
             if (!error.isEmpty()) {
                 ui.toast("下载失败 · " + error);
                 return;
             }
-            int skipped = result.optInt("skipped");
-            int queued = result.optInt("queued", -1);
-            ui.toast(queued < 0 ? "已在 " + device + " 加入下载"
-                    : "已在 " + device + " 加入 " + queued + " 首" + (skipped > 0 ? "，" + skipped + " 首已下载" : ""));
-            ui.remoteDownloadList = result;
-            ui.open(Page.DOWNLOADS);
+            if (target.equals(currentTarget())) remoteDownloadsArrived(result);
+            showReceipt(target, device, result.optInt("queued", -1), result.optInt("skipped"), 0);
         });
     }
 
-    String localMarksStamp = "";
+    private DownloadTasks.Downloaded localMarks;
+    boolean localMarksBusy;
 
     /** Songs this phone finishes downloading get marked on the page shown, without rebuilding it. */
     void refreshLocalMarks() {
-        if (ui.playback == null || ui.remoteScreens.remoteDownloads() || ui.markUpdates.isEmpty()) return;
-        String stamp = ui.downloadTasks.revision() + ":" + ui.playback.localRevision;
-        if (stamp.equals(localMarksStamp)) return;
-        boolean first = localMarksStamp.isEmpty();
-        localMarksStamp = stamp;
-        if (first) return;
-        ui.downloaded = shownDownloads();
-        for (Runnable update : new ArrayList<>(ui.markUpdates)) update.run();
+        if (localMarksBusy || ui.playback == null || ui.remoteScreens.remoteDownloads()) return;
+        PlaybackService playback = ui.playback;
+        long localRevision = playback.localRevision;
+        localMarksBusy = true;
+        ui.worker.submit(() -> {
+            ui.downloadTasks.revision();
+            DownloadTasks.Downloaded latest = ui.downloadTasks.downloaded(localRevision);
+            ui.handler.post(() -> {
+                localMarksBusy = false;
+                if (ui.isDestroyed() || ui.playback != playback || playback.localRevision != localRevision) return;
+                localMarks = latest;
+                if (ui.remoteScreens.remoteDownloads() || ui.downloaded == latest) return;
+                ui.downloaded = latest;
+                for (Runnable update : new ArrayList<>(ui.markUpdates)) update.run();
+            });
+        });
     }
 
     void mark(Runnable update) {
@@ -491,7 +512,8 @@ final class DownloadScreens {
 
     DownloadTasks.Downloaded shownDownloads() {
         if (ui.remoteScreens.remoteDownloads()) return ui.remoteMarks;
-        return ui.downloadTasks.downloaded(ui.playback == null ? -1 : ui.playback.localRevision);
+        if (localMarks == null) refreshLocalMarks();
+        return localMarks;
     }
 
     /** Fetch the controlled device's saved songs when they may have changed. */
@@ -527,14 +549,99 @@ final class DownloadScreens {
             String label = remoteParallelLabel();
             if (!TextUtils.equals(remoteParallelRow.getText(), label)) remoteParallelRow.setText(label);
         }
+        if (remoteTargetRow != null) {
+            JSONObject settings = result == null ? null : result.optJSONObject("settings");
+            JSONArray sources = settings == null ? null : settings.optJSONArray("sources");
+            boolean hasSources = sources != null && sources.length() > 0;
+            remoteTargetRow.setVisibility(hasSources ? View.VISIBLE : View.GONE);
+            if (hasSources) {
+                String label = remoteTargetLabel();
+                if (!TextUtils.equals(remoteTargetRow.getText(), label)) remoteTargetRow.setText(label);
+            }
+        }
         showDownloadRows(RemoteTidal.parse(result));
     }
 
     TextView remoteParallelRow;
+    TextView remoteTargetRow;
 
     String remoteParallelLabel() {
         int parallel = ui.remoteDownloadList == null ? 0 : ui.remoteDownloadList.optInt("parallel");
         return parallel > 0 ? "同时下载 · " + parallel + " 首" : "同时下载";
+    }
+
+    String remoteTargetLabel() {
+        JSONObject settings = ui.remoteDownloadList == null ? null : ui.remoteDownloadList.optJSONObject("settings");
+        if (settings == null) return "远程存储目录";
+        String targetId = settings.optString("targetSourceId");
+        JSONArray sources = settings.optJSONArray("sources");
+        if (sources != null) {
+            for (int i = 0; i < sources.length(); i++) {
+                JSONObject s = sources.optJSONObject(i);
+                if (s != null && targetId.equals(s.optString("id"))) {
+                    return "远程存储目录 · " + s.optString("name");
+                }
+            }
+        }
+        return "远程存储目录";
+    }
+
+    void chooseRemoteTarget() {
+        JSONObject settings = ui.remoteDownloadList == null ? null : ui.remoteDownloadList.optJSONObject("settings");
+        JSONArray sources = settings == null ? null : settings.optJSONArray("sources");
+        if (sources == null || sources.length() == 0) {
+            ui.toast("远程设备未提供可选存储源");
+            return;
+        }
+        String currentId = settings.optString("targetSourceId");
+        String[] labels = new String[sources.length()];
+        String[] ids = new String[sources.length()];
+        int current = -1;
+        for (int i = 0; i < sources.length(); i++) {
+            JSONObject s = sources.optJSONObject(i);
+            if (s == null) {
+                labels[i] = "";
+                ids[i] = "";
+                continue;
+            }
+            ids[i] = s.optString("id");
+            String kind = s.optString("kind").toUpperCase(java.util.Locale.ROOT);
+            labels[i] = "[" + kind + "] " + s.optString("name");
+            if (currentId.equals(ids[i])) current = i;
+        }
+        ActionSheet.choose(ui, ui.devices.targetName() + " · 切换存储目录", labels, current, choice -> {
+            if (choice < 0 || choice >= ids.length || ids[choice].isEmpty()) return;
+            try {
+                JSONObject save = new JSONObject().put("targetSourceId", ids[choice]);
+                ui.devices.query(new JSONObject().put("op", "downloads").put("action", "settings").put("save", save),
+                        (result, error) -> {
+                            if (!error.isEmpty()) ui.toast(error);
+                            else {
+                                ui.toast("已切换至 " + labels[choice] + "，排队任务已同步更新");
+                                refreshDownloads();
+                            }
+                        });
+            } catch (org.json.JSONException ignored) {}
+        });
+    }
+
+    private void prioritizeDownload(String id, String batch) {
+        if (!ui.visibleRemoteDownloads) {
+            int moved = ui.downloadTasks.prioritize(id, batch);
+            ui.toast(moved > 0 ? "已置顶 " + moved + " 首" : "没有等待中的下载");
+            refreshDownloads();
+            return;
+        }
+        try {
+            JSONObject command = new JSONObject().put("op", "downloads").put("action", "prioritize")
+                    .put("id", id).put("batch", batch).put("limit", ui.remoteDownloadLimit);
+            ui.devices.query(command, (result, error) -> {
+                if (!error.isEmpty()) { ui.toast(error); return; }
+                int moved = result.optInt("prioritized");
+                ui.toast(moved > 0 ? "已置顶 " + moved + " 首" : "没有等待中的下载");
+                remoteDownloadsArrived(result);
+            });
+        } catch (org.json.JSONException ignored) {}
     }
 
     void remoteDownloadAction(String action, String id) {
@@ -598,13 +705,99 @@ final class DownloadScreens {
                 });
     }
 
-    void downloadChoices(String title, int quality, Uri directory, DownloadChoice callback) {
+    static String qualityKey(String target) {
+        return target == null ? "single_download_quality" : "remote_single_download_quality." + target;
+    }
+
+    private SharedPreferences preferences() {
+        return ui.getSharedPreferences("tidal", Context.MODE_PRIVATE);
+    }
+
+    private int savedQuality(String target) {
+        int value = preferences().getInt(qualityKey(target), -1);
+        return value >= 0 && value < DownloadTasks.QUALITY_NAMES.length ? value : -1;
+    }
+
+    private boolean writableDirectory(Uri directory) {
+        if (directory == null) return true;
+        for (UriPermission grant : ui.getContentResolver().getPersistedUriPermissions()) {
+            if (directory.equals(grant.getUri()) && grant.isReadPermission() && grant.isWritePermission()) return true;
+        }
+        return false;
+    }
+
+    private void saveDefault(String target, int quality, Uri directory) {
+        SharedPreferences.Editor edit = preferences().edit().putInt(qualityKey(target), quality);
+        if (target == null) edit.putString(MusicDownload.DIRECTORY, directory == null ? "" : directory.toString());
+        edit.apply();
+    }
+
+    static boolean canQuickDownload(boolean batch, int savedQuality, boolean writableDirectory) {
+        return !batch && savedQuality >= 0 && savedQuality < DownloadTasks.QUALITY_NAMES.length && writableDirectory;
+    }
+
+    private void chooseForDownload(String title, boolean batch, String target, DownloadChoice start) {
+        Uri directory = target == null ? MusicDownload.directory(ui) : null;
+        int saved = savedQuality(target);
+        if (canQuickDownload(batch, saved, writableDirectory(directory))) {
+            start.chosen(saved, directory);
+            return;
+        }
+        downloadChoices(title, target, saved < 0 ? DownloadTasks.HIGHEST : saved, directory,
+                batch ? "" : "之后下载单曲会沿用此选择，可在下载管理中更改。",
+                batch ? "继续" : "保存并下载", (quality, selectedDir) -> {
+                    if (!onTarget(target)) return;
+                    if (!batch) saveDefault(target, quality, selectedDir);
+                    start.chosen(quality, selectedDir);
+                });
+    }
+
+    private void addDefaults(String target) {
+        int saved = savedQuality(target);
+        String label = saved < 0 ? "首次下载时选择" : DownloadTasks.QUALITY_NAMES[saved];
+        ui.content.addView(ui.menuRow("单曲下载设置 · " + label, target == null ? "更改单曲默认下载音质和目录" : "更改此设备的默认下载音质", () -> {
+            if (!onTarget(target)) return;
+            downloadChoices("单曲下载设置", target, saved < 0 ? DownloadTasks.HIGHEST : saved,
+                    target == null ? MusicDownload.directory(ui) : null, "", "保存", (quality, directory) -> {
+                        if (!onTarget(target)) return;
+                        saveDefault(target, quality, directory);
+                        ui.render();
+                    });
+        }));
+    }
+
+    private java.util.function.Consumer<Uri> directoryPicked;
+
+    void onDirectoryResult(boolean picked, Intent data) {
+        java.util.function.Consumer<Uri> resume = directoryPicked;
+        directoryPicked = null;
+        if (resume == null) return;
+        Uri chosen = null;
+        if (picked && data != null && data.getData() != null) {
+            try {
+                int mask = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                if ((data.getFlags() & mask) != mask) throw new SecurityException();
+                android.provider.DocumentsContract.getTreeDocumentId(data.getData());
+                ui.getContentResolver().takePersistableUriPermission(data.getData(), mask);
+                chosen = data.getData();
+            } catch (SecurityException | IllegalArgumentException error) {
+                ui.toast("无法保存此目录的读写权限");
+            }
+        }
+        resume.accept(chosen);
+    }
+
+    private void downloadChoices(String title, String target, int quality, Uri directory, String hint,
+                                 String confirm, DownloadChoice callback) {
+        boolean local = target == null;
+        boolean writable = writableDirectory(directory);
         LinearLayout dialogContent = ui.column();
         dialogContent.setPadding(ui.dp(22), ui.dp(5), ui.dp(22), ui.dp(8));
-        TextView destination = ui.text(directory == null ? "系统下载目录"
-                : android.provider.DocumentsContract.getTreeDocumentId(directory), 14, MUTED, false);
         dialogContent.addView(ui.text("保存位置", 14, INK, true));
-        dialogContent.addView(destination);
+        String location = local ? "系统下载目录" : "「" + ui.devices.targetName() + "」的下载目录";
+        if (directory != null) location = writable ? android.provider.DocumentsContract.getTreeDocumentId(directory)
+                : "目录读写权限已失效，请重新选择目录或使用系统下载目录。";
+        dialogContent.addView(ui.text(location, 14, MUTED, false));
         android.widget.Spinner selector = new android.widget.Spinner(ui);
         android.widget.ArrayAdapter<String> options = new android.widget.ArrayAdapter<>(ui,
                 android.R.layout.simple_spinner_dropdown_item, DownloadTasks.QUALITY_NAMES);
@@ -612,44 +805,99 @@ final class DownloadScreens {
         selector.setSelection(quality);
         dialogContent.addView(ui.text("下载音质", 14, INK, true));
         dialogContent.addView(selector, new LinearLayout.LayoutParams(-1, ui.dp(48)));
-        new AlertDialog.Builder(ui).setTitle(title).setView(dialogContent)
-                .setNeutralButton("更改目录", (dialog, button) -> {
-                    ui.pendingDownloadChoice = callback;
-                    ui.pendingDownloadTitle = title;
-                    ui.pendingDownloadQuality = selector.getSelectedItemPosition();
-                    ui.pendingDownloadDirectory = directory;
-                    Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                            | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
-                    if (directory != null && android.os.Build.VERSION.SDK_INT >= 26) {
-                        picker.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, directory);
-                    }
-                    ui.startActivityForResult(picker, MainActivity.JOB_DOWNLOAD_DIRECTORY);
-                })
+        if (!hint.isEmpty()) dialogContent.addView(ui.text(hint, 13, MUTED, false));
+        AlertDialog.Builder builder = new AlertDialog.Builder(ui).setTitle(title).setView(dialogContent)
                 .setNegativeButton("取消", null)
-                .setPositiveButton("开始下载", (dialog, button) -> callback.chosen(selector.getSelectedItemPosition(), directory))
-                .show();
+                .setPositiveButton(confirm, (dialog, button) -> callback.chosen(selector.getSelectedItemPosition(), directory));
+        if (local) {
+            builder.setNeutralButton("更改目录", (dialog, button) -> {
+                int selected = selector.getSelectedItemPosition();
+                directoryPicked = picked -> {
+                    if (onTarget(target)) downloadChoices(title, target, selected, picked == null ? directory : picked, hint, confirm, callback);
+                };
+                Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+                if (directory != null && android.os.Build.VERSION.SDK_INT >= 26) {
+                    picker.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, directory);
+                }
+                ui.startActivityForResult(picker, MainActivity.JOB_DOWNLOAD_DIRECTORY);
+            });
+        }
+        AlertDialog dialog = builder.create();
+        if (local && directory != null) {
+            dialogContent.addView(ui.secondary("使用系统下载目录", () -> {
+                dialog.dismiss();
+                downloadChoices(title, target, selector.getSelectedItemPosition(), null, hint, confirm, callback);
+            }));
+        }
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(writable);
     }
 
-    void queueDownloads(List<TidalClient.Track> tracks, String source, int quality, Uri directory,
-                                DownloadTasks.Resolve resolve) {
-        MainActivity.downloads.submit(() -> {
-            int skipped = ui.downloadTasks.add(tracks, source, quality, directory, resolve);
-            ui.handler.post(() -> showQueuedDownloads(skipped));
-        });
+    static String receiptMessage(int queued, int skipped, int missing) {
+        List<String> parts = new ArrayList<>();
+        if (queued < 0) parts.add("已加入下载");
+        if (queued > 0) parts.add("已加入下载 " + queued + " 首");
+        if (skipped > 0) parts.add(skipped + " 首已下载或在队列中");
+        if (missing > 0) parts.add(missing + " 首未加入，请连接对应音源");
+        return parts.isEmpty() ? "没有新下载" : String.join("，", parts);
     }
 
-    void showQueuedDownloads(int skipped) {
+    private LinearLayout receipt;
+
+    private void showReceipt(String target, String device, int queued, int skipped, int missing) {
         if (ui.isDestroyed()) return;
-        if (skipped > 0) ui.toast(skipped + " 首已下载或正在下载");
-        ui.open(Page.DOWNLOADS);
-        refreshDownloads();
+        if (receipt != null) ui.root.removeView(receipt);
+        LinearLayout bar = ui.row();
+        receipt = bar;
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackground(ui.shape(RAISED, 12));
+        bar.setPadding(ui.dp(12), 0, ui.dp(4), 0);
+        TextView text = ui.text(device + " · " + receiptMessage(queued, skipped, missing), 14, INK, true);
+        text.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        bar.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
+        bar.addView(ui.action("查看下载", "查看" + device + "的下载", () -> {
+            if (!java.util.Objects.equals(target, currentTarget())) {
+                ui.toast("请先切回「" + device + "」查看这次下载");
+                return;
+            }
+            ui.root.removeView(bar);
+            receipt = null;
+            if (ui.page == Page.DOWNLOADS) refreshDownloads();
+            else ui.open(Page.DOWNLOADS);
+        }));
+        attachReceipt();
+        int timeout = 7000;
+        android.view.accessibility.AccessibilityManager accessibility =
+                (android.view.accessibility.AccessibilityManager) ui.getSystemService(Context.ACCESSIBILITY_SERVICE);
+        if (accessibility != null && android.os.Build.VERSION.SDK_INT >= 29) {
+            timeout = accessibility.getRecommendedTimeoutMillis(timeout, android.view.accessibility.AccessibilityManager.FLAG_CONTENT_TEXT
+                    | android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS);
+        }
+        ui.handler.postDelayed(() -> {
+            if (receipt != bar) return;
+            ui.root.removeView(bar);
+            receipt = null;
+        }, timeout);
+    }
+
+    void attachReceipt() {
+        if (receipt == null || receipt.getParent() != null) return;
+        int stage = ui.listStage == null ? -1 : ui.root.indexOfChild(ui.listStage);
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+        layout.setMargins(ui.dp(8), ui.dp(2), ui.dp(8), ui.dp(2));
+        ui.root.addView(receipt, stage < 0 ? -1 : stage + 1, layout);
     }
 
     void offlinePage() {
         if (ui.offlineAlbum != null) {
             DownloadTasks.OfflineAlbum album = ui.offlineAlbum;
-            ui.content.addView(ui.primary("播放全部", () -> playOffline(album.tracks, 0)));
+            ui.content.addView(ui.primary("播放全部", () -> {
+                if (ui.playback == null) return;
+                ui.catalogueScreens.playList(album.tracks, 0, false);
+                ui.open(Page.PLAYER);
+            }));
             for (int i = 0; i < album.tracks.size(); i++) {
                 int index = i;
                 TidalClient.Track track = album.tracks.get(i);
@@ -680,7 +928,7 @@ final class DownloadScreens {
 
     void playOffline(List<TidalClient.Track> tracks, int index) {
         if (ui.playback == null) return;
-        ui.catalogueScreens.playList(tracks, index, false);
+        ui.catalogueScreens.playTrackInList(tracks, index);
         ui.open(Page.PLAYER);
     }
 
@@ -694,13 +942,21 @@ final class DownloadScreens {
     void downloadsPage() {
         ui.visibleRemoteDownloads = ui.remoteScreens.remoteDownloads();
         remoteParallelRow = null;
+        remoteTargetRow = null;
         if (ui.visibleRemoteDownloads) {
             TextView where = ui.text("正在查看「" + ui.devices.targetName() + "」上的下载，文件保存在该设备", 13, ACCENT, true);
             where.setPadding(ui.dp(2), 0, ui.dp(2), ui.dp(8));
             ui.content.addView(where);
+            addDefaults(ui.devices.target);
             Button row = ui.menuRow(remoteParallelLabel(), "设置该设备同时下载的歌曲数", this::chooseRemoteParallel);
             ui.content.addView(row);
             remoteParallelRow = row;
+            Button targetRow = ui.menuRow(remoteTargetLabel(), "切换该服务器的下载落盘存储源", this::chooseRemoteTarget);
+            JSONObject initSettings = ui.remoteDownloadList == null ? null : ui.remoteDownloadList.optJSONObject("settings");
+            JSONArray initSources = initSettings == null ? null : initSettings.optJSONArray("sources");
+            targetRow.setVisibility(initSources != null && initSources.length() > 0 ? View.VISIBLE : View.GONE);
+            ui.content.addView(targetRow);
+            remoteTargetRow = targetRow;
             downloadRows = ui.column();
             ui.content.addView(downloadRows);
             downloadSignature = null;
@@ -708,6 +964,7 @@ final class DownloadScreens {
             refreshDownloads();
             return;
         }
+        addDefaults(null);
         ui.forYou.downloadRecommendations();
         ui.content.addView(ui.menuRow("同时下载 · " + ui.downloadTasks.parallel() + " 首", "设置同时下载的歌曲数",
                 this::chooseParallelDownloads));
@@ -799,10 +1056,15 @@ final class DownloadScreens {
         lastSampleAt = now;
     }
 
+    private boolean remoteQueuePaused() {
+        return ui.visibleRemoteDownloads && ui.remoteDownloadList != null && ui.remoteDownloadList.optBoolean("paused");
+    }
+
     /** "正在下载 2 首 · 排队 13 首" and "86 MB / 120 MB · 1.4 MB/s · 约还需 12 分钟". */
     String overviewText(List<DownloadTasks.Job> jobs) {
+        boolean qPaused = remoteQueuePaused();
         int running = 0, queued = 0, paused = 0, sized = 0;
-        long bytes = 0, total = 0;
+        long bytes = 0, total = 0, srvSpeed = 0;
         for (DownloadTasks.Job job : jobs) {
             if (DownloadTasks.paused(job)) paused++;
             else if (job.state == DownloadTasks.State.TRANSFERRING || job.state == DownloadTasks.State.WAITING) running++;
@@ -812,18 +1074,27 @@ final class DownloadScreens {
                 total += job.total;
                 sized++;
             }
+            if (job.state == DownloadTasks.State.TRANSFERRING && job.speedBps > 0) srvSpeed += job.speedBps;
         }
+        if (srvSpeed <= 0 && ui.visibleRemoteDownloads && ui.remoteDownloadList != null) {
+            srvSpeed = ui.remoteDownloadList.optLong("speedBps");
+        }
+        double effSpeed = srvSpeed > 0 ? srvSpeed : speed;
         StringBuilder text = new StringBuilder();
-        if (running > 0) text.append("正在下载 ").append(running).append(" 首");
-        if (queued > 0) text.append(text.length() > 0 ? " · " : "").append("排队 ").append(queued).append(" 首");
-        if (paused > 0) text.append(text.length() > 0 ? " · " : "").append("已暂停 ").append(paused).append(" 首");
+        if (qPaused) {
+            text.append("⏸ 队列已暂停 · 剩余 ").append(running + queued + paused).append(" 首");
+        } else {
+            if (running > 0) text.append("正在下载 ").append(running).append(" 首");
+            if (queued > 0) text.append(text.length() > 0 ? " · " : "").append("排队 ").append(queued).append(" 首");
+            if (paused > 0) text.append(text.length() > 0 ? " · " : "").append("已暂停 ").append(paused).append(" 首");
+        }
         if (sized > 0) {
             text.append("\n").append(size(bytes)).append(" / ").append(size(total));
-            if (speed > 1024) {
-                text.append(" · ").append(size((long) speed)).append("/s");
+            if (effSpeed > 1024) {
+                text.append(" · ").append(size((long) effSpeed)).append("/s");
                 // Songs still queued are taken to be as large as the ones downloading now.
-                double left = (total - bytes) + (double) total / sized * queued;
-                long minutes = Math.round(left / speed / 60);
+                double left = Math.max(0, total - bytes) + (double) total / sized * queued;
+                long minutes = Math.round(left / effSpeed / 60);
                 text.append(" · 约还需 ").append(minutes < 1 ? "不到 1 分钟" : minutes < 60 ? minutes + " 分钟"
                         : minutes / 60 + " 小时 " + minutes % 60 + " 分钟");
             }
@@ -838,12 +1109,13 @@ final class DownloadScreens {
     /** Running, waiting and paused downloads at the top, with 「全部暂停」 and 「全部继续」. */
     private void overview(List<DownloadTasks.Job> jobs) {
         overviewLine = null;
+        boolean qPaused = remoteQueuePaused();
         int active = 0, paused = 0;
         for (DownloadTasks.Job job : jobs) {
             if (DownloadTasks.paused(job)) paused++;
             else if (job.active()) active++;
         }
-        if (active == 0 && paused == 0) return;
+        if (active == 0 && paused == 0 && !qPaused) return;
         LinearLayout box = ui.column();
         box.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(10));
         box.setBackground(ui.shape(SURFACE, 14));
@@ -852,8 +1124,11 @@ final class DownloadScreens {
         box.addView(overviewLine);
         LinearLayout actions = ui.row();
         actions.setPadding(0, ui.dp(6), 0, 0);
-        if (active > 0) actions.addView(ui.action("全部暂停", "暂停所有未完成的下载", this::pauseAll));
-        if (paused > 0) actions.addView(ui.action("全部继续 · " + paused + " 首", "继续已暂停的下载", this::resumeAll));
+        if (!qPaused && active > 0) actions.addView(ui.action("全部暂停", "暂停所有未完成的下载", this::pauseAll));
+        if (qPaused || paused > 0) {
+            int resumeCount = qPaused ? (active + paused) : paused;
+            actions.addView(ui.action("全部继续" + (resumeCount > 0 ? " · " + resumeCount + " 首" : ""), "继续已暂停的下载", this::resumeAll));
+        }
         box.addView(actions);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.bottomMargin = ui.dp(10);
@@ -941,6 +1216,8 @@ final class DownloadScreens {
         final List<DownloadTasks.Job> jobs = new ArrayList<>();
         final boolean album;
         int section;
+        boolean running;
+        long priority;
         long sortKey;
 
         Unit(boolean album) { this.album = album; }
@@ -960,10 +1237,11 @@ final class DownloadScreens {
         // Only what changes the layout: progress and speed are updated in place (updateInPlace).
         StringBuilder signature = new StringBuilder().append(expandedDownloads).append(':').append(downloadFilter)
                 .append(':').append(ui.selectingDownloads).append(':').append(ui.selectedDownloads)
+                .append(':').append(remoteQueuePaused())
                 .append(':').append(ui.visibleRemoteDownloads && ui.remoteDownloadList != null ? ui.remoteDownloadList.optInt("total") : 0);
         for (DownloadTasks.Job job : jobs) {
-            signature.append('|').append(job.id).append(':').append(job.state).append(':').append(job.error)
-                    .append(':').append(job.resolution).append(':').append(albumChecks.size());
+            signature.append('|').append(job.id).append(':').append(job.state).append(':').append(job.stage).append(':').append(job.error)
+                    .append(':').append(job.resolution).append(':').append(job.priority).append(':').append(albumChecks.size());
         }
         if (signature.toString().equals(downloadSignature)) {
             updateInPlace(jobs);
@@ -1071,6 +1349,8 @@ final class DownloadScreens {
             for (DownloadTasks.Job job : unit.jobs) {
                 int group = downloadGroup(job);
                 running |= group == 1;
+                unit.running |= job.running();
+                if (job.state == DownloadTasks.State.QUEUED) unit.priority = Math.max(unit.priority, job.priority);
                 failed |= group == 3;
                 finished = Math.max(finished, job.finished);
             }
@@ -1079,7 +1359,9 @@ final class DownloadScreens {
             position++;
             if (downloadFilter == 0 || unit.section == downloadFilter) ordered.add(unit);
         }
-        java.util.Collections.sort(ordered, (a, b) -> Long.compare(a.sortKey, b.sortKey));
+        ordered.sort(java.util.Comparator.<Unit, Boolean>comparing(unit -> unit.running).reversed()
+                .thenComparing(java.util.Comparator.comparingLong((Unit unit) -> unit.priority).reversed())
+                .thenComparingLong(unit -> unit.sortKey));
         for (int section : new int[] {1, 3, 2}) {
             boolean headed = false;
             for (Unit unit : ordered) {
@@ -1131,7 +1413,7 @@ final class DownloadScreens {
             reasonRows("reason:" + kind.name(), list, jobs);
         }
         if (!cancelled.isEmpty()) {
-            LinearLayout box = ui.panel(downloadRows, "已取消 · " + cancelled.size() + " 首", "手动取消的下载，可以重新开始或清除记录。");
+            LinearLayout box = ui.panel(downloadRows, "已取消 · " + cancelled.size() + " 首", "取消会保留下载记录，可稍后点「重新下载」。");
             LinearLayout actions = ui.row();
             actions.addView(ui.action("全部重试", "重新下载这 " + cancelled.size() + " 首",
                     () -> runDownloadBatch(DownloadBatch.RETRY, cancelled)));
@@ -1200,6 +1482,9 @@ final class DownloadScreens {
             if (!expandedDownloads.remove(first.batch)) expandedDownloads.add(first.batch);
             showDownloadRows(jobs);
         }));
+        if (album.stream().anyMatch(job -> job.state == DownloadTasks.State.QUEUED)) {
+            actions.addView(ui.action("专辑置顶", "优先下载 " + first.albumTitle, () -> prioritizeDownload("", first.batch)));
+        }
         if (!failed.isEmpty()) actions.addView(ui.action("只重试失败项", "重试 " + first.albumTitle + " 的失败下载", () -> {
             if (ui.visibleRemoteDownloads) {
                 remoteIds("retry", failed);
@@ -1234,10 +1519,14 @@ final class DownloadScreens {
         if (!elsewhere.isEmpty()) actions.addView(ui.action("改用其他音源 " + elsewhere.size() + " 首",
                 "在另一音源查找 " + first.albumTitle + " 中无法下载的歌曲", () -> fallback(elsewhere)));
         if (active == 0) actions.addView(ui.action("检查", "检查 " + first.albumTitle + " 是否完整", () -> checkAlbum(first.batch, first.albumTitle)));
-        section.addView(actions);
-        if (expanded) {
-            java.util.Collections.sort(matches, (a, b) -> Integer.compare(a.order, b.order));
-            for (DownloadTasks.Job job : matches) downloadRow(job, jobs);
+        section.addView(scrollRow(actions));
+        List<DownloadTasks.Job> visible = new ArrayList<>(matches);
+        visible.sort(java.util.Comparator.<DownloadTasks.Job, Boolean>comparing(DownloadTasks.Job::running).reversed()
+                .thenComparing(java.util.Comparator.comparingLong((DownloadTasks.Job job) ->
+                        job.state == DownloadTasks.State.QUEUED ? job.priority : 0L).reversed())
+                .thenComparingInt(job -> job.order));
+        for (DownloadTasks.Job job : visible) {
+            if (expanded || job.running()) downloadRow(job, jobs);
         }
     }
 
@@ -1459,7 +1748,7 @@ final class DownloadScreens {
         boolean paused = DownloadTasks.paused(job);
         RowViews views = new RowViews(job);
         rowViews.put(job.id, views);
-        int tone = failed ? 0xffffb2a8 : job.state == DownloadTasks.State.CANCELLED && !paused ? MUTED : ACCENT;
+        int tone = failed ? ListeningRoomColors.DANGER : job.state == DownloadTasks.State.CANCELLED && !paused ? MUTED : ACCENT;
         TextView icon = ui.text(complete ? "✓" : failed ? "!" : paused ? "‖" : job.active() ? "↓" : "–", 20, tone, true);
         icon.setGravity(Gravity.CENTER);
         icon.setBackground(ui.shape(RAISED, 10));
@@ -1490,24 +1779,33 @@ final class DownloadScreens {
         details.addView(status);
         views.status = status;
 
+        if (!ui.selectingDownloads && job.state == DownloadTasks.State.QUEUED) {
+            line.addView(ui.action("置顶", "优先下载 " + job.title, () -> prioritizeDownload(job.id, "")));
+        }
         if (ui.visibleRemoteDownloads) {
-            if (job.active()) line.addView(ui.action("取消", "取消下载 " + job.title, () -> remoteDownloadAction("cancel", job.id)));
-            else {
+            if (job.active()) {
+                line.addView(ui.action("暂停", "暂停下载 " + job.title, () -> remoteDownloadAction("pause", job.id)));
+                line.addView(ui.action("取消", "取消下载并保留记录 " + job.title, () -> remoteDownloadAction("cancel", job.id)));
+            } else {
                 if (complete && "TIDAL".equals(job.source) && job.track > 0) {
                     line.addView(ui.action("播放", "在远程设备播放 " + job.title, () -> playRemoteDownload(job)));
-                } else if (!complete) line.addView(ui.action(paused ? "继续" : "重试", (paused ? "继续下载 " : "重新下载 ") + job.title,
+                } else if (!complete) line.addView(ui.action(paused ? "继续" : job.state == DownloadTasks.State.CANCELLED ? "重新下载" : "重试", (paused ? "继续下载 " : "重新下载 ") + job.title,
                         () -> remoteDownloadAction("retry", job.id)));
                 if (!complete) line.addView(ui.iconButton("more", "下载选项 " + job.title, () -> remoteFailedOptions(job)));
                 else line.addView(ui.action("移除", "移除下载记录 " + job.title, () -> remoteDownloadAction("remove", job.id)));
             }
         } else if (!ui.selectingDownloads && job.active()) {
-            line.addView(ui.action("取消", "取消下载 " + job.title, () -> {
+            line.addView(ui.action("暂停", "暂停下载 " + job.title, () -> {
+                ui.downloadTasks.pause(job.id);
+                refreshDownloads();
+            }));
+            line.addView(ui.action("取消", "取消下载并保留记录 " + job.title, () -> {
                 ui.downloadTasks.cancel(job.id);
                 refreshDownloads();
             }));
         } else if (!ui.selectingDownloads) {
             if (complete) line.addView(ui.action("播放", "播放已下载歌曲 " + job.title, () -> openDownload(job)));
-            else line.addView(ui.action(paused ? "继续" : "重试", (paused ? "继续下载 " : "重新下载 ") + job.title,
+            else line.addView(ui.action(paused ? "继续" : job.state == DownloadTasks.State.CANCELLED ? "重新下载" : "重试", (paused ? "继续下载 " : "重新下载 ") + job.title,
                     () -> retryDownload(job)));
             Button more = ui.iconButton("more", "下载选项 " + job.title, () -> downloadOptions(job));
             line.addView(more);
@@ -1643,7 +1941,11 @@ final class DownloadScreens {
     String downloadProgress(DownloadTasks.Job job) {
         if (job.state != DownloadTasks.State.TRANSFERRING) return "";
         String transferred = android.text.format.Formatter.formatShortFileSize(ui, Math.max(0, job.bytes));
-        return job.total > 0 ? transferred + " / " + android.text.format.Formatter.formatShortFileSize(ui, job.total) : transferred;
+        String bytesText = job.total > 0 ? transferred + " / " + android.text.format.Formatter.formatShortFileSize(ui, job.total) : transferred;
+        if (job.speedBps > 1024) {
+            bytesText += " · " + size(job.speedBps) + "/s";
+        }
+        return bytesText;
     }
 
     int downloadPercent(DownloadTasks.Job job) {
@@ -1652,10 +1954,15 @@ final class DownloadScreens {
 
     String downloadStatus(DownloadTasks.Job job) {
         switch (job.state) {
-            case QUEUED: return "排队中";
+            case QUEUED: return remoteQueuePaused() ? "已暂停" : "排队中";
             case PREPARING: return "获取下载地址…";
             case WAITING: return "等待系统下载";
-            case TRANSFERRING: return job.total > 0 ? "下载中 · " + downloadPercent(job) + "%" : "下载中";
+            case TRANSFERRING: {
+                String lbl = "uploading".equals(job.stage) ? "上传入库中"
+                        : "tagging".equals(job.stage) ? "写入标签中"
+                        : "remuxing".equals(job.stage) ? "封装无损中" : "下载中";
+                return job.total > 0 ? lbl + " · " + downloadPercent(job) + "%" : lbl;
+            }
             case COMPLETE: return "已完成";
             case CANCELLED: return DownloadTasks.paused(job) ? job.error : "已取消";
             default: return "下载失败";

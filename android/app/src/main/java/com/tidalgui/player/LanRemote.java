@@ -64,12 +64,13 @@ final class LanRemote implements AutoCloseable {
     private final Network network;
     private final int subnetMask;
     private final java.util.Set<Socket> active = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    private final android.net.wifi.WifiManager.WifiLock wifiLock;
     private static final long FILE_LIMIT = 200L * 1024 * 1024;
 
     LanRemote(PlaybackService playback, SharedPreferences settings) throws IOException {
         this.playback = playback;
         this.settings = settings;
-        workers = new ThreadPoolExecutor(8, 24, 30, TimeUnit.SECONDS,
+        workers = new ThreadPoolExecutor(8, 32, 30, TimeUnit.SECONDS,
                 new LinkedBlockingQueue<>(256));
         workers.allowCoreThreadTimeOut(true);
         artworkDir = new File(playback.getCacheDir(), "lan-artwork-v1");
@@ -109,7 +110,7 @@ final class LanRemote implements AutoCloseable {
         server = new ServerSocket();
         try {
             server.setReuseAddress(true);
-            server.bind(new InetSocketAddress(address, settings.getInt("port", 0)), 12);
+            server.bind(new InetSocketAddress(address, settings.getInt("port", 0)), 64);
         } catch (IOException error) {
             server.close();
             throw error;
@@ -138,6 +139,18 @@ final class LanRemote implements AutoCloseable {
             throw error;
         }
         settings.edit().putInt("port", server.getLocalPort()).commit();
+        android.net.wifi.WifiManager.WifiLock lock = null;
+        android.net.wifi.WifiManager wifi = playback.getApplicationContext()
+                .getSystemService(android.net.wifi.WifiManager.class);
+        if (wifi != null) {
+            int mode = android.os.Build.VERSION.SDK_INT >= 29
+                    ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            lock = wifi.createWifiLock(mode, "tidal:lan-remote");
+            lock.setReferenceCounted(false);
+            try { lock.acquire(); } catch (SecurityException ignored) { lock = null; }
+        }
+        wifiLock = lock;
         acceptor = new Thread(this::listen, "tidal-lan-remote");
         acceptor.start();
     }
@@ -233,209 +246,278 @@ final class LanRemote implements AutoCloseable {
     @android.annotation.SuppressLint("ResourceType") // The packaged WebP drawable is served as its original bytes.
     private void serve(Socket socket) {
         try (Socket connection = socket) {
-            connection.setSoTimeout(2500);
+            connection.setTcpNoDelay(true);
             BufferedInputStream in = new BufferedInputStream(connection.getInputStream());
-            long deadline = android.os.SystemClock.elapsedRealtime() + 3500;
-            String[] request = line(in, deadline, 2048).split(" ", -1);
-            if (request.length != 3 || !"HTTP/1.1".equals(request[2])) return;
-            Map<String, String> headers = new HashMap<>();
-            for (int i = 0; ; i++) {
-                String header = line(in, deadline, 16 * 1024);
-                if (header.isEmpty()) break;
-                int colon = header.indexOf(':');
-                if (i >= 32 || colon <= 0) return;
-                String name = header.substring(0, colon).toLowerCase(Locale.ROOT);
-                if (headers.put(name, header.substring(colon + 1).trim()) != null) return;
-            }
-            InetAddress peer = socket.getInetAddress();
-            boolean privatePeer = peer instanceof Inet4Address && peer.isSiteLocalAddress();
-            boolean sameSubnet = privatePeer && ((ipv4(peer) ^ ipv4(server.getInetAddress())) & subnetMask) == 0;
-            if (!privatePeer || (!sameSubnet && !playback.remoteRoutedLan)) {
-                respond(connection, 403, "text/plain; charset=utf-8",
-                        bytes("此设备来自另一个网段。请连接手机所在子网，或在手机局域网遥控设置中允许其他私有网段。"));
-                return;
-            }
-            if (!host.equals(headers.get("host")) || headers.containsKey("transfer-encoding")) {
-                respond(connection, 403, "text/plain", bytes("Invalid host or request"));
-                return;
-            }
-            String origin = headers.get("origin");
-            if (origin != null && !origin.equals("http://" + host)) {
-                respond(connection, 403, "text/plain", bytes("Invalid origin"));
-                return;
-            }
-            String rawPath = request[1];
-            int queryIdx = rawPath.indexOf('?');
-            String cleanPath = queryIdx >= 0 ? rawPath.substring(0, queryIdx) : rawPath;
-
-            if ("GET".equals(request[0]) && "/".equals(cleanPath)) {
-                respond(connection, 200, "text/html; charset=utf-8", page);
-                return;
-            }
-            if ("GET".equals(request[0]) && "/room.webp".equals(cleanPath)) {
-                try (java.io.InputStream room = playback.getResources().openRawResource(R.drawable.listening_room)) {
-                    java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
-                    byte[] buffer = new byte[8192];
-                    for (int count; (count = room.read(buffer)) != -1;) data.write(buffer, 0, count);
-                    respondWithCache(connection, 200, "image/webp", data.toByteArray(), "public, max-age=86400");
-                }
-                return;
-            }
-            if ("GET".equals(request[0]) && "/app.js".equals(cleanPath)) {
-                respondWithCache(connection, 200, "text/javascript; charset=utf-8", script, "no-cache");
-                return;
-            }
-            if ("GET".equals(request[0]) && request[1].startsWith("/api/artwork/")) {
-                try {
-                    long id = Long.parseLong(request[1].substring("/api/artwork/".length()));
-                    byte[] cached = ARTWORK_CACHE.get(id);
-                    if (cached != null) {
-                        if (cached.length == 0) {
-                            respond(connection, 404, "text/plain", bytes("Not found"));
-                            return;
-                        }
-                        respondWithCache(connection, 200, "image/jpeg", cached, "public, max-age=604800, immutable");
-                        return;
-                    }
-                    File artFile = new File(artworkDir, id + ".jpg");
-                    if (artFile.isFile()) {
-                        long len = artFile.length();
-                        if (len == 0) {
-                            ARTWORK_CACHE.put(id, new byte[0]);
-                            respond(connection, 404, "text/plain", bytes("Not found"));
-                            return;
-                        }
-                        if (len <= 512 * 1024) {
-                            byte[] diskBytes = readFile(artFile);
-                            if (diskBytes != null && diskBytes.length > 0) {
-                                ARTWORK_CACHE.put(id, diskBytes);
-                                respondWithCache(connection, 200, "image/jpeg", diskBytes, "public, max-age=604800, immutable");
-                                return;
-                            }
-                        }
-                    }
-                    TidalClient.Track track = onMain(() -> {
-                        TidalClient.Track cur = playback.current();
-                        if (cur != null && cur.id == id) return cur;
-                        return playback.localLibrary.track(id);
-                    });
-                    if (track != null && track.isLocal()) {
-                        byte[] jpeg = ArtworkLoader.localJpeg(playback, track.localUri, 320, 120 * 1024);
-                        if (jpeg != null && jpeg.length > 0) {
-                            ARTWORK_CACHE.put(id, jpeg);
-                            saveArtworkFile(artFile, jpeg);
-                            respondWithCache(connection, 200, "image/jpeg", jpeg, "public, max-age=604800, immutable");
-                            return;
-                        } else {
-                            ARTWORK_CACHE.put(id, new byte[0]);
-                            saveArtworkFile(artFile, new byte[0]);
-                        }
-                    }
-                } catch (Exception ignored) {}
-                respond(connection, 404, "text/plain", bytes("Not found"));
-                return;
-            }
-            if ("POST".equals(request[0]) && "/api/pair".equals(request[1])) {
-                JSONObject payload = readBody(headers, in, deadline, 4096);
-                if (!acceptCode(payload.optString("code"))) {
-                    respond(connection, 401, "application/json; charset=utf-8",
-                            bytes("{\"error\":\"配对码无效或尝试过多，请核对手机上的认证码，稍后重试\"}"));
-                    return;
-                }
-                respond(connection, 200, "application/json; charset=utf-8",
-                        bytes(new JSONObject().put("key", key).toString()));
-                return;
-            }
-            String auth = headers.get("authorization");
-            if (auth == null || !MessageDigest.isEqual(bytes("Bearer " + key), bytes(auth))) {
-                respond(connection, 401, "application/json", bytes("{\"error\":\"配对链接无效或已过期\"}"));
-                return;
-            }
-
-            try {
-                if ("POST".equals(request[0]) && "/api/upload".equals(request[1])) {
-                    requireFiles();
-                    if (!"application/octet-stream".equals(headers.get("content-type"))) throw new IOException("文件请求格式无效");
-                    String length = headers.get("content-length");
-                    long size = length == null ? 0 : Long.parseLong(length);
-                    String raw = headers.get("x-file-name");
-                    if (raw == null) throw new IOException("缺少文件名");
-                    String name = java.net.URLDecoder.decode(raw, "UTF-8");
-                    connection.setSoTimeout(15000);
-                    java.io.InputStream checked = new java.io.FilterInputStream(in) {
-                        @Override public int read(byte[] buffer, int offset, int length) throws IOException {
-                            requireFiles();
-                            return super.read(buffer, offset, length);
-                        }
-                    };
-                    String folder = decodeHeader(headers, "x-upload-folder");
-                    String directory = decodeHeader(headers, "x-upload-directory");
-                    String policy = decodeHeader(headers, "x-upload-conflict");
-                    LocalLibrary.UploadResult result;
-                    synchronized (playback.localLibrary.fileOperations) {
-                        requireFiles();
-                        result = playback.localLibrary.upload(folder, directory, name,
-                                policy.isEmpty() ? "prompt" : policy, checked, size);
-                        if (result.previousId != null) main.post(() -> playback.fileRenamed(result.previousId, result.track));
-                        else if (result.track != null) main.post(playback::libraryChanged);
-                    }
-                    JSONObject payload = result.track == null ? new JSONObject() : fileInfo(result.track);
-                    payload.put("status", result.status);
-                    respond(connection, 200, "application/json; charset=utf-8", bytes(payload.toString()));
-                    return;
-                }
-                if ("GET".equals(request[0]) && request[1].startsWith("/api/file/")) {
-                    requireFiles();
-                    download(connection, Long.parseLong(request[1].substring("/api/file/".length())));
-                    return;
-                }
-                if ("POST".equals(request[0]) && "/api/attachment".equals(request[1])) {
-                    requireFiles();
-                    JSONObject input = readBody(headers, in, deadline, 16 * 1024);
-                    download(connection, attachment(input), null);
-                    return;
-                }
-                JSONObject response;
-                if ("GET".equals(request[0]) && "/api/state".equals(request[1])) {
-                    response = onMain(playback::remoteSnapshot);
-                } else if ("POST".equals(request[0]) && "/api/playlist-import".equals(request[1])) {
-                    requireFiles();
-                    JSONObject playlist = readBody(headers, in, deadline, 512 * 1024);
-                    String name = playlist.getString("name").trim();
-                    LocalMusicFiles.Playlist parsed = LocalMusicFiles.importM3u(
-                            playlist.getString("text"), null, playback.localLibrary.search("", null));
-                    requireFiles();
-                    if (parsed.ids.isEmpty()) throw new IOException("歌单没有匹配到已入库的音频");
-                    String saved = playback.localLibrary.importPlaylist(name, parsed.ids);
-                    main.post(playback::libraryChanged);
-                    response = new JSONObject().put("name", saved).put("missing", parsed.missing);
-                } else if ("POST".equals(request[0]) && "/api/control".equals(request[1])) {
-                    response = command(readBody(headers, in, deadline, 16 * 1024));
-                } else if ("GET".equals(request[0]) && "/api/ai/config".equals(request[1])) {
-                    response = AiProxy.status(playback);
-                } else if ("POST".equals(request[0]) && "/api/ai/config".equals(request[1])) {
-                    response = AiProxy.save(playback, readBody(headers, in, deadline, 4096));
-                } else if ("POST".equals(request[0]) && "/api/ai".equals(request[1])) {
-                    response = AiProxy.chat(playback, readBody(headers, in, deadline, 64 * 1024));
-                } else {
-                    respond(connection, 404, "text/plain", bytes("Not found"));
-                    return;
-                }
-                respond(connection, 200, "application/json; charset=utf-8", bytes(response.toString()));
-            } catch (Exception error) {
-                if (!(error instanceof IOException)) android.util.Log.w("LanRemote", "Request failed", error);
-                String message = error instanceof IOException ? error.getMessage() : "遥控请求失败";
-                JSONObject failure = new JSONObject().put("error", message == null ? "遥控请求失败" : message);
-                respond(connection, 400, "application/json; charset=utf-8", bytes(failure.toString()));
+            for (int count = 0; count < 100 && !server.isClosed(); count++) {
+                connection.setSoTimeout(count == 0 ? 8000 : 15000);
+                if (!serveOne(connection, in, count < 99)) break;
             }
         } catch (Exception ignored) {
-            // Disconnected clients and malformed requests cannot affect playback.
+            // Disconnected clients, idle keep-alive timeouts, and malformed requests cannot affect playback.
         }
+    }
+
+    @android.annotation.SuppressLint("ResourceType")
+    private boolean serveOne(Socket connection, BufferedInputStream in, boolean allowKeepAlive) throws Exception {
+        long deadline = android.os.SystemClock.elapsedRealtime() + 10000;
+        String[] request = line(in, deadline, 2048).split(" ", -1);
+        if (request.length != 3 || !"HTTP/1.1".equals(request[2])) return false;
+        Map<String, String> headers = new HashMap<>();
+        for (int i = 0; ; i++) {
+            String header = line(in, deadline, 16 * 1024);
+            if (header.isEmpty()) break;
+            int colon = header.indexOf(':');
+            if (i >= 64 || colon <= 0) return false;
+            String name = header.substring(0, colon).toLowerCase(Locale.ROOT);
+            String value = header.substring(colon + 1).trim();
+            String existing = headers.put(name, value);
+            if (existing != null) {
+                if ("host".equals(name) || "content-length".equals(name)
+                        || "authorization".equals(name) || "transfer-encoding".equals(name)) {
+                    return false;
+                }
+                headers.put(name, existing + ", " + value);
+            }
+        }
+        boolean hasBody = headers.containsKey("content-length") && !"0".equals(headers.get("content-length"));
+        boolean keepAlive = allowKeepAlive && !"close".equalsIgnoreCase(headers.get("connection"));
+        InetAddress peer = connection.getInetAddress();
+        boolean privatePeer = peer instanceof Inet4Address && peer.isSiteLocalAddress();
+        boolean sameSubnet = privatePeer && ((ipv4(peer) ^ ipv4(server.getInetAddress())) & subnetMask) == 0;
+        if (!privatePeer || (!sameSubnet && !playback.remoteRoutedLan)) {
+            respond(connection, 403, "text/plain; charset=utf-8",
+                    bytes("此设备来自另一个网段。请连接手机所在子网，或在手机局域网遥控设置中允许其他私有网段。"), false);
+            return false;
+        }
+        if (!host.equals(headers.get("host")) || headers.containsKey("transfer-encoding")) {
+            respond(connection, 403, "text/plain", bytes("Invalid host or request"), false);
+            return false;
+        }
+        String origin = headers.get("origin");
+        if (origin != null && !origin.equals("http://" + host)) {
+            respond(connection, 403, "text/plain", bytes("Invalid origin"), false);
+            return false;
+        }
+        String rawPath = request[1];
+        int queryIdx = rawPath.indexOf('?');
+        String cleanPath = queryIdx >= 0 ? rawPath.substring(0, queryIdx) : rawPath;
+
+        if ("GET".equals(request[0]) && "/".equals(cleanPath)) {
+            respond(connection, 200, "text/html; charset=utf-8", page, keepAlive && !hasBody);
+            return keepAlive && !hasBody;
+        }
+        if ("GET".equals(request[0]) && "/room.webp".equals(cleanPath)) {
+            try (java.io.InputStream room = playback.getResources().openRawResource(R.drawable.listening_room)) {
+                java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                for (int count; (count = room.read(buffer)) != -1;) data.write(buffer, 0, count);
+                respondWithCache(connection, 200, "image/webp", data.toByteArray(), "public, max-age=86400", keepAlive && !hasBody);
+            }
+            return keepAlive && !hasBody;
+        }
+        if ("GET".equals(request[0]) && "/app.js".equals(cleanPath)) {
+            respondWithCache(connection, 200, "text/javascript; charset=utf-8", script, "no-cache", keepAlive && !hasBody);
+            return keepAlive && !hasBody;
+        }
+        if ("GET".equals(request[0]) && request[1].startsWith("/api/artwork/")) {
+            try {
+                long id = Long.parseLong(request[1].substring("/api/artwork/".length()));
+                byte[] jpeg = loadLocalArtwork(playback, artworkDir, this::onMain, id);
+                if (jpeg != null && jpeg.length > 0) {
+                    respondWithCache(connection, 200, "image/jpeg", jpeg, "public, max-age=604800, immutable", keepAlive && !hasBody);
+                    return keepAlive && !hasBody;
+                }
+            } catch (Exception ignored) {}
+            respond(connection, 404, "text/plain", bytes("Not found"), keepAlive && !hasBody);
+            return keepAlive && !hasBody;
+        }
+        if ("POST".equals(request[0]) && "/api/pair".equals(request[1])) {
+            JSONObject payload = readBody(headers, in, deadline, 4096);
+            if (!acceptCode(payload.optString("code"))) {
+                respond(connection, 401, "application/json; charset=utf-8",
+                        bytes("{\"error\":\"配对码无效或尝试过多，请核对手机上的认证码，稍后重试\"}"), keepAlive);
+                return keepAlive;
+            }
+            respond(connection, 200, "application/json; charset=utf-8",
+                    bytes(new JSONObject().put("key", key).toString()), keepAlive);
+            return keepAlive;
+        }
+        String auth = headers.get("authorization");
+        if (auth == null || !MessageDigest.isEqual(bytes("Bearer " + key), bytes(auth))) {
+            respond(connection, 401, "application/json", bytes("{\"error\":\"配对链接无效或已过期\"}"), false);
+            return false;
+        }
+
+        boolean bodyConsumed = !hasBody;
+        try {
+            if ("POST".equals(request[0]) && "/api/upload".equals(request[1])) {
+                requireFiles();
+                if (!"application/octet-stream".equals(headers.get("content-type"))) throw new IOException("文件请求格式无效");
+                String length = headers.get("content-length");
+                long size = length == null ? 0 : Long.parseLong(length);
+                String raw = headers.get("x-file-name");
+                if (raw == null) throw new IOException("缺少文件名");
+                String name = java.net.URLDecoder.decode(raw, "UTF-8");
+                connection.setSoTimeout(15000);
+                java.io.InputStream checked = new java.io.FilterInputStream(in) {
+                    @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                        requireFiles();
+                        return super.read(buffer, offset, length);
+                    }
+                };
+                String folder = decodeHeader(headers, "x-upload-folder");
+                String directory = decodeHeader(headers, "x-upload-directory");
+                String policy = decodeHeader(headers, "x-upload-conflict");
+                LocalLibrary.UploadResult result;
+                synchronized (playback.localLibrary.fileOperations) {
+                    requireFiles();
+                    result = playback.localLibrary.upload(folder, directory, name,
+                            policy.isEmpty() ? "prompt" : policy, checked, size);
+                    if (result.previousId != null) main.post(() -> playback.fileRenamed(result.previousId, result.track));
+                    else if (result.track != null) main.post(playback::libraryChanged);
+                }
+                JSONObject payload = result.track == null ? new JSONObject() : fileInfo(result.track);
+                payload.put("status", result.status);
+                respond(connection, 200, "application/json; charset=utf-8", bytes(payload.toString()), false);
+                return false;
+            }
+            if ("GET".equals(request[0]) && request[1].startsWith("/api/file/")) {
+                requireFiles();
+                download(connection, Long.parseLong(request[1].substring("/api/file/".length())));
+                return false;
+            }
+            if ("POST".equals(request[0]) && "/api/attachment".equals(request[1])) {
+                requireFiles();
+                JSONObject input = readBody(headers, in, deadline, 16 * 1024);
+                download(connection, attachment(input), null);
+                return false;
+            }
+            if ("/mcp".equals(cleanPath)) {
+                if (!"POST".equals(request[0])) {
+                    respond(connection, 405, "text/plain", bytes("Method Not Allowed"), false);
+                    return false;
+                }
+                JSONObject message = readBody(headers, in, deadline, 16 * 1024);
+                bodyConsumed = true;
+                JSONObject reply = PlayerMcp.handle(message, input -> "status".equals(input.optString("op"))
+                        ? onMain(playback::remoteSnapshot) : command(input));
+                respond(connection, reply == null ? 202 : 200, "application/json; charset=utf-8",
+                        reply == null ? new byte[0] : bytes(reply.toString()), keepAlive);
+                return keepAlive;
+            }
+            JSONObject response;
+            if ("GET".equals(request[0]) && "/api/state".equals(cleanPath)) {
+                if (parseLongParam(rawPath, "slim", 0L) == 1L) {
+                    response = onMain(playback::remoteStateSlim);
+                } else {
+                    long sinceRev = parseLongParam(rawPath, "rev", -1L);
+                    int sinceIdx = (int) parseLongParam(rawPath, "idx", -1L);
+                    response = onMain(() -> playback.remoteSnapshot(sinceRev, sinceIdx, 200));
+                }
+            } else if ("GET".equals(request[0]) && "/api/queue".equals(cleanPath)) {
+                int offset = (int) parseLongParam(rawPath, "offset", 0L);
+                int limit = (int) parseLongParam(rawPath, "limit", 100L);
+                boolean around = parseLongParam(rawPath, "around", 0L) == 1L;
+                response = onMain(() -> playback.remoteQueuePage(offset, limit, around));
+            } else if ("POST".equals(request[0]) && "/api/playlist-import".equals(request[1])) {
+                requireFiles();
+                JSONObject playlist = readBody(headers, in, deadline, 512 * 1024);
+                bodyConsumed = true;
+                String name = playlist.getString("name").trim();
+                LocalMusicFiles.Playlist parsed = LocalMusicFiles.importM3u(
+                        playlist.getString("text"), null, playback.localLibrary.search("", null));
+                requireFiles();
+                if (parsed.ids.isEmpty()) throw new IOException("歌单没有匹配到已入库的音频");
+                String saved = playback.localLibrary.importPlaylist(name, parsed.ids);
+                main.post(playback::libraryChanged);
+                response = new JSONObject().put("name", saved).put("missing", parsed.missing);
+            } else if ("POST".equals(request[0]) && "/api/control".equals(request[1])) {
+                JSONObject input = readBody(headers, in, deadline, 32 * 1024);
+                bodyConsumed = true;
+                response = command(input);
+            } else if ("GET".equals(request[0]) && "/api/ai/config".equals(request[1])) {
+                response = AiProxy.status(playback);
+            } else if ("POST".equals(request[0]) && "/api/ai/config".equals(request[1])) {
+                JSONObject input = readBody(headers, in, deadline, 4096);
+                bodyConsumed = true;
+                response = AiProxy.save(playback, input);
+            } else if ("POST".equals(request[0]) && "/api/ai".equals(request[1])) {
+                JSONObject input = readBody(headers, in, deadline, 64 * 1024);
+                bodyConsumed = true;
+                response = AiProxy.chat(playback, input);
+            } else {
+                respond(connection, 404, "text/plain", bytes("Not found"), keepAlive && bodyConsumed);
+                return keepAlive && bodyConsumed;
+            }
+            respond(connection, 200, "application/json; charset=utf-8", bytes(response.toString()), keepAlive && bodyConsumed);
+            return keepAlive && bodyConsumed;
+        } catch (Exception error) {
+            if (!(error instanceof IOException)) android.util.Log.w("LanRemote", "Request failed", error);
+            String message = error instanceof IOException ? error.getMessage() : "遥控请求失败";
+            JSONObject failure = new JSONObject().put("error", message == null ? "遥控请求失败" : message);
+            respond(connection, 400, "application/json; charset=utf-8", bytes(failure.toString()), keepAlive && bodyConsumed);
+            return keepAlive && bodyConsumed;
+        }
+    }
+
+    interface MainRunner {
+        <T> T run(Callable<T> action) throws Exception;
+    }
+
+    /** Shared memory + disk cache for 320px local track JPEG covers (used by both LanRemote and CentralRelay). */
+    static byte[] loadLocalArtwork(PlaybackService playback, File artworkDir, MainRunner onMain, long id) throws Exception {
+        byte[] cached = ARTWORK_CACHE.get(id);
+        if (cached != null) return cached.length == 0 ? null : cached;
+        if (!artworkDir.isDirectory()) artworkDir.mkdirs();
+        File artFile = new File(artworkDir, id + ".jpg");
+        if (artFile.isFile()) {
+            long len = artFile.length();
+            if (len == 0) {
+                ARTWORK_CACHE.put(id, new byte[0]);
+                return null;
+            }
+            if (len <= 512 * 1024) {
+                byte[] diskBytes = readFile(artFile);
+                if (diskBytes != null && diskBytes.length > 0) {
+                    ARTWORK_CACHE.put(id, diskBytes);
+                    return diskBytes;
+                }
+            }
+        }
+        TidalClient.Track track = onMain.run(() -> {
+            TidalClient.Track cur = playback.current();
+            if (cur != null && cur.id == id) return cur;
+            return playback.localLibrary.track(id);
+        });
+        if (track != null && track.isLocal()) {
+            byte[] jpeg = ArtworkLoader.localJpeg(playback, track.localUri, 320, 90 * 1024);
+            if (jpeg != null && jpeg.length > 0) {
+                ARTWORK_CACHE.put(id, jpeg);
+                saveArtworkFile(artFile, jpeg);
+                return jpeg;
+            }
+            ARTWORK_CACHE.put(id, new byte[0]);
+            saveArtworkFile(artFile, new byte[0]);
+        }
+        return null;
     }
 
     private static String decodeHeader(Map<String, String> headers, String name) throws IOException {
         String value = headers.get(name);
         return value == null ? "" : java.net.URLDecoder.decode(value, "UTF-8");
+    }
+
+    private static long parseLongParam(String rawPath, String name, long fallback) {
+        int q = rawPath.indexOf('?');
+        if (q < 0) return fallback;
+        String prefix = name + "=";
+        for (String part : rawPath.substring(q + 1).split("&")) {
+            if (part.startsWith(prefix)) {
+                try { return Long.parseLong(part.substring(prefix.length())); }
+                catch (NumberFormatException ignored) { return fallback; }
+            }
+        }
+        return fallback;
     }
 
     private static JSONObject readBody(Map<String, String> headers, BufferedInputStream in, long deadline, int limit)
@@ -459,6 +541,12 @@ final class LanRemote implements AutoCloseable {
 
     private JSONObject command(JSONObject input) throws Exception {
         String operation = input.getString("op");
+        if ("queue".equals(operation)) {
+            int offset = input.optInt("offset", 0);
+            int limit = input.optInt("limit", 100);
+            boolean around = input.optBoolean("aroundCurrent");
+            return onMain(() -> playback.remoteQueuePage(offset, limit, around));
+        }
         if ("play-list".equals(operation)) {
             input.put("action", "play-list");
             return RemoteLibrary.execute(playback, this::onMain, input);
@@ -479,7 +567,8 @@ final class LanRemote implements AutoCloseable {
             requireFiles();
             if ("files".equals(operation)) {
                 org.json.JSONArray files = new org.json.JSONArray();
-                if (!input.optBoolean("rootsOnly")) {
+                // Default to roots-only so growing libraries never trigger multi-MB full dumps.
+                if (!input.optBoolean("rootsOnly", true)) {
                     for (TidalClient.Track track : playback.localLibrary.managedTracks()) files.put(fileInfo(track));
                 }
                 org.json.JSONArray folders = new org.json.JSONArray();
@@ -495,20 +584,9 @@ final class LanRemote implements AutoCloseable {
             }
         }
         if ("add".equals(operation)) {
-            long id = input.getLong("id");
-            TidalClient.Track track;
-            if (id < 0) {
-                track = playback.localLibrary.track(id);
-            } else {
-                if (PureLocal.on()) throw new IOException("该设备处于纯本地模式，只播放本机的歌曲");
-                TidalClient account = onMain(() -> playback.client);
-                if (account == null) throw new IOException("请先登录 TIDAL");
-                track = account.track(id);
-            }
-            return onMain(() -> {
-                playback.enqueue(track, input.optBoolean("next"));
-                return playback.remoteSnapshot();
-            });
+            JSONObject song = new JSONObject().put("action", "song").put("id", input.getLong("id"))
+                    .put("mode", input.optBoolean("next") ? "next" : "add");
+            return RemoteLibrary.execute(playback, this::onMain, song);
         }
         if ("search".equals(operation)) {
             if (PureLocal.on()) throw new IOException("该设备处于纯本地模式，不使用网络");
@@ -522,16 +600,17 @@ final class LanRemote implements AutoCloseable {
             }
             return new JSONObject().put("tracks", results);
         }
+        boolean slim = input.optBoolean("slim");
         return onMain(() -> {
             playback.remoteControl(operation, input);
-            return playback.remoteSnapshot();
+            return slim ? playback.remoteStateSlim() : playback.remoteSnapshot();
         });
     }
 
     private JSONObject fileCommand(String operation, JSONObject input) throws Exception {
         LocalLibrary library = playback.localLibrary;
         if ("file-directory".equals(operation)) {
-            return library.fileDirectory(input.getString("root"), input.getString("path"));
+            return library.fileDirectoryRequest(input);
         }
         if ("file-upload-check".equals(operation)) {
             return new JSONObject().put("conflict", library.uploadConflict(
@@ -616,7 +695,7 @@ final class LanRemote implements AutoCloseable {
         });
         main.post(task);
         try {
-            return task.get(3, TimeUnit.SECONDS);
+            return task.get(6, TimeUnit.SECONDS);
         } catch (java.util.concurrent.ExecutionException error) {
             if (error.getCause() instanceof IOException) throw (IOException) error.getCause();
             throw error;
@@ -674,23 +753,29 @@ final class LanRemote implements AutoCloseable {
         }
     }
 
-    private static void respond(Socket socket, int status, String type, byte[] body) throws IOException {
-        respondWithCache(socket, status, type, body, "no-store");
+    private static void respond(Socket socket, int status, String type, byte[] body, boolean keepAlive) throws IOException {
+        respondWithCache(socket, status, type, body, "no-store", keepAlive);
     }
 
-    private static void respondWithCache(Socket socket, int status, String type, byte[] body, String cache) throws IOException {
+    private static void respondWithCache(Socket socket, int status, String type, byte[] body, String cache, boolean keepAlive) throws IOException {
         String reason = status == 200 ? "OK" : status == 401 ? "Unauthorized" : status == 403 ? "Forbidden"
-                : status == 404 ? "Not Found" : "Bad Request";
+                : status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed"
+                : status == 202 ? "Accepted" : "Bad Request";
+        String connHeader = keepAlive ? "keep-alive\r\nKeep-Alive: timeout=15, max=100" : "close";
         socket.getOutputStream().write(bytes("HTTP/1.1 " + status + " " + reason + "\r\n"
                 + "Content-Type: " + type + "\r\nContent-Length: " + body.length
-                + "\r\nConnection: close\r\nCache-Control: " + cache + "\r\nReferrer-Policy: no-referrer"
+                + "\r\nConnection: " + connHeader + "\r\nCache-Control: " + cache + "\r\nReferrer-Policy: no-referrer"
                 + "\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY"
                 + "\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data: https: http:; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\n\r\n"));
         socket.getOutputStream().write(body);
+        socket.getOutputStream().flush();
     }
 
     @Override public synchronized void close() {
         connectivity.unregisterNetworkCallback(networkWatch);
+        if (wifiLock != null && wifiLock.isHeld()) {
+            try { wifiLock.release(); } catch (RuntimeException ignored) {}
+        }
         try { server.close(); } catch (IOException ignored) {}
         workers.shutdownNow();
         synchronized (active) {

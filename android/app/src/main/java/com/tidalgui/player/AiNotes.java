@@ -38,14 +38,19 @@ final class AiNotes {
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
     }
 
-    private static File file(Context context, String key) {
+    private static File file(Context context, String name) {
         File dir = new File(context.getFilesDir(), "ai");
-        if (!dir.isDirectory() && !dir.mkdirs()) return new File(context.getFilesDir(), key + ".txt");
-        return new File(dir, key + ".txt");
+        if (!dir.isDirectory() && !dir.mkdirs()) return new File(context.getFilesDir(), name);
+        return new File(dir, name);
+    }
+
+    static boolean hasSaved(Context context, String key) {
+        return file(context, key + extension(key)).isFile() || file(context, key + ".txt").isFile();
     }
 
     static String read(Context context, String key) {
-        File f = file(context, key);
+        File f = file(context, key + extension(key));
+        if (!f.isFile()) f = file(context, key + ".txt");
         if (!f.isFile()) return null;
         // java.nio.file needs Android 8; plain streams work on every supported version.
         try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
@@ -58,15 +63,29 @@ final class AiNotes {
         }
     }
 
+    private static String extension(String key) {
+        return key.startsWith("guide-") ? ".lrc" : ".txt";
+    }
+
     static void write(Context context, String key, String value) {
-        File f = file(context, key);
-        File tmp = new File(f.getPath() + ".tmp");
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(value.getBytes(StandardCharsets.UTF_8));
+        try {
+            save(context, key, value);
         } catch (IOException error) {
-            return;
+            android.util.Log.w("AiNotes", "Could not save AI content", error);
         }
-        if (!tmp.renameTo(f)) tmp.delete();
+    }
+
+    static synchronized void save(Context context, String key, String value) throws IOException {
+        File destination = file(context, key + extension(key));
+        android.util.AtomicFile document = new android.util.AtomicFile(destination);
+        FileOutputStream output = document.startWrite();
+        try {
+            output.write(value.getBytes(StandardCharsets.UTF_8));
+            document.finishWrite(output);
+        } catch (IOException error) {
+            document.failWrite(output);
+            throw error;
+        }
     }
 
     private static String chat(Context context, String prompt, double temperature, int maxTokens)
@@ -84,7 +103,44 @@ final class AiNotes {
     }
 
     static String cachedNotes(Context context, TidalClient.Track track) {
-        return read(context, notesKey(track));
+        String text = read(context, notesKey(track));
+        return text == null ? null : plain(text);
+    }
+
+    /**
+     * Notes as plain text even when the model used Markdown anyway: headings and bold marks go,
+     * list marks become 「· 」, and each table row becomes 「· first cell：the rest」.
+     */
+    static String plain(String text) {
+        // Some models put a whole table on one line: split it back into rows first.
+        String rows = text.replaceAll("\\|[ \\t]+\\|(?=[ \\t]*[^|\\s])", "|\n|");
+        StringBuilder out = new StringBuilder();
+        boolean header = true;
+        for (String raw : rows.split("\\r?\\n", -1)) {
+            String line = raw.trim();
+            if (line.startsWith("|") && line.endsWith("|") && line.length() > 1) {
+                String[] cells = line.substring(1, line.length() - 1).split("\\|");
+                boolean rule = true;
+                for (String cell : cells) rule &= cell.trim().matches(":?-{2,}:?");
+                if (rule) continue;
+                if (header) {
+                    header = false;
+                    continue;
+                }
+                StringBuilder rest = new StringBuilder();
+                for (int i = 1; i < cells.length; i++) {
+                    if (cells[i].trim().isEmpty()) continue;
+                    rest.append(rest.length() > 0 ? "；" : "").append(cells[i].trim());
+                }
+                out.append("· ").append(cells[0].trim()).append(rest.length() > 0 ? "：" + rest : "").append('\n');
+                continue;
+            }
+            header = true;
+            line = raw.replaceAll("^\\s*#+\\s*", "").replaceAll("^\\s*[-*•]\\s+", "· ").replace("**", "");
+            if (line.trim().matches("-{3,}|\\*{3,}|_{3,}")) line = "";
+            out.append(line).append('\n');
+        }
+        return out.toString().replaceAll("\n{3,}", "\n\n").trim();
     }
 
     static String notesPrompt(TidalClient.Track track) {
@@ -95,16 +151,44 @@ final class AiNotes {
                 + "【唱片档案】时代与流派渊源、录音与母带制作看点\n"
                 + "【听音指南】声场、三频结像、动态与器乐分离度\n"
                 + "【亮点曲目】2-3 首值得细听的曲目与聆听要点\n"
-                + "用纯文本输出：每部分以【】小标题开头，要点以「· 」开头，不要使用 Markdown 符号（# * 等）。"
-                + "行文沉稳专业，总长度 400-600 字。若对这张专辑不了解，请如实说明并只写能确定的内容。";
+                + "用纯文本输出：每部分以【】小标题开头，要点以「· 」开头，不要使用 Markdown 符号（# * 等），不要使用表格。"
+                + "行文沉稳专业，总长度 400-600 字。若对这张专辑不了解，请如实说明并只写能确定的内容。"
+                + factsBlock(track);
+    }
+
+    /** What the file tags and the source say about the album: facts the model may cite. */
+    static String facts(TidalClient.Track track) {
+        StringBuilder facts = new StringBuilder();
+        String[][] fields = {{"year", "年份"}, {"releaseDate", "发行日期"}, {"date", "发行日期"}, {"genre", "流派"},
+                {"album_artist", "专辑艺人"}, {"composer", "作曲"}, {"label", "厂牌"}, {"copyright", "版权"}};
+        for (String[] field : fields) {
+            String value = track.payload.isNull(field[0]) ? "" : track.payload.optString(field[0]).trim();
+            if (value.isEmpty() || "0".equals(value) || facts.indexOf(field[1] + "：") >= 0) continue;
+            if (value.length() > 80) value = value.substring(0, 80);
+            facts.append(facts.length() > 0 ? "；" : "").append(field[1]).append("：").append(value);
+        }
+        return facts.toString();
+    }
+
+    private static String factsBlock(TidalClient.Track track) {
+        String facts = facts(track);
+        return "\n\n" + (facts.isEmpty() ? "" : "已知资料（来自音乐文件标签或音源，可信）：" + facts + "\n")
+                + "年份、厂牌、录音师、制作人等具体事实，只能写已知资料里有的或你非常确定的；"
+                + "拿不准的一律不写，改为描述可以听到的声音特点。不要编造获奖、销量或轶事。";
+    }
+
+    /** A last line saying what the notes stand on, so readers can tell checked facts from AI prose. */
+    static String sourceLine(TidalClient.Track track) {
+        return facts(track).isEmpty() ? "— 未查到资料，本文由 AI 根据常识撰写，仅供参考"
+                : "— 资料依据：音乐文件标签 / 音源信息；其余内容由 AI 撰写，仅供参考";
     }
 
     /** Generates (blocking) and caches; call off the main thread. */
     static String notes(Context context, TidalClient.Track track) throws IOException, JSONException {
-        String text = chat(context, notesPrompt(track), 0.65, 1500)
-                .replaceAll("(?m)^#+\\s*", "").replace("**", "");
+        String text = plain(chat(context, notesPrompt(track), 0.4, 1500));
         if (text.isEmpty()) throw new IOException("AI 返回内容为空");
-        write(context, notesKey(track), text);
+        text = text + "\n\n" + sourceLine(track);
+        save(context, notesKey(track), text);
         return text;
     }
 
@@ -149,7 +233,7 @@ final class AiNotes {
     /** Generates (blocking) and caches; call off the main thread. */
     static JSONObject insight(Context context, String artist, String album, List<String> titles)
             throws IOException, JSONException {
-        JSONObject data = parseInsight(chat(context, insightPrompt(artist, album, titles), 0.6, 900));
+        JSONObject data = parseInsight(chat(context, insightPrompt(artist, album, titles), 0.4, 900));
         if (data == null) throw new IOException("AI 返回格式无效");
         write(context, insightKey(artist, album), data.toString());
         return data;

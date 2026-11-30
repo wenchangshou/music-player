@@ -8,7 +8,9 @@ import android.content.ServiceConnection;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.view.View;
 
+import androidx.core.content.FileProvider;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.util.UnstableApi;
@@ -17,15 +19,20 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import org.json.JSONObject;
 
 @UnstableApi
 public final class PlaybackSmoke extends Instrumentation {
     private PlaybackService playback;
+    private String scenario;
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        scenario = arguments == null ? null : arguments.getString("scenario");
         start();
     }
 
@@ -33,6 +40,12 @@ public final class PlaybackSmoke extends Instrumentation {
         Bundle result = new Bundle();
         Context context = getTargetContext();
         try {
+            if ("listening-flow".equals(scenario)) {
+                ListeningFlowSmoke.verify(this);
+                result.putString("stream", "Verified album search, local playback, timed lyrics, queue editing and return position.");
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
             Intent launch = new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             MainActivity activity = (MainActivity) startActivitySync(launch);
             CountDownLatch bound = new CountDownLatch(1);
@@ -47,16 +60,29 @@ public final class PlaybackSmoke extends Instrumentation {
                     connection, Context.BIND_AUTO_CREATE);
             if (!bound.await(8, TimeUnit.SECONDS)) throw new AssertionError("Playback service disconnected");
 
-            File audio = new File(context.getCacheDir(), "background-smoke.wav");
-            int samples = 8000 * 40;
-            ByteBuffer data = ByteBuffer.allocate(44 + samples * 2).order(ByteOrder.LITTLE_ENDIAN);
-            data.putInt(0x46464952).putInt(36 + samples * 2).putInt(0x45564157).putInt(0x20746d66);
-            data.putInt(16).putShort((short) 1).putShort((short) 1).putInt(8000).putInt(16000);
-            data.putShort((short) 2).putShort((short) 16).putInt(0x61746164).putInt(samples * 2);
-            try (FileOutputStream out = new FileOutputStream(audio)) { out.write(data.array()); }
+            File sharedCache = new File(context.getCacheDir(), "updates");
+            if (!sharedCache.isDirectory() && !sharedCache.mkdirs()) throw new AssertionError("Cannot create fixture directory");
+            File audio = File.createTempFile("background-smoke-", ".wav", sharedCache);
+            Uri audioUri = FileProvider.getUriForFile(context, context.getPackageName() + ".updates", audio);
+            writeSilentWav(audio);
+
+            if ("pure-local".equals(scenario)) {
+                try {
+                    new PureLocalPlaybackSmoke(this, playback).verify(audioUri);
+                } finally {
+                    runOnMainSync(() -> {
+                        context.unbindService(connection);
+                        activity.finish();
+                    });
+                    audio.delete();
+                }
+                result.putString("stream", "Verified pure-local playback controls, queue navigation and downloaded copies.");
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
 
             runOnMainSync(() -> {
-                playback.player.setMediaItem(new MediaItem.Builder().setUri(Uri.fromFile(audio))
+                playback.player.setMediaItem(new MediaItem.Builder().setUri(audioUri).setMediaId("-1")
                         .setMediaMetadata(new MediaMetadata.Builder().setTitle("Background smoke test").build()).build());
                 playback.player.prepare();
                 playback.player.play();
@@ -81,6 +107,7 @@ public final class PlaybackSmoke extends Instrumentation {
             Thread.sleep(650);
             runOnMainSync(() -> playing[0] = playback.player.isPlaying());
             if (playing[0]) throw new AssertionError("Media session pause did not reach service");
+            verifyClearUpcoming(activity, audioUri);
 
             getUiAutomation().executeShellCommand("cmd media_session dispatch play").close();
             Thread.sleep(650);
@@ -93,11 +120,54 @@ public final class PlaybackSmoke extends Instrumentation {
                 activity.finish();
             });
             audio.delete();
-            result.putString("stream", "Verified playback in background and Android media pause/resume.");
+            result.putString("stream", "Verified background playback, media pause/resume and clearing the paused queue.");
             finish(android.app.Activity.RESULT_OK, result);
         } catch (Throwable error) {
             result.putString("stream", android.util.Log.getStackTraceString(error));
             finish(android.app.Activity.RESULT_CANCELED, result);
         }
+    }
+
+    static void writeSilentWav(File audio) throws java.io.IOException {
+        int samples = 8000 * 40;
+        ByteBuffer data = ByteBuffer.allocate(44 + samples * 2).order(ByteOrder.LITTLE_ENDIAN);
+        data.putInt(0x46464952).putInt(36 + samples * 2).putInt(0x45564157).putInt(0x20746d66);
+        data.putInt(16).putShort((short) 1).putShort((short) 1).putInt(8000).putInt(16000);
+        data.putShort((short) 2).putShort((short) 16).putInt(0x61746164).putInt(samples * 2);
+        try (FileOutputStream out = new FileOutputStream(audio)) { out.write(data.array()); }
+    }
+
+    private void verifyClearUpcoming(MainActivity activity, Uri audioUri) throws Exception {
+        FutureTask<Void> check = new FutureTask<>(() -> {
+            if (activity.remoteScreens.remoteMode()) throw new AssertionError("Select local playback for this test");
+            int originalSize = playback.queue.size();
+            int originalIndex = playback.index;
+            TidalClient.Track current = new TidalClient.Track(new JSONObject().put("id", -1)
+                    .put("local_uri", audioUri.toString()).put("title", "Smoke current"));
+            TidalClient.Track upcoming = new TidalClient.Track(new JSONObject().put("id", -2)
+                    .put("local_uri", audioUri.toString()).put("title", "Smoke next"));
+            long position = playback.player.getCurrentPosition();
+            try {
+                playback.queue.add(current);
+                playback.queue.add(upcoming);
+                playback.index = originalSize;
+                activity.open(Page.PLAYER);
+                activity.playerQueueBtn.performClick();
+                if (activity.page != Page.QUEUE) throw new AssertionError("Player did not open the shared queue");
+                ArrayList<View> matches = new ArrayList<>();
+                activity.content.findViewsWithText(matches, "清空待播", View.FIND_VIEWS_WITH_TEXT);
+                if (matches.size() != 1 || !matches.get(0).performClick()) throw new AssertionError("Missing clear action");
+                if (playback.current() != current || playback.queue.size() != originalSize + 1
+                        || playback.player.getPlayWhenReady() || playback.player.getCurrentPosition() != position) {
+                    throw new AssertionError("Clearing upcoming songs changed the paused track or its position");
+                }
+            } finally {
+                playback.index = originalIndex;
+                while (playback.queue.size() > originalSize) playback.remove(playback.queue.size() - 1);
+            }
+            return null;
+        });
+        runOnMainSync(check);
+        check.get();
     }
 }

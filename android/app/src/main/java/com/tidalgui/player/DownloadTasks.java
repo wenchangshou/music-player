@@ -25,6 +25,10 @@ final class DownloadTasks {
     static final int HIGHEST = 4;
     static final String[] QUALITY_NAMES = {"High", "Low", "Low 96k", "Max", "最高可用（Max 或 High）"};
 
+    private static String catalogueSource(long id) {
+        return NeteaseClient.owns(id) ? "网易云" : QobuzClient.owns(id) ? "Qobuz" : "TIDAL";
+    }
+
     static final class QualityUnavailable extends IOException {
         QualityUnavailable(String reason) { super(reason); }
     }
@@ -185,6 +189,12 @@ final class DownloadTasks {
         /** Album cover: a TIDAL image id or a NetEase image URL. */
         String cover = "";
         String resolution = "";
+        /** Server transfer stage (downloading / remuxing / tagging / uploading / resolving). */
+        String stage = "";
+        /** Server-reported real-time transfer rate in bytes/sec (0 when unavailable). */
+        long speedBps;
+        /** Target storage label on remote media server. */
+        String targetLabel = "";
         boolean verifiedLossless;
         boolean checkedDash;
         /**
@@ -207,6 +217,11 @@ final class DownloadTasks {
         String composer = "";
         String lyricist = "";
         String producer = "";
+        String work = "";
+        String part = "";
+        String conductor = "";
+        String ensemble = "";
+        String discSubtitle = "";
         String batch = "";
         int order = Integer.MAX_VALUE;
         boolean hidden;
@@ -218,8 +233,9 @@ final class DownloadTasks {
         long total = -1;
         /** When the download last ended (completed, failed or cancelled), epoch millis; 0 while running. */
         long finished;
+        long priority;
         Uri document;
-        Future<?> worker;
+        java.util.concurrent.FutureTask<Void> worker;
         int attempt;
 
         Job(String id, long track, String title, String artist, String source, int quality, Uri directory) {
@@ -230,6 +246,14 @@ final class DownloadTasks {
             this.source = source;
             this.quality = quality;
             this.directory = directory;
+        }
+
+        boolean matchesCatalogue(long catalogueId) {
+            if (catalogueId <= 0 || !source.equals(catalogueSource(catalogueId))) return false;
+            if (track == catalogueId) return true;
+            // Old Qobuz downloads and saved queues used a different offset for the same recording.
+            return QobuzClient.owns(catalogueId) && QobuzClient.owns(track)
+                    && QobuzClient.nativeId(track) == QobuzClient.nativeId(catalogueId);
         }
 
         Job(JSONObject saved) {
@@ -247,13 +271,18 @@ final class DownloadTasks {
             cover = saved.optString("cover");
             totalTracks = saved.optInt("totalTracks");
             date = saved.optString("date");
-            description = saved.optString("description");
+            description = state == State.COMPLETE ? "" : saved.optString("description");
             label = saved.optString("label");
             copyright = saved.optString("copyright");
             upc = saved.optString("upc");
             composer = saved.optString("composer");
             lyricist = saved.optString("lyricist");
             producer = saved.optString("producer");
+            work = saved.optString("work");
+            part = saved.optString("part");
+            conductor = saved.optString("conductor");
+            ensemble = saved.optString("ensemble");
+            discSubtitle = saved.optString("discSubtitle");
             resolution = saved.optString("resolution");
             verifiedLossless = saved.optBoolean("verifiedLossless");
             checkedDash = saved.optBoolean("checkedDash");
@@ -265,24 +294,54 @@ final class DownloadTasks {
             order = saved.optInt("order", Integer.MAX_VALUE);
             hidden = saved.optBoolean("hidden");
             finished = saved.optLong("finished");
+            priority = saved.optLong("priority");
+        }
+
+        private static void putNonEmpty(JSONObject out, String key, String value) throws Exception {
+            if (value != null && !value.isEmpty()) out.put(key, value);
         }
 
         JSONObject json() throws Exception {
-            return new JSONObject().put("id", id).put("track", track).put("title", title).put("artist", artist)
-                    .put("source", source).put("quality", quality).put("directory", directory == null ? "" : directory.toString())
-                    .put("state", state.name()).put("error", error).put("systemId", systemId)
-                    .put("document", document == null ? "" : document.toString())
-                    .put("albumId", albumId).put("albumTitle", albumTitle).put("batch", batch)
-                    .put("albumArtist", albumArtist).put("version", version).put("cover", cover).put("totalTracks", totalTracks).put("date", date)
-                    .put("description", description).put("label", label).put("copyright", copyright).put("upc", upc)
-                    .put("composer", composer).put("lyricist", lyricist).put("producer", producer)
-                    .put("resolution", resolution).put("verifiedLossless", verifiedLossless).put("checkedDash", checkedDash).put("number", number)
-                    .put("disc", disc).put("volumes", volumes)
-                    .put("order", order).put("hidden", hidden).put("adopted", adopted).put("finished", finished);
+            JSONObject out = new JSONObject().put("id", id).put("track", track).put("title", title).put("artist", artist)
+                    .put("source", source).put("quality", quality)
+                    .put("state", state.name()).put("systemId", systemId)
+                    .put("totalTracks", totalTracks)
+                    .put("verifiedLossless", verifiedLossless).put("checkedDash", checkedDash)
+                    .put("number", number).put("disc", disc).put("volumes", volumes)
+                    .put("order", order).put("hidden", hidden).put("adopted", adopted).put("finished", finished)
+                    .put("priority", priority);
+            putNonEmpty(out, "directory", directory == null ? "" : directory.toString());
+            putNonEmpty(out, "error", error);
+            putNonEmpty(out, "document", document == null ? "" : document.toString());
+            putNonEmpty(out, "albumId", albumId);
+            putNonEmpty(out, "albumTitle", albumTitle);
+            putNonEmpty(out, "batch", batch);
+            putNonEmpty(out, "albumArtist", albumArtist);
+            putNonEmpty(out, "version", version);
+            putNonEmpty(out, "cover", cover);
+            putNonEmpty(out, "date", date);
+            if (state != State.COMPLETE) putNonEmpty(out, "description", description);
+            putNonEmpty(out, "label", label);
+            putNonEmpty(out, "copyright", copyright);
+            putNonEmpty(out, "upc", upc);
+            putNonEmpty(out, "composer", composer);
+            putNonEmpty(out, "lyricist", lyricist);
+            putNonEmpty(out, "producer", producer);
+            putNonEmpty(out, "work", work);
+            putNonEmpty(out, "part", part);
+            putNonEmpty(out, "conductor", conductor);
+            putNonEmpty(out, "ensemble", ensemble);
+            putNonEmpty(out, "discSubtitle", discSubtitle);
+            putNonEmpty(out, "resolution", resolution);
+            return out;
         }
 
         boolean active() {
             return state == State.QUEUED || state == State.PREPARING || state == State.TRANSFERRING || state == State.WAITING;
+        }
+
+        boolean running() {
+            return state == State.PREPARING || state == State.TRANSFERRING;
         }
 
         static Uri parse(String uri) { return uri.isEmpty() ? null : Uri.parse(uri); }
@@ -307,24 +366,51 @@ final class DownloadTasks {
 
     private final Context context;
     private final SharedPreferences preferences;
+    private final java.io.File storeFile;
     private final DownloadManager system;
     /** Songs downloaded at the same time; the user picks 1–{@link #MAX_PARALLEL} in settings. */
     static final int MAX_PARALLEL = 5;
     private static final String PARALLEL = "parallel_downloads";
     private final java.util.concurrent.ThreadPoolExecutor queue;
+    private final java.util.concurrent.LinkedBlockingDeque<Runnable> waiting = new java.util.concurrent.LinkedBlockingDeque<>();
+    private long nextPriority;
     private final Map<String, Job> jobs = new LinkedHashMap<>();
 
     private DownloadTasks(Context context) {
         this.context = context;
         preferences = context.getSharedPreferences("music_downloads", Context.MODE_PRIVATE);
+        storeFile = new java.io.File(context.getFilesDir(), "music_downloads.json");
+        revision = preferences.getLong("revision", storeFile.exists() ? storeFile.lastModified() : 1L);
         int parallel = Math.max(1, Math.min(MAX_PARALLEL, preferences.getInt(PARALLEL, 3)));
         queue = new java.util.concurrent.ThreadPoolExecutor(parallel, parallel, 30, TimeUnit.SECONDS,
-                new java.util.concurrent.LinkedBlockingQueue<>());
+                waiting);
         queue.allowCoreThreadTimeOut(true);
         system = context.getSystemService(DownloadManager.class);
-        boolean interrupted = false;
+        java.util.concurrent.CountDownLatch lockAcquired = new java.util.concurrent.CountDownLatch(1);
+        new Thread(() -> {
+            synchronized (DownloadTasks.this) {
+                lockAcquired.countDown();
+                loadInitialLocked();
+            }
+        }, "downloads-load").start();
         try {
-            JSONArray saved = new JSONArray(preferences.getString("jobs", "[]"));
+            lockAcquired.await();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void loadInitialLocked() {
+        boolean interrupted = false;
+        boolean fromLegacy = false;
+        try {
+            JSONArray saved;
+            if (storeFile.exists()) {
+                saved = new JSONArray(readUtf8(storeFile));
+            } else {
+                fromLegacy = preferences.contains("jobs");
+                saved = new JSONArray(preferences.getString("jobs", "[]"));
+            }
             for (int i = 0; i < saved.length(); i++) {
                 Job job = new Job(saved.getJSONObject(i));
                 if (job.active() && job.systemId == 0) {
@@ -335,9 +421,10 @@ final class DownloadTasks {
                     interrupted = true;
                 }
                 jobs.put(job.id, job);
+                nextPriority = Math.max(nextPriority, job.priority);
             }
         } catch (Exception ignored) { /* Keep previously decoded jobs. */ }
-        if (interrupted) save();
+        if (interrupted || fromLegacy) save();
     }
 
     /** What has been downloaded, for marking songs and albums in lists so they are not fetched twice. */
@@ -354,14 +441,10 @@ final class DownloadTasks {
         /** Songs of each local album by album title and album artist. */
         private final Map<String, Integer> namedAlbums = new java.util.HashMap<>();
 
-        private static String source(TidalClient.Track track) {
-            return track.isNetease() ? "网易云" : track.isQobuz() ? "Qobuz" : "TIDAL";
-        }
-
         /** "已下载 · Max", "本地已有", or null when the song is on neither list. */
         String label(TidalClient.Track track) {
             if (track.isLocal()) return null;
-            String quality = tracks.get(source(track) + ":" + track.id);
+            String quality = tracks.get(catalogueSource(track.id) + ":" + track.id);
             if (quality != null) return quality.isEmpty() ? "已下载" : "已下载 · " + quality;
             for (String key : nameKeys(track)) {
                 String lengths = named.get(key);
@@ -545,6 +628,9 @@ final class DownloadTasks {
 
     private Downloaded downloadedCache;
     private String downloadedStamp = "";
+    private Downloaded libraryIndexCache;
+    private long libraryIndexRevision = Long.MIN_VALUE;
+    private LocalLibrary libraryIndexSource;
 
     /**
      * Saved songs: the download records plus, for files saved some other way or before records
@@ -565,7 +651,17 @@ final class DownloadTasks {
                 result.albums.put(albumKey, count == null ? 1 : count + 1);
             }
         }
-        if (library != null) result.addLibrary(library.search("", null));
+        if (library != null) {
+            if (libraryIndexCache == null || libraryIndexRevision != libraryRevision || libraryIndexSource != library) {
+                Downloaded index = new Downloaded();
+                index.addLibrary(library.search("", null));
+                libraryIndexCache = index;
+                libraryIndexRevision = libraryRevision;
+                libraryIndexSource = library;
+            }
+            result.named.putAll(libraryIndexCache.named);
+            result.namedAlbums.putAll(libraryIndexCache.namedAlbums);
+        }
         downloadedCache = result;
         downloadedStamp = stamp;
         return result;
@@ -574,9 +670,13 @@ final class DownloadTasks {
     private LocalLibrary library;
 
     /** The local music library, consulted so songs already on the phone are not downloaded again. */
-    synchronized void attach(LocalLibrary library) {
-        this.library = library;
-        checkFiles();
+    void attach(LocalLibrary library) {
+        checker.submit(() -> {
+            synchronized (DownloadTasks.this) {
+                this.library = library;
+            }
+            checkFiles();
+        });
     }
 
     private final ExecutorService checker = java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -645,6 +745,14 @@ final class DownloadTasks {
     synchronized long revision() {
         refreshActive();
         return revision;
+    }
+
+    synchronized boolean hasActive() {
+        refreshActive();
+        for (Job job : jobs.values()) {
+            if (job.active()) return true;
+        }
+        return false;
     }
 
     synchronized int add(List<TidalClient.Track> tracks, String source, int quality, Uri directory, Resolve resolve) {
@@ -780,7 +888,8 @@ final class DownloadTasks {
         return null;
     }
 
-    private boolean openable(Uri uri) {
+    boolean openable(Uri uri) {
+        if (uri == null) return false;
         try (android.content.res.AssetFileDescriptor file = context.getContentResolver().openAssetFileDescriptor(uri, "r")) {
             return file != null;
         } catch (Exception missing) {
@@ -807,6 +916,23 @@ final class DownloadTasks {
         job.date = releaseDate(track, album);
         job.batch = batch;
         job.order = album == null ? track.payload.optInt("trackNumber", Integer.MAX_VALUE) : index;
+        if (track.payload != null) {
+            if (job.composer.isEmpty()) job.composer = track.payload.optString("composer").trim();
+            if (job.label.isEmpty()) job.label = track.payload.optString("label").trim();
+            if (job.work.isEmpty()) job.work = track.payload.optString("work").trim();
+            if (job.part.isEmpty()) job.part = track.payload.optString("part").trim();
+            if (job.conductor.isEmpty()) job.conductor = track.payload.optString("conductor").trim();
+            if (job.ensemble.isEmpty()) job.ensemble = track.payload.optString("ensemble").trim();
+            if (job.discSubtitle.isEmpty()) job.discSubtitle = track.payload.optString("disc_subtitle").trim();
+        }
+        if (ClassicalMeta.isClassical(track)) {
+            ClassicalMeta.ParsedWork pw = ClassicalMeta.parse(track);
+            if (job.work.isEmpty() && pw.multiMovementCandidate) job.work = pw.work;
+            if (job.part.isEmpty() && !pw.movement.isEmpty()) job.part = pw.movement;
+            if (job.conductor.isEmpty()) job.conductor = pw.conductor;
+            if (job.ensemble.isEmpty()) job.ensemble = pw.ensemble;
+            if (job.composer.isEmpty() && !pw.composer.isEmpty()) job.composer = pw.composer;
+        }
     }
 
     synchronized void retry(String id, Uri directory, Resolve resolve) {
@@ -1088,7 +1214,7 @@ final class DownloadTasks {
         Uri file = available(job);
         if (file == null) return;
         int attempt = job.attempt;
-        queue.submit(() -> {
+        queue.submit(() -> PlayerNetwork.download(job.source, () -> {
             boolean tagged;
             try (java.io.InputStream input = context.getContentResolver().openInputStream(file)) {
                 tagged = input == null || AudioTags.complete(input);
@@ -1108,7 +1234,7 @@ final class DownloadTasks {
                 reset(job, job.directory, resolve);
                 save();
             }
-        });
+        }));
     }
 
     private void reset(Job job, Uri directory, Resolve resolve) {
@@ -1133,7 +1259,10 @@ final class DownloadTasks {
             job.worker = null;
             return;
         }
-        job.worker = queue.submit(() -> run(job, attempt, resolve));
+        job.worker = new java.util.concurrent.FutureTask<>(
+                () -> PlayerNetwork.download(job.source, () -> run(job, attempt, resolve)), null);
+        queue.execute(job.worker);
+        if (job.priority > 0 && waiting.remove(job.worker)) waiting.addFirst(job.worker);
     }
 
     private void run(Job job, int attempt, Resolve resolve) {
@@ -1142,7 +1271,7 @@ final class DownloadTasks {
             if (!current(job, attempt)) return;
             directory = job.directory;
             job.state = State.PREPARING;
-            save();
+            saveSoon();
         }
         try {
             if (adoptSaved(job, attempt, directory, resolve)) return;
@@ -1155,14 +1284,14 @@ final class DownloadTasks {
                 job.resolution = audio.resolution;
                 job.verifiedLossless = requiresLossless(job.quality);
                 job.checkedDash = true;
-                save();
+                saveSoon();
             }
             final MusicDownload.Transfer result = MusicDownload.save(context, job, audio, directory, new MusicDownload.Progress() {
                         @Override public void created(Uri document) throws IOException {
                             synchronized (DownloadTasks.this) {
                                 if (!current(job, attempt)) throw new IOException("下载已取消");
                                 job.document = document;
-                                save();
+                                saveSoon();
                             }
                         }
 
@@ -1183,7 +1312,10 @@ final class DownloadTasks {
                 job.systemId = result.systemId;
                 job.document = result.document;
                 job.state = result.document == null ? State.WAITING : State.COMPLETE;
-                if (job.state == State.COMPLETE) revision++;
+                if (job.state == State.COMPLETE) {
+                    job.description = "";
+                    revision++;
+                }
                 save();
             }
             Uri replaced = job.replaces;
@@ -1375,7 +1507,7 @@ final class DownloadTasks {
     /** The error of downloads paused by pure local mode; they continue when it is turned off. */
     static final String HELD = "纯本地模式，已暂停";
 
-    /** The error of downloads the user paused with 「全部暂停」. */
+    /** The reason stored for downloads the user paused. */
     static final String PAUSED = "已暂停";
 
     /** Paused by the user or by pure local mode: not a failure, continues with 「全部继续」. */
@@ -1385,11 +1517,14 @@ final class DownloadTasks {
 
     /** Pause every unfinished download for pure local mode. Returns how many were paused. */
     synchronized int hold() {
+        // A system download may have finished while the downloads page was closed.
+        refreshActive();
         return hold(HELD);
     }
 
     /** 「全部暂停」: stop every unfinished download, to continue later with {@link #resumeAll}. */
     synchronized int pauseAll() {
+        refreshActive();
         return hold(PAUSED);
     }
 
@@ -1397,8 +1532,7 @@ final class DownloadTasks {
         int held = 0;
         for (Job job : jobs.values()) {
             if (!job.active()) continue;
-            cancel(job.id);
-            job.error = reason;
+            stop(job, reason);
             held++;
         }
         if (held > 0) save();
@@ -1427,17 +1561,55 @@ final class DownloadTasks {
         return resumed;
     }
 
+    synchronized int prioritize(String id, String batch) {
+        List<Job> moved = new ArrayList<>();
+        for (Job job : jobs.values()) {
+            boolean matches = batch.isEmpty() ? job.id.equals(id) : job.batch.equals(batch);
+            if (matches && job.state == State.QUEUED && job.worker != null && waiting.remove(job.worker)) {
+                moved.add(job);
+            }
+        }
+        if (moved.isEmpty()) return 0;
+        if (!batch.isEmpty()) moved.sort(java.util.Comparator.comparingInt(job -> job.order));
+        long priority = ++nextPriority;
+        for (int i = moved.size() - 1; i >= 0; i--) {
+            Job job = moved.get(i);
+            job.priority = priority;
+            waiting.addFirst(job.worker);
+        }
+        save();
+        return moved.size();
+    }
+
+    synchronized void pause(String id) {
+        stop(id, PAUSED);
+    }
+
     synchronized void cancel(String id) {
+        stop(id, "");
+    }
+
+    private void stop(String id, String reason) {
+        refreshActive();
         Job job = jobs.get(id);
         if (job == null || !job.active()) return;
+        stop(job, reason);
+        save();
+    }
+
+    private void stop(Job job, String reason) {
         job.attempt++;
-        if (job.worker != null) job.worker.cancel(true);
+        if (job.worker != null) {
+            waiting.remove(job.worker);
+            job.worker.cancel(true);
+            job.worker = null;
+        }
         if (job.systemId > 0) system.remove(job.systemId);
         job.systemId = 0;
         deleteDocument(job.document);
         job.document = null;
         job.state = State.CANCELLED;
-        save();
+        job.error = reason;
     }
 
     synchronized boolean remove(String id, boolean deleteFile) {
@@ -1457,6 +1629,34 @@ final class DownloadTasks {
     synchronized TidalClient.Track playable(String id) {
         Job job = jobs.get(id);
         return job == null ? null : playable(job);
+    }
+
+    /** A completed, readable copy of this catalogue recording. Call on a worker thread. */
+    TidalClient.Track playableCopy(TidalClient.Track track) {
+        if (track == null || track.isLocal() || track.isWebdav() || track.isSmb()) return null;
+        return playableCopy(track.id);
+    }
+
+    /** Uses the ID stored on Track, including the source offset for NetEase and Qobuz. */
+    TidalClient.Track playableCopy(long catalogueId) {
+        if (catalogueId <= 0) return null;
+        List<Job> candidates = new ArrayList<>();
+        synchronized (this) {
+            boolean systemPending = false;
+            for (Job job : jobs.values()) {
+                if (!job.matchesCatalogue(catalogueId)) continue;
+                candidates.add(job);
+                if (job.active() && job.systemId > 0) systemPending = true;
+            }
+            if (systemPending) refreshActive();
+        }
+        // Prefer the last recorded copy. Older qualities and files hidden only from the
+        // download list can still play if a later copy was deleted or lost its permission.
+        for (int i = candidates.size() - 1; i >= 0; i--) {
+            TidalClient.Track local = playable(candidates.get(i));
+            if (local != null) return local;
+        }
+        return null;
     }
 
     synchronized List<OfflineAlbum> offlineAlbums() {
@@ -1491,20 +1691,32 @@ final class DownloadTasks {
     }
 
     private TidalClient.Track playable(Job job) {
-        if (job.state != State.COMPLETE) return null;
-        Uri uri = available(job);
+        Uri document;
+        long systemId;
+        String albumTitle;
+        synchronized (this) {
+            if (job.state != State.COMPLETE || jobs.get(job.id) != job) return null;
+            document = job.document;
+            systemId = job.systemId;
+            albumTitle = job.albumTitle;
+        }
+        Uri uri = available(document, systemId);
         if (uri == null) return null;
         try {
-            return LocalLibrary.downloaded(context, uri, job.title, job.artist, job.albumTitle);
+            return LocalLibrary.downloaded(context, uri, job.title, job.artist, albumTitle);
         } catch (Exception ignored) {
             return null;
         }
     }
 
     private Uri available(Job job) {
+        return available(job.document, job.systemId);
+    }
+
+    private Uri available(Uri document, long systemId) {
         try {
-            Uri uri = job.document != null ? job.document
-                    : job.systemId > 0 ? system.getUriForDownloadedFile(job.systemId) : null;
+            Uri uri = document != null ? document
+                    : systemId > 0 ? system.getUriForDownloadedFile(systemId) : null;
             if (uri == null) return null;
             try (android.content.res.AssetFileDescriptor file = context.getContentResolver().openAssetFileDescriptor(uri, "r")) {
                 return file == null ? null : uri;
@@ -1531,6 +1743,7 @@ final class DownloadTasks {
             item.batch = job.batch;
             item.order = job.order;
             item.finished = job.finished;
+            item.priority = job.priority;
             item.cover = job.cover;
             copy.add(0, item);
         }
@@ -1589,16 +1802,90 @@ final class DownloadTasks {
         catch (Exception error) { return false; }
     }
 
+    private final Object saveLock = new Object();
+    private final java.util.concurrent.ScheduledExecutorService saver =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "downloads-save");
+                thread.setPriority(Thread.MIN_PRIORITY);
+                thread.setDaemon(true);
+                return thread;
+            });
+    private java.util.concurrent.ScheduledFuture<?> pendingSave;
+
     private void save() {
-        JSONArray data = new JSONArray();
-        long now = System.currentTimeMillis();
-        for (Job job : jobs.values()) {
-            if (job.active()) job.finished = 0;
-            else if (job.finished == 0) job.finished = now;
+        bumpPersistedRevision();
+        scheduleSave(150);
+    }
+
+    private void saveSoon() {
+        bumpPersistedRevision();
+        scheduleSave(600);
+    }
+
+    private void bumpPersistedRevision() {
+        long next;
+        synchronized (this) {
+            next = ++revision;
         }
-        try {
-            for (Job job : jobs.values()) data.put(job.json());
-            preferences.edit().putString("jobs", data.toString()).apply();
-        } catch (Exception ignored) { }
+        preferences.edit().putLong("revision", next).apply();
+    }
+
+    private void scheduleSave(long delayMs) {
+        synchronized (saveLock) {
+            if (pendingSave != null) pendingSave.cancel(false);
+            pendingSave = saver.schedule(this::persistSnapshot, delayMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private void persistSnapshot() {
+        List<JSONObject> encoded = new ArrayList<>();
+        synchronized (this) {
+            long now = System.currentTimeMillis();
+            for (Job job : jobs.values()) {
+                if (job.active()) job.finished = 0;
+                else if (job.finished == 0) job.finished = now;
+            }
+            try {
+                for (Job job : jobs.values()) encoded.add(job.json());
+            } catch (Exception ignored) {
+                return;
+            }
+        }
+        java.io.File tmp = new java.io.File(storeFile.getParentFile(), storeFile.getName() + ".tmp");
+        try (java.io.BufferedWriter writer = new java.io.BufferedWriter(
+                new java.io.OutputStreamWriter(new java.io.FileOutputStream(tmp), java.nio.charset.StandardCharsets.UTF_8), 32768)) {
+            writer.write('[');
+            for (int i = 0; i < encoded.size(); i++) {
+                if (i > 0) writer.write(',');
+                writer.write(encoded.get(i).toString());
+            }
+            writer.write(']');
+        } catch (IOException failed) {
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(storeFile)) {
+            storeFile.delete();
+            if (!tmp.renameTo(storeFile)) {
+                tmp.delete();
+                return;
+            }
+        }
+        if (preferences.contains("jobs")) {
+            preferences.edit().remove("jobs").apply();
+        }
+    }
+
+    private static String readUtf8(java.io.File file) throws IOException {
+        byte[] bytes = new byte[(int) file.length()];
+        int offset = 0;
+        try (java.io.FileInputStream input = new java.io.FileInputStream(file)) {
+            while (offset < bytes.length) {
+                int read = input.read(bytes, offset, bytes.length - offset);
+                if (read < 0) break;
+                offset += read;
+            }
+        }
+        return new String(bytes, 0, offset, java.nio.charset.StandardCharsets.UTF_8);
     }
 }

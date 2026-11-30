@@ -18,7 +18,7 @@ import java.util.concurrent.Future;
 
 /**
  * Lyrics for songs of the local music library: saved as a .lrc named after the song, next to it,
- * where players such as Shanling's look. Found on TIDAL or NetEase by title, artist and length,
+ * where players such as Shanling's look. Found on TIDAL, LRCLIB or NetEase by title, artist and length,
  * either for all songs without lyrics ("补全歌词") or picked by hand from the search results.
  */
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
@@ -142,13 +142,25 @@ final class LyricsFill {
         return !song.payload.optString("lrc_uri").isEmpty() || !song.payload.optString("lrc_url").isEmpty();
     }
 
-    /** TIDAL and NetEase results for the song, matching ones (same title, artist and length) first. */
+    /** TIDAL, LRCLIB and NetEase results for the song, matching ones (same title, artist and length) first. */
     List<Candidate> candidates(TidalClient.Track song) throws Exception {
+        return candidates(song, null, null);
+    }
+
+    /**
+     * Same as {@link #candidates(TidalClient.Track)}, allowing the user to override the search
+     * title and/or artist (e.g. stripping tags, fixing typos, or clearing artist to broaden results).
+     */
+    List<Candidate> candidates(TidalClient.Track song, String customTitle, String customArtist) throws Exception {
         if (PureLocal.on()) throw new IOException("纯本地模式下不联网查找歌词");
-        String title = DownloadTasks.fileTitle(song.title);
-        String query = (title + " " + song.artist).trim();
+        String title = (customTitle != null && !customTitle.trim().isEmpty())
+                ? customTitle.trim() : DownloadTasks.fileTitle(song.title);
+        String artist = customArtist != null
+                ? customArtist.trim() : (song.artist == null ? "" : song.artist.trim());
+        String query = (title + " " + artist).trim();
+        if (query.isEmpty()) throw new IOException("请输入歌曲名或关键词");
         List<String> keys = new ArrayList<>();
-        String key = DownloadTasks.nameKey(title, song.artist);
+        String key = DownloadTasks.nameKey(title, artist);
         if (key != null) keys.add(simplified(key));
         long length = DownloadTasks.length(song);
         List<Candidate> matching = new ArrayList<>();
@@ -161,12 +173,16 @@ final class LyricsFill {
                 // NetEase may still have it.
             }
         }
+        // Chinese titles try NetEase before LRCLIB, others the other way round.
+        boolean chinese = HAN.matcher(title + artist).find();
+        if (!chinese) addLrcLib(title, artist, keys, length, matching, others);
         try {
             NeteaseClient netease = playback.netease();
             if (netease != null) add(netease.search(query, 0), "网易云", keys, length, matching, others);
         } catch (Exception unavailable) {
-            // TIDAL may have had it.
+            // TIDAL or LRCLIB may have had it.
         }
+        if (chinese) addLrcLib(title, artist, keys, length, matching, others);
         // Same album first: a studio recording before its live version when lengths are unknown.
         String album = simplified(DownloadTasks.nameKey(song.album, "album"));
         if (album != null) {
@@ -176,6 +192,17 @@ final class LyricsFill {
         }
         matching.addAll(others);
         return matching;
+    }
+
+    private static final java.util.regex.Pattern HAN = java.util.regex.Pattern.compile("[\\u3400-\\u9fff]");
+
+    private static void addLrcLib(String title, String artist, List<String> keys, long length,
+                                  List<Candidate> matching, List<Candidate> others) {
+        try {
+            add(LrcLib.search(title, artist == null ? "" : artist), LrcLib.SOURCE, keys, length, matching, others);
+        } catch (Exception unavailable) {
+            // The other sources may have it.
+        }
     }
 
     private static Object toSimplified;
@@ -203,9 +230,10 @@ final class LyricsFill {
         }
     }
 
-    /** {"synced": LRC or "", "plain": text or ""} of one TIDAL or NetEase song. */
+    /** {"synced": LRC or "", "plain": text or ""} of one TIDAL, LRCLIB or NetEase song. */
     JSONObject fetch(String source, long id) throws Exception {
         if (PureLocal.on()) throw new IOException("纯本地模式下不联网查找歌词");
+        if (LrcLib.SOURCE.equals(source)) return LrcLib.lyrics(id);
         JSONObject words;
         if ("网易云".equals(source) || NeteaseClient.owns(id)) {
             words = playback.netease().lyrics(id);
@@ -232,6 +260,14 @@ final class LyricsFill {
 
     /** Save lyrics as the song's .lrc, replacing an earlier one. Remote songs get the file beside them. */
     void save(TidalClient.Track song, String lyrics) throws Exception {
+        if (song.isWebdav() && MediaServerClient.isMediaServerStreamUrl(playback, song.webdavUrl)) {
+            String dest = MediaServerClient.saveLyrics(playback, song.id, lyrics);
+            rememberRemoteLyrics(song, dest);
+            if (playback.mediaServerLibrary != null) {
+                playback.mediaServerLibrary.remoteLyricsFound(song.id, dest);
+            }
+            return;
+        }
         if (song.isWebdav()) {
             String dest = song.payload.optString("lrc_url");
             if (dest.isEmpty()) dest = WebDavClient.siblingLrcUrl(song.webdavUrl);

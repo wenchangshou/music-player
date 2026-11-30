@@ -17,11 +17,32 @@ final class PlayerAccount {
         return ORIGIN;
     }
 
-    static JSONObject login(String username, String password) throws Exception {
+    static String deviceUid(android.content.Context context) {
+        android.content.SharedPreferences prefs = context.getApplicationContext()
+                .getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
+        String saved = prefs.getString("device_uid", "");
+        if (!saved.isEmpty()) return saved;
+        String uid = "";
+        try {
+            String aid = android.provider.Settings.Secure.getString(
+                    context.getContentResolver(), android.provider.Settings.Secure.ANDROID_ID);
+            if (aid != null && !aid.trim().isEmpty() && !"9774d56d682e549c".equals(aid)) {
+                uid = "and-" + aid.trim();
+            }
+        } catch (Exception ignored) {}
+        if (uid.isEmpty()) {
+            uid = "and-" + java.util.UUID.randomUUID().toString().replace("-", "");
+        }
+        prefs.edit().putString("device_uid", uid).apply();
+        return uid;
+    }
+
+    static JSONObject login(android.content.Context context, String username, String password) throws Exception {
         String model = android.os.Build.MODEL.trim();
         String name = model.isEmpty() ? "Android 播放器" : model.substring(0, Math.min(80, model.length()));
         return request("/account/login", new JSONObject().put("username", username)
-                .put("password", password).put("platform", "android").put("name", name), null);
+                .put("password", password).put("platform", "android").put("name", name)
+                .put("device_uid", deviceUid(context)), null);
     }
 
     static void logout(String key) throws Exception {

@@ -35,45 +35,28 @@ final class QobuzScreens {
 
     void home() {
         QobuzClient qobuz = client();
-        LinearLayout head = ui.row();
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(0, 0, 0, ui.dp(6));
-        head.addView(ui.text("Qobuz", 25, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
-        if (qobuz.signedIn()) head.addView(ui.action("搜索", "搜索 Qobuz", () -> ui.openSearch(SearchSource.QOBUZ)));
-        ui.content.addView(head);
-
         if (!qobuz.signedIn()) {
-            ui.content.addView(ui.text("登录 Qobuz 付费账号后，可搜索、播放并下载最高 24bit/192kHz 的 FLAC。登录在 Qobuz 官方页面完成，App 只保存登录令牌。",
-                    13, MUTED, false));
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, ui.dp(40));
-            p.topMargin = ui.dp(12);
-            ui.content.addView(ui.primary("登录 Qobuz", this::login), p);
-            LinearLayout.LayoutParams q = new LinearLayout.LayoutParams(-2, ui.dp(36));
-            q.topMargin = ui.dp(8);
-            ui.content.addView(ui.secondary("用令牌登录", this::loginWithToken), q);
-            ui.content.addView(ui.secondary("测试连接", this::diagnose), q);
+            ui.homeScreens.sourceIntro("收听 Qobuz", "通过 Qobuz 官方页面登录付费账号，即可搜索、播放和下载最高 24bit/192kHz 的 FLAC。",
+                    ui.primary("登录 Qobuz", this::login), ui.secondary("用令牌登录", this::loginWithToken));
+            ui.content.addView(ui.toolbar(ui.secondary("测试连接", this::diagnose)));
             return;
         }
-        ui.content.addView(ui.text(qobuz.accountLabel(), 13, MUTED, false));
-        LinearLayout tools = ui.row();
-        tools.setPadding(0, ui.dp(10), 0, ui.dp(4));
-        LinearLayout.LayoutParams b = new LinearLayout.LayoutParams(-2, ui.dp(34));
-        b.rightMargin = ui.dp(8);
-        tools.addView(ui.secondary("测试连接", this::diagnose), b);
-        tools.addView(ui.secondary("退出登录", () -> new AlertDialog.Builder(ui).setTitle("退出 Qobuz？")
-                .setPositiveButton("退出", (d, w) -> {
-                    qobuz.signOut();
-                    favorites = new ArrayList<>();
-                    releases = new ArrayList<>();
-                    shelvesFor = null;
-                    ui.render();
-                }).setNegativeButton("取消", null).show()), b);
-        ui.content.addView(tools);
+        ui.homeScreens.searchLink(SearchSource.QOBUZ);
+        ui.homeScreens.homeNote(qobuz.accountLabel());
+        ui.content.addView(ui.toolbar(ui.secondary("测试连接", this::diagnose),
+                ui.secondary("退出登录", () -> new AlertDialog.Builder(ui).setTitle("退出 Qobuz？")
+                        .setPositiveButton("退出", (d, w) -> {
+                            qobuz.signOut();
+                            favorites = new ArrayList<>();
+                            releases = new ArrayList<>();
+                            shelvesFor = null;
+                            ui.render();
+                        }).setNegativeButton("取消", null).show())));
         loadShelves(qobuz);
         if (loading && favorites.isEmpty() && releases.isEmpty()) {
-            TextView waiting = ui.text("正在读取收藏和新碟…", 13, MUTED, false);
-            waiting.setPadding(0, ui.dp(8), 0, 0);
-            ui.content.addView(waiting);
+            ui.homeScreens.homeNote("正在读取收藏和新碟…");
+        } else if (favorites.isEmpty() && releases.isEmpty()) {
+            ui.empty("暂无专辑", "可以搜索歌曲、专辑或艺人。");
         }
         if (!favorites.isEmpty()) ui.homeScreens.shelf("收藏的专辑", favorites);
         if (!releases.isEmpty()) ui.homeScreens.shelf("新碟上架", releases);

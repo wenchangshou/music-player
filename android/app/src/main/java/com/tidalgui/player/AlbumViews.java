@@ -86,9 +86,25 @@ final class AlbumViews {
         if (mode == SLIDES) {
             slideshow(list, items);
         } else if (mode == LIST) {
-            for (Item item : items) ui.content.addView(row(item));
+            if (items.size() > MainActivity.LOCAL_PAGE_SIZE) {
+                ui.catalogueScreens.showGrowing(items.size(), (from, to) -> {
+                    for (int i = from; i < to; i++) ui.content.addView(row(items.get(i)));
+                });
+            } else {
+                for (Item item : items) ui.content.addView(row(item));
+            }
         } else {
-            for (int at = 0; at < items.size(); at += 3) ui.content.addView(gridRow(items, at, Math.min(items.size(), at + 3)));
+            int rows = (items.size() + 2) / 3;
+            if (rows > 10) {
+                ui.catalogueScreens.showGrowing(rows, (fromRow, toRow) -> {
+                    for (int r = fromRow; r < toRow; r++) {
+                        int at = r * 3;
+                        ui.content.addView(gridRow(items, at, Math.min(items.size(), at + 3)));
+                    }
+                });
+            } else {
+                for (int at = 0; at < items.size(); at += 3) ui.content.addView(gridRow(items, at, Math.min(items.size(), at + 3)));
+            }
         }
     }
 

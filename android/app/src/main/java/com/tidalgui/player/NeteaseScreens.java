@@ -54,29 +54,16 @@ final class NeteaseScreens {
     void neteasePlaylistPage() {
         boolean mine = ui.page == Page.NETEASE_PLAYLISTS;
         if (mine) {
-            LinearLayout filters = ui.row();
-            filters.addView(ui.pill("我创建的", !showCollected, () -> {
-                showCollected = false;
+            ui.content.addView(ui.tabs(new String[]{"我创建的", "我收藏的"}, showCollected ? 1 : 0, index -> {
+                showCollected = index == 1;
                 ui.render();
             }));
-            filters.addView(ui.pill("我收藏的", showCollected, () -> {
-                showCollected = true;
-                ui.render();
-            }));
-            ui.content.addView(filters);
         } else {
-            android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(ui);
-            scroll.setHorizontalScrollBarEnabled(false);
-            LinearLayout filters = ui.row();
-            for (String category : MainActivity.SQUARE_CATEGORIES) {
-                filters.addView(ui.pill(category, squareCategory.equals(category), () -> {
-                    if (squareCategory.equals(category)) return;
-                    squareCategory = category;
-                    loadNeteasePlaylists(false);
-                }));
-            }
-            scroll.addView(filters);
-            ui.content.addView(scroll);
+            String[] categories = MainActivity.SQUARE_CATEGORIES;
+            ui.content.addView(ui.pills(categories, java.util.Arrays.asList(categories).indexOf(squareCategory), index -> {
+                squareCategory = categories[index];
+                loadNeteasePlaylists(false);
+            }));
         }
         NeteaseClient account = ui.remoteScreens.neteaseApi();
         if (mine && !account.signedIn()) {
@@ -165,73 +152,137 @@ final class NeteaseScreens {
     }
 
     void sources() {
+        ui.section("在线音乐");
+        tidalSource();
+        qobuzSource();
+        neteaseSource();
+
+        ui.section("本地与网络存储");
+        boolean cloudMode = !PureLocal.on(ui) && !ui.remoteScreens.remoteMode() && MediaServerClient.isActive(ui);
+        String libraryDetail = ui.remoteScreens.remoteMode()
+                ? "当前浏览「" + ui.devices.targetName() + "」的音乐库。扫描目录在本机管理。"
+                : cloudMode
+                ? "当前全局已切换至云端曲库（" + MediaServerClient.hostLabel(ui) + "），可随时在右上角一键切回本机。"
+                : "浏览本机音乐，或点击右上角「📱 本机 / ☁️ 云端」一键全局切换云端无损曲库。";
+        LinearLayout local = ui.panel(cloudMode ? "音乐库（云端模式）" : "设备音乐库（标准源）", libraryDetail);
+        if (cloudMode) {
+            local.addView(ui.toolbar(ui.withIcon(ui.primary("打开音乐库", () -> ui.open(Page.LOCAL)), "library", BG),
+                    ui.secondary("切回本机", () -> MediaServerClient.switchMode(ui, false))));
+        } else {
+            local.addView(ui.toolbar(ui.withIcon(ui.primary("打开音乐库", () -> ui.open(Page.LOCAL)), "library", BG),
+                    ui.secondary("标准目录管理", () -> ui.importExport.chooseFolders(false))));
+        }
+        LinearLayout classical = ui.panel(cloudMode ? "古典音乐馆（云端模式）" : "古典音乐馆（古典源）",
+                "独立的古典音乐馆，按作曲家、作品、指挥/乐团与多录音版本管理，随顶部「本机 / 云端」全局自动切换。");
+        if (cloudMode) {
+            classical.addView(ui.toolbar(
+                    ui.withIcon(ui.primary("进入古典音乐馆", () -> ui.classicalScreens.openClassicalSource()), "note", BG)));
+        } else {
+            classical.addView(ui.toolbar(
+                    ui.withIcon(ui.primary("进入古典音乐馆", () -> ui.classicalScreens.openClassicalSource()), "note", BG),
+                    ui.secondary("古典目录管理", () -> ui.importExport.chooseFolders(true))));
+        }
+        networkSource("WebDAV", WebDavClient.loadServers(ui).size(), "添加 NAS 或网盘的 WebDAV 地址。", "添加服务器",
+                () -> ui.webdavScreens.showEditWebDavServer(null), () -> {
+                    ui.webdavCurrentServer = null;
+                    ui.webdavCurrentPath = "";
+                    ui.open(Page.WEBDAV);
+                });
+        networkSource("SMB 共享", SmbClient.loadServers(ui).size(), "添加局域网内的 Windows 或 NAS 共享。", "添加共享",
+                () -> ui.smbScreens.showEditSmbServer(null), () -> {
+                    ui.smbCurrentServer = null;
+                    ui.smbCurrentPath = "";
+                    ui.open(Page.SMB);
+                });
+        if (!hasPlayerAccount()) {
+            ui.section("跨设备");
+            LinearLayout account = ui.panel("播放器账号", "登录后可在电脑和手机之间遥控播放。");
+            account.addView(ui.toolbar(ui.withIcon(ui.secondary("登录播放器账号", ui.settingsScreens::playerAccountLogin), "user", ACCENT)));
+        }
+    }
+
+    private void tidalSource() {
         boolean loggedIn = ui.remoteScreens.tidalApi() != null;
-        String hint = ui.remoteScreens.lendHint();
-        LinearLayout tidal = ui.panel("TIDAL", ui.remoteScreens.borrowsTidal() ? "使用「" + ui.devices.targetName() + "」的登录 · 浏览、收藏和下载都经由该设备，"
-                + "歌曲在该设备上播放" : hint != null ? hint : loggedIn ? "已连接 · Hi-Res 无损、收藏与歌单" : "在 TIDAL 网页授权一次即可，无需电脑。");
-        Button enterTidal = ui.withIcon(loggedIn ? ui.primary("进入 TIDAL", () -> ui.enterSource(SearchSource.TIDAL))
-                : ui.secondary("浏览", () -> ui.enterSource(SearchSource.TIDAL)), "forward", loggedIn ? BG : ACCENT);
-        tidal.addView(loggedIn ? ui.toolbar(enterTidal, ui.secondary("账号设置", () -> ui.open(Page.ACCOUNT)))
-                : ui.toolbar(ui.withIcon(ui.primary("登录 TIDAL", ui.loginFlow::login), "user", BG), enterTidal,
-                ui.secondary("账号设置", () -> ui.open(Page.ACCOUNT))));
-        android.content.SharedPreferences sourcePrefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        NeteaseClient neteaseAccount = new NeteaseClient(sourcePrefs);
-        boolean neteaseIn = neteaseAccount.signedIn();
-        LinearLayout netease = ui.panel("网易云音乐", neteaseIn
-                ? "已登录 · 使用网易云账号播放" : ui.remoteScreens.borrowsNetease()
-                ? "使用「" + ui.devices.targetName() + "」的登录 · 每日推荐和我的歌单经由该设备读取，下载也在该设备上进行"
-                : "登录后可播放账号有权访问的曲目，访客可浏览推荐歌单。");
-        List<Button> neteaseActions = new ArrayList<>();
-        boolean offerLogin = neteaseAccount.usesDefaultBackend() && !neteaseIn;
-        if (offerLogin) neteaseActions.add(ui.withIcon(ui.primary("扫码登录", () -> showNeteaseLogin(neteaseAccount)), "user", BG));
-        neteaseActions.add(ui.withIcon(offerLogin ? ui.secondary("浏览", () -> ui.enterSource(SearchSource.NETEASE))
-                : ui.primary("进入网易云", () -> ui.enterSource(SearchSource.NETEASE)), "forward", offerLogin ? ACCENT : BG));
-        if (neteaseAccount.usesDefaultBackend() && neteaseIn) {
-            neteaseActions.add(ui.secondary("退出登录", () -> new AlertDialog.Builder(ui)
+        String detail = ui.remoteScreens.lendHint();
+        if (ui.remoteScreens.borrowsTidal()) {
+            detail = "正在使用「" + ui.devices.targetName() + "」的登录。浏览、收藏、播放和下载均由该设备处理。";
+        } else if (detail == null) {
+            detail = loggedIn ? "已登录，可播放音乐并查看收藏和歌单。" : "在 TIDAL 网页上授权后，即可播放音乐并同步收藏。";
+        }
+        LinearLayout tidal = ui.panel("TIDAL", detail);
+        Runnable browse = () -> ui.enterSource(SearchSource.TIDAL);
+        Button settings = ui.secondary("账号设置", () -> ui.open(Page.ACCOUNT));
+        if (loggedIn) {
+            tidal.addView(ui.toolbar(ui.withIcon(ui.primary("进入 TIDAL", browse), "forward", BG), settings));
+        } else {
+            tidal.addView(ui.toolbar(ui.withIcon(ui.primary("登录 TIDAL", ui.loginFlow::login), "user", BG),
+                    ui.secondary("音源主页", browse), settings));
+        }
+    }
+
+    private void qobuzSource() {
+        QobuzClient account = new QobuzClient(ui);
+        boolean signedIn = account.signedIn();
+        String detail = "使用 Qobuz 账号登录，浏览收藏的专辑和新碟。";
+        if (signedIn) {
+            String label = account.accountLabel();
+            detail = label.isEmpty() ? "已登录" : "已登录 · " + label;
+        }
+        LinearLayout qobuz = ui.panel("Qobuz", detail);
+        Runnable browse = () -> ui.enterSource(SearchSource.QOBUZ);
+        if (signedIn) {
+            qobuz.addView(ui.toolbar(ui.withIcon(ui.primary("进入 Qobuz", browse), "forward", BG),
+                    ui.secondary("测试连接", ui.qobuzScreens::diagnose)));
+        } else {
+            qobuz.addView(ui.toolbar(ui.withIcon(ui.primary("登录 Qobuz", ui.qobuzScreens::login), "user", BG),
+                    ui.secondary("音源主页", browse)));
+        }
+    }
+
+    private void neteaseSource() {
+        android.content.SharedPreferences prefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
+        NeteaseClient account = new NeteaseClient(prefs);
+        boolean borrowed = ui.remoteScreens.borrowsNetease();
+        boolean needsEndpoint = NeteaseClient.DEFAULT_BASE.isEmpty() && prefs.getString(NeteaseClient.SETTING, "").isEmpty();
+        String detail;
+        if (account.signedIn()) detail = "已登录，可收听每日推荐并查看个人歌单。";
+        else if (borrowed) detail = "正在使用「" + ui.devices.targetName() + "」的登录，可查看该设备账号的每日推荐和歌单。";
+        else if (needsEndpoint) detail = "填写网易云接口地址后，即可浏览推荐歌单。";
+        else detail = "可浏览推荐歌单，播放权限取决于账号。";
+        LinearLayout netease = ui.panel("网易云音乐", detail);
+        Runnable browse = () -> ui.enterSource(SearchSource.NETEASE);
+        List<Button> actions = new ArrayList<>();
+        boolean offerLogin = account.usesDefaultBackend() && !account.signedIn();
+        if (needsEndpoint && !borrowed) {
+            actions.add(ui.withIcon(ui.primary("设置接口", this::configureNetease), "settings", BG));
+            actions.add(ui.secondary("音源主页", browse));
+        } else {
+            if (offerLogin && !borrowed) {
+                actions.add(ui.withIcon(ui.primary("扫码登录", () -> showNeteaseLogin(account)), "user", BG));
+                actions.add(ui.secondary("音源主页", browse));
+            } else {
+                actions.add(ui.withIcon(ui.primary("进入网易云", browse), "forward", BG));
+                if (offerLogin) actions.add(ui.secondary("在本机登录", () -> showNeteaseLogin(account)));
+            }
+            actions.add(ui.secondary("接口设置", this::configureNetease));
+        }
+        if (account.signedIn()) {
+            actions.add(ui.secondary("退出登录", () -> new AlertDialog.Builder(ui)
                     .setTitle("退出网易云登录？").setNegativeButton("取消", null)
                     .setPositiveButton("退出", (dialog, which) -> {
-                        sourcePrefs.edit().remove(NeteaseClient.SESSION).apply();
+                        prefs.edit().remove(NeteaseClient.SESSION).apply();
                         ui.render();
                     }).show()));
         }
-        neteaseActions.add(ui.secondary("接口设置", this::configureNetease));
-        netease.addView(ui.toolbar(neteaseActions.toArray(new Button[0])));
-        LinearLayout local = ui.panel("本地文件", "音乐保存在手机或已授权的外接存储中。");
-        local.addView(ui.toolbar(ui.withIcon(ui.primary("打开音乐库", () -> ui.open(Page.LOCAL)), "library", BG),
-                ui.withIcon(ui.secondary("扫描目录", ui.importExport::chooseFolders), "folder", ACCENT)));
-        List<WebDavClient.Server> davServers = WebDavClient.loadServers(ui);
-        LinearLayout webdav = ui.panel("WebDAV 网络存储", davServers.isEmpty()
-                ? "连接 NAS、AList、坚果云等网络存储，在线流式播放与下载。"
-                : "已添加 " + davServers.size() + " 个服务器 · 支持直接串流与整目录播放。");
-        List<Button> davActions = new ArrayList<>();
-        if (!davServers.isEmpty()) {
-            davActions.add(ui.withIcon(ui.primary("浏览存储", () -> {
-                ui.webdavBack = Page.SOURCES;
-                ui.webdavCurrentServer = null;
-                ui.webdavCurrentPath = "";
-                ui.open(Page.WEBDAV);
-            }), "folder", BG));
-        }
-        davActions.add(ui.withIcon(ui.secondary("添加服务器", () -> ui.webdavScreens.showEditWebDavServer(null)), "plus", ACCENT));
-        webdav.addView(ui.toolbar(davActions.toArray(new Button[0])));
-        List<SmbClient.Server> smbServers = SmbClient.loadServers(ui);
-        LinearLayout smb = ui.panel("SMB / Windows 共享", smbServers.isEmpty()
-                ? "连接 Windows 电脑、NAS、Samba 共享文件夹，直接流式播放网络音频与下载。"
-                : "已添加 " + smbServers.size() + " 个服务器 · 支持直接串流与整目录播放。");
-        List<Button> smbActions = new ArrayList<>();
-        if (!smbServers.isEmpty()) {
-            smbActions.add(ui.withIcon(ui.primary("浏览共享", () -> {
-                ui.smbBack = Page.SOURCES;
-                ui.smbCurrentServer = null;
-                ui.smbCurrentPath = "";
-                ui.open(Page.SMB);
-            }), "folder", BG));
-        }
-        smbActions.add(ui.withIcon(ui.secondary("添加共享", () -> ui.smbScreens.showEditSmbServer(null)), "plus", ACCENT));
-        smb.addView(ui.toolbar(smbActions.toArray(new Button[0])));
-        if (!hasPlayerAccount()) {
-            LinearLayout account = ui.panel("播放器账号（可选）", "在电脑和手机之间同步登录、遥控播放。");
-            account.addView(ui.toolbar(ui.withIcon(ui.secondary("登录播放器账号", ui.settingsScreens::playerAccountLogin), "user", ACCENT)));
+        netease.addView(ui.toolbar(actions.toArray(new Button[0])));
+    }
+
+    private void networkSource(String title, int count, String setupHint, String addLabel, Runnable add, Runnable browse) {
+        LinearLayout panel = ui.panel(title, count == 0 ? setupHint : "已添加 " + count + " 个连接");
+        if (count == 0) {
+            panel.addView(ui.toolbar(ui.withIcon(ui.primary(addLabel, add), "plus", BG)));
+        } else {
+            panel.addView(ui.toolbar(ui.withIcon(ui.primary("浏览文件", browse), "folder", BG), ui.secondary(addLabel, add)));
         }
     }
 
@@ -366,10 +417,11 @@ final class NeteaseScreens {
         EditText address = new EditText(ui);
         address.setSingleLine(true);
         address.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
-        address.setHint(NeteaseClient.DEFAULT_BASE);
+        boolean hasDefault = !NeteaseClient.DEFAULT_BASE.isEmpty();
+        address.setHint(hasDefault ? NeteaseClient.DEFAULT_BASE : "HTTPS 接口地址");
         address.setText(prefs.getString(NeteaseClient.SETTING, ""));
         AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("网易云接口")
-                .setMessage("留空使用播放器默认后台。").setView(address)
+                .setMessage(hasDefault ? "留空使用播放器默认后台。" : "填写提供网易云服务的 HTTPS 地址。").setView(address)
                 .setNegativeButton("取消", null).setPositiveButton("保存", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
             try {

@@ -144,6 +144,7 @@ final class AiProxy {
             clean.put(new JSONObject().put("role", role).put("content", content));
         }
         if (total > MAX_CHARS) throw new IOException("AI 请求内容过长");
+        clean = inChinese(clean);
         String lower = model.toLowerCase(Locale.ROOT);
         boolean reasoner = lower.contains("reasoner") || lower.contains("r1") || lower.contains("o1") || lower.contains("o3");
         int tokens = input.optInt("max_tokens", 2048);
@@ -157,6 +158,27 @@ final class AiProxy {
             body.put("thinking", new JSONObject().put("type", "disabled"));
         }
         return body;
+    }
+
+    /** Models from abroad tend to answer in English; every request asks for Chinese. */
+    static final String CHINESE = "语言要求：无论你平时使用什么语言，所有回答、说明和推荐理由一律用简体中文书写。歌曲、专辑、艺人名称保持原文，不要翻译；要求输出 JSON 时，键名和格式照旧，名称字段只写原文。";
+
+    /** {@code messages} with the language rule added to the first system message, or as one. */
+    static JSONArray inChinese(JSONArray messages) throws JSONException {
+        JSONArray out = new JSONArray();
+        boolean added = false;
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject item = messages.getJSONObject(i);
+            if (!added && "system".equals(item.optString("role"))) {
+                item = new JSONObject().put("role", "system").put("content", item.optString("content") + "\n\n" + CHINESE);
+                added = true;
+            }
+            out.put(item);
+        }
+        if (added) return out;
+        JSONArray first = new JSONArray().put(new JSONObject().put("role", "system").put("content", CHINESE));
+        for (int i = 0; i < out.length(); i++) first.put(out.get(i));
+        return first;
     }
 
     /** Assistant text of an OpenAI-compatible completion, or "". */

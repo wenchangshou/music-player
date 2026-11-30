@@ -10,6 +10,7 @@ import android.os.IBinder;
 
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
+import androidx.media3.common.Format;
 import androidx.media3.common.ForwardingPlayer;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
@@ -59,12 +60,24 @@ public final class PlaybackService extends MediaSessionService {
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
     private final LocalBinder binder = new LocalBinder();
     private final ExecutorService network = Executors.newFixedThreadPool(2);
+    private final ExecutorService prefetchWorker = Executors.newSingleThreadExecutor();
+    private final UpcomingStream<TidalClient.Stream> upcomingStream = new UpcomingStream<>();
+    private final Runnable checkUpcomingStream = this::prepareUpcomingStream;
+    private boolean usingUpcomingStream;
     final List<TidalClient.Track> queue = new ArrayList<>();
     final List<TidalClient.Track> history = new ArrayList<>();
     private SharedPreferences settings;
     private MediaSession session;
     private Future<?> request;
     private int generation;
+    /** A downloaded file can have a different ID from the song in the persisted queue. */
+    private TidalClient.Track copyOf;
+    private TidalClient.Track playingCopy;
+    private boolean selectingOffline;
+    private Future<?> nextLookup;
+    private int nextGeneration;
+    private int preparedIndex = -1;
+    private TidalClient.Track preparedTrack;
     private long resumePosition;
     /** Quality for the next {@link #playAt} only, when recovering from a stream this phone cannot decode. */
     private String qualityOverride;
@@ -107,7 +120,12 @@ public final class PlaybackService extends MediaSessionService {
     final SpectrumTap spectrumTap = new SpectrumTap();
     TidalClient client;
     LocalLibrary localLibrary;
+    LocalLibrary mediaServerLibrary;
     volatile boolean remoteFiles;
+
+    LocalLibrary activeLibrary() {
+        return !PureLocal.on(this) && MediaServerClient.isActive(this) && mediaServerLibrary != null ? mediaServerLibrary : localLibrary;
+    }
     /** Whether devices of the player account may use this device's TIDAL login and downloads. */
     volatile boolean lendTidal;
     volatile boolean remoteRoutedLan;
@@ -122,6 +140,7 @@ public final class PlaybackService extends MediaSessionService {
     boolean intendedPlay;
     String actualQuality = "";
     String resolution = "";
+    String sourceFormat = "";
     int sourceBitDepth;
     int sourceSampleRate;
     int sourceBitrate;
@@ -137,6 +156,12 @@ public final class PlaybackService extends MediaSessionService {
     private String autoDjKey = "";
     private final java.util.Set<Long> autoDjAdded = new java.util.HashSet<>();
     private final ExecutorService aiWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService ingestWorker = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "library-ingest");
+        thread.setPriority(Thread.MIN_PRIORITY);
+        return thread;
+    });
+    private final Runnable notifyIngested = this::libraryIngested;
     /** The current song's play, written to the listening log when another song becomes current. */
     private final ListeningLog.Session listening = new ListeningLog.Session();
 
@@ -144,19 +169,28 @@ public final class PlaybackService extends MediaSessionService {
         super.onCreate();
         settings = getSharedPreferences("tidal", MODE_PRIVATE);
         localLibrary = new LocalLibrary(this);
+        mediaServerLibrary = new LocalLibrary(this, "media_server", false);
+        mediaServerLibrary.whenReady(() -> main.post(this::changed));
         DownloadTasks.get(this).attach(localLibrary);
         // A finished download inside an authorized music folder joins the library right away,
-        // without waiting for 「更新音乐库」.
-        DownloadTasks.get(this).setSavedListener(document -> {
+        // without waiting for 「更新音乐库」. Offload inspection so downloads and UI stay smooth.
+        DownloadTasks.get(this).setSavedListener(document -> ingestWorker.submit(() -> {
             try {
-                if (localLibrary.ingest(document)) main.post(this::libraryChanged);
+                if (localLibrary.ingest(document)) {
+                    main.removeCallbacks(notifyIngested);
+                    main.postDelayed(notifyIngested, 400);
+                }
             } catch (Exception unreadable) {
                 // Picked up by the next full scan instead.
             }
-        });
+        }));
         remoteSettings = getSharedPreferences("lan_remote", MODE_PRIVATE);
         remoteRequested = remoteSettings.getBoolean("enabled", false);
-        remoteFiles = remoteSettings.getBoolean("files", false) && localLibrary.hasFolders();
+        remoteFiles = remoteSettings.getBoolean("files", false) && localLibrary.hasFoldersFast();
+        localLibrary.whenReady(() -> main.post(() -> {
+            remoteFiles = remoteSettings.getBoolean("files", false) && localLibrary.hasFolders();
+            libraryIngested();
+        }));
         lendTidal = remoteSettings.getBoolean("lend_login", true);
         remoteRoutedLan = remoteSettings.getBoolean("routed", false);
         quality = Math.max(0, Math.min(QUALITIES.length - 1, settings.getInt("quality", 0)));
@@ -185,7 +219,7 @@ public final class PlaybackService extends MediaSessionService {
             } catch (IOException ignored) {}
         }
         restoreState();
-        if (client == null) retainNonTidalState();
+        if (client == null && !PureLocal.on(this)) retainNonTidalState();
 
         player = new ExoPlayer.Builder(this, new DefaultRenderersFactory(this) {
             @Override protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput,
@@ -201,6 +235,7 @@ public final class PlaybackService extends MediaSessionService {
             @Override public void onAudioTrackInitialized(EventTime time,
                     androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig config) {
                 outputConfig = config;
+                AudioPeq.attachSession(PlaybackService.this, player.getAudioSessionId());
                 changed();
             }
 
@@ -239,16 +274,14 @@ public final class PlaybackService extends MediaSessionService {
 
             @Override public void onTracksChanged(androidx.media3.common.Tracks tracks) {
                 TidalClient.Track current = current();
-                if (current == null || current.needsTidal() || loading) return;
+                if (!hasCurrentAudio(current) || current.needsTidal()) return;
                 for (androidx.media3.common.Tracks.Group group : tracks.getGroups()) {
                     if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
                     for (int i = 0; i < group.length; i++) {
                         if (!group.isTrackSelected(i)) continue;
                         androidx.media3.common.Format format = group.getTrackFormat(i);
-                        if (format.sampleRate > 0) {
-                            resolution = String.format(java.util.Locale.ROOT, " · %.1f kHz",
-                                    format.sampleRate / 1000.0);
-                        }
+                        resolution = format.sampleRate > 0 ? String.format(java.util.Locale.ROOT, " · %.1f kHz",
+                                format.sampleRate / 1000.0) : "";
                         if (format.channelCount > 0) resolution += " · " + format.channelCount + " 声道";
                         changed();
                         return;
@@ -265,7 +298,10 @@ public final class PlaybackService extends MediaSessionService {
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) saveProgress();
             }
 
-            @Override public void onEvents(Player ignored, Player.Events events) { changed(); }
+            @Override public void onEvents(Player ignored, Player.Events events) {
+                prepareUpcomingStream();
+                changed();
+            }
         });
         Player controls = new ForwardingPlayer(player) {
             @Override public Commands getAvailableCommands() {
@@ -279,22 +315,9 @@ public final class PlaybackService extends MediaSessionService {
                 return getAvailableCommands().contains(command);
             }
 
-            @Override public void play() {
-                if (loading || player.getPlaybackState() == Player.STATE_ENDED
-                        || player.getPlayerError() != null) {
-                    if (!loading || !intendedPlay) toggle();
-                } else {
-                    super.play();
-                }
-            }
-
-            @Override public void pause() {
-                if (loading) {
-                    intendedPlay = false;
-                    changed();
-                }
-                super.pause();
-            }
+            @Override public void play() { playbackIntent(true); }
+            @Override public void pause() { playbackIntent(false); }
+            @Override public void setPlayWhenReady(boolean play) { playbackIntent(play); }
 
             @Override public void seekToNext() { next(); }
             @Override public void seekToPrevious() { previous(); }
@@ -337,7 +360,7 @@ public final class PlaybackService extends MediaSessionService {
 
     /** Connect to the player account's server, unless signed out or in pure local mode. */
     private void startRelay() {
-        String origin = settings.getString("relay_origin", "");
+        String origin = PlayerAccount.ORIGIN;
         if (relay != null || PureLocal.on(this) || origin.isEmpty() || !settings.contains("player_account")) return;
         try {
             relay = new CentralRelay(this, origin, settings.getString("relay_id", ""), settings.getString("relay_key", ""));
@@ -359,20 +382,25 @@ public final class PlaybackService extends MediaSessionService {
         PureLocal.set(this, enabled);
         DownloadTasks tasks = DownloadTasks.get(this);
         if (enabled) {
+            TidalClient.Track track = current();
+            if ((track != null && !track.isLocal())
+                    || (player.getMediaItemCount() > 0 && !localMediaLoaded())) {
+                boolean play = loading ? intendedPlay : player.getPlayWhenReady();
+                discardStream();
+                if (track != null) playAt(index, resumePosition, play);
+            }
+            clearRemoteAuthorization();
             if (relay != null) relay.close();
             relay = null;
             if (!remoteAllowed()) closeRemote();
             tasks.hold();
-            TidalClient.Track track = current();
-            if (track != null && !PureLocal.playable(track)) {
-                // An online song would keep streaming: stop it.
+        } else {
+            if (selectingOffline) {
                 cancelResolve();
                 loading = false;
-                intendedPlay = false;
-                player.pause();
-                error = "纯本地模式下只播放本机的歌曲";
+                intendedPlay = player.getMediaItemCount() > 0 && player.getPlayWhenReady();
             }
-        } else {
+            if (player.getMediaItemCount() == 0) error = "";
             startRelay();
             if (remoteRequested) main.post(restoreRemote);
             TidalClient api = client;
@@ -381,6 +409,7 @@ public final class PlaybackService extends MediaSessionService {
                     : "Qobuz".equals(source) ? DownloadTasks.qobuz(qobuz())
                     : api == null ? null : DownloadTasks.tidal(api));
         }
+        prepareNext();
         changed();
     }
 
@@ -434,7 +463,10 @@ public final class PlaybackService extends MediaSessionService {
             playAt(index, loading ? resumePosition : player.getCurrentPosition(),
                     loading ? intendedPlay : player.getPlayWhenReady());
         }
-        if (hadHiRes != currentClient.hasHiResSession()) changed();
+        if (hadHiRes != currentClient.hasHiResSession()) {
+            prepareUpcomingStream();
+            changed();
+        }
     }
 
     void changeAccount(TidalClient.Session account, String saved) {
@@ -454,6 +486,8 @@ public final class PlaybackService extends MediaSessionService {
             settings.edit().putString("session", saved).putBoolean("session_from_desktop", fromDesktop).apply();
         }
         client = new TidalClient(account, settings);
+        clearUpcomingStream();
+        prepareUpcomingStream();
         if (account.hasDirectClient()) {
             try {
                 remoteLoginDevice = new DeviceLogin(account.clientId, account.clientSecret);
@@ -472,15 +506,14 @@ public final class PlaybackService extends MediaSessionService {
 
     private void signOut() {
         clearRemoteAuthorization();
-        boolean playingTidal = current() != null && current().needsTidal();
+        boolean playingTidal = index >= 0 && index < queue.size() && queue.get(index).needsTidal();
         if (playingTidal) {
             cancelResolve();
             loading = false;
             player.stop();
             player.clearMediaItems();
             error = "";
-            actualQuality = "";
-            resolution = "";
+            clearSourceInfo();
         }
         client = null;
         retainNonTidalState();
@@ -494,7 +527,7 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     private void retainNonTidalState() {
-        TidalClient.Track current = current();
+        TidalClient.Track current = index >= 0 && index < queue.size() ? queue.get(index) : null;
         for (int i = queue.size() - 1; i >= 0; i--) {
             if (queue.get(i).needsTidal()) {
                 queue.remove(i);
@@ -502,6 +535,7 @@ public final class PlaybackService extends MediaSessionService {
             }
         }
         if (current == null || current.needsTidal()) {
+            copyOf = playingCopy = null;
             index = -1;
             resumePosition = 0;
         }
@@ -511,28 +545,60 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     TidalClient.Track current() {
-        return index >= 0 && index < queue.size() ? queue.get(index) : null;
+        if (index < 0 || index >= queue.size()) return null;
+        TidalClient.Track song = queue.get(index);
+        return song == copyOf ? playingCopy : song;
     }
 
     void replaceQueue(List<TidalClient.Track> tracks, int start, boolean shuffled) {
         replaceQueue(tracks, start, shuffled, 0);
     }
 
+    /** An individual row tap keeps the existing queue if that specific song cannot play. */
+    void replaceQueueAt(List<TidalClient.Track> tracks, int start) {
+        replaceQueue(tracks, start, false, 0, false);
+    }
+
     /** Replace the queue and start at {@code position} ms, e.g. when playback moves here from another device. */
     void replaceQueue(List<TidalClient.Track> tracks, int start, boolean shuffled, long position) {
+        replaceQueue(tracks, start, shuffled, position, true);
+    }
+
+    private void replaceQueue(List<TidalClient.Track> tracks, int start, boolean shuffled, long position,
+            boolean skipUnavailable) {
+        if (tracks.isEmpty() || start < 0 || start >= tracks.size()) return;
+        List<TidalClient.Track> replacement = new ArrayList<>(tracks);
+        if (shuffled) {
+            Collections.shuffle(replacement);
+            start = 0;
+        } else if (shuffle) {
+            TidalClient.Track first = replacement.remove(start);
+            Collections.shuffle(replacement);
+            replacement.add(0, first);
+            start = 0;
+        }
+        if (PureLocal.on(this)) {
+            selectOffline(replacement, start, skipUnavailable ? 1 : 0, skipUnavailable,
+                    Math.max(0, position), true, false);
+        } else {
+            if (replacement.get(start).needsTidal() && client == null) {
+                error = "此曲目需要登录 TIDAL";
+                changed();
+                return;
+            }
+            installQueue(replacement);
+            playAt(start, Math.max(0, position), true);
+        }
+    }
+
+    private void installQueue(List<TidalClient.Track> tracks) {
+        saveProgress();
+        autoDjKey = "";
+        index = -1;
+        copyOf = playingCopy = null;
         queue.clear();
         queue.addAll(tracks);
         queueRevision++;
-        if (shuffled && !queue.isEmpty()) {
-            Collections.shuffle(queue);
-            start = 0;
-        } else if (shuffle && start >= 0 && start < queue.size()) {
-            TidalClient.Track first = queue.remove(start);
-            Collections.shuffle(queue);
-            queue.add(0, first);
-            start = 0;
-        }
-        playAt(start, Math.max(0, position), true);
     }
 
     void enqueue(TidalClient.Track track, boolean playNext) {
@@ -541,9 +607,11 @@ public final class PlaybackService extends MediaSessionService {
 
     /** Remove everything after the current track. */
     void clearUpcoming() {
-        if (index < 0 || index + 1 >= queue.size()) return;
+        if (index + 1 >= queue.size()) return;
         queue.subList(index + 1, queue.size()).clear();
         queueRevision++;
+        // Honour the user's edit when changed() next checks whether Auto DJ should refill.
+        autoDjKey = current() == null ? "" : autoDjQueueKey();
         saveQueue();
         changed();
     }
@@ -621,7 +689,10 @@ public final class PlaybackService extends MediaSessionService {
             long position = loading || !hasMedia ? resumePosition : player.getCurrentPosition();
             boolean play = loading || !hasMedia ? intendedPlay : player.getPlayWhenReady();
             playAt(index, position, play);
-        } else changed();
+        } else {
+            prepareUpcomingStream();
+            changed();
+        }
     }
 
     void setNeteaseLevel(String level) {
@@ -636,11 +707,19 @@ public final class PlaybackService extends MediaSessionService {
             long position = loading || !hasMedia ? resumePosition : player.getCurrentPosition();
             boolean play = loading || !hasMedia ? intendedPlay : player.getPlayWhenReady();
             playAt(index, position, play);
-        } else changed();
+        } else {
+            prepareUpcomingStream();
+            changed();
+        }
     }
 
     void advance() {
         if (loading || current() == null) return;
+        if (PureLocal.on(this) && !localMediaLoaded()) {
+            discardStream();
+            stepOffline(1, true);
+            return;
+        }
         forgetResumePoint(current());
         if (repeat == Player.REPEAT_MODE_ONE) {
             if (sleepMode == SLEEP_TRACK) {
@@ -649,6 +728,10 @@ public final class PlaybackService extends MediaSessionService {
             }
             player.seekTo(0);
             player.play();
+            return;
+        }
+        if (PureLocal.on(this)) {
+            stepOffline(1, true);
             return;
         }
         int following = nextIndex();
@@ -661,6 +744,11 @@ public final class PlaybackService extends MediaSessionService {
 
     /** The song after the current one, wrapping around with repeat all; -1 at the end. */
     int nextIndex() {
+        if (preparedIndex >= 0) return preparedIndex;
+        return adjacentNext();
+    }
+
+    private int adjacentNext() {
         if (index + 1 < queue.size()) return index + 1;
         return repeat == Player.REPEAT_MODE_ALL && !queue.isEmpty() ? 0 : -1;
     }
@@ -669,8 +757,8 @@ public final class PlaybackService extends MediaSessionService {
 
     /**
      * Queue the next song in the player too while a local file plays, so ExoPlayer moves into it
-     * without a gap (live albums, symphonies). Only local files, which open instantly; online songs
-     * still resolve when they start. Called whenever the queue, repeat or sleep timer changes.
+     * without a gap (live albums, symphonies). Online streams may prepare an address near the
+     * end of the current song. Re-evaluate both when the queue, repeat or sleep timer changes.
      */
     void prepareNext() {
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
@@ -678,41 +766,61 @@ public final class PlaybackService extends MediaSessionService {
             return;
         }
         if (player == null) return;
-        int at = player.getCurrentMediaItemIndex();
-        int count = player.getMediaItemCount();
-        if (count > at + 1) player.removeMediaItems(at + 1, count);
+        prepareUpcomingStream();
+        clearPrepared();
+        int version = nextGeneration;
         TidalClient.Track track = current();
         MediaItem item = player.getCurrentMediaItem();
         if (loading || track == null || item == null || !track.isLocal() || !gapless
                 || !item.mediaId.equals(Long.toString(track.id)) || repeat == Player.REPEAT_MODE_ONE) return;
-        int following = nextIndex();
-        if (following < 0 || sleepStopsBefore(following)) return;
+        int following = adjacentNext();
+        if (following < 0 || sleepMode == SLEEP_TRACK) return;
         TidalClient.Track next = queue.get(following);
-        if (!next.isLocal() || resumePoint(next) > 0) return;
-        player.addMediaItem(mediaItem(next).setUri(next.localUri).build());
+        if (PureLocal.on(this)) {
+            nextLookup = resolveOffline(new ArrayList<>(queue), following, 1, repeat == Player.REPEAT_MODE_ALL,
+                    (found, file) -> {
+                        if (version == nextGeneration && !loading && file != null && PureLocal.on(this)) prepareLocal(found, file);
+                    });
+        } else if (next.isLocal()) prepareLocal(following, next);
+    }
+
+    private void clearPrepared() {
+        nextGeneration++;
+        if (nextLookup != null) nextLookup.cancel(true);
+        nextLookup = null;
+        preparedIndex = -1;
+        preparedTrack = null;
+        int at = player.getCurrentMediaItemIndex();
+        int count = player.getMediaItemCount();
+        if (count > at + 1) player.removeMediaItems(at + 1, count);
+    }
+
+    private void prepareLocal(int at, TidalClient.Track file) {
+        if (sleepStopsBefore(at) || resumePoint(file) > 0) return;
+        preparedIndex = at;
+        preparedTrack = file;
+        player.addMediaItem(mediaItem(file).setUri(file.localUri).build());
     }
 
     /** ExoPlayer moved into the queued next song by itself: make it the current one here too. */
     private void gaplessArrived(MediaItem item) {
-        int following = nextIndex();
-        if (following < 0 || !item.mediaId.equals(Long.toString(queue.get(following).id))) {
+        if (selectingOffline) return;
+        int following = preparedIndex;
+        TidalClient.Track track = preparedTrack;
+        if (following < 0 || track == null || !item.mediaId.equals(Long.toString(track.id))) {
             // The queue changed after the next song was queued: play what the queue says instead.
-            if (following >= 0) playAt(following, 0, true);
+            next();
             return;
         }
         TidalClient.Track finished = current();
         if (finished != null) forgetResumePoint(finished);
         cancelResolve();
         index = following;
+        setPlayingCopy(queue.get(following), track);
         resumePosition = 0;
         error = "";
-        actualQuality = "本地文件";
-        resolution = "";
-        sourceBitDepth = 0;
-        sourceSampleRate = 0;
-        sourceBitrate = 0;
+        clearSourceInfo();
         while (player.getCurrentMediaItemIndex() > 0) player.removeMediaItem(0);
-        TidalClient.Track track = queue.get(following);
         remember(track);
         saveQueue();
         localBitrate(track, generation);
@@ -756,8 +864,8 @@ public final class PlaybackService extends MediaSessionService {
 
     /** Stop after {@code minutes}, fading out over the last 30 seconds. */
     void sleepIn(int minutes) {
-        startSleep(SLEEP_TIME);
         sleepAt = android.os.SystemClock.elapsedRealtime() + minutes * 60_000L;
+        startSleep(SLEEP_TIME);
     }
 
     /** Stop when this song ({@link #SLEEP_TRACK}) or this album ({@link #SLEEP_ALBUM}) ends. */
@@ -897,6 +1005,10 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     void next() {
+        if (PureLocal.on(this)) {
+            stepOffline(1, false);
+            return;
+        }
         if (index + 1 < queue.size()) {
             playAt(index + 1, 0, true);
         } else if (repeat == Player.REPEAT_MODE_ALL && !queue.isEmpty()) {
@@ -906,20 +1018,67 @@ public final class PlaybackService extends MediaSessionService {
 
     void previous() {
         if (!loading && player.getCurrentPosition() > 3000) player.seekTo(0);
+        else if (PureLocal.on(this)) stepOffline(-1, false);
         else if (index > 0) playAt(index - 1, 0, true);
     }
 
+    private void stepOffline(int direction, boolean naturalEnd) {
+        int following = index < 0 && direction < 0 ? -1 : index + direction;
+        boolean wrap = repeat == Player.REPEAT_MODE_ALL;
+        if (wrap && !queue.isEmpty()) following = Math.floorMod(following, queue.size());
+        if (following < 0 || following >= queue.size()) {
+            if (naturalEnd && sleepStopsBefore(-1)) finishSleep(-1);
+            return;
+        }
+        selectOffline(null, following, direction, wrap, 0, true, naturalEnd);
+    }
+
     void toggle() {
+        playbackIntent(loading ? !intendedPlay : !player.getPlayWhenReady()
+                || player.getMediaItemCount() == 0 || player.getPlaybackState() == Player.STATE_ENDED
+                || player.getPlayerError() != null);
+    }
+
+    private boolean localMediaLoaded() {
+        MediaItem item = player.getCurrentMediaItem();
+        if (item == null || item.localConfiguration == null) return false;
+        String scheme = item.localConfiguration.uri.getScheme();
+        return "content".equals(scheme) || "file".equals(scheme);
+    }
+
+    /** Stop both loading and buffering, keeping the logical item and its last playback position. */
+    private void discardStream() {
+        saveProgress();
+        long position = resumePosition;
+        cancelResolve();
+        loading = false;
+        intendedPlay = false;
+        player.pause();
+        player.stop();
+        player.clearMediaItems();
+        clearSourceInfo();
+        resumePosition = position;
+        saveQueue();
+    }
+
+    private void playbackIntent(boolean play) {
+        if (PureLocal.on(this) && player.getMediaItemCount() > 0 && !localMediaLoaded()) discardStream();
         if (loading) {
-            intendedPlay = !intendedPlay;
+            intendedPlay = play;
+            if (!play) player.pause();
             changed();
+        } else if (!play) {
+            intendedPlay = false;
+            player.pause();
+        } else if (index < 0 && !queue.isEmpty() && PureLocal.on(this)) {
+            selectOffline(null, 0, 1, false, 0, true, false);
+        } else if (player.getMediaItemCount() == 0 || player.getPlayerError() != null) {
+            playAt(Math.max(0, index), resumePosition, true);
         } else if (player.getPlaybackState() == Player.STATE_ENDED) {
             player.seekTo(0);
             player.play();
-        } else if (player.getMediaItemCount() == 0 || player.getPlayerError() != null) {
-            playAt(Math.max(0, index), resumePosition, true);
         } else {
-            player.setPlayWhenReady(!player.getPlayWhenReady());
+            player.play();
         }
     }
 
@@ -931,14 +1090,143 @@ public final class PlaybackService extends MediaSessionService {
         return new QobuzClient(this);
     }
 
-    void playAt(int at, long requestedPosition, boolean autoPlay) {
-        if (at < 0 || at >= queue.size()) return;
-        TidalClient.Track track = queue.get(at);
-        if (PureLocal.on(this) && !PureLocal.playable(track)) {
-            error = "纯本地模式下只播放本机的歌曲";
-            changed();
+    private java.util.concurrent.Callable<TidalClient.Stream> streamLookup(TidalClient.Track track, String tidalQuality) {
+        if (track.isNetease()) {
+            NeteaseClient api = netease();
+            String level = neteaseLevel;
+            return () -> api.audio(track.id, level).stream;
+        }
+        if (track.isQobuz()) {
+            QobuzClient api = qobuz();
+            int format = QobuzClient.formatFor(quality);
+            return () -> api.audio(track.id, format).stream;
+        }
+        TidalClient api = client;
+        return () -> api.stream(track.id, tidalQuality);
+    }
+
+    private String streamKey(int at, TidalClient.Track track) {
+        String source;
+        if (track.isLocal() || track.isSmb() || track.isWebdav()) return null;
+        if (track.isNetease()) source = "netease:" + netease().catalogueAccount() + ":" + neteaseLevel;
+        else if (track.isQobuz()) source = "qobuz:" + qobuz().catalogueAccount() + ":" + quality;
+        else if (client != null) source = "tidal:" + client.catalogueAccount("") + ":" + client.hasHiResSession() + ":" + quality;
+        else return null;
+        return source + ":" + queueRevision + ":" + at + ":" + track.id;
+    }
+
+    void clearUpcomingStream() {
+        main.removeCallbacks(checkUpcomingStream);
+        upcomingStream.clear();
+    }
+
+    /** Resolve only an address near the end of a playing song. Audio still opens at the transition. */
+    private void prepareUpcomingStream() {
+        main.removeCallbacks(checkUpcomingStream);
+        int following = adjacentNext();
+        if (player == null || prefetchWorker.isShutdown() || loading || !player.isPlaying()
+                || index < 0 || PureLocal.on(this) || following < 0 || following == index || repeat == Player.REPEAT_MODE_ONE
+                || sleepStopsBefore(following) || player.getDuration() <= 0) {
+            upcomingStream.clear();
             return;
         }
+        long now = android.os.SystemClock.elapsedRealtime();
+        long delay = UpcomingStream.delayUntilLookup(player.getDuration(), player.getCurrentPosition(),
+                player.getPlaybackParameters().speed, sleepMode == SLEEP_TIME ? sleepAt - now : Long.MAX_VALUE);
+        if (delay != 0) {
+            upcomingStream.clear();
+            if (delay > 0) main.postDelayed(checkUpcomingStream, delay);
+            return;
+        }
+        TidalClient.Track next = queue.get(following);
+        String key = streamKey(following, next);
+        if (key == null) upcomingStream.clear();
+        else upcomingStream.prepare(key, now, prefetchWorker, streamLookup(next, QUALITIES[quality]));
+    }
+
+    void playAt(int at, long requestedPosition, boolean autoPlay) {
+        if (at < 0 || at >= queue.size()) return;
+        if (PureLocal.on(this)) {
+            selectOffline(null, at, 0, false, requestedPosition, autoPlay, false);
+        } else {
+            playResolved(at, queue.get(at), requestedPosition, autoPlay);
+        }
+    }
+
+    /** Resolve readable downloaded copies on a worker, using the original queue order and identity. */
+    private Future<?> resolveOffline(List<TidalClient.Track> tracks, int start, int step, boolean wrap,
+            java.util.function.BiConsumer<Integer, TidalClient.Track> done) {
+        return network.submit(() -> {
+            TidalClient.Track[] file = {null};
+            int found = OfflineQueue.find(tracks.size(), start, step, wrap, at -> {
+                if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
+                TidalClient.Track song = tracks.get(at);
+                try {
+                    DownloadTasks downloads = DownloadTasks.get(this);
+                    if (song.isLocal()) file[0] = downloads.openable(song.localUri) ? song : null;
+                    else {
+                        TidalClient.Track copy = downloads.playableCopy(song);
+                        file[0] = copy == null ? null : localLibrary.latest(copy);
+                    }
+                } catch (RuntimeException unavailable) {
+                    // A document provider may disappear between listing and opening a saved file.
+                    file[0] = null;
+                }
+                return file[0] != null;
+            });
+            main.post(() -> done.accept(found, file[0]));
+        });
+    }
+
+    private void selectOffline(List<TidalClient.Track> replacement, int start, int step, boolean wrap,
+            long position, boolean play, boolean naturalEnd) {
+        List<TidalClient.Track> tracks = replacement == null ? queue : replacement;
+        cancelResolve();
+        int version = generation;
+        long revision = queueRevision;
+        selectingOffline = true;
+        loading = true;
+        intendedPlay = play;
+        clearPrepared();
+        if (!play) player.pause();
+        changed();
+        request = resolveOffline(new ArrayList<>(tracks), start, step, wrap, (found, file) -> {
+            if (version != generation) return;
+            selectingOffline = false;
+            loading = false;
+            boolean shouldPlay = intendedPlay;
+            if (revision == queueRevision && file != null) {
+                finishSelection(replacement, found, file, found == start ? position : 0, shouldPlay, naturalEnd);
+                return;
+            }
+            intendedPlay = player.getPlayWhenReady() && player.getPlaybackState() != Player.STATE_ENDED
+                    && player.getMediaItemCount() > 0;
+            if (revision == queueRevision) {
+                if (naturalEnd && sleepStopsBefore(-1)) finishSleep(-1);
+                error = step == 0 ? "此歌曲没有可播放的本机文件" : "没有找到可播放的本机歌曲";
+            }
+            prepareNext();
+            changed();
+        });
+    }
+
+    private void finishSelection(List<TidalClient.Track> replacement, int at, TidalClient.Track file,
+            long position, boolean play, boolean naturalEnd) {
+        if (naturalEnd && sleepStopsBefore(at)) {
+            finishSleep(-1);
+            if (at == index) return;
+            play = false;
+        }
+        if (replacement != null) installQueue(replacement);
+        playResolved(at, file, position, play);
+    }
+
+    private void setPlayingCopy(TidalClient.Track song, TidalClient.Track file) {
+        playingCopy = file == song ? null : file;
+        copyOf = playingCopy == null ? null : song;
+    }
+
+    private void playResolved(int at, TidalClient.Track track, long requestedPosition, boolean autoPlay) {
         if (track.needsTidal() && client == null) {
             error = "此曲目需要登录 TIDAL";
             changed();
@@ -955,27 +1243,24 @@ public final class PlaybackService extends MediaSessionService {
         if (resume > 0 && notice != null) {
             notice.accept("从上次停下的 " + UiKit.formatTime(resume) + " 继续播放 · 点“上一首”从头开始");
         }
+        String streamKey = streamKey(at, track);
+        long expiresAt = upcomingStream.expiresAt();
+        TidalClient.Stream prepared = qualityOverride == null && !retrying && streamKey != null
+                ? upcomingStream.take(streamKey, android.os.SystemClock.elapsedRealtime()) : null;
         cancelResolve();
+        loading = true;
         int version = generation;
         index = at;
+        setPlayingCopy(queue.get(at), track);
         resumePosition = position;
         saveQueue();
-        TidalClient api = client;
-        sourceBitDepth = 0;
-        sourceSampleRate = 0;
-        sourceBitrate = 0;
+        clearSourceInfo();
         outputConfig = null;
-        int selectedQuality = quality;
-        NeteaseClient netease = netease();
-        String level = neteaseLevel;
-        String selected = qualityOverride != null ? qualityOverride : QUALITIES[selectedQuality];
+        String selected = qualityOverride != null ? qualityOverride : QUALITIES[quality];
         qualityOverride = null;
         if (retrying) retrying = false;
         else retriesLeft = 1;
-        actualQuality = "";
-        resolution = "";
         error = "";
-        loading = true;
         intendedPlay = autoPlay;
         player.pause();
         changed();
@@ -983,7 +1268,6 @@ public final class PlaybackService extends MediaSessionService {
         player.setWakeMode(track.isLocal() ? C.WAKE_MODE_LOCAL : C.WAKE_MODE_NETWORK);
         if (track.isLocal()) {
             player.setMediaItem(mediaItem(track).setUri(track.localUri).build(), position);
-            actualQuality = "本地文件";
             loading = false;
             player.setPlayWhenReady(intendedPlay);
             player.prepare();
@@ -993,13 +1277,62 @@ public final class PlaybackService extends MediaSessionService {
             return;
         }
         if (track.isWebdav()) {
-            DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory();
+            if (MediaServerClient.isMediaServerStreamUrl(this, track.webdavUrl)) {
+                java.io.File offlineFile = CloudOfflineCache.cachedAudioFile(this, track);
+                if (offlineFile != null) {
+                    player.setWakeMode(C.WAKE_MODE_LOCAL);
+                    player.setMediaItem(mediaItem(track).setUri(Uri.fromFile(offlineFile)).build(), position);
+                    loading = false;
+                    player.setPlayWhenReady(intendedPlay);
+                    player.prepare();
+                    prepareNext();
+                    changed();
+                    return;
+                }
+                request = network.submit(() -> {
+                    try {
+                        MediaServerClient.ResolvedStream resolved = MediaServerClient.resolvePlaybackStream(this, track.webdavUrl);
+                        main.post(() -> {
+                            if (version != generation) return;
+                            DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+                                    .setAllowCrossProtocolRedirects(true)
+                                    .setUserAgent(resolved.userAgent);
+                            if (resolved.authHeader != null && !resolved.authHeader.isEmpty()) {
+                                httpFactory.setDefaultRequestProperties(Collections.singletonMap("Authorization", resolved.authHeader));
+                            }
+                            ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(httpFactory)
+                                    .createMediaSource(mediaItem(track).setUri(Uri.parse(resolved.url)).build());
+                            loading = false;
+                            player.setPlayWhenReady(intendedPlay);
+                            player.setMediaSource(mediaSource, position);
+                            player.prepare();
+                            changed();
+                        });
+                    } catch (Exception problem) {
+                        main.post(() -> {
+                            if (version != generation) return;
+                            loading = false;
+                            player.stop();
+                            player.clearMediaItems();
+                            error = "云媒体流不可用 · " + (problem.getMessage() != null ? problem.getMessage() : "请检查网络或重新登录");
+                            changed();
+                        });
+                    }
+                });
+                return;
+            }
+            String streamUrl = MediaServerClient.resolveStreamUrl(this, track.webdavUrl);
+            DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+                    .setAllowCrossProtocolRedirects(true);
+            String lowerUrl = streamUrl.toLowerCase(java.util.Locale.ROOT);
+            if (lowerUrl.contains(":5244") || lowerUrl.contains("/baidu/")) {
+                httpFactory.setUserAgent("pan.baidu.com");
+            }
             if (track.webdavAuth != null && !track.webdavAuth.isEmpty()) {
                 httpFactory.setDefaultRequestProperties(Collections.singletonMap("Authorization", track.webdavAuth));
             }
             ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(httpFactory)
-                    .createMediaSource(mediaItem(track).setUri(Uri.parse(track.webdavUrl)).build());
-            actualQuality = "WebDAV";
+                    .createMediaSource(mediaItem(track).setUri(Uri.parse(streamUrl)).build());
             loading = false;
             player.setPlayWhenReady(intendedPlay);
             player.setMediaSource(mediaSource, position);
@@ -1021,7 +1354,6 @@ public final class PlaybackService extends MediaSessionService {
                 SmbDataSource.Factory smbFactory = new SmbDataSource.Factory(smbServer.createContext());
                 ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(smbFactory)
                         .createMediaSource(mediaItem(track).setUri(Uri.parse(track.smbUrl)).build());
-                actualQuality = "SMB";
                 loading = false;
                 player.setPlayWhenReady(intendedPlay);
                 player.setMediaSource(mediaSource, position);
@@ -1034,21 +1366,27 @@ public final class PlaybackService extends MediaSessionService {
             }
             return;
         }
+        java.util.concurrent.Callable<TidalClient.Stream> resolve = streamLookup(track, selected);
         request = network.submit(() -> {
             try {
-                TidalClient.Stream stream = track.isNetease() ? netease.audio(track.id, level).stream
-                        : track.isQobuz() ? qobuz().audio(track.id, QobuzClient.formatFor(selectedQuality)).stream
-                        : api.stream(track.id, selected);
+                TidalClient.Stream stream = prepared != null ? prepared : resolve.call();
                 DashManifest dash = stream.dash == null ? null : new DashManifestParser().parse(
                         Uri.EMPTY, new ByteArrayInputStream(stream.dash));
                 if (dash != null && dash.dynamic) throw new IOException("暂不支持动态 DASH 清单");
                 main.post(() -> {
-                    if (version != generation) return;
+                    if (version != generation || PureLocal.on(this)) return;
+                    if (prepared != null && (android.os.SystemClock.elapsedRealtime() >= expiresAt
+                            || !streamKey.equals(streamKey(index, track)))) {
+                        playAt(index, position, intendedPlay);
+                        return;
+                    }
+                    usingUpcomingStream = prepared != null;
                     MediaItem.Builder item = mediaItem(track);
                     if (dash == null) player.setMediaItem(item.setUri(stream.uri).build(), position);
                     else player.setMediaSource(new DashMediaSource.Factory(new DefaultHttpDataSource.Factory())
                             .createMediaSource(dash, item.setUri(Uri.EMPTY).build()), position);
                     actualQuality = stream.quality;
+                    sourceFormat = stream.format;
                     sourceBitDepth = stream.bitDepth;
                     sourceSampleRate = stream.sampleRate;
                     sourceBitrate = stream.bitrate;
@@ -1065,6 +1403,10 @@ public final class PlaybackService extends MediaSessionService {
             } catch (Exception problem) {
                 main.post(() -> {
                     if (version != generation) return;
+                    if (prepared != null) {
+                        playAt(index, position, intendedPlay);
+                        return;
+                    }
                     loading = false;
                     player.stop();
                     player.clearMediaItems();
@@ -1074,6 +1416,68 @@ public final class PlaybackService extends MediaSessionService {
                 });
             }
         });
+    }
+
+    private boolean hasCurrentAudio(TidalClient.Track track) {
+        if (track == null || player == null || loading || selectingOffline) return false;
+        MediaItem item = player.getCurrentMediaItem();
+        return item != null && item.mediaId.equals(Long.toString(track.id));
+    }
+
+    /** During an adaptive switch multiple tracks may be selected; only the renderer knows which is live. */
+    Format playingAudioFormat() {
+        if (!hasCurrentAudio(current())) return null;
+        Format renderer = player.getAudioFormat();
+        Format selected = null;
+        int count = 0;
+        for (androidx.media3.common.Tracks.Group group : player.getCurrentTracks().getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!group.isTrackSelected(i)) continue;
+                selected = group.getTrackFormat(i);
+                if (selected.equals(renderer)) return renderer;
+                count++;
+            }
+        }
+        return count == 1 ? selected : null;
+    }
+
+    /** The same source facts are shown locally and sent to the remote player. */
+    AudioSpec playingAudioSpec() {
+        TidalClient.Track track = current();
+        if (!hasCurrentAudio(track)) return AudioSpec.playing(track, "", "", 0, 0, 0);
+        Format input = playingAudioFormat();
+        String codec = AudioSpec.streamFormat(input == null ? "" : input.sampleMimeType,
+                input == null ? "" : input.codecs, sourceFormat);
+        int rate = input != null && input.sampleRate > 0 ? input.sampleRate : sourceSampleRate;
+        int depth = sourceBitDepth > 0 ? sourceBitDepth : sourceDepth(input);
+        int bitrate = input != null && input.bitrate > 0 ? input.bitrate : sourceBitrate;
+        return AudioSpec.playing(track, codec, actualQuality, depth, rate, bitrate);
+    }
+
+    private static int sourceDepth(Format format) {
+        if (format == null) return 0;
+        if ("audio/raw".equals(format.sampleMimeType)) {
+            switch (format.pcmEncoding) {
+                case C.ENCODING_PCM_8BIT: return 8;
+                case C.ENCODING_PCM_16BIT:
+                case C.ENCODING_PCM_16BIT_BIG_ENDIAN: return 16;
+                case C.ENCODING_PCM_24BIT:
+                case C.ENCODING_PCM_24BIT_BIG_ENDIAN: return 24;
+                case C.ENCODING_PCM_FLOAT:
+                case C.ENCODING_PCM_32BIT:
+                case C.ENCODING_PCM_32BIT_BIG_ENDIAN: return 32;
+                default: return 0;
+            }
+        }
+        if ("audio/flac".equals(format.sampleMimeType) && !format.initializationData.isEmpty()) {
+            byte[] data = format.initializationData.get(0);
+            if (data.length >= 42 && data[0] == 'f' && data[1] == 'L' && data[2] == 'a' && data[3] == 'C'
+                    && (data[4] & 0x7f) == 0) {
+                return (((data[20] & 1) << 4) | ((data[21] & 0xf0) >> 4)) + 1;
+            }
+        }
+        return 0;
     }
 
     /** Read a local file's bitrate for the player page, unless another song started meanwhile. */
@@ -1112,6 +1516,9 @@ public final class PlaybackService extends MediaSessionService {
             }
         }
         history.add(0, track);
+        if (track.isWebdav() && MediaServerClient.isMediaServerStreamUrl(this, track.webdavUrl)) {
+            MediaServerClient.recordCloudPlayAsync(this, track);
+        }
         if (history.size() > 50) history.remove(history.size() - 1);
         saveHistory();
     }
@@ -1123,8 +1530,26 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     private void restoreState() {
+        queueRevision = settings.getLong("queueRevision", 1L);
         restoreTracks("history", history);
-        restoreTracks("queue", queue);
+        java.io.File queueFile = new java.io.File(getFilesDir(), "playback_queue.json");
+        if (queueFile.isFile()) {
+            try (java.io.InputStream in = new java.io.FileInputStream(queueFile)) {
+                String raw = TidalClient.readText(in, 32 * 1024 * 1024);
+                queue.addAll(decodeQueueJson(raw, this::findLocalTrack));
+            } catch (Exception ignored) {
+                queue.clear();
+            }
+            lastSavedQueueRevision = queueRevision;
+        } else if (settings.contains("queue")) {
+            restoreTracks("queue", queue);
+            // Migrate legacy SharedPreferences queue blob to compact async file storage.
+            lastSavedQueueRevision = queueRevision;
+            scheduleQueueWrite(new ArrayList<>(queue));
+            settings.edit().remove("queue").apply();
+        } else {
+            lastSavedQueueRevision = queueRevision;
+        }
         int savedIndex = settings.getInt("queueIndex", -1);
         index = savedIndex >= 0 && savedIndex < queue.size() ? savedIndex : -1;
         resumePosition = index < 0 ? 0 : Math.max(0, settings.getLong("position", 0));
@@ -1141,11 +1566,120 @@ public final class PlaybackService extends MediaSessionService {
         }
     }
 
-    private void saveQueue() {
+    private long lastSavedQueueRevision = -1;
+    private final Object queueSaveLock = new Object();
+    private List<TidalClient.Track> pendingQueueItems;
+    private java.util.concurrent.ScheduledFuture<?> pendingQueueFuture;
+    private final java.util.concurrent.ScheduledExecutorService queueSaver =
+            Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "playback-queue-save");
+                thread.setPriority(Thread.MIN_PRIORITY);
+                thread.setDaemon(true);
+                return thread;
+            });
+
+    static String encodeQueueJson(List<TidalClient.Track> items,
+            java.util.function.LongFunction<TidalClient.Track> localLookup) {
         JSONArray saved = new JSONArray();
-        for (TidalClient.Track track : queue) saved.put(track.payload);
-        settings.edit().putString("queue", saved.toString()).putInt("queueIndex", index)
-                .putLong("position", resumePosition).apply();
+        for (TidalClient.Track track : items) {
+            if (track == null) continue;
+            if ((track.isLocal() || (track.id < 0 && !track.isWebdav() && !track.isSmb()))
+                    && localLookup != null && localLookup.apply(track.id) != null) {
+                saved.put(track.id);
+            } else {
+                saved.put(track.payload);
+            }
+        }
+        return saved.toString();
+    }
+
+    static List<TidalClient.Track> decodeQueueJson(String raw,
+            java.util.function.LongFunction<TidalClient.Track> localLookup) throws Exception {
+        JSONArray saved = new JSONArray(raw);
+        List<TidalClient.Track> out = new ArrayList<>(saved.length());
+        for (int i = 0; i < saved.length(); i++) {
+            JSONObject obj = saved.optJSONObject(i);
+            if (obj != null) {
+                out.add(new TidalClient.Track(obj));
+            } else {
+                long id = saved.optLong(i, 0L);
+                if (id != 0L && localLookup != null) {
+                    TidalClient.Track local = localLookup.apply(id);
+                    if (local != null) out.add(local);
+                }
+            }
+        }
+        return out;
+    }
+
+    private void scheduleQueueWrite(List<TidalClient.Track> snapshot) {
+        synchronized (queueSaveLock) {
+            pendingQueueItems = snapshot;
+            if (pendingQueueFuture != null) pendingQueueFuture.cancel(false);
+            pendingQueueFuture = queueSaver.schedule(this::writePendingQueueNow, 250, java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private TidalClient.Track findLocalTrack(long id) {
+        if (localLibrary != null) {
+            try {
+                return localLibrary.track(id);
+            } catch (IOException ignored) {}
+        }
+        if (mediaServerLibrary != null) {
+            try {
+                return mediaServerLibrary.track(id);
+            } catch (IOException ignored) {}
+        }
+        return null;
+    }
+
+    private void writePendingQueueNow() {
+        List<TidalClient.Track> snapshot;
+        synchronized (queueSaveLock) {
+            snapshot = pendingQueueItems;
+            pendingQueueItems = null;
+            pendingQueueFuture = null;
+        }
+        if (snapshot == null) return;
+        java.io.File target = new java.io.File(getFilesDir(), "playback_queue.json");
+        java.io.File tmp = null;
+        try {
+            String encoded = encodeQueueJson(snapshot, this::findLocalTrack);
+            byte[] bytes = encoded.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            tmp = java.io.File.createTempFile("queue-", ".tmp", getFilesDir());
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                out.write(bytes);
+            }
+            tmp.renameTo(target);
+        } catch (Exception ignored) {
+        } finally {
+            if (tmp != null && tmp.exists()) tmp.delete();
+        }
+    }
+
+    private void flushQueueSave() {
+        synchronized (queueSaveLock) {
+            if (pendingQueueFuture != null) {
+                pendingQueueFuture.cancel(false);
+                pendingQueueFuture = null;
+            }
+        }
+        writePendingQueueNow();
+        queueSaver.shutdown();
+    }
+
+    private void saveQueue() {
+        android.content.SharedPreferences.Editor editor = settings.edit()
+                .putLong("queueRevision", queueRevision)
+                .putInt("queueIndex", index)
+                .putLong("position", resumePosition);
+        if (settings.contains("queue")) editor.remove("queue");
+        editor.apply();
+        if (lastSavedQueueRevision != queueRevision) {
+            lastSavedQueueRevision = queueRevision;
+            scheduleQueueWrite(new ArrayList<>(queue));
+        }
         prepareNext();
     }
 
@@ -1161,8 +1695,24 @@ public final class PlaybackService extends MediaSessionService {
         settings.edit().putLong("position", position).apply();
     }
 
+    long playbackPosition() {
+        return loading || player.getMediaItemCount() == 0 ? resumePosition : player.getCurrentPosition();
+    }
+
+    private void clearSourceInfo() {
+        actualQuality = "";
+        sourceFormat = "";
+        sourceBitDepth = 0;
+        sourceSampleRate = 0;
+        sourceBitrate = 0;
+        resolution = "";
+    }
+
     private void cancelResolve() {
+        clearUpcomingStream();
+        usingUpcomingStream = false;
         generation++;
+        selectingOffline = false;
         if (request != null) request.cancel(true);
     }
 
@@ -1170,6 +1720,12 @@ public final class PlaybackService extends MediaSessionService {
         localRevision++;
         // Songs deleted from the music folders may be downloads: stop marking them downloaded.
         DownloadTasks.get(this).checkFiles();
+        changed();
+    }
+
+    /** Called after newly downloaded tracks are ingested; skips the full checkFiles() deletion scan. */
+    void libraryIngested() {
+        localRevision++;
         changed();
     }
 
@@ -1183,8 +1739,16 @@ public final class PlaybackService extends MediaSessionService {
             loading = false;
             player.stop();
             player.clearMediaItems();
-            index = -1;
-            resumePosition = 0;
+            clearSourceInfo();
+            if (playingCopy != null) {
+                // The file disappeared; retain its catalogue entry and current position.
+                copyOf = playingCopy = null;
+                intendedPlay = false;
+                error = "本机文件已移除";
+            } else {
+                index = -1;
+                resumePosition = 0;
+            }
         }
         boolean queueChanged = false;
         for (int i = queue.size() - 1; i >= 0; i--) {
@@ -1404,6 +1968,13 @@ public final class PlaybackService extends MediaSessionService {
                 .put("lyrics", track.isLocal() ? (track.payload.optString("lrc_uri").isEmpty()
                         ? (track.payload.optBoolean("lyrics_missing") ? "missing" : "none") : "saved") : "");
         if (trackNumber > 0) res.put("trackNumber", trackNumber);
+        if (track.needsTidal()) {
+            String quality = TidalClient.Collection.catalogueQuality(track.payload);
+            if (!quality.isEmpty()) res.put("qualityLabel", quality);
+            int depth = track.payload.optInt("bitDepth");
+            int rate = track.payload.optInt("sampleRate");
+            if (depth > 0 && rate > 0) res.put("bitDepth", depth).put("sampleRate", rate);
+        }
         if (track.isQobuz()) {
             res.put("bitDepth", track.payload.optInt("bitDepth")).put("sampleRate", track.payload.optInt("sampleRate"));
             String qobuzAlbum = track.payload.optString("qobuz_album");
@@ -1420,29 +1991,44 @@ public final class PlaybackService extends MediaSessionService {
             String albumArtist = track.payload.optString("album_artist");
             if (!albumArtist.isEmpty()) res.put("albumArtist", albumArtist);
             res.put("lossless", DownloadTasks.lossless(track));
+            AudioSpec spec = AudioSpec.catalogue(track);
+            if (!spec.format.isEmpty()) res.put("audioFormat", spec.format);
+            if (!spec.badge.isEmpty()) res.put("audioBadge", spec.badge);
+            String summary = spec.summary();
+            if (!summary.isEmpty()) res.put("audioSummary", summary);
+            if (spec.bitDepth > 0) res.put("bitDepth", spec.bitDepth);
+            if (spec.sampleRate > 0) res.put("sampleRate", spec.sampleRate);
+            if (spec.bitrate > 0) res.put("bitrate", spec.bitrate);
         }
         return res;
     }
 
-    JSONObject remoteSnapshot() throws org.json.JSONException {
-        JSONArray items = new JSONArray();
-        for (TidalClient.Track track : queue) items.put(remoteTrack(track));
-        JSONObject state = new JSONObject().put("queue", items)
-                .put("revision", queueRevision).put("queueRevision", queueRevision)
-                .put("index", index).put("playing", loading ? intendedPlay : player.isPlaying())
-                .put("loading", loading).put("position", loading ? 0 : player.getCurrentPosition())
+    private static final int REMOTE_QUEUE_WINDOW = 200;
+    private long cachedQueueRev = -1;
+    private int cachedQueueStart = -1;
+    private int cachedQueueEnd = -1;
+    private int cachedQueueIdx = -1;
+    private JSONArray cachedQueueJson;
+
+    private void fillScalarState(JSONObject state) throws org.json.JSONException {
+        TidalClient.Track cur = current();
+        state.put("nowPlaying", cur == null ? JSONObject.NULL : remoteTrack(cur))
+                .put("playing", loading ? intendedPlay : player.isPlaying())
+                .put("loading", loading).put("position", playbackPosition())
                 .put("duration", loading ? 0 : Math.max(0, player.getDuration()))
                 .put("time", System.currentTimeMillis()).put("speed", 1.0)
                 .put("seekable", !loading && player.isCurrentMediaItemSeekable())
                 .put("remoteFiles", remoteFiles).put("fullMode", true).put("quality", quality)
                 .put("loggedIn", client != null).put("loginPending", remoteLoginPending)
                 .put("shuffle", shuffle).put("autoDj", autoDj).put("repeat", remoteRepeat()).put("volume", mediaVolume()).put("requestedQuality", QUALITIES[quality]).put("requestedNetease", neteaseLevel)
-                // Changes when the music library or a download adds or removes files.
-                .put("filesRevision", localRevision + "." + DownloadTasks.get(this).revision())
-                .put("sourcePath", current() != null && current().isLocal() ? LocalMusicFiles.displayPath(current().localUri)
-                        : current() != null && current().isWebdav() ? current().webdavUrl
-                        : current() != null && current().isSmb() ? current().smbUrl : "").put("error", error)
+                // Persistent across restarts so remote caches stay valid until files or downloads actually change.
+                .put("filesRevision", localLibrary.revision() + "." + localRevision + "." + DownloadTasks.get(this).revision())
+                .put("downloadsActive", DownloadTasks.get(this).hasActive())
+                .put("sourcePath", cur != null && cur.isLocal() ? LocalMusicFiles.displayPath(cur.localUri)
+                        : cur != null && cur.isWebdav() ? cur.webdavUrl
+                        : cur != null && cur.isSmb() ? cur.smbUrl : "").put("error", error)
                 .put("loginError", remoteLoginError)
+                .put("audioSummary", loading || cur == null ? "" : playingAudioSpec().summary())
                 .put("actualQuality", loading ? "" : actualQuality)
                 .put("resolution", loading ? "" : resolution.replaceFirst("^ · ", ""));
         if (remoteChallenge != null) {
@@ -1450,6 +2036,88 @@ public final class PlaybackService extends MediaSessionService {
                     .put("url", remoteChallenge.verification.toString())
                     .put("page", remoteChallenge.verificationPage.toString()));
         }
+    }
+
+    /** O(1) playback state (~600 bytes) with nowPlaying only — independent of queue size. */
+    JSONObject remoteStateSlim() throws org.json.JSONException {
+        JSONObject state = new JSONObject()
+                .put("slim", true)
+                .put("queueTotal", queue.size())
+                .put("rawIndex", index)
+                .put("index", index)
+                .put("revision", queueRevision)
+                .put("queueRevision", queueRevision);
+        fillScalarState(state);
+        return state;
+    }
+
+    /** Paginated O(limit) slice of the playback queue. */
+    JSONObject remoteQueuePage(int offset, int limit, boolean aroundCurrent) throws org.json.JSONException {
+        int total = queue.size();
+        int safeLimit = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 200));
+        int start;
+        if (aroundCurrent && total > safeLimit && index >= 0) {
+            int anchor = Math.min(index, total - 1);
+            start = Math.max(0, Math.min(anchor - safeLimit / 4, total - safeLimit));
+        } else {
+            start = Math.max(0, Math.min(offset, total));
+        }
+        int end = Math.min(total, start + safeLimit);
+        JSONArray items = new JSONArray();
+        for (int i = start; i < end; i++) {
+            items.put(remoteTrack(i == index ? current() : queue.get(i)));
+        }
+        return new JSONObject()
+                .put("items", items)
+                .put("offset", start)
+                .put("limit", safeLimit)
+                .put("total", total)
+                .put("hasPrev", start > 0)
+                .put("hasMore", end < total)
+                .put("index", index)
+                .put("revision", queueRevision);
+    }
+
+    JSONObject remoteSnapshot() throws org.json.JSONException {
+        return remoteSnapshot(-1, -1, REMOTE_QUEUE_WINDOW);
+    }
+
+    JSONObject remoteSnapshot(long sinceRevision, int sinceIndex, int maxQueue) throws org.json.JSONException {
+        int total = queue.size();
+        int start = 0;
+        int end = total;
+        if (maxQueue > 0 && total > maxQueue) {
+            int anchor = Math.max(0, Math.min(index, total - 1));
+            start = Math.max(0, Math.min(anchor - Math.min(40, maxQueue / 4), total - maxQueue));
+            end = Math.min(total, start + maxQueue);
+        }
+        int relativeIndex = index >= start && index < end ? index - start : -1;
+        boolean unchanged = sinceRevision >= 0 && sinceRevision == queueRevision && sinceIndex == index;
+        JSONObject state = new JSONObject();
+        if (unchanged) {
+            state.put("queueUnchanged", true);
+        } else {
+            JSONArray items;
+            if (cachedQueueJson != null && cachedQueueRev == queueRevision
+                    && cachedQueueStart == start && cachedQueueEnd == end && cachedQueueIdx == index) {
+                items = cachedQueueJson;
+            } else {
+                items = new JSONArray();
+                for (int i = start; i < end; i++) {
+                    items.put(remoteTrack(i == index ? current() : queue.get(i)));
+                }
+                cachedQueueRev = queueRevision;
+                cachedQueueStart = start;
+                cachedQueueEnd = end;
+                cachedQueueIdx = index;
+                cachedQueueJson = items;
+            }
+            state.put("queue", items);
+        }
+        state.put("queueOffset", start).put("queueTotal", total).put("rawIndex", index)
+                .put("revision", queueRevision).put("queueRevision", queueRevision)
+                .put("index", relativeIndex);
+        fillScalarState(state);
         return state;
     }
 
@@ -1493,18 +2161,33 @@ public final class PlaybackService extends MediaSessionService {
      */
     private boolean recover(PlaybackException problem) {
         TidalClient.Track track = current();
-        if (track == null || !track.needsTidal() || retriesLeft <= 0 || loading) return false;
+        if (track == null || loading) return false;
         boolean decoding = undecodable(problem.errorCode);
         boolean stream = problem.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
                 || problem.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
                 || problem.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT;
-        boolean hiRes = "HI_RES_LOSSLESS".equals(actualQuality);
+        if (usingUpcomingStream && stream) {
+            // The provider can revoke a signed URL before our short reuse window ends.
+            usingUpcomingStream = false;
+            long position = Math.max(0, player.getCurrentPosition());
+            int version = generation;
+            main.post(() -> {
+                if (version == generation && !PureLocal.on(this)) playAt(index, position, player.getPlayWhenReady());
+            });
+            return true;
+        }
+        if (!track.needsTidal() || retriesLeft <= 0) return false;
+        // An omitted response tier can still be retried at a lower setting after a decode error.
+        boolean hiRes = "HI_RES_LOSSLESS".equals(actualQuality) || actualQuality.isEmpty() && quality == 3;
         if (!(decoding && hiRes) && !stream) return false;
         retriesLeft--;
         retrying = true;
         if (decoding) qualityOverride = "LOSSLESS";
         long position = Math.max(0, player.getCurrentPosition());
-        main.post(() -> playAt(index, position, true));
+        int version = generation;
+        main.post(() -> {
+            if (version == generation && !PureLocal.on(this)) playAt(index, position, true);
+        });
         return true;
     }
 
@@ -1603,7 +2286,7 @@ public final class PlaybackService extends MediaSessionService {
 
     /** Ends the previous song's play in the listening log once a different song is current. */
     private void trackListening() {
-        TidalClient.Track now = index >= 0 && index < queue.size() ? queue.get(index) : null;
+        TidalClient.Track now = current();
         TidalClient.Track logged = listening.track;
         if (now == null ? logged == null : logged != null && logged.id == now.id) return;
         ListeningLog.Entry done = now == null ? listening.finish() : listening.switchTo(now, player.isPlaying());
@@ -1611,17 +2294,21 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     void setAutoDj(boolean enabled) {
+        if (enabled && !autoDj) autoDjKey = "";
         autoDj = enabled;
         settings.edit().putBoolean("auto_dj", enabled).apply();
         changed();
     }
 
+    private String autoDjQueueKey() {
+        return current().id + ":" + queue.size();
+    }
+
     private void maybeAutoDj() {
-        if (!autoDj || autoDjBusy || repeat != Player.REPEAT_MODE_OFF || index < 0 || index >= queue.size()) return;
+        if (!autoDj || autoDjBusy || selectingOffline || repeat != Player.REPEAT_MODE_OFF || index < 0 || index >= queue.size()) return;
         if (queue.size() - 1 - index > AutoDj.TRIGGER_REMAINING) return;
         if (!(intendedPlay || player.isPlaying())) return;
-        TidalClient.Track current = queue.get(index);
-        String key = current.id + ":" + queue.size();
+        String key = autoDjQueueKey();
         if (key.equals(autoDjKey)) return;
         autoDjKey = key;
         autoDjBusy = true;
@@ -1639,12 +2326,16 @@ public final class PlaybackService extends MediaSessionService {
             AutoDj.Plan chosen = plan;
             main.post(() -> {
                 autoDjBusy = false;
+                if (selectingOffline) {
+                    autoDjKey = "";
+                    return;
+                }
                 if (chosen == null || chosen.tracks.isEmpty()) return;
                 // 期间用户改了队列（手动加歌、清空等），就不再追加。
                 if (revision != queueRevision || index < 0 || queue.size() - 1 - index > AutoDj.TRIGGER_REMAINING) return;
                 for (TidalClient.Track track : chosen.tracks) autoDjAdded.add(track.id);
                 enqueueAll(chosen.tracks);
-                autoDjKey = queue.get(index).id + ":" + queue.size();
+                autoDjKey = autoDjQueueKey();
                 if (notice != null) {
                     notice.accept(chosen.byAi
                             ? "✨ AI 已为你续播 " + chosen.tracks.size() + " 首" + (chosen.theme.isEmpty() ? "同频曲目" : "「" + chosen.theme + "」")
@@ -1656,7 +2347,7 @@ public final class PlaybackService extends MediaSessionService {
 
     /** Runs on {@link #aiWorker}: AI picks from the library candidates, or the best-scored ones without AI. */
     private AutoDj.Plan autoDjPlan(List<TidalClient.Track> seeds, java.util.Set<Long> exclude) {
-        List<TidalClient.Track> library = localLibrary.search("", null);
+        List<TidalClient.Track> library = activeLibrary().search("", null);
         long now = System.currentTimeMillis();
         AutoDj.Signals signals = ListeningStats.signals(ListeningLog.get(this).entries(), now, java.util.TimeZone.getDefault());
         List<AutoDj.Candidate> pool = AutoDj.pool(seeds, exclude, library, new java.util.Random(), signals);
@@ -1683,6 +2374,7 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     @Override public void onDestroy() {
+        prefetchWorker.shutdownNow();
         if (networkUp != null) {
             try {
                 getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(networkUp);
@@ -1690,6 +2382,11 @@ public final class PlaybackService extends MediaSessionService {
             }
         }
         DownloadTasks.get(this).setSavedListener(null);
+        main.removeCallbacks(notifyIngested);
+        ingestWorker.shutdownNow();
+        if (localLibrary != null) localLibrary.flushSave();
+        if (mediaServerLibrary != null) mediaServerLibrary.flushSave();
+        flushQueueSave();
         if (relay != null) relay.close();
         closeRemote();
         clearRemoteAuthorization();
@@ -1697,11 +2394,14 @@ public final class PlaybackService extends MediaSessionService {
         ListeningLog.get(this).record(listening.finish());
         main.removeCallbacks(saveCheckpoint);
         cancelResolve();
+        nextGeneration++;
+        if (nextLookup != null) nextLookup.cancel(true);
         main.removeCallbacks(sleepTick);
         network.shutdownNow();
         aiWorker.shutdownNow();
         removeSession(session);
         session.release();
+        AudioPeq.release();
         player.release();
         super.onDestroy();
     }

@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -17,7 +18,6 @@ import static com.tidalgui.player.ListeningRoomColors.ACCENT;
 import static com.tidalgui.player.ListeningRoomColors.GOLD;
 import static com.tidalgui.player.ListeningRoomColors.INK;
 import static com.tidalgui.player.ListeningRoomColors.MUTED;
-import static com.tidalgui.player.ListeningRoomColors.SURFACE;
 
 /** Part of {@link MainActivity}: folders, smart playlists, duplicate cleanup and listening statistics. */
 @UnstableApi
@@ -49,7 +49,7 @@ final class LibraryScreens {
 
     static List<String> roots(LocalLibrary library) {
         List<String> roots = new ArrayList<>();
-        for (Uri tree : library.folders()) {
+        for (Uri tree : library.standardFolders()) {
             try {
                 roots.add(DocumentsContract.getTreeDocumentId(tree));
             } catch (RuntimeException ignored) {}
@@ -57,60 +57,82 @@ final class LibraryScreens {
         return roots;
     }
 
-    /** The 「文件夹」 tab: one level of the folder tree, subfolders first, then the songs in it. */
-    void folderTab(LocalLibrary library, List<TidalClient.Track> tracks) {
+    static final class FolderPage {
+        final LibraryInsights.FolderView view;
+        final String parent;
+
+        FolderPage(LibraryInsights.FolderView view, String parent) {
+            this.view = view;
+            this.parent = parent;
+        }
+    }
+
+    static FolderPage prepareFolder(LocalLibrary library, String path) {
+        List<TidalClient.Track> tracks = library.searchPopular("");
         List<String> roots = roots(library);
-        LibraryInsights.FolderView view = LibraryInsights.browse(tracks, folders(tracks), roots, ui.localFolder);
-        if (ui.localFolder != null) {
-            String up = LibraryInsights.up(ui.localFolder, roots);
-            TextView where = ui.text("📁 " + LibraryInsights.folderName(ui.localFolder), 15, INK, true);
-            where.setPadding(0, ui.dp(4), 0, ui.dp(6));
-            ui.content.addView(where);
-            ui.content.addView(ui.menuRow(up == null ? "返回全部文件夹" : "上一级 · " + LibraryInsights.folderName(up),
-                    "返回上一级文件夹", () -> {
-                        ui.localFolder = up;
-                        ui.render();
-                    }));
+        LibraryInsights.FolderView view = LibraryInsights.browse(tracks, folders(tracks), roots, path);
+        LocalLibraryScreens.sortAlbum(view.tracks);
+        return new FolderPage(view, LibraryInsights.up(path, roots));
+    }
+
+    /** One level of the folder tree, subfolders first, then the songs in it. */
+    void folderTab(String path, FolderPage folderPage) {
+        LibraryInsights.FolderView view = folderPage.view;
+        if (path != null) {
+            String up = folderPage.parent;
+            ui.content.addView(ui.toolbar(ui.withIcon(ui.secondary(
+                    up == null ? "全部文件夹" : "上一级 · " + LibraryInsights.folderName(up), () -> openFolder(up)),
+                    "back", ACCENT)));
+            ui.section(LibraryInsights.folderName(path));
         }
         if (view.folders.isEmpty() && view.tracks.isEmpty()) {
-            ui.empty("这个文件夹里没有歌曲", ui.localFolder == null ? "在 设置 › 音乐目录 中添加要扫描的文件夹。" : "");
+            if (path == null) {
+                ui.empty("还没有音乐文件夹", "选择音乐目录后，可按原有的文件夹层级浏览歌曲。");
+                ui.content.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder),
+                        "folder", ListeningRoomColors.BG)));
+            } else {
+                ui.empty("这个文件夹里没有歌曲", "");
+            }
             return;
         }
-        for (LibraryInsights.Folder folder : view.folders) ui.content.addView(folderRow(folder));
-        if (!view.tracks.isEmpty()) {
+        RangeDrawer drawFolders = (from, to) -> {
+            for (int index = from; index < to; index++) {
+                LibraryInsights.Folder folder = view.folders.get(index);
+                libraryLink("folder", folder.sample, folder.name, folder.songs + " 首歌曲", () -> openFolder(folder.path));
+            }
+        };
+        if (view.tracks.isEmpty()) {
+            ui.catalogueScreens.showGrowing(view.folders.size(), drawFolders);
+        } else {
+            drawFolders.draw(0, view.folders.size());
             if (!view.folders.isEmpty()) ui.section("本文件夹的歌曲");
-            LocalLibraryScreens.sortAlbum(view.tracks);
             ui.catalogueScreens.showTracks(view.tracks, false);
         }
     }
 
-    private LinearLayout folderRow(LibraryInsights.Folder folder) {
-        LinearLayout row = ui.row();
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(ui.dp(6), ui.dp(5), ui.dp(8), ui.dp(5));
-        row.setBackground(ui.shape(SURFACE, 10));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.bottomMargin = ui.dp(4);
-        row.setLayoutParams(params);
-        ImageView cover = ui.art(42);
-        if (folder.sample != null) ui.artwork.load(cover, folder.sample, 160);
-        row.addView(cover);
-        LinearLayout info = ui.column();
-        info.setPadding(ui.dp(10), 0, ui.dp(4), 0);
-        info.addView(ui.single(folder.name, 14, INK, true));
-        info.addView(ui.single(folder.songs + " 首歌曲", 12, MUTED, false));
-        row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(ui.glyph("forward", MUTED, 14, "打开 " + folder.name, () -> openFolder(folder.path)),
-                new LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)));
-        row.setOnClickListener(v -> openFolder(folder.path));
-        row.setContentDescription("文件夹 " + folder.name + "，" + folder.songs + " 首歌曲");
-        return row;
+    /** Navigational rows take one tap or keyboard focus, including the trailing chevron. */
+    private void libraryLink(String icon, TidalClient.Track coverTrack, String title, String detail, Runnable open) {
+        LinearLayout row = ui.entry(title, detail, "", open);
+        ImageView symbol = (ImageView) row.getChildAt(0);
+        if (coverTrack != null) {
+            ui.artwork.load(symbol, coverTrack, 160);
+        } else {
+            symbol.setScaleType(ImageView.ScaleType.CENTER);
+            symbol.setImageDrawable(new PlayerIcon(icon, ACCENT, ui.dp(20)));
+        }
+        ImageView next = new ImageView(ui);
+        next.setImageDrawable(new PlayerIcon("forward", MUTED, ui.dp(16)));
+        next.setScaleType(ImageView.ScaleType.CENTER);
+        next.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(next, new LinearLayout.LayoutParams(ui.dp(32), ui.dp(32)));
+        row.setFocusable(true);
+        row.setContentDescription(title + "，" + detail);
+        ui.content.addView(row);
     }
 
     private void openFolder(String path) {
         ui.localFolder = path;
         ui.render();
-        if (ui.listScroll != null) ui.listScroll.post(() -> ui.listScroll.scrollTo(0, 0));
     }
 
     /** Back from a folder: to its parent, or out of the folder tree. True when handled. */
@@ -127,10 +149,10 @@ final class LibraryScreens {
     void smartSection() {
         ui.section("智能歌单");
         for (LibraryInsights.Smart kind : LibraryInsights.Smart.values()) {
-            ui.content.addView(ui.entry(kind.title, kind.about, "", () -> {
+            libraryLink("queue", null, kind.title, kind.about, () -> {
                 ui.localSmart = kind;
                 ui.render();
-            }));
+            });
         }
         ui.section("我的歌单");
     }
@@ -302,15 +324,15 @@ final class LibraryScreens {
     LibraryInsights.Period statsPeriod = LibraryInsights.Period.MONTH;
 
     void statsPage() {
-        LinearLayout periods = ui.row();
-        periods.setPadding(0, 0, 0, ui.dp(8));
-        for (LibraryInsights.Period period : LibraryInsights.Period.values()) {
-            periods.addView(ui.pill(period.label, statsPeriod == period, () -> {
-                statsPeriod = period;
-                ui.render();
-            }));
-        }
-        ui.content.addView(periods);
+        LibraryInsights.Period[] periods = LibraryInsights.Period.values();
+        String[] names = new String[periods.length];
+        for (int i = 0; i < periods.length; i++) names[i] = periods[i].label;
+        LinearLayout.LayoutParams filter = new LinearLayout.LayoutParams(-1, -2);
+        filter.bottomMargin = ui.dp(8);
+        ui.content.addView(ui.pills(names, statsPeriod.ordinal(), index -> {
+            statsPeriod = periods[index];
+            ui.render();
+        }), filter);
         TextView loading = ui.text("正在统计…", 13, ACCENT, false);
         ui.content.addView(loading);
         LinearLayout destination = ui.content;

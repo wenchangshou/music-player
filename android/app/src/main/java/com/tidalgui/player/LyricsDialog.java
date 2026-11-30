@@ -24,8 +24,6 @@ final class LyricsDialog {
 
     private static final Pattern TIME = Pattern.compile("\\[(\\d{1,4}):(\\d{2})(?:[.:](\\d{1,3}))?]");
     private static final Pattern OFFSET = Pattern.compile("(?im)^\\s*\\[offset:([+-]?\\d{1,8})]");
-    private static final int ACTIVE = 0xffffffff;
-    private static final int INACTIVE = 0x55ffffff;
     private final AlertDialog dialog;
     /** Inline only: tap (back to the cover) and the track changing. */
     private final Runnable tap;
@@ -36,6 +34,7 @@ final class LyricsDialog {
     private final Seek seek;
     private final List<Line> lines = new ArrayList<>();
     private int active = -1;
+    private int lineOffset;
 
     private static final class Line {
         final long at;
@@ -74,7 +73,7 @@ final class LyricsDialog {
         scroll.setMinimumHeight(dp(170));
         scroll.addView(body);
         if (inline) {
-            body.setPadding(dp(28), dp(48), dp(28), dp(160));
+            body.setPadding(dp(24), dp(20), dp(24), dp(80));
             body.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
             scroll.setVerticalScrollBarEnabled(false);
             scroll.setFillViewport(true);
@@ -100,7 +99,37 @@ final class LyricsDialog {
         dialog.show();
     }
 
+    private static final String PREFS = "lyrics_prefs";
+
+    static boolean showTranslation(Context context) {
+        if (context == null) return true;
+        return context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean("show_translation", true);
+    }
+
+    static void setShowTranslation(Context context, boolean show) {
+        if (context == null) return;
+        context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean("show_translation", show).apply();
+    }
+
+    boolean hasTranslation() {
+        for (Line l : lines) {
+            if (!l.translation.isEmpty()) return true;
+        }
+        return false;
+    }
+
+    void refreshDisplay() {
+        if (shown != null) display(shown);
+    }
+
+    /** The lyrics now on screen, or null while a message or something else shows. */
+    JSONObject shown;
+
     void display(JSONObject data) {
+        shown = data;
+        lineOffset = 0;
         String subtitles = data.isNull("subtitles") ? "" : data.optString("subtitles");
         lines.clear();
         active = -1;
@@ -146,9 +175,9 @@ final class LyricsDialog {
         }
     }
 
-    /** Original line, with the translation underneath when this timestamp has one. */
+    /** Original line, with the translation underneath when this timestamp has one and translation display is on. */
     private View row(Line line) {
-        if (line.translation.isEmpty()) {
+        if (line.translation.isEmpty() || !showTranslation(body.getContext())) {
             TextView view = text(line.text);
             view.setOnClickListener(ignored -> seek.at(line.at));
             return view;
@@ -186,27 +215,37 @@ final class LyricsDialog {
 
     /** A message with one capsule button per label, stacked and centred. */
     void unavailable(String reason, String[] labels, Runnable[] actions) {
+        shown = null;
         body.removeAllViews();
         body.addView(text(reason));
-        for (int i = 0; i < labels.length; i++) {
-            Runnable action = actions[i];
-            android.widget.Button btn = new android.widget.Button(body.getContext(), null, android.R.attr.borderlessButtonStyle);
-            btn.setText(labels[i]);
-            btn.setTextColor(ListeningRoomColors.GOLD);
-            btn.setTextSize(12);
-            android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
-            bg.setColor(0x22d4a359);
-            bg.setCornerRadius(dp(14));
-            bg.setStroke(dp(1), ListeningRoomColors.GOLD);
-            btn.setBackground(bg);
-            btn.setPadding(dp(16), dp(4), dp(16), dp(4));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(34));
-            lp.topMargin = dp(14);
-            lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
-            btn.setLayoutParams(lp);
-            btn.setOnClickListener(v -> action.run());
-            body.addView(btn);
-        }
+        lineOffset = 0;
+        lines.clear();
+        active = -1;
+        for (int i = 0; i < labels.length; i++) body.addView(actionButton(labels[i], actions[i]));
+    }
+
+    void guideAction(Runnable regenerate) {
+        body.addView(actionButton("重新生成", regenerate), 0);
+        lineOffset = 1;
+    }
+
+    private View actionButton(String label, Runnable action) {
+        android.widget.Button btn = new android.widget.Button(body.getContext(), null, android.R.attr.borderlessButtonStyle);
+        btn.setText(label);
+        btn.setTextColor(ListeningRoomColors.GOLD);
+        btn.setTextSize(12);
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(ListeningRoomColors.ACCENT_TINT);
+        bg.setCornerRadius(dp(14));
+        bg.setStroke(dp(1), ListeningRoomColors.GOLD);
+        btn.setBackground(bg);
+        btn.setPadding(dp(16), dp(4), dp(16), dp(4));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(34));
+        lp.topMargin = dp(14);
+        lp.gravity = android.view.Gravity.CENTER_HORIZONTAL;
+        btn.setLayoutParams(lp);
+        btn.setOnClickListener(v -> action.run());
+        return btn;
     }
 
     void sync(long currentTrack, long position) {
@@ -227,10 +266,10 @@ final class LyricsDialog {
         }
         if (next == active) return;
         boolean opening = active < 0;
-        if (active >= 0 && active < body.getChildCount()) style(body.getChildAt(active), false);
+        if (active >= 0 && active + lineOffset < body.getChildCount()) style(body.getChildAt(active + lineOffset), false);
         active = next;
-        if (active >= 0 && active < body.getChildCount()) {
-            View current = body.getChildAt(active);
+        if (active >= 0 && active + lineOffset < body.getChildCount()) {
+            View current = body.getChildAt(active + lineOffset);
             style(current, true);
             center(current, opening);
         }
@@ -246,7 +285,7 @@ final class LyricsDialog {
 
     private void styleLine(TextView view, boolean active, boolean primary) {
         if (primary) {
-            view.setTextColor(active ? ACTIVE : INACTIVE);
+            view.setTextColor(active ? ListeningRoomColors.LYRIC_ACTIVE : ListeningRoomColors.LYRIC_INACTIVE);
             view.setTextSize(active ? focusSize() : idleSize());
             view.setTypeface(null, active ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
         } else {
@@ -261,7 +300,7 @@ final class LyricsDialog {
     }
 
     private int translationColor(boolean active) {
-        return active ? 0xD0ffffff : 0x66ffffff;
+        return active ? ListeningRoomColors.LYRIC_TRANS_ACTIVE : ListeningRoomColors.LYRIC_TRANS_INACTIVE;
     }
 
     /** Put the current line in the middle. The first placement waits until the lines have height. */
@@ -296,7 +335,7 @@ final class LyricsDialog {
             view.setGravity(android.view.Gravity.CENTER);
         }
         view.setTextSize(idleSize());
-        view.setTextColor(INACTIVE);
+        view.setTextColor(ListeningRoomColors.LYRIC_INACTIVE);
         view.setPadding(0, dp(8), 0, dp(8));
         if (dialog == null) view.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
         return view;

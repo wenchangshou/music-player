@@ -360,6 +360,13 @@ final class RemoteTidal {
             case "info":
                 if (ids.size() != 1) throw new IOException("请选择一项下载");
                 return new JSONObject().put("info", tasks.info(ids.get(0)));
+            case "prioritize":
+                if (ids.size() != 1 && command.optString("batch").isEmpty()) throw new IOException("请选择歌曲或专辑");
+                int prioritized = tasks.prioritize(ids.isEmpty() ? "" : ids.get(0), command.optString("batch"));
+                return list(tasks, limit).put("prioritized", prioritized);
+            case "pause":
+                for (String id : ids) tasks.pause(id);
+                break;
             case "cancel":
                 for (String id : ids) tasks.cancel(id);
                 break;
@@ -505,6 +512,7 @@ final class RemoteTidal {
                     .put("state", job.state.name().toLowerCase(java.util.Locale.ROOT))
                     .put("bytes", job.bytes).put("total", job.total).put("resolution", job.resolution)
                     .put("error", job.error).put("batch", job.batch).put("order", job.order).put("finished", job.finished)
+                    .put("priority", job.priority)
                     .put("failure", job.state == DownloadTasks.State.FAILED ? DownloadTasks.failure(job.error).name().toLowerCase(java.util.Locale.ROOT) : "")
                     .put("canLower", DownloadTasks.lowerQuality(job.quality) >= 0)
                     .put("quality", qualityName(job.quality)));
@@ -540,10 +548,14 @@ final class RemoteTidal {
             job.albumTitle = item.optString("album");
             job.cover = item.optString("cover");
             job.resolution = item.optString("resolution");
+            job.stage = item.optString("stage");
+            job.speedBps = item.optLong("speedBps");
+            job.targetLabel = item.optString("targetLabel");
             job.error = item.optString("error");
             job.batch = item.optString("batch");
             job.order = item.optInt("order", Integer.MAX_VALUE);
             job.finished = item.optLong("finished");
+            job.priority = item.optLong("priority");
             jobs.add(job);
         }
         return jobs;

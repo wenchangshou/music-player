@@ -1,10 +1,39 @@
 <resources>
+    <color name="room_background">#090C10</color>
+    <color name="room_surface">#12171F</color>
+    <color name="room_accent">#D4A359</color>
+
+    <color name="room_light_background">#F6F7F9</color>
+    <color name="room_light_surface">#FFFFFF</color>
+    <color name="room_light_accent">#B87D20</color>
+
     <style name="ListeningRoom" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#090C10</item>
-        <item name="android:colorAccent">#D4A359</item>
-        <item name="android:statusBarColor">#090C10</item>
-        <item name="android:navigationBarColor">#090C10</item>
-        <item name="android:colorBackgroundFloating">#12171F</item>
+        <item name="android:windowBackground">@color/room_background</item>
+        <item name="android:colorAccent">@color/room_accent</item>
+        <item name="android:statusBarColor">@color/room_background</item>
+        <item name="android:navigationBarColor">@color/room_background</item>
+        <item name="android:colorBackgroundFloating">@color/room_surface</item>
+        <item name="android:alertDialogTheme">@style/ListeningRoomDialog</item>
         <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="ListeningRoomDialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">@color/room_accent</item>
+        <item name="android:colorBackgroundFloating">@color/room_surface</item>
+    </style>
+
+    <style name="ListeningRoomLight" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/room_light_background</item>
+        <item name="android:colorAccent">@color/room_light_accent</item>
+        <item name="android:statusBarColor">@color/room_light_background</item>
+        <item name="android:navigationBarColor">@color/room_light_background</item>
+        <item name="android:colorBackgroundFloating">@color/room_light_surface</item>
+        <item name="android:alertDialogTheme">@style/ListeningRoomDialogLight</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="ListeningRoomDialogLight" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">@color/room_light_accent</item>
+        <item name="android:colorBackgroundFloating">@color/room_light_surface</item>
     </style>
 </resources>

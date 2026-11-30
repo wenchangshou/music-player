@@ -177,7 +177,7 @@ final class SmbScreens {
                 SmbClient.Item item = audioItems.get(i);
                 String sizeLabel = UiKit.formatBytes(item.size);
                 String sub = sizeLabel.isEmpty() ? "SMB 音频" : sizeLabel + " · SMB";
-                LinearLayout row = ui.entry(track.title, sub, "", () -> ui.catalogueScreens.playList(audioTracks, at, false));
+                LinearLayout row = ui.entry(track.title, sub, "", () -> ui.catalogueScreens.playTrackInList(audioTracks, at));
                 ((ImageView) row.getChildAt(0)).setImageDrawable(new PlayerIcon("note", ACCENT, ui.dp(22)));
                 row.addView(ui.iconButton("more", "更多 " + track.title, () -> smbTrackMenu(track, item)));
                 ui.content.addView(row);

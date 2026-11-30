@@ -124,7 +124,7 @@ final class AiScreens {
                         .put("model", model.getText().toString().trim()).put("apiKey", key.getText().toString().trim());
                 AiProxy.save(ui, input);
             } catch (Exception problem) {
-                result.setTextColor(0xffff6b6b);
+                result.setTextColor(ListeningRoomColors.DANGER);
                 result.setText(problem.getMessage());
                 return;
             }
@@ -150,7 +150,7 @@ final class AiScreens {
                 ui.handler.post(() -> {
                     if (ui.isDestroyed()) return;
                     save.setEnabled(true);
-                    result.setTextColor(success ? ACCENT : 0xffff6b6b);
+                    result.setTextColor(success ? ACCENT : ListeningRoomColors.DANGER);
                     result.setText(text);
                     if (ui.page == Page.SETTINGS) ui.render();
                 });
@@ -166,7 +166,7 @@ final class AiScreens {
             ui.toast("先播放一首歌，再打开唱片手札");
             return;
         }
-        String cached = AiNotes.cachedNotes(ui, track);
+        String cached = savedNotes(track);
         if (cached == null && !AiProxy.configured(ui)) {
             new AlertDialog.Builder(ui).setTitle("唱片手札")
                     .setMessage("唱片手札由 AI 生成，需要先配置 AI 服务。")
@@ -180,7 +180,7 @@ final class AiScreens {
                     .setPositiveButton("知道了", null).show();
             return;
         }
-        TextView body = ui.text(cached != null ? cached : "AI 正在研读《" + albumOf(track) + "》的录音与背景…", 14,
+        TextView body = ui.text(cached != null ? cached : "还没有这张唱片的手札。点击「生成」即可保存。", 14,
                 cached != null ? INK : MUTED, false);
         body.setLineSpacing(ui.dp(4), 1f);
         body.setTextIsSelectable(true);
@@ -191,18 +191,29 @@ final class AiScreens {
                 .setTitle("唱片手札 · " + albumOf(track))
                 .setView(scroll)
                 .setPositiveButton("关闭", null)
-                .setNeutralButton("重新生成", null)
+                .setNeutralButton(cached == null ? "生成" : "重新生成", null)
                 .show();
         Button regenerate = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
         regenerate.setEnabled(AiProxy.available(ui));
         regenerate.setOnClickListener(view -> generateNotes(track, body, regenerate));
-        if (cached == null) generateNotes(track, body, regenerate);
+    }
+
+    private String savedNotes(TidalClient.Track track) {
+        try {
+            String sidecar = ui.playback.localLibrary.albumNotes(track);
+            if (sidecar != null && !sidecar.isEmpty()) return sidecar;
+        } catch (java.io.IOException | RuntimeException unavailable) {
+            // Keep saved notes available when the music folder cannot be read.
+        }
+        return AiNotes.cachedNotes(ui, track);
     }
 
     private void generateNotes(TidalClient.Track track, TextView body, Button regenerate) {
         String key = AiNotes.notesKey(track);
         if (!inFlight.add(key)) return;
         regenerate.setEnabled(false);
+        CharSequence previous = body.getText();
+        boolean hasFile = savedNotes(track) != null;
         body.setTextColor(MUTED);
         body.setText("AI 正在研读《" + albumOf(track) + "》的录音与背景…");
         ui.worker.execute(() -> {
@@ -220,8 +231,10 @@ final class AiScreens {
             ui.handler.post(() -> {
                 inFlight.remove(key);
                 if (ui.isDestroyed() || !body.isAttachedToWindow()) return;
-                body.setTextColor(success ? INK : 0xffff6b6b);
-                body.setText(shown);
+                body.setTextColor(success || hasFile ? INK : ListeningRoomColors.DANGER);
+                body.setText(!success && hasFile ? previous : shown);
+                if (success) regenerate.setText("重新生成");
+                else if (hasFile) ui.toast(shown);
                 regenerate.setEnabled(true);
             });
         });
@@ -316,6 +329,9 @@ final class AiScreens {
             review.setMaxLines(collapsed ? Integer.MAX_VALUE : 4);
         });
         card.addView(review);
+        TextView source = ui.text("AI 根据常识撰写，未核对资料，仅供参考", 11, MUTED, false);
+        source.setPadding(0, ui.dp(4), 0, 0);
+        card.addView(source);
         String gear = data.optString("gear_tip");
         if (!gear.isEmpty()) {
             TextView tip = ui.text("🎧 " + gear, 12, MUTED, false);
@@ -333,7 +349,7 @@ final class AiScreens {
             int index = matchTrack(tracks, name);
             if (index < 0) continue;
             chips.addView(ui.action("▶ " + tracks.get(index).title, "播放 " + name,
-                    () -> ui.catalogueScreens.playList(tracks, index, false)));
+                    () -> ui.catalogueScreens.playTrackInList(tracks, index)));
         }
         if (chips.getChildCount() > 1) {
             android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(ui);

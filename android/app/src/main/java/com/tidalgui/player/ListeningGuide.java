@@ -16,7 +16,8 @@ import java.util.regex.Pattern;
 /**
  * AI「聆听导览」：按时间段解析一首歌——古典按曲式（引子、呈示、发展、再现……），其他按歌曲结构
  * （前奏、主歌、副歌、间奏、桥段、高潮……）——输出为 LRC，交给歌词视图同步高亮、滚动与点按跳转。
- * 时间点由 AI 按常见演奏估算；生成后缓存，离线可看。所有歌曲都可使用。
+ * 本机文件先实测响度变化、有同步歌词的先读人声时间轴（{@link GuideEvidence}），分段只能从这些实测
+ * 时间点开始；没有实测依据时才由 AI 按常见演奏估算，并如实标注。生成后缓存，离线可看。
  */
 final class ListeningGuide {
     private ListeningGuide() {}
@@ -151,7 +152,17 @@ final class ListeningGuide {
 
     /** Classical works are explained by form; everything else by song structure, without quoting lyrics. */
     static String prompt(TidalClient.Track track, long seconds, String intro) {
-        return isClassical(track, intro) ? classicalPrompt(track, seconds, intro) : songPrompt(track, seconds, intro);
+        return prompt(track, seconds, intro, GuideEvidence.NONE);
+    }
+
+    static String prompt(TidalClient.Track track, long seconds, String intro, GuideEvidence evidence) {
+        String text = isClassical(track, intro) ? classicalPrompt(track, seconds, intro) : songPrompt(track, seconds, intro);
+        if (evidence == null || evidence.isEmpty()) return text;
+        // Measured times replace the estimate: sections start where this recording actually changes.
+        return text.replace("按本录音的总时长估算每段开始时间", "每段开始时间必须从下面「实测依据」列出的时间点中选取"
+                        + "（可以合并相邻时间点，不要自创时间）")
+                .replace("\n请按时间顺序", "\n【实测依据：来自这条录音本身，可信】\n" + evidence.facts
+                        + "强弱、人声进出的描述必须与实测一致；作者、年代、幕后故事等资料里没有的事实不要写。\n\n请按时间顺序");
     }
 
     static String songPrompt(TidalClient.Track track, long seconds, String intro) {
@@ -210,6 +221,11 @@ final class ListeningGuide {
      * recording; out-of-order or out-of-range ones are dropped.
      */
     static String toLrc(String reply, long totalSeconds) {
+        return toLrc(reply, totalSeconds, GuideEvidence.NONE);
+    }
+
+    static String toLrc(String reply, long totalSeconds, GuideEvidence evidence) {
+        boolean measured = evidence != null && !evidence.isEmpty();
         JSONObject data = AutoDj.json(reply);
         JSONArray segments = data == null ? null : data.optJSONArray("segments");
         if (segments == null) return null;
@@ -219,6 +235,7 @@ final class ListeningGuide {
             JSONObject seg = segments.optJSONObject(i);
             if (seg == null) continue;
             long at = seconds(seg.opt("t"));
+            if (measured && at >= 0) at = GuideEvidence.snap(at, evidence.anchors);
             if (at < 0 || at <= last || (totalSeconds > 0 && at >= totalSeconds)) continue;
             String title = clean(seg.optString("title"), 16);
             String text = clean(seg.optString("text"), MAX_TEXT);
@@ -234,21 +251,23 @@ final class ListeningGuide {
         // Header line at 0:00, listed before the first segment; it stays dim as an introduction.
         lrc.append("[00:00.00]✨ AI 聆听导览").append(work.isEmpty() ? "" : " · " + work)
                 .append(overview.isEmpty() ? "" : "\n").append(overview.isEmpty() ? "" : "[00:00.00]" + overview)
-                .append("\n[00:00.00]（时间点按常见演奏估算，与本录音可能略有出入）\n");
+                .append(measured ? "\n[00:00.00]（分段依据本录音实测的" + evidence.basis + "；解说为 AI 撰写，仅供参考）\n"
+                        : "\n[00:00.00]（时间点按常见演奏估算，与本录音可能略有出入）\n");
         for (String line : lines) lrc.append(line).append('\n');
         return lrc.toString();
     }
 
     /** Generates (blocking) and caches; call off the main thread. */
-    static String generate(Context context, TidalClient.Track track, long totalSeconds, String intro)
-            throws IOException, JSONException {
+    static String generate(Context context, TidalClient.Track track, long totalSeconds, String intro,
+                           GuideEvidence evidence) throws IOException, JSONException {
         JSONObject request = new JSONObject()
-                .put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", prompt(track, totalSeconds, intro))))
-                .put("temperature", 0.5).put("max_tokens", 1500);
+                .put("messages", new JSONArray().put(new JSONObject().put("role", "user")
+                        .put("content", prompt(track, totalSeconds, intro, evidence))))
+                .put("temperature", 0.3).put("max_tokens", 1500);
         String reply = AiProxy.chat(context, request).optString("content");
-        String lrc = toLrc(reply, totalSeconds);
+        String lrc = toLrc(reply, totalSeconds, evidence);
         if (lrc == null) throw new IOException("AI 返回的导览格式无效");
-        AiNotes.write(context, key(track), lrc);
+        AiNotes.save(context, key(track), lrc);
         return lrc;
     }
 }

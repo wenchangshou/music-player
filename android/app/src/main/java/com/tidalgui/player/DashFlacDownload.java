@@ -95,7 +95,7 @@ final class DashFlacDownload {
                              MusicDownload.Progress progress) throws IOException {
         if (Thread.currentThread().isInterrupted()) throw new IOException("下载已取消");
         Uri uri = checkedUrl(range.resolveUri(base));
-        HttpURLConnection connection = (HttpURLConnection) new URL(uri.toString()).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(uri.toString()));
         try {
             connection.setConnectTimeout(12_000);
             connection.setReadTimeout(20_000);

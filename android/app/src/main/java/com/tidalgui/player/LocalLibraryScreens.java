@@ -7,14 +7,25 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.media3.common.util.UnstableApi;
 import com.tidalgui.player.LocalLibrary.LocalGroup;
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Supplier;
 import static com.tidalgui.player.ListeningRoomColors.ACCENT;
 import static com.tidalgui.player.ListeningRoomColors.BG;
 import static com.tidalgui.player.ListeningRoomColors.GOLD;
@@ -33,7 +44,11 @@ final class LocalLibraryScreens {
     }
 
     static final java.util.regex.Pattern YEAR_KEY = java.util.regex.Pattern.compile("(19|20)\\d{2}");
-    static Object nameLatin;
+    private static final ThreadLocal<Object> NAME_LATIN = new ThreadLocal<>();
+
+    static int displayIndexForTab(int tab) {
+        return Math.max(0, Math.min(MainActivity.LIBRARY_TABS.length - 1, tab));
+    }
 
     void localMusic() {
         if (ui.remoteScreens.remoteMode()) {
@@ -41,156 +56,306 @@ final class LocalLibraryScreens {
             return;
         }
         if (ui.playback == null) return;
-        LocalLibrary library = ui.playback.localLibrary;
+        LocalLibrary library = ui.activeLibrary();
         if (ui.localSmart != null) {
             ui.libraryScreens.smartPage(library);
             return;
         }
-        List<TidalClient.Track> tracks = library.search("", ui.localPlaylist);
         if (ui.localPlaylist != null || ui.localGroup != null) {
-            if (ui.localGroup != null) {
-                LocalGroup selected = ui.localGroup;
-                for (int i = tracks.size() - 1; i >= 0; i--) {
-                    if (!LocalLibrary.inGroup(tracks.get(i), selected.key, selected.category)) tracks.remove(i);
-                }
-                if (selected.category == 1) sortAlbum(tracks);
-                else sortLocal(tracks);
-            }
-            if (ui.localPlaylist != null) {
-                ui.content.addView(ui.toolbar(ui.secondary("导出 M3U", ui.importExport::pickPlaylistDestination),
-                        ui.secondary("删除歌单", this::deleteLocalPlaylist)));
-            }
-            if (tracks.isEmpty()) {
-                ui.empty("暂无歌曲", ui.localPlaylist != null ? "从本地歌曲的更多菜单加入曲目。" : "");
-            } else if (ui.localGroup != null && ui.localGroup.category == 1) {
-                renderAlbumDetailView(tracks, ui.localGroup.label);
-            } else {
-                ui.content.addView(ui.text(tracks.size() + " 首歌曲", 13, MUTED, false));
-                ui.catalogueScreens.showTracks(tracks, false);
-            }
+            showDetail(library, ui.localPlaylist, ui.localGroup);
             return;
         }
 
         pinLibraryTabs();
+        browseLibrary(library);
+    }
+
+    void browseLibrary(LocalLibrary library) {
+        boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
+        if (library == null || !library.isReady()) {
+            ui.panel("正在加载曲库缓存…", "正在后台读取曲目索引，请稍候…");
+            return;
+        }
         LinearLayout meta = ui.row();
         meta.setGravity(Gravity.CENTER_VERTICAL);
         meta.setPadding(0, 0, 0, ui.dp(4));
-        TextView info = ui.text(library.size() + " 首歌曲 · " + library.folders().size() + " 个目录", 13, MUTED, false);
+        int totalTracks = library.popularSize();
+        String folderInfo = cloudMode
+                ? (Math.max(1, MediaServerClient.standardSourcesCount(ui)) + " 个网络源")
+                : (library.standardFolders().size() + " 个目录");
+        TextView info = ui.text(totalTracks + " 首歌曲 · " + folderInfo, 13, MUTED, false);
         meta.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-        if (ui.localTab == 0 && !tracks.isEmpty()) {
+        if (ui.localTab == 0 && totalTracks > 0) {
             Button sort = ui.action("排序 · " + MainActivity.LIBRARY_SORTS[ui.localSort], "歌曲排序", this::chooseLocalSort);
             sort.setTextSize(12);
             meta.addView(sort);
         }
+        if (cloudMode) {
+            CloudOfflineCache.Stats oc = CloudOfflineCache.totalCacheStats(ui);
+            Button offBtn = ui.action(oc.cachedCount > 0 ? "已离线(" + oc.cachedCount + ")" : "离线缓存",
+                    "查看与播放已离线缓存的云端专辑",
+                    () -> MediaServerClient.showOfflineCacheManager(ui));
+            offBtn.setTextSize(12);
+            meta.addView(offBtn);
+        }
         ui.content.addView(meta);
-        if (ui.localBusy) ui.content.addView(ui.text("正在扫描音乐…", 12, ACCENT, false));
-        else if (!ui.localScanSummary.isEmpty()) ui.content.addView(ui.text(ui.localScanSummary, 12, MUTED, false));
+        if (!cloudMode && ui.localBusy) ui.content.addView(ui.text(ui.localScanProgress.isEmpty() ? "正在扫描音乐…" : ui.localScanProgress, 12, ACCENT, false));
+        // The scan summary is shown once as a toast, not kept on the page.
 
         if (ui.localTab == 2) {
-            ui.content.addView(ui.toolbar(ui.withIcon(ui.secondary("新建歌单", () -> newLocalPlaylist(null)), "plus", ACCENT),
-                    ui.secondary("导入 M3U", ui.importExport::pickPlaylistSource)));
-            ui.libraryScreens.smartSection();
-            for (String name : library.playlists()) {
-                ui.content.addView(ui.entry(name, library.search("", name).size() + " 首歌曲", "", () -> {
-                    ui.localPlaylist = name;
-                    ui.render();
-                }));
-            }
-        } else if (tracks.isEmpty()) {
-            LinearLayout empty = ui.panel("添加本地音乐", "导入歌曲，或授权音乐目录扫描其中的音频文件。");
-            empty.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder), "folder", BG),
-                    ui.secondary("选择音频文件", ui.importExport::pickAudio)));
-        } else if (ui.localTab == LibraryScreens.FOLDER_TAB) {
-            ui.libraryScreens.folderTab(library, tracks);
-        } else if (ui.localTab == 0) {
-            sortLocal(tracks);
-            ui.catalogueScreens.showTracks(tracks, false);
-        } else {
-            java.util.Map<String, LocalGroup> grouped = new java.util.LinkedHashMap<>();
-            for (TidalClient.Track track : tracks) {
-                for (LocalGroup candidate : LocalLibrary.groupsFor(track, ui.localTab)) {
-                    LocalGroup group = grouped.get(candidate.key);
-                    if (group == null) {
-                        group = candidate;
-                        grouped.put(group.key, group);
-                    }
-                    group.members.add(track);
-                }
-            }
-            List<LocalGroup> groups = new ArrayList<>(grouped.values());
-            java.text.Collator collator = java.text.Collator.getInstance();
-            java.util.Collections.sort(groups, (a, b) -> {
-                if (ui.localTab == 6) {
-                    int yearOrder = Integer.compare(yearNumber(b.label), yearNumber(a.label));
-                    if (yearOrder != 0) return yearOrder;
-                }
-                int labelOrder = collator.compare(a.label, b.label);
-                return labelOrder != 0 ? labelOrder : collator.compare(a.detail, b.detail);
-            });
-            if (ui.localTab == 1 && !groups.isEmpty()) meta.addView(ui.albumViews.switcher());
-            boolean slides = ui.localTab == 1 && ui.albumViews.mode() == AlbumViews.SLIDES;
-            if (!groups.isEmpty()) {
-                Button locate = ui.action("定位", "快速定位", () -> chooseGroup(groups, slides));
-                locate.setTextSize(12);
-                meta.addView(locate);
-            }
-            if (slides) {
-                List<AlbumViews.Item> items = new ArrayList<>();
-                for (LocalGroup group : groups) items.add(albumItem(group));
-                ui.albumViews.slideshow(SLIDES_KEY, items);
+            if (cloudMode) {
+                ui.content.addView(ui.toolbar(
+                        ui.withIcon(ui.secondary("新建歌单", () -> newLocalPlaylist(null)), "plus", ACCENT),
+                        ui.secondary("跨端同步歌单", () -> MediaServerClient.syncProfileWithUi(ui)),
+                        ui.secondary("导入 M3U", ui.importExport::pickPlaylistSource)));
             } else {
-                showGroups(groups);
+                ui.content.addView(ui.toolbar(ui.withIcon(ui.secondary("新建歌单", () -> newLocalPlaylist(null)), "plus", ACCENT),
+                        ui.secondary("导入 M3U", ui.importExport::pickPlaylistSource)));
             }
+            ui.libraryScreens.smartSection();
+            prepareTab(library, Collections.singletonList("playlists"), meta, () -> {
+                Map<String, Integer> playlists = library.playlistSizes();
+                return ignored -> {
+                    List<String> names = new ArrayList<>(playlists.keySet());
+                    ui.catalogueScreens.showGrowing(names.size(), (from, to) -> {
+                        for (int i = from; i < to; i++) {
+                            String name = names.get(i);
+                            ui.content.addView(ui.entry(name, playlists.get(name) + " 首歌曲", "", () -> {
+                                ui.localPlaylist = name;
+                                ui.render();
+                            }));
+                        }
+                    });
+                };
+            });
+        } else if (ui.localTab == LibraryScreens.FOLDER_TAB) {
+            if (cloudMode) {
+                LinearLayout cloudInfo = ui.panel("当前处于云端模式", "云端曲库已自动整理为专辑、歌曲与艺人视图。如需按本机物理目录浏览，请点右上角「☁️ 云端」切回本机。");
+                cloudInfo.addView(ui.toolbar(ui.primary("查看云端专辑", () -> { ui.localTab = 1; ui.render(); }),
+                        ui.secondary("切回本机", () -> MediaServerClient.switchMode(ui, false))));
+            } else {
+                String path = ui.localFolder;
+                prepareTab(library, Arrays.asList("folder", path), meta, () -> {
+                    LibraryScreens.FolderPage folder = LibraryScreens.prepareFolder(library, path);
+                    return ignored -> ui.libraryScreens.folderTab(path, folder);
+                });
+            }
+        } else if (totalTracks == 0) {
+            if (cloudMode) {
+                LinearLayout empty = ui.panel(MediaServerClient.isSyncing() ? "正在加载云端曲库…" : "云端曲库暂无曲目",
+                        "连接 " + MediaServerClient.origin(ui) + " 无损流媒体服务，零空间占用畅听全库 FLAC 母带。");
+                empty.addView(ui.toolbar(
+                        ui.withIcon(ui.primary(MediaServerClient.isLoggedIn(ui) ? "立即同步" : "登录账号",
+                                () -> {
+                                    if (MediaServerClient.isLoggedIn(ui)) MediaServerClient.syncWithUi(ui, true);
+                                    else MediaServerClient.showSettingsDialog(ui);
+                                }), MediaServerClient.isLoggedIn(ui) ? "refresh" : "user", BG),
+                        ui.secondary("服务与账号", () -> MediaServerClient.showSettingsDialog(ui))));
+            } else {
+                LinearLayout empty = ui.panel("添加本地音乐", "导入本机歌曲，或点击右上角「📱 本机」全局一键切到云端曲库串流播放。");
+                empty.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder), "folder", BG),
+                        ui.secondary("一键切到云端", () -> MediaServerClient.switchMode(ui, true))));
+            }
+        } else if (ui.localTab == 0) {
+            int order = ui.localSort;
+            prepareTab(library, Arrays.asList("popular-songs", order), meta, () -> {
+                List<TidalClient.Track> tracks = library.searchPopular("");
+                sortLocal(tracks, order);
+                return ignored -> ui.catalogueScreens.showTracks(tracks, false);
+            });
+        } else {
+            int category = ui.localTab;
+            prepareTab(library, Arrays.asList("popular-groups", category), meta, () -> {
+                IndexedGroups groups = new IndexedGroups(library.cachedPopularGroups(category), category);
+                return toolbar -> showGroups(toolbar, groups, category);
+            });
+        }
+    }
+
+    private String artistDetailKey = "";
+    private int artistDetailTab = 0;
+
+    private void showDetail(LocalLibrary library, String playlist, LocalGroup selected) {
+        if (playlist != null) {
+            ui.content.addView(ui.toolbar(ui.secondary("导出 M3U", ui.importExport::pickPlaylistDestination),
+                    ui.secondary("删除歌单", this::deleteLocalPlaylist)));
+        }
+        int category = selected == null ? -1 : selected.category;
+        String group = selected == null ? null : selected.key;
+        int order = ui.localSort;
+        prepareTab(library, Arrays.asList("detail", playlist, category, group, order), null, () -> {
+            List<TidalClient.Track> tracks = playlist == null
+                    ? library.cachedPopularGroupMembers(category, group) : library.search("", playlist);
+            if (playlist != null && selected != null) {
+                tracks.removeIf(track -> !LocalLibrary.inGroup(track, group, category));
+            }
+            if (category == 1) sortAlbum(tracks);
+            else if (selected != null) sortLocal(tracks, order);
+            List<LocalGroup> artistAlbums = (playlist == null && (category == 3 || category == 4))
+                    ? buildArtistAlbums(tracks) : null;
+            return ignored -> {
+                if (tracks.isEmpty()) {
+                    ui.empty("暂无歌曲", playlist != null ? "从本地歌曲的更多菜单加入曲目。" : "");
+                } else if (category == 1) {
+                    renderAlbumDetailView(tracks, selected.label);
+                } else if (playlist == null && (category == 3 || category == 4)) {
+                    renderArtistDetailView(tracks, artistAlbums, selected);
+                } else {
+                    ui.content.addView(ui.text(tracks.size() + " 首歌曲", 13, MUTED, false));
+                    ui.catalogueScreens.showTracks(tracks, false);
+                }
+            };
+        });
+    }
+
+    private List<LocalGroup> buildArtistAlbums(List<TidalClient.Track> tracks) {
+        java.util.Map<String, LocalGroup> byAlbum = new LinkedHashMap<>();
+        for (TidalClient.Track track : tracks) {
+            LocalGroup alb = LocalLibrary.groupFor(track, 1);
+            LocalGroup existing = byAlbum.get(alb.key);
+            if (existing == null) {
+                existing = alb;
+                byAlbum.put(alb.key, existing);
+            }
+            existing.members.add(track);
+        }
+        List<LocalGroup> albums = new ArrayList<>(byAlbum.values());
+        for (LocalGroup alb : albums) sortAlbum(alb.members);
+        java.text.Collator collator = java.text.Collator.getInstance();
+        albums.sort((a, b) -> {
+            String ya = albumYear(a);
+            String yb = albumYear(b);
+            if (!ya.equals(yb)) {
+                if (ya.isEmpty()) return 1;
+                if (yb.isEmpty()) return -1;
+                return yb.compareTo(ya);
+            }
+            return collator.compare(a.label, b.label);
+        });
+        return albums;
+    }
+
+    private void renderArtistDetailView(List<TidalClient.Track> tracks, List<LocalGroup> albums, LocalGroup selected) {
+        if (tracks.isEmpty()) return;
+        String key = selected == null ? "" : selected.key;
+        if (!key.equals(artistDetailKey)) {
+            artistDetailKey = key;
+            artistDetailTab = (albums != null && !albums.isEmpty()) ? 0 : 1;
+        }
+        if (albums == null || albums.isEmpty()) artistDetailTab = 1;
+
+        TidalClient.Track sample = tracks.get(0);
+        LinearLayout banner = ui.row();
+        banner.setGravity(Gravity.CENTER_VERTICAL);
+        banner.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10));
+        banner.setBackground(ui.shape(SURFACE, 12));
+
+        ImageView avatar = ui.art(64);
+        avatar.setBackground(ui.shape(RAISED, 32));
+        avatar.setClipToOutline(true);
+        avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        ui.artwork.loadPhoto(avatar, sample, 200);
+        banner.addView(avatar, new LinearLayout.LayoutParams(ui.dp(64), ui.dp(64)));
+
+        LinearLayout meta = ui.column();
+        meta.setPadding(ui.dp(12), 0, 0, 0);
+        String artistName = selected != null && !selected.label.isEmpty() ? selected.label : sample.artist;
+        TextView nameView = ui.text(artistName, 17, INK, true);
+        nameView.setMaxLines(2);
+        nameView.setEllipsize(TextUtils.TruncateAt.END);
+        ui.longPressToCopy(nameView, "艺人名", () -> artistName);
+        meta.addView(nameView);
+
+        int albumCount = albums == null ? 0 : albums.size();
+        String summary = (albumCount > 0 ? albumCount + " 张专辑 · " : "") + tracks.size() + " 首歌曲";
+        TextView infoView = ui.text(summary, 12, MUTED, false);
+        infoView.setPadding(0, ui.dp(3), 0, 0);
+        meta.addView(infoView);
+        banner.addView(meta, new LinearLayout.LayoutParams(0, -2, 1));
+        ui.content.addView(banner);
+
+        Button playAll = ui.withIcon(ui.primary("播放全部", () -> ui.catalogueScreens.playList(tracks, 0, false)), "play", BG);
+        Button shuffleAll = ui.withIcon(ui.secondary("随机播放", () -> ui.catalogueScreens.playList(tracks, 0, true)), "shuffle", ACCENT);
+        ui.content.addView(ui.toolbar(playAll, shuffleAll));
+
+        if (albumCount > 0) {
+            LinearLayout switcher = ui.row();
+            switcher.setPadding(0, ui.dp(2), 0, ui.dp(10));
+            String[] tabLabels = {"专辑 (" + albumCount + ")", "全部歌曲 (" + tracks.size() + ")"};
+            for (int i = 0; i < tabLabels.length; i++) {
+                final int tabIndex = i;
+                boolean active = artistDetailTab == tabIndex;
+                TextView pill = ui.text(tabLabels[i], 13, active ? BG : MUTED, true);
+                pill.setGravity(Gravity.CENTER);
+                pill.setBackground(ui.shape(active ? ACCENT : SURFACE, 10));
+                pill.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
+                pill.setOnClickListener(v -> {
+                    if (artistDetailTab != tabIndex) {
+                        artistDetailTab = tabIndex;
+                        ui.render();
+                    }
+                });
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+                if (i > 0) lp.leftMargin = ui.dp(8);
+                switcher.addView(pill, lp);
+            }
+            ui.content.addView(switcher);
+        }
+
+        if (artistDetailTab == 0 && albums != null && !albums.isEmpty()) {
+            int columns = 3;
+            for (int i = 0; i < albums.size(); i += columns) {
+                LinearLayout row = ui.row();
+                for (int c = 0; c < columns; c++) {
+                    int idx = i + c;
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+                    if (c > 0) lp.leftMargin = ui.dp(8);
+                    lp.bottomMargin = ui.dp(8);
+                    if (idx < albums.size()) {
+                        LocalGroup alb = albums.get(idx);
+                        String yr = albumYear(alb);
+                        String sub = (yr.isEmpty() ? "" : yr + " · ") + alb.members.size() + " 首";
+                        TidalClient.Track albSample = alb.members.get(0);
+                        AlbumViews.Item item = new AlbumViews.Item(
+                                alb.label,
+                                sub,
+                                image -> ui.artwork.load(image, albSample, 240),
+                                image -> ui.artwork.load(image, albSample, 1280),
+                                () -> openGroup(alb));
+                        row.addView(ui.albumViews.card(item), lp);
+                    } else {
+                        row.addView(new View(ui), lp);
+                    }
+                }
+                ui.content.addView(row);
+            }
+        } else {
+            ui.catalogueScreens.showTracks(tracks, false);
         }
     }
 
     /** Category labels stay put while the library list scrolls. */
-    void pinLibraryTabs() {
-        android.widget.HorizontalScrollView categories = new android.widget.HorizontalScrollView(ui);
-        categories.setHorizontalScrollBarEnabled(false);
+    private void pinLibraryTabs() {
+        pinLibraryTabs(MainActivity.LIBRARY_TABS, ui.localTab, ui::switchLocalLibraryTab);
+    }
+
+    void pinLibraryTabs(String[] labels, int selected, UiKit.Choice choose) {
+        HorizontalScrollView categories = ui.tabs(labels, selected, choose);
+        if (labels == MainActivity.LIBRARY_TABS) localTabs = categories;
         categories.setBackgroundColor(BG);
-        LinearLayout tabs = ui.row();
-        tabs.setBaselineAligned(false);
-        tabs.setPadding(ui.dp(8), ui.dp(2), ui.dp(8), ui.dp(4));
-        View selected = null;
-        for (int i = 0; i < MainActivity.LIBRARY_TABS.length; i++) {
-            int tab = i;
-            boolean on = ui.localTab == i;
-            TextView label = ui.text(MainActivity.LIBRARY_TABS[i], 15, on ? GOLD : MUTED, true);
-            label.setGravity(Gravity.CENTER);
-            label.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(6));
-            label.setMinWidth(ui.dp(48));
-            GradientDrawable mark = new GradientDrawable();
-            mark.setColor(on ? GOLD : 0x00000000);
-            mark.setSize(ui.dp(18), ui.dp(2));
-            label.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, null, mark);
-            label.setCompoundDrawablePadding(ui.dp(4));
-            label.setContentDescription(MainActivity.LIBRARY_TABS[i]);
-            label.setOnClickListener(v -> {
-                if (ui.localTab == tab) return;
-                ui.localTab = tab;
-                ui.render();
-            });
-            tabs.addView(label, new LinearLayout.LayoutParams(-2, -2));
-            if (on) selected = label;
-        }
-        categories.addView(tabs, new android.widget.FrameLayout.LayoutParams(-2, -2));
+        categories.getChildAt(0).setPadding(ui.dp(8), ui.dp(2), ui.dp(8), ui.dp(4));
         View anchor = ui.listStage != null ? ui.listStage : null;
         int index = anchor == null ? -1 : ui.root.indexOfChild(anchor);
         LinearLayout.LayoutParams bar = new LinearLayout.LayoutParams(-1, -2);
         if (index >= 0) ui.root.addView(categories, index, bar);
         else ui.content.addView(categories, 0, bar);
-        if (selected != null) {
-            View shown = selected;
-            categories.post(() -> categories.scrollTo(Math.max(0, shown.getLeft() - ui.dp(24)), 0));
-        }
     }
 
     void libraryTools() {
         LocalLibrary library = ui.playback == null ? null : ui.playback.localLibrary;
         java.util.List<String> labels = new ArrayList<>();
         labels.add("已下载");
-        if (library != null && library.hasFolders()) labels.add(ui.localBusy ? "正在扫描…" : "更新音乐库");
+        if (library != null && library.hasStandardFolders()) labels.add(ui.localBusy ? "正在扫描…" : "更新音乐库");
         labels.add("补全歌词");
         labels.add("聆听统计");
         labels.add("重复歌曲");
@@ -200,11 +365,11 @@ final class LocalLibraryScreens {
                         ui.offlineAlbum = null;
                         ui.open(Page.OFFLINE);
                     } else if ("更新音乐库".equals(choice) && library != null) {
-                        ui.importExport.scanDirectories(library.folders());
+                        ui.importExport.scanDirectories(library.standardFolders());
                     } else if ("聆听统计".equals(choice)) {
-                        ui.openTool(Page.STATS);
+                        ui.open(Page.STATS);
                     } else if ("重复歌曲".equals(choice)) {
-                        ui.openTool(Page.DUPLICATES);
+                        ui.open(Page.DUPLICATES);
                     } else if (choice.startsWith("正在")) {
                         ui.toast("正在扫描音乐…");
                     } else {
@@ -213,28 +378,59 @@ final class LocalLibraryScreens {
                 });
     }
 
-    /** Albums, artists and the other groupings, with a letter index once the list is long. */
-    void showGroups(List<LocalGroup> groups) {
-        String[] keys = new String[groups.size()];
-        java.util.LinkedHashMap<String, Integer> index = new java.util.LinkedHashMap<>();
-        for (int i = 0; i < groups.size(); i++) {
-            keys[i] = sectionKey(groups.get(i).label);
-            if (!index.containsKey(keys[i])) index.put(keys[i], i);
+    private static final class IndexedGroups {
+        final List<LocalGroup> groups;
+        final String[] keys;
+        final LinkedHashMap<String, Integer> index = new LinkedHashMap<>();
+
+        IndexedGroups(List<LocalGroup> groups, int category) {
+            this.groups = groups;
+            keys = new String[groups.size()];
+            for (int i = 0; i < groups.size(); i++) {
+                keys[i] = sectionKey(groups.get(i).label, category);
+                if (!index.containsKey(keys[i])) index.put(keys[i], i);
+            }
         }
-        boolean albums = ui.localTab == 1;
+    }
+
+    /** Albums, artists and the other groupings, with an index along the side. */
+    private void showGroups(LinearLayout meta, IndexedGroups data, int category) {
+        List<LocalGroup> groups = data.groups;
+        if (groups.isEmpty()) return;
+        String[] keys = data.keys;
+        boolean albums = category == 1;
         int albumView = albums ? ui.albumViews.mode() : AlbumViews.GRID;
-        int columns = albums ? (albumView == AlbumViews.LIST ? 1 : 3) : ui.localTab == 3 ? 3 : 1;
+        boolean slides = albumView == AlbumViews.SLIDES;
+        if (albums) meta.addView(ui.albumViews.switcher());
+        Button locate = ui.action("定位", "快速定位", () -> chooseGroup(groups, slides));
+        locate.setTextSize(12);
+        meta.addView(locate);
+        if (slides) {
+            ui.albumViews.slideshow(SLIDES_KEY, new AbstractList<AlbumViews.Item>() {
+                @Override public AlbumViews.Item get(int index) { return albumItem(groups.get(index)); }
+                @Override public int size() { return groups.size(); }
+            });
+            return;
+        }
+        int columns = albums ? (albumView == AlbumViews.LIST ? 1 : 3) : category == 3 ? 3 : 1;
+        // Albums and artist grids flow on without letter headings, so rows stay full; the index
+        // rail on the side still jumps to each letter.
+        boolean headings = !albums && columns == 1;
+        LinearLayout[] openRow = new LinearLayout[1];
         ui.catalogueScreens.showGrowing(groups.size(), (from, to) -> {
             int cursor = from;
             while (cursor < to) {
-                if (cursor == 0 || !keys[cursor].equals(keys[cursor - 1])) {
+                boolean sectionStart = cursor == 0 || !keys[cursor].equals(keys[cursor - 1]);
+                if (sectionStart && headings) {
                     TextView head = ui.text(keys[cursor], 12, GOLD, true);
                     head.setPadding(ui.dp(4), ui.dp(12), ui.dp(36), ui.dp(2));
                     ui.indexAnchors.put(cursor, head);
                     ui.content.addView(head);
                 }
                 if (albums && albumView == AlbumViews.LIST) {
-                    ui.content.addView(ui.albumViews.row(albumItem(groups.get(cursor))));
+                    View row = ui.albumViews.row(albumItem(groups.get(cursor)));
+                    if (sectionStart) ui.indexAnchors.put(cursor, row);
+                    ui.content.addView(row);
                     cursor++;
                     continue;
                 }
@@ -246,29 +442,28 @@ final class LocalLibraryScreens {
                     cursor++;
                     continue;
                 }
-                LinearLayout gridRow = ui.row();
-                gridRow.setPadding(0, 0, albums ? 0 : ui.dp(20), ui.dp(albums ? 6 : 8));
-                String letter = keys[cursor];
-                int filled = 0;
-                while (filled < columns && cursor < to && keys[cursor].equals(letter)) {
+                // Keep filling the last row when the next page of the list is drawn.
+                LinearLayout gridRow = openRow[0];
+                if (gridRow == null || gridRow.getChildCount() >= columns
+                        || ui.content.getChildAt(ui.content.getChildCount() - 1) != gridRow) {
+                    gridRow = ui.row();
+                    gridRow.setWeightSum(columns);
+                    gridRow.setPadding(0, 0, 0, ui.dp(albums ? 6 : 8));
+                    ui.content.addView(gridRow);
+                    openRow[0] = gridRow;
+                }
+                while (gridRow.getChildCount() < columns && cursor < to) {
+                    // The index rail jumps to the row holding each letter's first entry.
+                    if (cursor == 0 || !keys[cursor].equals(keys[cursor - 1])) ui.indexAnchors.put(cursor, gridRow);
                     LocalGroup group = groups.get(cursor);
                     LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, 1);
-                    if (filled > 0) cell.leftMargin = ui.dp(albums ? 6 : 8);
-                    gridRow.addView(ui.localTab == 1 ? albumCard(group) : artistCard(group), cell);
-                    filled++;
+                    if (gridRow.getChildCount() > 0) cell.leftMargin = ui.dp(albums ? 6 : 8);
+                    gridRow.addView(albums ? albumCard(group) : artistCard(group), cell);
                     cursor++;
                 }
-                while (filled < columns) {
-                    View spacer = new View(ui);
-                    LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, 1);
-                    cell.leftMargin = ui.dp(albums ? 6 : 8);
-                    gridRow.addView(spacer, cell);
-                    filled++;
-                }
-                ui.content.addView(gridRow);
             }
         });
-        if (index.size() > 1) attachIndex(index);
+        if (data.index.size() > 1) attachIndex(data.index);
     }
 
     void attachIndex(java.util.LinkedHashMap<String, Integer> index) {
@@ -298,8 +493,8 @@ final class LocalLibraryScreens {
         ui.listScroll.post(() -> ui.listScroll.smoothScrollTo(0, anchor.getTop()));
     }
 
-    String sectionKey(String label) {
-        if (ui.localTab == 6) {
+    private static String sectionKey(String label, int category) {
+        if (category == 6) {
             java.util.regex.Matcher year = YEAR_KEY.matcher(label == null ? "" : label);
             return year.find() ? year.group() : "#";
         }
@@ -311,10 +506,18 @@ final class LocalLibraryScreens {
         if (label == null) return "#";
         String trimmed = label.trim();
         if (trimmed.isEmpty()) return "#";
+        char first = trimmed.charAt(0);
+        if (first >= 'a' && first <= 'z') return String.valueOf(Character.toUpperCase(first));
+        if (first >= 'A' && first <= 'Z') return String.valueOf(first);
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             try {
-                if (nameLatin == null) nameLatin = android.icu.text.Transliterator.getInstance("Any-Latin; Latin-ASCII; Upper");
-                String converted = ((android.icu.text.Transliterator) nameLatin).transliterate(trimmed);
+                android.icu.text.Transliterator latin = (android.icu.text.Transliterator) NAME_LATIN.get();
+                if (latin == null) {
+                    latin = android.icu.text.Transliterator.getInstance("Any-Latin; Latin-ASCII; Upper");
+                    NAME_LATIN.set(latin);
+                }
+                int firstCpEnd = Character.offsetByCodePoints(trimmed, 0, 1);
+                String converted = latin.transliterate(trimmed.substring(0, firstCpEnd));
                 if (!converted.isEmpty()) trimmed = converted;
             } catch (Exception ignored) {}
         }
@@ -423,6 +626,18 @@ final class LocalLibraryScreens {
         ui.content.addView(essay);
     }
 
+    /** Only promote a track badge to the album header when it describes every track. */
+    static AudioSpec commonAlbumSpec(List<TidalClient.Track> tracks) {
+        if (tracks.isEmpty()) return null;
+        AudioSpec common = AudioSpec.catalogue(tracks.get(0));
+        if (common.badge.isEmpty()) return null;
+        for (int index = 1; index < tracks.size(); index++) {
+            AudioSpec next = AudioSpec.catalogue(tracks.get(index));
+            if (!common.badge.equals(next.badge) || !common.format.equals(next.format)) return null;
+        }
+        return common;
+    }
+
     void renderAlbumDetailView(List<TidalClient.Track> tracks, String albumName) {
         if (tracks.isEmpty()) return;
         TidalClient.Track sample = tracks.get(0);
@@ -440,18 +655,22 @@ final class LocalLibraryScreens {
         LinearLayout meta = ui.column();
         meta.setPadding(ui.dp(12), 0, 0, 0);
 
-        TextView aTitle = ui.text(sample.album.isEmpty() ? albumName : sample.album, 16, INK, true);
+        String resolvedAlbum = sample.album.isEmpty() ? albumName : sample.album;
+        TextView aTitle = ui.text(resolvedAlbum, 16, INK, true);
         aTitle.setMaxLines(2);
         aTitle.setEllipsize(TextUtils.TruncateAt.END);
+        ui.longPressToCopy(aTitle, "专辑名", () -> resolvedAlbum);
         meta.addView(aTitle);
 
         TextView aArtist = ui.text(sample.artist, 12, ACCENT, false);
         aArtist.setPadding(0, ui.dp(2), 0, ui.dp(4));
+        ui.longPressToCopy(aArtist, "演奏家", () -> sample.artist);
         meta.addView(aArtist);
 
         LinearLayout badges = ui.row();
         badges.setGravity(Gravity.CENTER_VERTICAL);
-        AudioBadge spec = ui.audioSpecBadge(sample);
+        AudioSpec common = commonAlbumSpec(tracks);
+        AudioBadge spec = common == null ? null : ui.audioBadge(common);
         if (spec != null) {
             TextView bView = ui.text(spec.text, 8, spec.textColor, true);
             bView.setPadding(ui.dp(4), ui.dp(1), ui.dp(4), ui.dp(1));
@@ -469,10 +688,50 @@ final class LocalLibraryScreens {
         ui.content.addView(banner);
         releaseNotes(tracks);
 
+        boolean classicalAlbum = !ClassicalMeta.groupAlbumByWork(tracks).isEmpty();
         Button all = ui.withIcon(ui.primary("播放全部", () -> ui.catalogueScreens.playList(tracks, 0, false)), "play", BG);
-        Button random = ui.withIcon(ui.secondary("随机播放", () -> ui.catalogueScreens.playList(tracks, 0, true)), "shuffle", ACCENT);
-        ui.content.addView(ui.toolbar(all, random));
+        Button random = ui.withIcon(ui.secondary(classicalAlbum ? "按作品随机" : "随机播放", () -> {
+            if (classicalAlbum) {
+                ui.catalogueScreens.playList(ClassicalMeta.shuffleByWork(tracks), 0, false);
+                ui.toast("按整部作品随机连播");
+            } else {
+                ui.catalogueScreens.playList(tracks, 0, true);
+            }
+        }), "shuffle", ACCENT);
+        if (sample.isWebdav() && MediaServerClient.isMediaServerStreamUrl(ui, sample.webdavUrl)) {
+            CloudOfflineCache.Stats cacheStats = CloudOfflineCache.albumCacheStats(ui, tracks);
+            String cacheLabel;
+            if (cacheStats.cachedCount >= cacheStats.totalCount && cacheStats.totalCount > 0) {
+                cacheLabel = "✓ 已离线 (" + android.text.format.Formatter.formatShortFileSize(ui, cacheStats.bytes) + ")";
+            } else if (cacheStats.cachedCount > 0) {
+                cacheLabel = "续缓离线 (" + cacheStats.cachedCount + "/" + cacheStats.totalCount + ")";
+            } else {
+                cacheLabel = "离线缓存";
+            }
+            Button cacheBtn = ui.withIcon(ui.secondary(cacheLabel, () -> {
+                if (cacheStats.cachedCount >= cacheStats.totalCount && cacheStats.totalCount > 0) {
+                    new AlertDialog.Builder(ui)
+                            .setTitle("云端专辑离线缓存")
+                            .setMessage("「" + resolvedAlbum + "」已离线缓存 " + cacheStats.cachedCount + " 首（"
+                                    + android.text.format.Formatter.formatShortFileSize(ui, cacheStats.bytes) + "），无网时自动本地无损播放。")
+                            .setPositiveButton("清除本专辑缓存", (d, w) -> {
+                                int n = CloudOfflineCache.removeTracks(ui, tracks);
+                                ui.toast("已清除 " + n + " 首离线缓存");
+                                ui.render();
+                            })
+                            .setNegativeButton("保留", null)
+                            .show();
+                } else {
+                    CloudOfflineCache.cacheTracksAsync(ui, tracks, resolvedAlbum);
+                }
+            }), "download", GOLD);
+            ui.content.addView(ui.toolbar(all, random, cacheBtn));
+        } else {
+            ui.content.addView(ui.toolbar(all, random));
+        }
         ui.aiScreens.albumInsight(AutoDj.albumArtist(sample), sample.album.isEmpty() ? albumName : sample.album, tracks);
+
+        if (ui.classicalScreens.renderAlbumWithWorks(tracks)) return;
 
         int lastDisc = -1;
         for (int i = 0; i < tracks.size(); i++) {
@@ -485,13 +744,14 @@ final class LocalLibraryScreens {
                 discHeader.setPadding(ui.dp(4), ui.dp(10), ui.dp(4), ui.dp(3));
                 ui.content.addView(discHeader);
             }
-            ui.content.addView(ui.catalogueScreens.albumTrackEntry(track, i + 1, () -> ui.catalogueScreens.playList(tracks, index, false)));
+            ui.content.addView(ui.catalogueScreens.albumTrackEntry(track, i + 1, () -> ui.catalogueScreens.playTrackInList(tracks, index)));
         }
     }
 
     void openGroup(LocalGroup group) {
         ui.localGroup = group;
-        ui.render();
+        if (ui.page != Page.LOCAL) ui.openLocalDetail();
+        else ui.render();
     }
 
     /** With {@code slide}, the chosen album is shown in the slideshow instead of opened. */
@@ -508,7 +768,7 @@ final class LocalLibraryScreens {
         list.setAdapter(results);
         LinearLayout body = ui.column();
         body.setPadding(ui.dp(16), ui.dp(8), ui.dp(16), 0);
-        body.addView(query, new LinearLayout.LayoutParams(-1, ui.dp(46)));
+        body.addView(query, new LinearLayout.LayoutParams(-1, -2));
         body.addView(list, new LinearLayout.LayoutParams(-1, ui.dp(280)));
         AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("快速定位")
                 .setView(body).setNegativeButton("取消", null).create();
@@ -549,7 +809,10 @@ final class LocalLibraryScreens {
     }
 
     void sortLocal(List<TidalClient.Track> tracks) {
-        int order = ui.localSort;
+        sortLocal(tracks, ui.localSort);
+    }
+
+    private static void sortLocal(List<TidalClient.Track> tracks, int order) {
         if (order == 4) return;
         java.text.Collator collator = java.text.Collator.getInstance();
         java.util.Collections.sort(tracks, (a, b) -> {
@@ -602,15 +865,17 @@ final class LocalLibraryScreens {
             ui.remoteScreens.remoteLibraryPage(false);
             return;
         }
+        boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
         if (query.isEmpty()) {
-            ui.searchStart("搜索本地音乐", "可以按歌曲、艺人、专辑、流派或年份查找。");
+            ui.searchStart(cloudMode ? "搜索云端曲库" : "搜索本地音乐", "可以按歌曲、艺人、专辑、流派或年份查找。");
         } else if (ui.playback != null) {
-            List<TidalClient.Track> result = ui.playback.localLibrary.search(query, null);
-            List<LocalGroup> albums = localGroups(result, 1, query);
-            List<LocalGroup> artists = localGroups(result, 3, query);
+            LocalLibrary activeLib = ui.activeLibrary();
+            List<TidalClient.Track> result = activeLib.searchPopular(query);
+            List<LocalGroup> albums = matchingGroups(groupsForLibrary(1), query);
+            List<LocalGroup> artists = matchingGroups(groupsForLibrary(3), query);
             List<String> playlists = new ArrayList<>();
             String needle = query.toLowerCase(Locale.ROOT);
-            for (String name : ui.playback.localLibrary.playlists()) {
+            for (String name : activeLib.playlists()) {
                 if (name.toLowerCase(Locale.ROOT).contains(needle)) playlists.add(name);
             }
             int[] counts = {result.size(), albums.size(), playlists.size(), artists.size()};
@@ -624,29 +889,37 @@ final class LocalLibraryScreens {
             ui.searchKinds(counts);
             if (ui.filter == 0 && ui.forYou.naturalSearch(query, result.isEmpty() && albums.isEmpty() && artists.isEmpty())) return;
             if (counts[ui.filter] == 0) {
-                ui.empty("没有找到匹配的本地" + MainActivity.SEARCH_KINDS[ui.filter], "换个关键词，或切换到其他来源搜索。");
+                ui.empty("没有找到匹配的" + (cloudMode ? "云端" : "本地") + MainActivity.SEARCH_KINDS[ui.filter], "换个关键词，或切换到其他来源搜索。");
                 return;
             }
             switch (ui.filter) {
                 case 1:
                 case 3:
-                    for (LocalGroup group : ui.filter == 1 ? albums : artists) {
-                        String detail = group.members.size() + " 首歌曲";
-                        if (!group.detail.isEmpty()) detail = group.detail + " · " + detail;
-                        LinearLayout row = ui.entry(group.label, detail, "", () -> ui.remoteScreens.openLocalGroup(group));
-                        if (!group.members.isEmpty()) ui.artwork.load((ImageView) row.getChildAt(0), group.members.get(0), 160);
-                        ui.content.addView(row);
-                    }
+                    List<LocalGroup> matches = ui.filter == 1 ? albums : artists;
+                    ui.catalogueScreens.showGrowing(matches.size(), (from, to) -> {
+                        for (int i = from; i < to; i++) {
+                            LocalGroup group = matches.get(i);
+                            String detail = group.members.size() + " 首歌曲";
+                            if (!group.detail.isEmpty()) detail = group.detail + " · " + detail;
+                            LinearLayout row = ui.entry(group.label, detail, "", () -> ui.remoteScreens.openLocalGroup(group));
+                            ui.artwork.load((ImageView) row.getChildAt(0), group.members.get(0), 160);
+                            ui.content.addView(row);
+                        }
+                    });
                     break;
                 case 2:
-                    for (String name : playlists) {
-                        ui.content.addView(ui.entry(name, ui.playback.localLibrary.search("", name).size() + " 首歌曲", "", () -> {
-                            ui.localPlaylist = name;
-                            ui.localGroup = null;
-                            ui.localTab = 2;
-                            ui.open(Page.LOCAL);
-                        }));
-                    }
+                    ui.catalogueScreens.showGrowing(playlists.size(), (from, to) -> {
+                        for (int i = from; i < to; i++) {
+                            String name = playlists.get(i);
+                            ui.content.addView(ui.entry(name, activeLib.search("", name).size() + " 首歌曲", "", () -> {
+                                ui.localPlaylist = name;
+                                ui.localGroup = null;
+                                ui.localSmart = null;
+                                ui.localTab = 2;
+                                ui.openLocalDetail();
+                            }));
+                        }
+                    });
                     break;
                 default:
                     sortLocal(result);
@@ -655,23 +928,131 @@ final class LocalLibraryScreens {
         }
     }
 
-    /** Albums or artists whose name contains the query. */
-    static List<LocalGroup> localGroups(List<TidalClient.Track> tracks, int category, String query) {
-        String needle = query.toLowerCase(java.util.Locale.ROOT);
+    private interface TabContent {
+        void render(LinearLayout meta);
+    }
+
+    private static final class PendingTab {
+        final List<?> key;
+        final LinearLayout destination;
+        final LinearLayout meta;
+        final TextView loading;
+
+        PendingTab(List<?> key, LinearLayout destination, LinearLayout meta, TextView loading) {
+            this.key = key;
+            this.destination = destination;
+            this.meta = meta;
+            this.loading = loading;
+        }
+    }
+
+    private final ExecutorService libraryWorker = Executors.newFixedThreadPool(2, task -> {
+        Thread thread = new Thread(task, "library-browse");
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        return thread;
+    });
+    private final Map<List<?>, TabContent> preparedTabs = new LinkedHashMap<List<?>, TabContent>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<List<?>, TabContent> eldest) {
+            return size() > 16;
+        }
+    };
+    private final Map<List<?>, Future<?>> preparingTabs = new HashMap<>();
+    private LocalLibrary indexedLibrary;
+    private long indexedRevision;
+    private PendingTab pendingTab;
+    HorizontalScrollView localTabs;
+
+    private void prepareTab(LocalLibrary library, List<?> key, LinearLayout meta, Supplier<TabContent> prepare) {
+        long revision = library.revision();
+        if (indexedLibrary != library || indexedRevision != revision) {
+            for (Future<?> task : preparingTabs.values()) task.cancel(true);
+            preparingTabs.clear();
+            preparedTabs.clear();
+            indexedLibrary = library;
+            indexedRevision = revision;
+        }
+        TabContent cached = preparedTabs.get(key);
+        if (cached != null) {
+            cached.render(meta);
+            return;
+        }
+        TextView loading = ui.text("正在整理音乐库…", 12, MUTED, false);
+        ui.content.addView(loading);
+        pendingTab = new PendingTab(key, ui.content, meta, loading);
+        if (preparingTabs.containsKey(key)) return;
+        preparingTabs.put(key, libraryWorker.submit(() -> {
+            TabContent content;
+            try {
+                content = prepare.get();
+            } catch (RuntimeException problem) {
+                android.util.Log.w("LocalLibrary", "Could not prepare library view", problem);
+                content = null;
+            }
+            TabContent result = content;
+            ui.handler.post(() -> finishTab(library, revision, key, result));
+        }));
+    }
+
+    private void finishTab(LocalLibrary library, long revision, List<?> key, TabContent result) {
+        if (ui.isDestroyed() || indexedLibrary != library || indexedRevision != revision) return;
+        preparingTabs.remove(key);
+        boolean visible = waitingForContent() && key.equals(pendingTab.key);
+        if (library.revision() != revision) {
+            if (visible) ui.render();
+            return;
+        }
+        if (result != null) preparedTabs.put(key, result);
+        if (!visible) return;
+        PendingTab tab = pendingTab;
+        pendingTab = null;
+        if (result == null) {
+            tab.loading.setText("读取音乐库失败，点按重试");
+            tab.loading.setOnClickListener(view -> ui.render());
+            return;
+        }
+        tab.destination.removeView(tab.loading);
+        result.render(tab.meta);
+        ui.remoteScreens.revealPlayingRow();
+    }
+
+    boolean waitingForContent() {
+        return pendingTab != null && ui.page == Page.LOCAL && ui.content == pendingTab.destination;
+    }
+
+    void clearContent() {
+        pendingTab = null;
+    }
+
+    void close() {
+        libraryWorker.shutdownNow();
+    }
+
+    private List<LocalGroup> groupsForLibrary(int category) {
+        return ui.activeLibrary().cachedPopularGroups(category);
+    }
+
+    static List<LocalGroup> groupTracks(List<TidalClient.Track> tracks, int category) {
         java.util.Map<String, LocalGroup> grouped = new java.util.LinkedHashMap<>();
         for (TidalClient.Track track : tracks) {
             for (LocalGroup candidate : LocalLibrary.groupsFor(track, category)) {
-                if (!candidate.label.toLowerCase(java.util.Locale.ROOT).contains(needle)) continue;
                 LocalGroup group = grouped.get(candidate.key);
                 if (group == null) {
-                    if (grouped.size() >= 12) continue;
                     group = candidate;
                     grouped.put(group.key, group);
                 }
-                if (group.members.size() < 40) group.members.add(track);
+                group.members.add(track);
             }
         }
         return new ArrayList<>(grouped.values());
+    }
+
+    static List<LocalGroup> matchingGroups(List<LocalGroup> groups, String query) {
+        String needle = LocalLibrary.nameKey(query);
+        List<LocalGroup> matches = new ArrayList<>();
+        for (LocalGroup group : groups) {
+            if (LocalLibrary.nameKey(group.label).contains(needle)) matches.add(group);
+        }
+        return matches;
     }
 
     void importMenu() {
@@ -690,12 +1071,13 @@ final class LocalLibraryScreens {
                 .setNegativeButton("取消", null).setPositiveButton("创建", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             if (ui.playback == null) return;
+            LocalLibrary lib = ui.activeLibrary();
             String value = name.getText().toString().trim();
-            if (!ui.playback.localLibrary.create(value)) {
+            if (!lib.create(value)) {
                 name.setError("请输入新的名称（1–64 个字符）");
                 return;
             }
-            if (initial != null) ui.playback.localLibrary.add(value, initial);
+            if (initial != null) lib.add(value, initial);
             dialog.dismiss();
             ui.playback.libraryChanged();
             ui.toast("已创建歌单");
@@ -708,7 +1090,7 @@ final class LocalLibraryScreens {
                 .setMessage("音频文件仍会保留。").setNegativeButton("取消", null)
                 .setPositiveButton("删除歌单", (dialog, which) -> {
                     if (ui.playback == null) return;
-                    ui.playback.localLibrary.deletePlaylist(name);
+                    ui.activeLibrary().deletePlaylist(name);
                     ui.localPlaylist = null;
                     ui.playback.libraryChanged();
                 }).show();

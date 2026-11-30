@@ -71,6 +71,7 @@ final class NeteaseClient {
 
     boolean usesDefaultBackend() { return !DEFAULT_BASE.isEmpty() && DEFAULT_BASE.equals(base); }
     boolean signedIn() { return !session.isEmpty(); }
+    String catalogueAccount() { return base + "#" + PageCache.sessionTag(session); }
     /** The device whose login this client borrows; empty for this device's own. */
     String lender() { return lenderId; }
 
@@ -132,7 +133,7 @@ final class NeteaseClient {
 
     private JSONObject request(String path, String header, String value) throws Exception {
         if (base.isEmpty()) throw new IOException("请在音源设置中填写网易云接口地址");
-        HttpURLConnection connection = (HttpURLConnection) new URI(base + "/" + path).toURL().openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URI(base + "/" + path).toURL());
         try {
             connection.setConnectTimeout(12000);
             connection.setReadTimeout(15000);
@@ -350,11 +351,14 @@ final class NeteaseClient {
         final String actualLevel;
         final int bitrate;
 
-        Audio(TidalClient.Stream stream, String format, String actualLevel, int bitrate) {
-            this.stream = stream;
-            this.format = format;
-            this.actualLevel = actualLevel;
-            this.bitrate = bitrate;
+        Audio(Uri uri, JSONObject item) {
+            format = item.isNull("type") ? "" : item.optString("type").toLowerCase(Locale.ROOT);
+            actualLevel = item.isNull("level") ? "" : item.optString("level");
+            bitrate = item.optInt("br");
+            String quality = knownLevel(actualLevel) ? "网易云 · " + levelName(actualLevel) : "";
+            String codec = item.isNull("encodeType") ? "" : item.optString("encodeType");
+            stream = new TidalClient.Stream(uri, null, codec.isEmpty() ? format : codec, quality,
+                    item.optInt("bitDepth"), item.optInt("sr"), bitrate);
         }
     }
 
@@ -372,9 +376,7 @@ final class NeteaseClient {
             if (!item.isNull("freeTrialInfo")) throw new IOException("只提供试听片段，完整音频需要相应权限");
             Uri uri = httpsMedia(item.optString("url"));
             if (uri == null) break;
-            String actual = item.optString("level", requested);
-            return new Audio(new TidalClient.Stream(uri, null, new JSONObject().put("bitRate", item.optInt("br")), "网易云 · " + levelName(actual)),
-                    item.optString("type").toLowerCase(Locale.ROOT), item.optString("level"), item.optInt("br"));
+            return new Audio(uri, item);
         }
         throw new DownloadTasks.QualityUnavailable("网易云曲目不可用，可能需要登录、会员或地区授权");
     }
@@ -410,8 +412,10 @@ final class NeteaseClient {
         String host = uri.getHost();
         if (host == null || host.isEmpty() || uri.getUserInfo() != null) return null;
         if ("https".equals(uri.getScheme())) return uri;
-        if ("http".equals(uri.getScheme()) && host.toLowerCase(Locale.ROOT).endsWith(".music.126.net")) {
-            return uri.buildUpon().scheme("https").build();
+        if ("http".equals(uri.getScheme()) && (host.toLowerCase(Locale.ROOT).endsWith(".music.126.net")
+                || PlayerNetwork.isLanHost(host))) {
+            return host.toLowerCase(Locale.ROOT).endsWith(".music.126.net")
+                    ? uri.buildUpon().scheme("https").build() : uri;
         }
         return null;
     }

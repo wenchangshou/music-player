@@ -85,6 +85,8 @@ final class RemoteDevices {
         boolean lendsNetease;
         /** The device runs downloads for this one and lists them. */
         boolean downloads;
+        /** The device exposes its library to remote controllers. */
+        boolean hasLibrary;
         /** Changes when the device's downloads or music files change (Android devices only). */
         String filesRevision = "";
 
@@ -116,7 +118,7 @@ final class RemoteDevices {
                 if (value.startsWith("netease:")) requestedNetease = value.substring(8);
                 else requested = value;
             }
-            else if ("clear".equals(op) && index >= 0 && index + 1 < queue.size()) {
+            else if ("clear".equals(op) && index >= -1 && index + 1 < queue.size()) {
                 queue.subList(index + 1, queue.size()).clear();
             }
         }
@@ -161,24 +163,24 @@ final class RemoteDevices {
                 if ("tidal".equals(features.optString(i))) state.lendsTidal = value.optBoolean("loggedIn");
                 if ("downloads".equals(features.optString(i))) state.downloads = true;
                 if ("netease".equals(features.optString(i))) state.lendsNetease = true;
+                if ("library".equals(features.optString(i))) state.hasLibrary = true;
             }
             state.volume = value.has("volume") ? Math.max(0, Math.min(100, (int) Math.round(value.optDouble("volume")))) : -1;
-            String actual = value.optString("actualQuality");
-            // NetEase devices report "网易云 · 超清母带" etc. already.
-            String quality = actual.startsWith("网易云") ? actual : qualityLabel(actual);
-            String resolution = value.optString("resolution");
-            state.quality = quality.isEmpty() ? "" : resolution.isEmpty() ? quality : quality + " · " + resolution;
+            if (!state.loading && state.current() != null) state.quality = reportedQuality(value);
             return state;
         }
 
-        private static String qualityLabel(String quality) {
-            switch (quality) {
-                case "HI_RES_LOSSLESS": return "Max";
-                case "LOSSLESS": return "High";
-                case "HIGH": return "Low";
-                case "LOW": return "Low 96k";
-                default: return "";
+        static String reportedQuality(JSONObject value) {
+            if (!value.isNull("audioSummary")) return value.optString("audioSummary");
+            // Desktop and older Android players send the provider tier and a free-text resolution.
+            String actual = value.isNull("actualQuality") ? "" : value.optString("actualQuality").trim();
+            String resolution = value.isNull("resolution") ? "" : value.optString("resolution").trim();
+            String quality = AudioSpec.reported("", actual, 0, 0, 0).badge;
+            if (quality.isEmpty() && !"本地文件".equals(actual) && !"SMB".equals(actual) && !"WebDAV".equals(actual)) {
+                quality = actual;
             }
+            if (resolution.isEmpty()) return quality;
+            return quality.isEmpty() ? resolution : quality + " · " + resolution;
         }
     }
 

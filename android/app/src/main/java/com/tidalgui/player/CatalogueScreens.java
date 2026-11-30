@@ -44,7 +44,7 @@ final class CatalogueScreens {
         if (ui.page == Page.SEARCH) {
             if (!ui.term.isEmpty()) ui.searchKinds(null);
         } else if (ui.page != Page.COLLECTION) {
-            android.widget.HorizontalScrollView chips = ui.pills(new String[]{"歌曲", "专辑", "歌单", "艺人", "自建"},
+            android.widget.HorizontalScrollView chips = ui.tabs(new String[]{"歌曲", "专辑", "歌单", "艺人", "自建"},
                     ui.libraryFilter, index -> {
                         ui.libraryFilter = index;
                         load(false);
@@ -91,7 +91,14 @@ final class CatalogueScreens {
                 ui.empty("暂无艺人作品", "");
             }
         } else if (!ui.tracks.isEmpty() || !ui.collections.isEmpty()) {
-            if (!ui.tracks.isEmpty()) showTracks(new ArrayList<>(ui.tracks), ui.page == Page.LIBRARY);
+            if (!ui.tracks.isEmpty()) {
+                List<TidalClient.Track> list = new ArrayList<>(ui.tracks);
+                if (ui.page != Page.COLLECTION || ui.collection == null
+                        || ui.collection.kind != TidalClient.Collection.Kind.ALBUM
+                        || !ui.classicalScreens.renderAlbumWithWorks(list)) {
+                    showTracks(list, ui.page == Page.LIBRARY);
+                }
+            }
             if (ui.page == Page.COLLECTION && ui.collection.kind == TidalClient.Collection.Kind.ARTIST
                     && !ui.collections.isEmpty()) {
                 // 网易云 and Qobuz artists: their albums, in the chosen album view.
@@ -114,6 +121,16 @@ final class CatalogueScreens {
     void load(boolean append) {
         int request = ++ui.generation;
         if (ui.catalogue != null) ui.catalogue.cancel(true);
+        SearchSource source = PageCache.source(ui.page, ui.searchSource, ui.collection);
+        boolean useNetease = source == SearchSource.NETEASE;
+        boolean useQobuz = source == SearchSource.QOBUZ;
+        TidalClient api = source == SearchSource.TIDAL ? ui.remoteScreens.tidalApi() : null;
+        NeteaseClient netease = useNetease && ui.playback != null ? ui.playback.netease() : null;
+        QobuzClient qobuz = useQobuz && ui.playback != null ? ui.playback.qobuz() : null;
+        String key = pageKey(source, api, netease, qobuz);
+        // An account or endpoint may have changed since the first page was displayed.
+        append = append && key.equals(loadingKey);
+        loadingKey = key;
         if (!append) {
             ui.tracks.clear();
             ui.collections.clear();
@@ -127,27 +144,6 @@ final class CatalogueScreens {
             ui.render();
             return;
         }
-        TidalClient api = ui.remoteScreens.tidalApi();
-        boolean useNetease = ui.page == Page.SEARCH && ui.searchSource == SearchSource.NETEASE
-                || ui.page == Page.COLLECTION && ui.collection.isNetease();
-        loadingKey = pageKey(useNetease, api);
-        if (!append) {
-            // Seen recently: show it at once (offline too), without asking TIDAL or NetEase again.
-            PageCache.Entry cached = pageCache.get(loadingKey, System.currentTimeMillis(),
-                    PageCache.ttl(ui.page, ui.page == Page.COLLECTION ? ui.collection.kind : null), pageVersion());
-            if (cached != null) {
-                ui.tracks.addAll(cached.tracks);
-                ui.collections.addAll(cached.collections);
-                artistDetails = cached.artist;
-                hasMore = cached.more;
-                ui.render();
-                return;
-            }
-        }
-        NeteaseClient netease = ui.playback == null ? null : ui.playback.netease();
-        boolean useQobuz = ui.page == Page.SEARCH && ui.searchSource == SearchSource.QOBUZ
-                || ui.page == Page.COLLECTION && ui.collection.isQobuz();
-        QobuzClient qobuz = ui.playback == null ? null : ui.playback.qobuz();
         if (useQobuz && (qobuz == null || !qobuz.signedIn())) {
             ui.notice = qobuz == null ? "播放器正在连接，请稍后重试" : "请先在 Qobuz 首页登录";
             ui.render();
@@ -162,6 +158,18 @@ final class CatalogueScreens {
             ui.notice = "请先登录 TIDAL";
             ui.render();
             return;
+        }
+        if (!append) {
+            PageCache.Entry cached = pageCache.get(key, System.currentTimeMillis(),
+                    PageCache.ttl(ui.page, ui.page == Page.COLLECTION ? ui.collection.kind : null), pageVersion());
+            if (cached != null) {
+                ui.tracks.addAll(cached.tracks);
+                ui.collections.addAll(cached.collections);
+                artistDetails = cached.artist;
+                hasMore = cached.more;
+                ui.render();
+                return;
+            }
         }
         Page requestedPage = ui.page;
         int requestedFilter = requestedPage == Page.LIBRARY ? ui.libraryFilter : ui.filter;
@@ -242,7 +250,14 @@ final class CatalogueScreens {
     }
 
     boolean current(int request, Page requestedPage) {
-        return !ui.isDestroyed() && ui.page == requestedPage && request == ui.generation;
+        if (ui.isDestroyed() || ui.page != requestedPage || request != ui.generation) return false;
+        SearchSource source = PageCache.source(ui.page, ui.searchSource, ui.collection);
+        String key = pageKey(source, source == SearchSource.TIDAL ? ui.remoteScreens.tidalApi() : null,
+                source == SearchSource.NETEASE && ui.playback != null ? ui.playback.netease() : null,
+                source == SearchSource.QOBUZ && ui.playback != null ? ui.playback.qobuz() : null);
+        if (key.equals(loadingKey)) return true;
+        load(false);
+        return false;
     }
 
     void finishLoad(boolean more) {
@@ -256,15 +271,13 @@ final class CatalogueScreens {
     }
 
     /** What identifies a loaded page: kind, source and login, item, search term and filter tab. */
-    private String pageKey(boolean useNetease, TidalClient api) {
-        StringBuilder key = new StringBuilder(ui.page.name()).append('|')
-                .append(useNetease ? "netease" : "tidal@" + System.identityHashCode(api));
-        if (ui.page == Page.COLLECTION && ui.collection != null) {
-            key.append('|').append(ui.collection.kind).append(':').append(ui.collection.id);
-        }
-        if (ui.page == Page.SEARCH) key.append('|').append(ui.term);
-        key.append('|').append(ui.page == Page.LIBRARY ? ui.libraryFilter : ui.filter);
-        return key.toString();
+    private String pageKey(SearchSource source, TidalClient tidal, NeteaseClient netease, QobuzClient qobuz) {
+        String account = "";
+        if (tidal != null) account = tidal.catalogueAccount(ui.remoteScreens.borrowedTidalDevice);
+        if (netease != null) account = netease.catalogueAccount();
+        if (qobuz != null) account = qobuz.catalogueAccount();
+        return PageCache.key(ui.page, source, account, ui.page == Page.LIBRARY ? ui.libraryFilter : ui.filter,
+                ui.term, ui.collection);
     }
 
     /** 我的收藏 depends on the favourites: adding or removing one makes the cached page stale. */
@@ -291,8 +304,13 @@ final class CatalogueScreens {
         name.setMaxLines(3);
         name.setEllipsize(TextUtils.TruncateAt.END);
         name.setPadding(0, ui.dp(2), 0, ui.dp(4));
+        ui.longPressToCopy(name, artist ? "演奏家" : "专辑名", () -> item.title);
         info.addView(name);
-        if (!item.subtitle.isEmpty()) info.addView(ui.single(item.subtitle, 13, MUTED, false));
+        if (!item.displaySubtitle().isEmpty()) {
+            TextView sub = ui.single(item.displaySubtitle(), 13, MUTED, false);
+            ui.longPressToCopy(sub, artist ? "演奏家" : "演奏家", item::displaySubtitle);
+            info.addView(sub);
+        }
         Button download = null;
         if (item.kind == TidalClient.Collection.Kind.ALBUM) {
             Button album = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadAlbum(item)), "download", ACCENT);
@@ -392,7 +410,7 @@ final class CatalogueScreens {
     }
 
     AlbumViews.Item albumItem(TidalClient.Collection item) {
-        String detail = item.subtitle.isEmpty() ? collectionKind(item) : item.subtitle;
+        String detail = item.displaySubtitle().isEmpty() ? collectionKind(item) : item.displaySubtitle();
         return new AlbumViews.Item(item.title, detail,
                 image -> ui.artwork.load(image, item.cover, 320, item.title),
                 image -> ui.artwork.load(image, item.cover, 1280, item.title),
@@ -412,7 +430,7 @@ final class CatalogueScreens {
             if (!(info instanceof LinearLayout) || ((LinearLayout) info).getChildCount() < 2) continue;
             TextView subtitle = (TextView) ((LinearLayout) info).getChildAt(1);
             TidalClient.Collection item = items.get(i);
-            String detail = item.subtitle.isEmpty() ? collectionKind(item) : item.subtitle;
+            String detail = item.displaySubtitle().isEmpty() ? collectionKind(item) : item.displaySubtitle();
             ui.downloadScreens.mark(() -> {
                 int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.album(item) : 0;
                 subtitle.setText(saved > 0 ? "已下载 " + saved + " 首 · " + detail : detail);
@@ -432,7 +450,7 @@ final class CatalogueScreens {
 
     void collectionRow(TidalClient.Collection item) {
         String type = collectionKind(item);
-        String detail = item.subtitle.isEmpty() ? type : item.subtitle;
+        String detail = item.displaySubtitle().isEmpty() ? type : item.displaySubtitle();
         LinearLayout row = ui.entry(item.title, detail, item.cover, () -> openCollection(item));
         TextView subtitle = (TextView) ((LinearLayout) row.getChildAt(1)).getChildAt(1);
         ui.downloadScreens.mark(() -> {
@@ -451,7 +469,6 @@ final class CatalogueScreens {
             load(false);
         } else {
             ui.collectionTrail.clear();
-            ui.collectionBack = ui.page;
             ui.collection = item;
             ui.open(Page.COLLECTION);
         }
@@ -471,7 +488,8 @@ final class CatalogueScreens {
         ui.content.addView(downloadable.size() > 1
                 ? ui.toolbar(all, random, ui.withIcon(ui.secondary("多选下载", () -> ui.downloadScreens.selectDownloads(downloadable)), "download", ACCENT))
                 : ui.toolbar(all, random));
-        boolean local = !source.isEmpty() && source.get(0).isLocal();
+        boolean local = !source.isEmpty()
+                && (source.get(0).isLocal() || source.get(0).isWebdav() || source.get(0).isSmb());
         int limit = Math.min(source.size(), maximumVisible);
         if (ui.revealTrackId != Long.MIN_VALUE) {
             for (int i = limit; i < source.size(); i++) {
@@ -484,7 +502,7 @@ final class CatalogueScreens {
         RangeDrawer draw = (from, to) -> {
             for (int i = from; i < to; i++) {
                 int index = i;
-                ui.content.addView(trackEntry(source.get(index), favoriteList, () -> playList(source, index, false)));
+                ui.content.addView(trackEntry(source.get(index), favoriteList, () -> playTrackInList(source, index)));
             }
         };
         if (local) {
@@ -532,12 +550,21 @@ final class CatalogueScreens {
     }
 
     void playList(List<TidalClient.Track> list, int index, boolean random) {
+        startList(list, index, random, false);
+    }
+
+    void playTrackInList(List<TidalClient.Track> list, int index) {
+        startList(list, index, false, true);
+    }
+
+    private void startList(List<TidalClient.Track> list, int index, boolean random, boolean exactTrack) {
         if (ui.remoteScreens.remoteMode() && !list.isEmpty()) {
             ui.remoteScreens.remoteTracks(list, index, random, "play");
             return;
         }
         if (ui.playback == null || list.isEmpty()) return;
-        ui.playback.replaceQueue(list, index, random);
+        if (exactTrack) ui.playback.replaceQueueAt(list, index);
+        else ui.playback.replaceQueue(list, index, random);
         ui.nowPlaying.updatePlayer();
     }
 
@@ -546,7 +573,9 @@ final class CatalogueScreens {
         row.setTag(track.id);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(ui.dp(8), ui.dp(4), ui.dp(6), ui.dp(4));
-        row.setBackground(ui.shape(SURFACE, 8));
+        row.setBackground(ListeningRoomColors.isLight()
+                ? ui.shapeWithStroke(SURFACE, ListeningRoomColors.BORDER, 1, 10)
+                : ui.shape(SURFACE, 8));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, ui.dp(56));
         params.bottomMargin = ui.dp(3);
         row.setLayoutParams(params);
@@ -578,11 +607,11 @@ final class CatalogueScreens {
         String sourceName = track.isLocal() ? "本地"
                 : track.isNetease() ? "网易云"
                 : track.isQobuz() ? "Qobuz"
-                : track.isWebdav() ? "WebDAV"
+                : track.isWebdav() ? (track.webdavUrl.contains("/api/stream/") ? "云媒体" : "WebDAV")
                 : track.isSmb() ? "SMB" : "TIDAL";
         TextView sView = ui.text(sourceName, 8, MUTED, false);
         sView.setPadding(ui.dp(3), ui.dp(1), ui.dp(3), ui.dp(1));
-        sView.setBackground(ui.shape(0x18ffffff, 3));
+        sView.setBackground(ui.shape(ListeningRoomColors.CHIP_BG, 3));
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-2, -2);
         sLp.rightMargin = ui.dp(5);
         metaRow.addView(sView, sLp);
@@ -595,6 +624,7 @@ final class CatalogueScreens {
 
         info.addView(metaRow);
         row.setOnClickListener(v -> playTrack.run());
+        ui.longPressToCopy(row, "歌曲名", () -> UiKit.displayTitle(track));
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
 
         long dur = DownloadTasks.length(track);
@@ -614,7 +644,9 @@ final class CatalogueScreens {
         row.setTag(track.id);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(ui.dp(8), ui.dp(4), ui.dp(6), ui.dp(4));
-        row.setBackground(ui.shape(SURFACE, 8));
+        row.setBackground(ListeningRoomColors.isLight()
+                ? ui.shapeWithStroke(SURFACE, ListeningRoomColors.BORDER, 1, 10)
+                : ui.shape(SURFACE, 8));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, ui.dp(56));
         params.bottomMargin = ui.dp(2);
         row.setLayoutParams(params);
@@ -636,6 +668,7 @@ final class CatalogueScreens {
             info.addView(artistView);
         }
         row.setOnClickListener(v -> playTrack.run());
+        ui.longPressToCopy(row, "歌曲名", () -> UiKit.displayTitle(track));
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
 
         AudioBadge spec = ui.audioSpecBadge(track);

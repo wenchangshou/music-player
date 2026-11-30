@@ -22,6 +22,44 @@ public class PageCacheTest {
         return new PageCache.Entry(tracks, Collections.emptyList(), null, true, at, version);
     }
 
+    private static String search(SearchSource source, String account, int filter, String query) {
+        return PageCache.key(Page.SEARCH, PageCache.source(Page.SEARCH, source, null), account, filter, query, null);
+    }
+
+    @Test public void sameQueryStaysWithItsSourceAccountAndSelectedTab() throws Exception {
+        PageCache cache = new PageCache(10);
+        String tidal = search(SearchSource.TIDAL, "A", 0, "MONO");
+        String qobuz = search(SearchSource.QOBUZ, "A", 0, "MONO");
+        cache.put(tidal, entry(0, "", 1));
+        assertNull(cache.get(qobuz, 1, PageCache.MINUTE, ""));
+        cache.put(qobuz, entry(0, "", 2));
+        assertEquals(1, cache.get(tidal, 1, PageCache.MINUTE, "").tracks.get(0).id);
+        assertEquals(2, cache.get(qobuz, 1, PageCache.MINUTE, "").tracks.get(0).id);
+        assertNull(cache.get(search(SearchSource.NETEASE, "A", 0, "MONO"), 1, PageCache.MINUTE, ""));
+        assertNull(cache.get(search(SearchSource.QOBUZ, "B", 0, "MONO"), 1, PageCache.MINUTE, ""));
+        assertNull(cache.get(search(SearchSource.QOBUZ, "A", 1, "MONO"), 1, PageCache.MINUTE, ""));
+        assertNull(cache.get(search(SearchSource.QOBUZ, "A", 0, "Mogwai"), 1, PageCache.MINUTE, ""));
+    }
+
+    @Test public void collectionUsesItsOwnSourceAndIgnoresUnrelatedSearchState() throws Exception {
+        TidalClient.Collection album = new TidalClient.Collection(new JSONObject().put("id", "qobuz:123")
+                .put("title", "Album"), TidalClient.Collection.Kind.ALBUM);
+        SearchSource source = PageCache.source(Page.COLLECTION, SearchSource.TIDAL, album);
+        assertEquals(SearchSource.QOBUZ, source);
+        String key = PageCache.key(Page.COLLECTION, source, "A", 0, "old query", album);
+        PageCache cache = new PageCache(10);
+        cache.put(key, entry(0, "", 1));
+        assertNotNull(cache.get(PageCache.key(Page.COLLECTION, source, "A", 3, "new query", album),
+                1, PageCache.MINUTE, ""));
+        assertNull(cache.get(PageCache.key(Page.COLLECTION, source, "B", 3, "new query", album),
+                1, PageCache.MINUTE, ""));
+        TidalClient.Collection artist = new TidalClient.Collection(new JSONObject().put("id", "qobuz:123")
+                .put("name", "Artist"), TidalClient.Collection.Kind.ARTIST);
+        assertNull(cache.get(PageCache.key(Page.COLLECTION, source, "A", 0, "", artist),
+                1, PageCache.MINUTE, ""));
+        assertEquals(SearchSource.TIDAL, PageCache.source(Page.LIBRARY, SearchSource.QOBUZ, album));
+    }
+
     @Test public void servesFreshPagesAndDropsStaleOnes() throws Exception {
         PageCache cache = new PageCache(10);
         cache.put("album|1", entry(1_000, "", 1, 2));

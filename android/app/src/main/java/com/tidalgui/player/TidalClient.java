@@ -141,6 +141,28 @@ final class TidalClient {
         final String subtitle;
         final String albumArtist;
         final int volumes;
+        final String qualityLabel;
+
+        String displaySubtitle() {
+            if (qualityLabel.isEmpty()) return subtitle;
+            return subtitle.isEmpty() ? qualityLabel : subtitle + " · " + qualityLabel;
+        }
+
+        static String catalogueQuality(JSONObject data) {
+            JSONObject metadata = data.optJSONObject("mediaMetadata");
+            JSONArray tags = metadata == null ? null : metadata.optJSONArray("tags");
+            String quality = data.optString("audioQuality", "");
+            boolean lossless = "LOSSLESS".equals(quality);
+            if ("HI_RES_LOSSLESS".equals(quality) || "HIRES_LOSSLESS".equals(quality)) return "Max";
+            for (int i = 0; tags != null && i < tags.length(); i++) {
+                String tag = tags.optString(i);
+                if ("HIRES_LOSSLESS".equals(tag) || "HI_RES_LOSSLESS".equals(tag)) return "Max";
+                lossless |= "LOSSLESS".equals(tag);
+            }
+            if (lossless) return "High";
+            if ("HIGH".equals(quality) || "LOW".equals(quality)) return "Low";
+            return "";
+        }
 
         enum Kind { ALBUM, PLAYLIST, ARTIST, MIX }
 
@@ -156,6 +178,8 @@ final class TidalClient {
 
         Collection(JSONObject data, Kind kind) throws JSONException {
             this.kind = kind;
+            qualityLabel = kind == Kind.ALBUM && !QobuzClient.ownsCollection(data.optString("id"))
+                    ? catalogueQuality(data) : "";
             if (kind == Kind.MIX) {
                 id = data.getString("id");
                 String name = data.optString("title");
@@ -189,18 +213,25 @@ final class TidalClient {
     static final class Stream {
         final Uri uri;
         final byte[] dash;
+        final String format;
         final String quality;
         final int bitDepth;
         final int sampleRate;
         final int bitrate;
 
-        Stream(Uri uri, byte[] dash, JSONObject data, String requested) {
+        Stream(Uri uri, byte[] dash, String format, String quality, int bitDepth, int sampleRate, int bitrate) {
             this.uri = uri;
             this.dash = dash;
-            quality = data.optString("audioQuality", requested);
-            bitDepth = data.optInt("bitDepth", 0);
-            sampleRate = data.optInt("sampleRate", 0);
-            bitrate = data.optInt("bitRate", 0);
+            this.format = format;
+            this.quality = quality;
+            this.bitDepth = Math.max(0, bitDepth);
+            this.sampleRate = Math.max(0, sampleRate);
+            this.bitrate = Math.max(0, bitrate);
+        }
+
+        static Stream tidal(Uri uri, byte[] dash, JSONObject data, String format) {
+            return new Stream(uri, dash, format, data.isNull("audioQuality") ? "" : data.optString("audioQuality"),
+                    data.optInt("bitDepth"), data.optInt("sampleRate"), data.optInt("bitRate"));
         }
     }
 
@@ -228,6 +259,11 @@ final class TidalClient {
     }
 
     boolean proxied() { return proxy != null; }
+
+    String catalogueAccount(String lendingDevice) {
+        Session account = session;
+        return proxied() ? "device:" + lendingDevice : account.userId + ":" + account.country;
+    }
 
     /** The signed-in user in API paths; "{user}" when proxied, which the answering device fills in. */
     private String user() {
@@ -913,12 +949,14 @@ final class TidalClient {
                 if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null) {
                     throw new IOException("无效的音频地址");
                 }
-                return new Stream(uri, null, data, quality);
+                String format = bts.isNull("codecs") ? "" : bts.optString("codecs");
+                if (format.isEmpty() && !bts.isNull("mimeType")) format = bts.optString("mimeType");
+                return Stream.tidal(uri, null, data, format);
             case "application/dash+xml":
                 if (body.contains("ContentProtection")) {
                     throw new IOException("该音频流已加密");
                 }
-                return new Stream(null, manifest, data, quality);
+                return Stream.tidal(null, manifest, data, "");
             default:
                 throw new IOException("暂不支持该音频流格式");
         }
@@ -950,7 +988,7 @@ final class TidalClient {
 
     private String request(String method, String path, String form, String token) throws Exception {
         URL url = new URL(API + path + (path.contains("?") ? "&" : "?") + "countryCode=" + session.country);
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(url);
         try {
             connection.setConnectTimeout(12000);
             connection.setReadTimeout(15000);

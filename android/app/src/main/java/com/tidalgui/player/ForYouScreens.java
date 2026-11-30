@@ -87,7 +87,7 @@ final class ForYouScreens {
         List<TidalClient.Track> seeds = new ArrayList<>(queue.subList(Math.max(0, index - 2), Math.min(queue.size(), index + 1)));
         Set<Long> exclude = new HashSet<>(offered);
         for (TidalClient.Track t : queue) exclude.add(t.id);
-        LocalLibrary library = ui.playback.localLibrary;
+        LocalLibrary library = ui.activeLibrary();
         Button more = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
         more.setEnabled(false);
         ui.worker.execute(() -> {
@@ -249,7 +249,7 @@ final class ForYouScreens {
      */
     boolean naturalSearch(String query, boolean literalEmpty) {
         if (ui.playback == null || !LibrarySearch.looksNatural(query)) return false;
-        LocalLibrary library = ui.playback.localLibrary;
+        LocalLibrary library = ui.activeLibrary();
         String key = searchKey(query, library);
         String cached = AiNotes.read(ui, key);
         LibrarySearch.Result result = cached == null ? null : LibrarySearch.Result.parse(cached);
@@ -410,7 +410,7 @@ final class ForYouScreens {
     }
 
     private void loadDownloadRecs(Recommender.FinishedAlbum done, List<DownloadTasks.Job> jobs, TidalClient api) {
-        LocalLibrary library = ui.playback.localLibrary;
+        LocalLibrary library = ui.activeLibrary();
         ui.worker.execute(() -> {
             List<AlbumRec> found = new ArrayList<>();
             try {

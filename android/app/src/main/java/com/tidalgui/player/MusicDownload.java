@@ -122,7 +122,7 @@ final class MusicDownload {
     @android.annotation.TargetApi(29)
     private static Uri saveToDownloads(ContentResolver resolver, Uri audio, String[] path, String extension,
                                        Progress progress, AudioTags tags) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(audio.toString()).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(audio.toString()));
         Uri target = null;
         boolean complete = false;
         try {
@@ -240,7 +240,7 @@ final class MusicDownload {
     private static byte[] coverJpeg(String cover) throws Exception {
         Uri source = TidalClient.artwork(cover, 1280);
         if (source == null) return null;
-        HttpURLConnection connection = (HttpURLConnection) new URL(source.toString()).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(source.toString()));
         android.graphics.Bitmap image;
         try {
             connection.setConnectTimeout(10_000);
@@ -491,7 +491,7 @@ final class MusicDownload {
     private static Uri saveToDirectory(ContentResolver resolver, Uri directory, Uri audio,
                                        String[] path, String extension, Progress progress, AudioTags tags) throws IOException {
         Uri root = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory));
-        HttpURLConnection connection = (HttpURLConnection) new URL(audio.toString()).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(audio.toString()));
         Uri document = null;
         boolean complete = false;
         try {

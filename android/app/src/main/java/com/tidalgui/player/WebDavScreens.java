@@ -175,7 +175,7 @@ final class WebDavScreens {
                 WebDavClient.Item item = audioItems.get(i);
                 String sizeLabel = UiKit.formatBytes(item.size);
                 String sub = sizeLabel.isEmpty() ? "WebDAV 音频" : sizeLabel + " · WebDAV";
-                LinearLayout row = ui.entry(track.title, sub, "", () -> ui.catalogueScreens.playList(audioTracks, at, false));
+                LinearLayout row = ui.entry(track.title, sub, "", () -> ui.catalogueScreens.playTrackInList(audioTracks, at));
                 ((ImageView) row.getChildAt(0)).setImageDrawable(new PlayerIcon("note", ACCENT, ui.dp(22)));
                 row.addView(ui.iconButton("more", "更多 " + track.title, () -> webdavTrackMenu(track, item)));
                 ui.content.addView(row);
@@ -256,7 +256,7 @@ final class WebDavScreens {
         if (existing != null) passInput.setText(existing.pass);
         body.addView(passInput);
 
-        TextView status = ui.text("", 12, 0xffff6b6b, false);
+        TextView status = ui.text("", 12, ListeningRoomColors.DANGER, false);
         status.setPadding(0, ui.dp(8), 0, 0);
         body.addView(status);
 
@@ -316,7 +316,7 @@ final class WebDavScreens {
                 } catch (Exception ex) {
                     ui.handler.post(() -> {
                         btn.setEnabled(true);
-                        status.setTextColor(0xffff6b6b);
+                        status.setTextColor(ListeningRoomColors.DANGER);
                         status.setText("测试连接失败: " + (ex.getMessage() != null ? ex.getMessage() : "无法连接"));
                     });
                 }

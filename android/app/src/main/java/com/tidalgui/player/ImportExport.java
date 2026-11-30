@@ -12,6 +12,7 @@ import java.util.List;
 @UnstableApi
 final class ImportExport {
     final MainActivity ui;
+    private boolean pendingClassicalFolder;
 
     ImportExport(MainActivity ui) {
         this.ui = ui;
@@ -26,28 +27,47 @@ final class ImportExport {
     }
 
     void pickFolder() {
+        pickFolder(false);
+    }
+
+    void pickFolder(boolean classical) {
+        pendingClassicalFolder = classical;
         ui.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                         | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION),
                 MainActivity.IMPORT_FOLDER);
     }
 
+    void onFolderPicked(Uri tree) {
+        boolean classical = pendingClassicalFolder;
+        pendingClassicalFolder = false;
+        scanDirectory(tree, true, classical);
+    }
+
     void chooseFolders() {
+        chooseFolders(false);
+    }
+
+    void chooseFolders(boolean classical) {
         if (ui.playback == null) return;
-        List<Uri> folders = ui.playback.localLibrary.folders();
+        List<Uri> folders = classical
+                ? ui.playback.localLibrary.classicalFolders()
+                : ui.playback.localLibrary.standardFolders();
         if (folders.isEmpty()) {
-            pickFolder();
+            pickFolder(classical);
             return;
         }
         String[] display = new String[folders.size()];
         for (int i = 0; i < folders.size(); i++) {
             display[i] = android.provider.DocumentsContract.getTreeDocumentId(folders.get(i));
         }
-        new AlertDialog.Builder(ui).setTitle("音乐文件夹").setItems(display, (dialog, selected) -> {
+        String title = classical ? "古典音乐目录（独立源）" : "标准音乐目录（独立源）";
+        String addLabel = classical ? "添加古典目录" : "添加标准目录";
+        new AlertDialog.Builder(ui).setTitle(title).setItems(display, (dialog, selected) -> {
             Uri tree = folders.get(selected);
             ActionSheet.show(ui, display[selected], new String[]{"重新扫描", "取消目录授权"}, which -> {
-                        if (which == 0) scanDirectory(tree, false);
-                        else new AlertDialog.Builder(ui).setTitle("从音乐库移除此目录？")
+                        if (which == 0) scanDirectory(tree, false, classical);
+                        else new AlertDialog.Builder(ui).setTitle("从" + (classical ? "古典音乐馆" : "标准音乐库") + "移除此目录？")
                                 .setMessage("文件会保留在原目录。").setNegativeButton("取消", null)
                                 .setPositiveButton("移除目录", (confirm, choice) -> {
                                     if (ui.playback == null) return;
@@ -64,18 +84,22 @@ final class ImportExport {
                                         catch (SecurityException ignored) {}
                                     }
                                     ui.playback.libraryChanged();
-                                    if (ui.page == Page.CONNECTIONS) ui.render();
+                                    if (ui.page == Page.CONNECTIONS || ui.page == Page.CLASSICAL || ui.page == Page.LOCAL) ui.render();
                                 }).show();
                     });
-        }).setPositiveButton("添加目录", (dialog, which) -> pickFolder()).setNegativeButton("关闭", null).show();
+        }).setPositiveButton(addLabel, (dialog, which) -> pickFolder(classical)).setNegativeButton("关闭", null).show();
     }
 
     void scanDirectory(Uri tree, boolean added) {
+        scanDirectory(tree, added, false);
+    }
+
+    void scanDirectory(Uri tree, boolean added, boolean classical) {
         if (ui.playback == null || ui.localBusy) {
             ui.toast("音乐库正在处理文件");
             return;
         }
-        if (added) ui.playback.localLibrary.addFolder(tree);
+        if (added) ui.playback.localLibrary.addFolder(tree, classical);
         scanDirectories(java.util.Collections.singletonList(tree));
     }
 
@@ -83,22 +107,36 @@ final class ImportExport {
         if (ui.playback == null || ui.localBusy || trees.isEmpty()) return;
         PlaybackService service = ui.playback;
         ui.localBusy = true;
+        ui.localScanProgress = "正在准备扫描…";
         ui.localScanSummary = "";
-        if (ui.page != Page.LOCAL) ui.open(Page.LOCAL);
+        if (ui.page != Page.LOCAL && ui.page != Page.CLASSICAL) ui.open(Page.LOCAL);
         else ui.render();
         ui.worker.submit(() -> {
             LocalLibrary.ScanResult total = new LocalLibrary.ScanResult();
             int failures = 0;
             String lastError = "";
+            int dirIndex = 0;
             for (Uri tree : trees) {
+                dirIndex++;
+                String dirPrefix = trees.size() > 1 ? "[" + dirIndex + "/" + trees.size() + "] " : "";
                 try {
-                    LocalLibrary.ScanResult scan = service.localLibrary.scan(tree);
+                    LocalLibrary.ScanResult scan = service.localLibrary.scan(tree, msg -> ui.runOnUiThread(() -> {
+                        if (ui.isDestroyed() || ui.playback != service || !ui.localBusy) return;
+                        ui.localScanProgress = dirPrefix + msg;
+                        if (ui.page == Page.LOCAL || ui.page == Page.CLASSICAL) ui.render();
+                    }));
                     total.total += scan.total;
                     total.changed += scan.changed;
                     total.reused += scan.reused;
                     total.removed += scan.removed;
                 } catch (InterruptedException stopped) {
                     Thread.currentThread().interrupt();
+                    ui.runOnUiThread(() -> {
+                        if (ui.isDestroyed() || ui.playback != service) return;
+                        ui.localBusy = false;
+                        ui.localScanProgress = "";
+                        ui.render();
+                    });
                     return;
                 } catch (Exception problem) {
                     failures++;
@@ -112,9 +150,10 @@ final class ImportExport {
             ui.runOnUiThread(() -> {
                 if (ui.isDestroyed() || ui.playback != service) return;
                 ui.localBusy = false;
+                ui.localScanProgress = "";
                 ui.localScanSummary = summary;
                 service.libraryChanged();
-                if (ui.page != Page.LOCAL) ui.toast(summary);
+                ui.toast(summary);
             });
         });
     }

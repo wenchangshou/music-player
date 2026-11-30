@@ -13,11 +13,13 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.ImageView;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import androidx.media3.common.util.UnstableApi;
 import static com.tidalgui.player.ListeningRoomColors.GOLD;
+import static com.tidalgui.player.ListeningRoomColors.BORDER;
 import static com.tidalgui.player.ListeningRoomColors.INK;
 import static com.tidalgui.player.ListeningRoomColors.MUTED;
 import static com.tidalgui.player.ListeningRoomColors.RAISED;
@@ -41,7 +43,21 @@ final class ActionSheet {
         this.ui = ui;
         dialog = new Dialog(ui);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        sheet = ui.column();
+        sheet = new LinearLayout(ui) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                // Use the activity window so split screen and rotation resize the open sheet too.
+                int windowHeight = ui.getWindow().getDecorView().getHeight();
+                if (windowHeight > 0) {
+                    int maxHeight = Math.round(windowHeight * 0.88f);
+                    if (MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
+                        maxHeight = Math.min(maxHeight, MeasureSpec.getSize(heightSpec));
+                    }
+                    heightSpec = MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST);
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        sheet.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable background = new GradientDrawable();
         background.setColor(RAISED);
         float r = ui.dp(18);
@@ -74,20 +90,21 @@ final class ActionSheet {
 
     private void build(CharSequence title, String[] labels, int selected, Pick pick) {
         View handle = new View(ui);
-        handle.setBackground(ui.shape(0x33ffffff, 2));
+        handle.setBackground(ui.shape(ListeningRoomColors.HANDLE, 2));
         LinearLayout.LayoutParams handleLayout = new LinearLayout.LayoutParams(ui.dp(36), ui.dp(4));
         handleLayout.gravity = Gravity.CENTER_HORIZONTAL;
         handleLayout.bottomMargin = ui.dp(6);
         sheet.addView(handle, handleLayout);
 
         if (title != null && title.length() > 0) {
-            TextView heading = ui.text(title.toString(), 13, MUTED, true);
+            TextView heading = ui.text(title.toString(), 18, INK, true);
             heading.setMaxLines(2);
             heading.setEllipsize(TextUtils.TruncateAt.END);
-            heading.setPadding(ui.dp(20), ui.dp(4), ui.dp(20), ui.dp(8));
+            heading.setPadding(ui.dp(20), ui.dp(4), ui.dp(20), ui.dp(10));
+            if (android.os.Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
             sheet.addView(heading);
             View rule = new View(ui);
-            rule.setBackgroundColor(0x14ffffff);
+            rule.setBackgroundColor(BORDER);
             sheet.addView(rule, new LinearLayout.LayoutParams(-1, 1));
         }
 
@@ -104,32 +121,26 @@ final class ActionSheet {
             list.addView(row(labels[i], icons[i], anyIcon, i == selected, () -> close(() -> pick.at(index))));
         }
         ScrollView scroll = new ScrollView(ui);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         scroll.addView(list);
-        int maxHeight = (int) (ui.getResources().getDisplayMetrics().heightPixels * 0.62f);
-        sheet.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
-        scroll.post(() -> {
-            if (scroll.getHeight() > maxHeight) {
-                scroll.getLayoutParams().height = maxHeight;
-                scroll.requestLayout();
-            }
-            // Bring the current choice into view in long lists.
-            if (selected >= 0 && selected < list.getChildCount()) {
+        // Only the choices shrink when space is tight. The title and cancel action stay visible.
+        sheet.addView(scroll, new LinearLayout.LayoutParams(-1, -2, 1));
+        if (selected >= 0 && selected < list.getChildCount()) {
+            scroll.post(() -> {
                 View chosen = list.getChildAt(selected);
-                scroll.scrollTo(0, Math.max(0, chosen.getTop() - ui.dp(48)));
-            }
-        });
+                scroll.scrollTo(0, chosen.getTop() - (scroll.getHeight() - chosen.getHeight()) / 2);
+            });
+        }
 
         View rule = new View(ui);
-        rule.setBackgroundColor(0x14ffffff);
+        rule.setBackgroundColor(BORDER);
         LinearLayout.LayoutParams ruleLayout = new LinearLayout.LayoutParams(-1, 1);
         ruleLayout.topMargin = ui.dp(2);
         sheet.addView(rule, ruleLayout);
-        TextView cancel = ui.text("取消", 15, MUTED, false);
-        cancel.setGravity(Gravity.CENTER);
-        cancel.setOnClickListener(v -> close(null));
-        LinearLayout.LayoutParams cancelLayout = new LinearLayout.LayoutParams(-1, ui.dp(50));
+        Button cancel = ui.action("取消", "取消", () -> close(null));
+        cancel.setMinHeight(ui.dp(48));
+        cancel.setTextSize(15);
+        cancel.setTextColor(MUTED);
+        LinearLayout.LayoutParams cancelLayout = new LinearLayout.LayoutParams(-1, -2);
         cancelLayout.setMargins(ui.dp(8), ui.dp(4), ui.dp(8), 0);
         cancel.setBackground(ui.shape(0x00000000, 12));
         sheet.addView(cancel, cancelLayout);
@@ -158,15 +169,19 @@ final class ActionSheet {
 
     private View row(String label, String icon, boolean iconColumn, boolean selected, Runnable choose) {
         boolean danger = !plain && isDestructive(label);
-        int color = danger ? DANGER : selected ? GOLD : INK;
+        int color = danger ? ListeningRoomColors.DANGER : selected ? GOLD : INK;
         LinearLayout row = ui.row();
-        row.setPadding(ui.dp(12), 0, ui.dp(12), 0);
-        row.setBackground(ui.shape(selected ? 0x1ad4a359 : 0x00000000, 12));
+        row.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6));
+        row.setBackground(ui.shape(selected ? ListeningRoomColors.ACCENT_TINT : 0x00000000, 12));
         row.setContentDescription(label);
+        row.setSelected(selected);
+        row.setFocusable(true);
+        row.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         if (iconColumn) {
             ImageView image = new ImageView(ui);
-            if (icon != null) image.setImageDrawable(new PlayerIcon(icon, danger ? DANGER : MUTED, ui.dp(18)));
+            if (icon != null) image.setImageDrawable(new PlayerIcon(icon, danger ? ListeningRoomColors.DANGER : MUTED, ui.dp(18)));
             image.setScaleType(ImageView.ScaleType.CENTER);
+            image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             LinearLayout.LayoutParams imageLayout = new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24));
             imageLayout.setMarginEnd(ui.dp(14));
             row.addView(image, imageLayout);
@@ -174,9 +189,11 @@ final class ActionSheet {
         TextView text = ui.text(label, 15, color, selected);
         text.setMaxLines(2);
         text.setEllipsize(TextUtils.TruncateAt.END);
+        text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
         if (selected) {
             ImageView check = new ImageView(ui);
+            check.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             check.setImageDrawable(new PlayerIcon("check", GOLD, ui.dp(18)));
             row.addView(check, new LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)));
         }

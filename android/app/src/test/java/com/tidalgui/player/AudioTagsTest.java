@@ -1,6 +1,7 @@
 package com.tidalgui.player;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import org.json.JSONObject;
@@ -12,6 +13,21 @@ import java.io.OutputStream;
 
 /** Downloaded songs keep the album introduction and credits in their FLAC and MP3 tags. */
 public class AudioTagsTest {
+    @Test public void readsFlacSourceResolutionBeforeAnyComments() throws Exception {
+        byte[] flac = new byte[42];
+        System.arraycopy(new byte[]{'f', 'L', 'a', 'C', (byte) 0x80, 0, 0, 34}, 0, flac, 0, 8);
+        // STREAMINFO: 88,200 Hz (20 bits), stereo, 24-bit samples (stored as 23).
+        flac[18] = 0x15;
+        flac[19] = (byte) 0x88;
+        flac[20] = (byte) 0x83;
+        flac[21] = 0x70;
+        JSONObject spec = AudioTags.read(new ByteArrayInputStream(flac));
+        assertEquals("audio/flac", spec.getString("codec"));
+        assertEquals(88200, spec.getInt("sampleRate"));
+        assertEquals(24, spec.getInt("bitDepth"));
+        assertFalse(AudioTags.read(new ByteArrayInputStream(flac, 0, 20)).has("bitDepth"));
+    }
+
     @Test public void flacAndMp3RoundTrip() throws Exception {
         DownloadTasks.Job job = tagged();
         assertEquals("简介\n第二行", read("flac", job).getString("description"));
@@ -21,6 +37,11 @@ public class AudioTagsTest {
         assertEquals("作曲家", read("flac", job).getString("composer"));
         assertEquals("作词人", read("flac", job).getString("lyricist"));
         assertEquals("制作人", read("flac", job).getString("producer"));
+        assertEquals("Symphony No. 5, Op. 67", read("flac", job).getString("work"));
+        assertEquals("I. Allegro con brio", read("flac", job).getString("part"));
+        assertEquals("Herbert von Karajan", read("flac", job).getString("conductor"));
+        assertEquals("Berliner Philharmoniker", read("flac", job).getString("ensemble"));
+        assertEquals("CD 1: Symphonies 1 & 5", read("flac", job).getString("disc_subtitle"));
         JSONObject mp3 = read("mp3", job);
         assertEquals("简介\n第二行", mp3.getString("description"));
         assertEquals("厂牌", mp3.getString("label"));
@@ -29,6 +50,11 @@ public class AudioTagsTest {
         assertEquals("作曲家", mp3.getString("composer"));
         assertEquals("作词人", mp3.getString("lyricist"));
         assertEquals("制作人", mp3.getString("producer"));
+        assertEquals("Symphony No. 5, Op. 67", mp3.getString("work"));
+        assertEquals("I. Allegro con brio", mp3.getString("part"));
+        assertEquals("Herbert von Karajan", mp3.getString("conductor"));
+        assertEquals("Berliner Philharmoniker", mp3.getString("ensemble"));
+        assertEquals("CD 1: Symphonies 1 & 5", mp3.getString("disc_subtitle"));
         assertTrue(AudioTags.complete(new ByteArrayInputStream(bytes("flac", job))));
         assertTrue(AudioTags.complete(new ByteArrayInputStream(bytes("mp3", job))));
     }
@@ -51,6 +77,11 @@ public class AudioTagsTest {
         job.composer = "作曲家";
         job.lyricist = "作词人";
         job.producer = "制作人";
+        job.work = "Symphony No. 5, Op. 67";
+        job.part = "I. Allegro con brio";
+        job.conductor = "Herbert von Karajan";
+        job.ensemble = "Berliner Philharmoniker";
+        job.discSubtitle = "CD 1: Symphonies 1 & 5";
         return job;
     }
 

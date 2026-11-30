@@ -29,8 +29,8 @@ android {
         buildConfigField 'String', 'TIDAL_RELAY_ORIGIN', groovy.json.JsonOutput.toJson(relayOrigin)
         minSdk 23
         targetSdk 36
-        versionCode 101
-        versionName '0.6.91'
+        versionCode 145
+        versionName '0.7.35'
         testInstrumentationRunner "com.tidalgui.player.PlaybackSmoke"
     }
 }

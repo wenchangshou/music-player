@@ -46,6 +46,28 @@ public class QobuzClientTest {
         assertEquals("0634904032432", t.payload.getString("qobuz_album"));
     }
 
+    @Test public void mapsClassicalWorkAndRolesFromQobuz() throws Exception {
+        JSONObject album = new JSONObject().put("id", "0028947905103").put("title", "Beethoven: Symphonies")
+                .put("release_date_original", "1963-10-01")
+                .put("label", new JSONObject().put("name", "Deutsche Grammophon"))
+                .put("genre", new JSONObject().put("name", "Classical"));
+        JSONArray items = new JSONArray().put(new JSONObject().put("id", 987654).put("title", "I. Allegro con brio")
+                .put("work", "Symphony No. 5 in C minor, Op. 67")
+                .put("composer", new JSONObject().put("name", "Ludwig van Beethoven"))
+                .put("performers", "Herbert von Karajan, Conductor - Berliner Philharmoniker, Orchestra")
+                .put("duration", 445).put("track_number", 1).put("media_number", 1)
+                .put("maximum_bit_depth", 24).put("maximum_sampling_rate", 96.0).put("hires", true)
+                .put("performer", new JSONObject().put("name", "Berliner Philharmoniker")));
+        TidalClient.Track t = QobuzClient.tracks(items, album).get(0);
+        assertEquals("Symphony No. 5 in C minor, Op. 67: I. Allegro con brio", t.title);
+        assertEquals("Symphony No. 5 in C minor, Op. 67", t.payload.getString("work"));
+        assertEquals("I. Allegro con brio", t.payload.getString("part"));
+        assertEquals("Ludwig van Beethoven", t.payload.getString("composer"));
+        assertEquals("Herbert von Karajan", t.payload.getString("conductor"));
+        assertEquals("Berliner Philharmoniker", t.payload.getString("ensemble"));
+        assertEquals("Deutsche Grammophon", t.payload.getString("label"));
+    }
+
     @Test public void mapsCollections() throws Exception {
         JSONArray albums = new JSONArray().put(new JSONObject().put("id", "abc123").put("title", "Kind of Blue")
                 .put("release_date_original", "1959-08-17").put("artist", new JSONObject().put("name", "Miles Davis"))

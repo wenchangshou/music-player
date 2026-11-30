@@ -36,23 +36,27 @@ final class RemoteAi {
 
     static JSONObject chat(Context context, JSONObject command) throws Exception {
         String id = command.optString("job");
-        if (!id.isEmpty()) {
-            Job job;
-            synchronized (JOBS) {
-                job = JOBS.get(id);
-            }
-            if (job == null) throw new IOException("AI 请求已过期，请重试");
-            JSONObject result = job.result;
-            if (result == null) return new JSONObject().put("pending", true);
-            synchronized (JOBS) {
-                JOBS.remove(id);
-            }
-            if (result.has("error")) throw new IOException(result.optString("error"));
-            return result;
-        }
+        if (!id.isEmpty()) return result(id);
         if (!AiProxy.configured(context)) throw new IOException("请先在「AI 音乐助理设置」中配置服务");
         JSONObject input = new JSONObject(command.toString());
         input.remove("op");
+        Context app = context.getApplicationContext();
+        return start(() -> AiProxy.chat(app, input));
+    }
+
+    static JSONObject result(String id) throws Exception {
+        synchronized (JOBS) {
+            Job job = JOBS.get(id);
+            if (job == null) throw new IOException("AI 请求已过期，请重试");
+            JSONObject result = job.result;
+            if (result == null) return new JSONObject().put("pending", true);
+            JOBS.remove(id);
+            if (result.has("error")) throw new IOException(result.optString("error"));
+            return result;
+        }
+    }
+
+    static JSONObject start(java.util.concurrent.Callable<JSONObject> action) throws Exception {
         Job job = new Job();
         String key = UUID.randomUUID().toString();
         synchronized (JOBS) {
@@ -63,11 +67,10 @@ final class RemoteAi {
             if (JOBS.size() >= MAX_JOBS) throw new IOException("AI 调用过于频繁，请稍后再试");
             JOBS.put(key, job);
         }
-        Context app = context.getApplicationContext();
         new Thread(() -> {
             JSONObject result;
             try {
-                result = AiProxy.chat(app, input);
+                result = action.call();
             } catch (Exception error) {
                 String message = error.getMessage();
                 result = new JSONObject();

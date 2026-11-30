@@ -1,7 +1,12 @@
 package com.tidalgui.player;
 
 import android.app.AlertDialog;
+import android.text.InputType;
 import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import androidx.media3.common.util.UnstableApi;
 import org.json.JSONObject;
 import java.io.IOException;
@@ -69,13 +74,14 @@ final class TrackExtras {
                     if (choice == 0) ui.playback.enqueue(track, true);
                     else if (choice == 1) ui.playback.enqueue(track, false);
                     else if (choice == 2) {
-                        List<String> names = ui.playback.localLibrary.playlists();
+                        LocalLibrary activeLib = ui.activeLibrary();
+                        List<String> names = activeLib.playlists();
                         names.add("新建歌单…");
                         ActionSheet.list(ui, "加入歌单", names.toArray(new String[0]), index -> {
                                     if (ui.playback == null) return;
                                     if (index == names.size() - 1) ui.localScreens.newLocalPlaylist(track);
                                     else {
-                                        ui.playback.localLibrary.add(names.get(index), track);
+                                        ui.activeLibrary().add(names.get(index), track);
                                         ui.playback.libraryChanged();
                                         ui.toast("已加入歌单");
                                     }
@@ -84,7 +90,7 @@ final class TrackExtras {
                         if (PureLocal.on(ui)) ui.toast("纯本地模式下不联网查找歌词");
                         else downloadLyricsDialog(track);
                     } else {
-                        ui.playback.localLibrary.remove(playlist, track.id);
+                        ui.activeLibrary().remove(playlist, track.id);
                         if (playlist == null) ui.playback.fileDeleted(track.id);
                         else ui.playback.libraryChanged();
                         ui.toast("已从列表移除，文件仍保留");
@@ -96,22 +102,108 @@ final class TrackExtras {
 
     void downloadLyricsDialog(TidalClient.Track track) {
         if (ui.playback == null || track == null) return;
+        String defaultTitle = DownloadTasks.fileTitle(track.title);
+        if (defaultTitle.isEmpty()) defaultTitle = track.title == null ? "" : track.title.trim();
+        String defaultArtist = track.artist == null ? "" : track.artist.trim();
+        showLyricsSearchDialog(track, defaultTitle, defaultArtist);
+    }
+
+    private void showLyricsSearchDialog(TidalClient.Track track, String initialTitle, String initialArtist) {
+        if (ui.playback == null || track == null || ui.isDestroyed()) return;
+        LinearLayout body = new LinearLayout(ui);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(ui.dp(20), ui.dp(10), ui.dp(20), ui.dp(4));
+
+        TextView hint = ui.text("已默认填充当前歌名与艺人，可直接搜索或修改歌名后重新匹配：", 12, ListeningRoomColors.MUTED, false);
+        body.addView(hint);
+
+        TextView lblTitle = ui.text("歌曲名", 12, ListeningRoomColors.GOLD, false);
+        lblTitle.setPadding(0, ui.dp(10), 0, ui.dp(2));
+        body.addView(lblTitle);
+
+        EditText titleInput = new EditText(ui);
+        titleInput.setSingleLine(true);
+        titleInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        titleInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        titleInput.setHint("输入歌曲名称");
+        titleInput.setText(initialTitle == null ? "" : initialTitle);
+        titleInput.setSelection(titleInput.getText().length());
+        titleInput.setSelectAllOnFocus(true);
+        body.addView(titleInput);
+
+        TextView lblArtist = ui.text("艺人（可选，留空可放宽搜索）", 12, ListeningRoomColors.GOLD, false);
+        lblArtist.setPadding(0, ui.dp(8), 0, ui.dp(2));
+        body.addView(lblArtist);
+
+        EditText artistInput = new EditText(ui);
+        artistInput.setSingleLine(true);
+        artistInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        artistInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        artistInput.setHint("可留空，仅按歌名搜索");
+        artistInput.setText(initialArtist == null ? "" : initialArtist);
+        artistInput.setSelection(artistInput.getText().length());
+        body.addView(artistInput);
+
+        AlertDialog dialog = new AlertDialog.Builder(ui)
+                .setTitle("搜索 / 匹配歌词")
+                .setView(body)
+                .setNegativeButton("取消", null)
+                .setNeutralButton("仅搜歌名", null)
+                .setPositiveButton("搜索歌词", null)
+                .show();
+
+        Runnable submit = () -> {
+            String t = titleInput.getText().toString().trim();
+            String a = artistInput.getText().toString().trim();
+            if (t.isEmpty() && a.isEmpty()) {
+                titleInput.setError("请输入歌名");
+                return;
+            }
+            dialog.dismiss();
+            runLyricsSearch(track, t, a);
+        };
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> submit.run());
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
+            String t = titleInput.getText().toString().trim();
+            if (t.isEmpty()) {
+                titleInput.setError("请输入歌名");
+                return;
+            }
+            dialog.dismiss();
+            runLyricsSearch(track, t, "");
+        });
+        TextView.OnEditorActionListener onSearch = (v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                submit.run();
+                return true;
+            }
+            return false;
+        };
+        titleInput.setOnEditorActionListener(onSearch);
+        artistInput.setOnEditorActionListener(onSearch);
+    }
+
+    private void runLyricsSearch(TidalClient.Track track, String titleQuery, String artistQuery) {
+        if (ui.playback == null || track == null) return;
         ui.toast("正在检索歌词…");
+        final String displayQuery = artistQuery.isEmpty() ? titleQuery : (titleQuery + " - " + artistQuery);
         ui.worker.submit(() -> {
             try {
                 LyricsFill fill = LyricsFill.get(ui.playback);
-                List<LyricsFill.Candidate> candidates = fill.candidates(track);
+                List<LyricsFill.Candidate> candidates = fill.candidates(track, titleQuery, artistQuery);
                 ui.runOnUiThread(() -> {
                     if (ui.isDestroyed()) return;
                     if (candidates.isEmpty()) {
                         new AlertDialog.Builder(ui)
                                 .setTitle("未找到歌词")
-                                .setMessage("在 TIDAL 和网易云中未找到「" + track.title + " - " + track.artist + "」的歌词。\n\n请确认歌曲标题与艺人标签是否准确。")
-                                .setPositiveButton("确定", null)
+                                .setMessage("在 TIDAL、LRCLIB 和网易云中未找到「" + displayQuery + "」的歌词。\n\n你可以修改歌名或留空艺人后重新搜索。")
+                                .setPositiveButton("修改歌名重搜", (d, w) -> showLyricsSearchDialog(track, titleQuery, artistQuery))
+                                .setNegativeButton("关闭", null)
                                 .show();
                         return;
                     }
                     List<String> labels = new ArrayList<>();
+                    labels.add("✏️ 修改歌名 / 艺人重新搜索…");
                     for (LyricsFill.Candidate c : candidates) {
                         String durStr = "";
                         long dur = DownloadTasks.length(c.track);
@@ -120,7 +212,11 @@ final class TrackExtras {
                         labels.add("[" + c.source + "] " + c.track.title + " - " + c.track.artist + durStr + matchTag);
                     }
                     ActionSheet.list(ui, "选择要下载的歌词 (" + candidates.size() + ")", labels.toArray(new String[0]), which -> {
-                                LyricsFill.Candidate picked = candidates.get(which);
+                                if (which == 0) {
+                                    showLyricsSearchDialog(track, titleQuery, artistQuery);
+                                    return;
+                                }
+                                LyricsFill.Candidate picked = candidates.get(which - 1);
                                 savePickedLyrics(track, picked);
                             });
                 });
@@ -135,6 +231,7 @@ final class TrackExtras {
     void savePickedLyrics(TidalClient.Track track, LyricsFill.Candidate picked) {
         if (ui.playback == null) return;
         ui.toast("正在下载歌词…");
+        final boolean isCloud = track.isWebdav() && MediaServerClient.isMediaServerStreamUrl(ui, track.webdavUrl);
         ui.worker.submit(() -> {
             try {
                 LyricsFill fill = LyricsFill.get(ui.playback);
@@ -146,7 +243,7 @@ final class TrackExtras {
                 fill.save(track, lrc);
                 ui.runOnUiThread(() -> {
                     if (ui.isDestroyed()) return;
-                    ui.toast("歌词已保存为同名 LRC 文件");
+                    ui.toast(isCloud ? "歌词已保存到云端曲库" : "歌词已保存为同名 LRC 文件");
                     dropLyrics(track);
                     if (ui.playback != null && ui.playback.current() != null && ui.playback.current().id == track.id) {
                         if (ui.lyricsMode) showLyrics();
@@ -277,7 +374,7 @@ final class TrackExtras {
         TidalClient.Track track = ui.playback.current();
         TidalClient api = ui.playback.client;
         LocalLibrary library = ui.playback.localLibrary;
-        if (track.needsTidal() && api == null) return;
+        if (track.needsTidal() && api == null && !PureLocal.on(ui)) return;
         NeteaseClient netease = ui.playback.netease();
         LyricsDialog view = inlineLyrics(track, millis -> {
             if (ui.playback != null && ui.playback.current() != null && ui.playback.current().id == track.id
@@ -285,12 +382,52 @@ final class TrackExtras {
                 ui.playback.player.seekTo(millis);
             }
         });
-        loadOnce(lyricKey(track), view, () -> {
-            if (track.isLocal()) return LocalMusicFiles.lyrics(ui.getContentResolver(), library.latest(track));
-            if (track.isWebdav()) return WebDavClient.lyrics(track);
-            if (track.isSmb()) return SmbClient.lyrics(ui, track);
-            return track.isNetease() ? netease.lyrics(track.id) : api.lyrics(track.id);
-        }, (shown, payload) -> presentLyrics(shown, track, payload));
+        String key = lyricKey(track);
+        loadOnce(key, view, !track.isLocal(), () -> {
+            JSONObject words;
+            if (track.isLocal()) words = LocalMusicFiles.lyrics(ui.getContentResolver(), library.latest(track));
+            else if (track.isWebdav()) words = WebDavClient.lyrics(ui, track);
+            else if (track.isSmb()) words = SmbClient.lyrics(ui, track);
+            else words = track.isNetease() ? netease.lyrics(track.id) : api.lyrics(track.id);
+            return withKeptTranslation(track, words);
+        }, (shown, payload) -> {
+            presentLyrics(shown, track, payload);
+            translateLater(key, track, payload);
+        });
+    }
+
+    /** Foreign lyrics with the Chinese translation kept from an earlier time, if any. */
+    private JSONObject withKeptTranslation(TidalClient.Track track, JSONObject words) throws org.json.JSONException {
+        if (words == null || words.isNull("subtitles")) return words;
+        String lrc = words.optString("subtitles");
+        String bilingual = LyricTranslation.withCached(ui, track, lrc);
+        if (!bilingual.equals(lrc)) words.put("subtitles", bilingual);
+        return words;
+    }
+
+    /**
+     * Foreign lyrics not yet translated: find a translation in the background and show it under the
+     * lyrics when it arrives, as long as they are still on screen.
+     */
+    private void translateLater(String key, TidalClient.Track track, LyricPayload payload) {
+        if (payload.data == null || ui.playback == null || payload.data.isNull("subtitles")) return;
+        String lrc = payload.data.optString("subtitles");
+        PlaybackService playback = ui.playback;
+        ui.worker.submit(() -> {
+            if (!LyricTranslation.wanted(playback, track, lrc)) return;
+            String bilingual = LyricTranslation.translate(playback, track, lrc);
+            if (bilingual == null) return;
+            ui.runOnUiThread(() -> {
+                if (ui.isDestroyed()) return;
+                try {
+                    // The same object the lyrics view and the guide switch hold, so both get the translation.
+                    payload.data.put("subtitles", bilingual);
+                } catch (org.json.JSONException impossible) {
+                    return;
+                }
+                if (ui.lyrics != null && ui.lyrics.shown == payload.data && lyricsStillFor(key)) ui.lyrics.display(payload.data);
+            });
+        });
     }
 
     /** Search TIDAL and NetEase, then save a .lrc beside each song in this WebDAV or SMB folder. */
@@ -308,7 +445,7 @@ final class TrackExtras {
             return;
         }
         new AlertDialog.Builder(ui).setTitle("补全歌词")
-                .setMessage("为 " + missing.size() + " 首还没有歌词的歌曲，从 TIDAL 和网易云查找，并保存到这个目录。")
+                .setMessage("为 " + missing.size() + " 首还没有歌词的歌曲，从 TIDAL、LRCLIB 和网易云查找，并保存到这个目录。")
                 .setPositiveButton("开始", (dialog, which) -> {
                     ui.toast("正在补全这个目录的歌词");
                     ui.worker.submit(() -> {
@@ -336,7 +473,7 @@ final class TrackExtras {
      * Fetch lyrics for {@code key} at most once this session. A later player screen reuses the
      * stored text, including a failure, until {@link #dropLyrics} after a new file is saved.
      */
-    void loadOnce(String key, LyricsDialog view, LyricFetch fetch,
+    void loadOnce(String key, LyricsDialog view, boolean needsNetwork, LyricFetch fetch,
             java.util.function.BiConsumer<LyricsDialog, LyricPayload> apply) {
         LyricPayload cached = lyricCache.get(key);
         if (cached != null) {
@@ -346,6 +483,16 @@ final class TrackExtras {
         if (!lyricLoading.add(key)) return;
         int epoch = lyricEpoch.getOrDefault(key, 0);
         ui.worker.submit(() -> {
+            if (needsNetwork && PureLocal.on(ui)) {
+                ui.runOnUiThread(() -> {
+                    if (lyricEpoch(key) != epoch) return;
+                    lyricLoading.remove(key);
+                    if (ui.lyricsMode && ui.lyrics != null && lyricsStillFor(key)) {
+                        ui.lyrics.unavailable("纯本地模式下，这首歌没有缓存歌词");
+                    }
+                });
+                return;
+            }
             LyricPayload payload;
             try {
                 payload = new LyricPayload(fetch.fetch(), null);
@@ -368,8 +515,71 @@ final class TrackExtras {
             oldest.next();
             oldest.remove();
         }
+        ui.screensaver.onLyricsReady();
         if (!ui.lyricsMode || ui.lyrics == null || !lyricsStillFor(key)) return;
         apply.accept(ui.lyrics, payload);
+    }
+
+    /** Preloads the current song's lyrics into {@link #lyricCache} for the minimalist screensaver. */
+    void ensureCurrentLyricsCached() {
+        if (ui.remoteScreens.remoteMode()) {
+            RemoteDevices.State state = ui.devices == null ? null : ui.devices.state;
+            RemoteDevices.Track track = state == null ? null : state.current();
+            if (track == null) return;
+            java.util.function.BiConsumer<LyricsDialog, LyricPayload> showRemote = (shown, payload) -> {
+                if (payload.data != null) shown.display(payload.data);
+                else shown.unavailable(payload.error);
+            };
+            TidalClient api = ui.remoteScreens.tidalApi();
+            if (track.tidalId > 0 && api != null) {
+                long id = track.tidalId;
+                loadOnce("tidal:" + id, null, true, () -> api.lyrics(id), showRemote);
+                return;
+            }
+            if (!ui.remoteScreens.remoteHasLibrary() || ui.devices.target == null) return;
+            String key = "remote:" + track.id;
+            if (!beginLyricLoad(key)) return;
+            int epoch = lyricEpoch(key);
+            try {
+                ui.devices.query(new JSONObject().put("op", "library").put("action", "lyrics").put("id", track.id),
+                        (result, error) -> {
+                            LyricPayload payload;
+                            if (!error.isEmpty()) payload = new LyricPayload(null, error);
+                            else {
+                                String words = result.optString("lyrics");
+                                try {
+                                    payload = new LyricPayload(
+                                            new JSONObject().put("subtitles", words).put("lyrics", words), null);
+                                } catch (org.json.JSONException ignored) {
+                                    payload = new LyricPayload(null, "歌词内容无法解析");
+                                }
+                            }
+                            finishLoad(key, epoch, payload, showRemote);
+                        });
+            } catch (org.json.JSONException ignored) {
+                finishLoad(key, epoch, new LyricPayload(null, "歌词内容无法解析"), showRemote);
+            }
+            return;
+        }
+        if (ui.playback == null || ui.playback.current() == null) return;
+        TidalClient.Track track = ui.playback.current();
+        String key = lyricKey(track);
+        if (lyricCache.containsKey(key)) return;
+        TidalClient api = ui.playback.client;
+        LocalLibrary library = ui.playback.localLibrary;
+        if (track.needsTidal() && api == null && !PureLocal.on(ui)) return;
+        NeteaseClient netease = ui.playback.netease();
+        loadOnce(key, null, !track.isLocal(), () -> {
+            JSONObject words;
+            if (track.isLocal()) words = LocalMusicFiles.lyrics(ui.getContentResolver(), library.latest(track));
+            else if (track.isWebdav()) words = WebDavClient.lyrics(ui, track);
+            else if (track.isSmb()) words = SmbClient.lyrics(ui, track);
+            else words = track.isNetease() ? netease.lyrics(track.id) : api.lyrics(track.id);
+            return withKeptTranslation(track, words);
+        }, (shown, payload) -> {
+            presentLyrics(shown, track, payload);
+            translateLater(key, track, payload);
+        });
     }
 
     int lyricEpoch(String key) {
@@ -404,9 +614,10 @@ final class TrackExtras {
                     payload.data.isNull("lyrics") ? "" : payload.data.optString("lyrics"), guideSeconds(track));
             if (intro == null) {
                 view.display(payload.data);
-                addGuideSwitch(track, view, payload.data);
+                addLyricsToolbar(track, view, payload.data);
             } else if (!offerGuide(track, view, intro)) {
                 view.display(payload.data);
+                addLyricsToolbar(track, view, payload.data);
             }
             return;
         }
@@ -421,7 +632,7 @@ final class TrackExtras {
 
     /** Whether a guide can be shown now: one is cached (works offline) or AI is reachable. */
     private boolean guideAvailable(TidalClient.Track track) {
-        return ListeningGuide.cached(ui, track) != null || AiProxy.available(ui);
+        return (ui.playback == null ? ListeningGuide.cached(ui, track) : ui.playback.localLibrary.listeningGuide(track)) != null || AiProxy.available(ui);
     }
 
     /**
@@ -450,29 +661,146 @@ final class TrackExtras {
         return true;
     }
 
+    private static final String LYRICS_TOOLBAR_TAG = "lyrics_overlay_toolbar";
+
+    private android.widget.TextView lyricChip(String label, int color, String desc) {
+        android.widget.TextView chip = ui.text(label, 11, color, true);
+        chip.setPadding(ui.dp(10), ui.dp(5), ui.dp(10), ui.dp(5));
+        chip.setBackground(ui.shape(ListeningRoomColors.SURFACE, 13));
+        chip.setContentDescription(desc);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.setMarginStart(ui.dp(5));
+        chip.setLayoutParams(lp);
+        return chip;
+    }
+
     /**
-     * Songs with lyrics: a 「✨ 导览」 chip over the lyrics switches to the listening guide and back.
-     * It sits on the lyrics pane (not among the lyric lines), which is cleared when the song changes.
+     * Compact overlay bar on the lyrics pane:
+     * - 「译文: 开/关」: toggle bilingual translation display
+     * - 「✨ AI译」: translate lyrics line-by-line via server/local AI
+     * - 「换歌词」: search and replace subtitles even when lyrics are already downloaded
+     * - 「✨ 导览」: switch to AI listening guide when available
      */
-    private void addGuideSwitch(TidalClient.Track track, LyricsDialog view, org.json.JSONObject lyrics) {
-        if (ui.lyricsPane == null || ui.lyrics != view || !guideAvailable(track)) return;
-        android.widget.TextView chip = ui.text("✨ 导览", 12, ListeningRoomColors.GOLD, true);
-        chip.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6));
-        chip.setBackground(ui.shape(ListeningRoomColors.SURFACE, 14));
-        chip.setContentDescription("切换到 AI 聆听导览");
-        boolean[] guide = {false};
-        chip.setOnClickListener(v -> {
-            if (ui.lyrics != view) return;
-            guide[0] = !guide[0];
-            chip.setText(guide[0] ? "歌词" : "✨ 导览");
-            chip.setContentDescription(guide[0] ? "切换回歌词" : "切换到 AI 聆听导览");
-            if (guide[0]) showGuide(track, view, "", () -> guide[0]);
-            else view.display(lyrics);
+    private void addLyricsToolbar(TidalClient.Track track, LyricsDialog view, org.json.JSONObject lyrics) {
+        if (ui.lyricsPane == null || ui.lyrics != view) return;
+        View old = ui.lyricsPane.findViewWithTag(LYRICS_TOOLBAR_TAG);
+        if (old != null) ui.lyricsPane.removeView(old);
+
+        LinearLayout bar = new LinearLayout(ui);
+        bar.setTag(LYRICS_TOOLBAR_TAG);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+
+        final org.json.JSONObject[] activeLyrics = {lyrics};
+        final boolean[] inGuide = {false};
+
+        // 1. Translation visibility toggle (shown when lyrics have translations)
+        android.widget.TextView trChip = lyricChip(
+                LyricsDialog.showTranslation(ui) ? "译文:开" : "译文:关",
+                LyricsDialog.showTranslation(ui) ? ListeningRoomColors.ACCENT : ListeningRoomColors.MUTED,
+                "切换是否显示双语译文");
+        trChip.setVisibility(view.hasTranslation() ? View.VISIBLE : View.GONE);
+        trChip.setOnClickListener(v -> {
+            if (ui.lyrics != view || inGuide[0]) return;
+            boolean next = !LyricsDialog.showTranslation(ui);
+            LyricsDialog.setShowTranslation(ui, next);
+            trChip.setText(next ? "译文:开" : "译文:关");
+            trChip.setTextColor(next ? ListeningRoomColors.ACCENT : ListeningRoomColors.MUTED);
+            view.refreshDisplay();
+            ui.toast(next ? "已开启双语译文显示" : "已隐藏歌词译文");
         });
+        bar.addView(trChip);
+
+        // 2. AI Translate button
+        if (!PureLocal.on(ui)) {
+            android.widget.TextView aiTrChip = lyricChip("✨ AI译", ListeningRoomColors.GOLD, "使用 AI 逐行翻译歌词为中文");
+            aiTrChip.setOnClickListener(v -> {
+                if (ui.lyrics != view || inGuide[0]) return;
+                aiTrChip.setEnabled(false);
+                aiTrChip.setText("翻译中…");
+                final boolean isCloud = track.isWebdav() && MediaServerClient.isMediaServerStreamUrl(ui, track.webdavUrl);
+                final String rawSub = activeLyrics[0].isNull("subtitles")
+                        ? activeLyrics[0].optString("lyrics", "")
+                        : activeLyrics[0].optString("subtitles", "");
+                ui.worker.submit(() -> {
+                    try {
+                        String merged = null;
+                        if (isCloud && MediaServerClient.isLoggedIn(ui)) {
+                            JSONObject req = new JSONObject()
+                                    .put("op", "library")
+                                    .put("action", "lyrics-translate")
+                                    .put("id", track.id)
+                                    .put("lyrics", rawSub)
+                                    .put("force", view.hasTranslation());
+                            JSONObject res = MediaServerClient.postControl(ui.getApplicationContext(), req);
+                            merged = res.optString("subtitles", res.optString("lyrics", "")).trim();
+                        } else if (ui.playback != null) {
+                            merged = LyricTranslation.translate(ui.playback, track, rawSub);
+                        }
+                        if (merged == null || merged.isEmpty()) {
+                            throw new IOException("未能生成中文译文，请确认已配置 AI 大模型且歌词为外文");
+                        }
+                        JSONObject updated = new JSONObject(activeLyrics[0].toString());
+                        updated.put("subtitles", merged);
+                        updated.put("lyrics", merged);
+                        ui.runOnUiThread(() -> {
+                            if (ui.isDestroyed() || ui.lyrics != view) return;
+                            activeLyrics[0] = updated;
+                            LyricsDialog.setShowTranslation(ui, true);
+                            trChip.setText("译文:开");
+                            trChip.setTextColor(ListeningRoomColors.ACCENT);
+                            lyricCache.put(lyricKey(track), new LyricPayload(updated, null));
+                            view.display(updated);
+                            trChip.setVisibility(view.hasTranslation() ? View.VISIBLE : View.GONE);
+                            aiTrChip.setEnabled(true);
+                            aiTrChip.setText("✨ 重译");
+                            ui.toast("AI 歌词翻译完成，已开启双语显示");
+                        });
+                    } catch (Exception err) {
+                        ui.runOnUiThread(() -> {
+                            if (ui.isDestroyed()) return;
+                            aiTrChip.setEnabled(true);
+                            aiTrChip.setText("✨ AI译");
+                            ui.toast("AI 翻译失败：" + UiKit.readable(err));
+                        });
+                    }
+                });
+            });
+            bar.addView(aiTrChip);
+        }
+
+        // 3. Replace / update subtitles button (always available even when lyrics already exist)
+        if (!PureLocal.on(ui) && (track.isLocal() || track.isWebdav() || track.isSmb())) {
+            android.widget.TextView repChip = lyricChip("换歌词", ListeningRoomColors.INK, "搜索并更换其他版本的歌词字幕");
+            repChip.setOnClickListener(v -> downloadLyricsDialog(track));
+            bar.addView(repChip);
+        }
+
+        // 4. Listening Guide switch
+        if (guideAvailable(track)) {
+            android.widget.TextView guideChip = lyricChip("✨ 导览", ListeningRoomColors.GOLD, "切换到 AI 聆听导览");
+            guideChip.setOnClickListener(v -> {
+                if (ui.lyrics != view) return;
+                inGuide[0] = !inGuide[0];
+                guideChip.setText(inGuide[0] ? "歌词" : "✨ 导览");
+                guideChip.setContentDescription(inGuide[0] ? "切换回歌词" : "切换到 AI 聆听导览");
+                trChip.setVisibility(!inGuide[0] && view.hasTranslation() ? View.VISIBLE : View.GONE);
+                if (inGuide[0]) {
+                    showGuide(track, view, "",
+                            activeLyrics[0].isNull("subtitles") ? "" : activeLyrics[0].optString("subtitles"),
+                            () -> inGuide[0]);
+                } else {
+                    view.display(activeLyrics[0]);
+                }
+            });
+            bar.addView(guideChip);
+        }
+
+        if (bar.getChildCount() == 0) return;
         android.widget.FrameLayout.LayoutParams params = new android.widget.FrameLayout.LayoutParams(-2, -2,
                 android.view.Gravity.TOP | android.view.Gravity.END);
         params.setMargins(0, ui.dp(6), ui.dp(6), 0);
-        ui.lyricsPane.addView(chip, params);
+        ui.lyricsPane.addView(bar, params);
     }
 
     private long guideSeconds(TidalClient.Track track) {
@@ -484,29 +812,59 @@ final class TrackExtras {
     }
 
     /**
-     * Shows the cached guide at once, or writes one (when AI is reachable) and then shows it, unless
-     * {@code wanted} says the listener has switched back to the lyrics meanwhile.
+     * Shows the saved guide or offers to generate one. The callback checks whether the guide is still wanted.
      */
     void showGuide(TidalClient.Track track, LyricsDialog view, String intro, java.util.function.BooleanSupplier wanted) {
-        String cached = ListeningGuide.cached(ui, track);
+        showGuide(track, view, intro, "", wanted);
+    }
+
+    /** As above; {@code subtitles} are the song's synced lyrics, whose timing the guide follows. */
+    void showGuide(TidalClient.Track track, LyricsDialog view, String intro, String subtitles,
+                   java.util.function.BooleanSupplier wanted) {
+        String cached = (ui.playback == null ? ListeningGuide.cached(ui, track) : ui.playback.localLibrary.listeningGuide(track));
         if (cached != null) {
-            view.display(guideData(cached));
-            return;
+            displayGuide(track, view, intro, subtitles, wanted, cached);
+        } else if (AiProxy.available(ui)) {
+            view.unavailable("还没有这首歌的聆听导览。", new String[] {"生成"},
+                    new Runnable[] {() -> generateGuide(track, view, intro, subtitles, wanted, null)});
+        } else {
+            view.unavailable("联网并配置 AI 服务后，可生成聆听导览。");
         }
+    }
+
+    private void displayGuide(TidalClient.Track track, LyricsDialog view, String intro, String subtitles,
+                              java.util.function.BooleanSupplier wanted, String lrc) {
+        view.display(guideData(lrc));
+        if (AiProxy.available(ui)) {
+            view.guideAction(() -> generateGuide(track, view, intro, subtitles, wanted, lrc));
+        }
+    }
+
+    private void generateGuide(TidalClient.Track track, LyricsDialog view, String intro, String subtitles,
+                               java.util.function.BooleanSupplier wanted, String previous) {
         long total = guideSeconds(track);
-        view.unavailable("✨ AI 正在为这首歌编写聆听导览…");
+        view.unavailable(track.isLocal() ? "✨ 正在分析这条录音的响度变化，再编写聆听导览…" : "✨ AI 正在为这首歌编写聆听导览…");
         ui.worker.submit(() -> {
             String lrc = null;
             try {
-                lrc = ListeningGuide.generate(ui, track, total, intro);
+                // Measure first (local files only: decoding a stream would cost data and battery).
+                float[] loudness = track.isLocal() ? GuideEvidence.measure(ui, track.localUri) : null;
+                GuideEvidence evidence = GuideEvidence.of(loudness, subtitles);
+                lrc = ListeningGuide.generate(ui, track, total, intro, evidence);
             } catch (Exception error) {
                 android.util.Log.i("ListeningGuide", "guide unavailable: " + error.getMessage());
             }
             String result = lrc;
             ui.runOnUiThread(() -> {
                 if (ui.lyrics != view || !wanted.getAsBoolean()) return;
-                if (result != null) view.display(guideData(result));
-                else view.unavailable("聆听导览暂时无法生成");
+                if (result != null) displayGuide(track, view, intro, subtitles, wanted, result);
+                else if (previous != null) {
+                    displayGuide(track, view, intro, subtitles, wanted, previous);
+                    ui.toast("生成失败，已保留原有导览");
+                } else {
+                    view.unavailable("聆听导览暂时无法生成", new String[] {"重试"},
+                            new Runnable[] {() -> generateGuide(track, view, intro, subtitles, wanted, null)});
+                }
             });
         });
     }

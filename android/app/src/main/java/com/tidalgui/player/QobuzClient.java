@@ -83,6 +83,8 @@ final class QobuzClient {
 
     boolean signedIn() { return !prefs.getString("token", "").isEmpty(); }
 
+    String catalogueAccount() { return PageCache.sessionTag(prefs.getString("token", "")); }
+
     String accountLabel() {
         String label = prefs.getString("label", "");
         String country = prefs.getString("country", "");
@@ -324,16 +326,35 @@ final class QobuzClient {
             String title = t.optString("title");
             String version = t.optString("version").trim();
             if (!version.isEmpty() && !"null".equals(version) && !title.contains(version)) title += " (" + version + ")";
+            String work = t.isNull("work") ? "" : t.optString("work").trim();
+            String part = "";
+            if (!work.isEmpty() && !title.toLowerCase(Locale.ROOT).startsWith(work.toLowerCase(Locale.ROOT))) {
+                part = title;
+                title = work + ": " + title;
+            }
             JSONObject performer = t.optJSONObject("performer");
             if (performer == null && album != null) performer = album.optJSONObject("artist");
+            int depth = t.optInt("maximum_bit_depth");
+            int rate = (int) Math.round(t.optDouble("maximum_sampling_rate", 0) * 1000);
             JSONObject track = new JSONObject().put("id", catalogueId(t.getLong("id"))).put("title", title)
                     .put("duration", t.optLong("duration"))
                     .put("trackNumber", t.optInt("track_number")).put("volumeNumber", t.optInt("media_number"))
                     .put("isrc", t.optString("isrc"))
                     .put("streamable", t.optBoolean("streamable", true))
-                    .put("bitDepth", t.optInt("maximum_bit_depth"))
-                    .put("sampleRate", (int) Math.round(t.optDouble("maximum_sampling_rate", 0) * 1000))
-                    .put("audioQuality", t.optBoolean("hires") ? "HI_RES_LOSSLESS" : "LOSSLESS");
+                    .put("bitDepth", depth).put("sampleRate", rate);
+            if (!work.isEmpty()) track.put("work", work);
+            if (!part.isEmpty()) track.put("part", part);
+            JSONObject composer = t.optJSONObject("composer");
+            if (composer == null && album != null) composer = album.optJSONObject("composer");
+            if (composer != null && !composer.optString("name").isEmpty()) {
+                track.put("composer", composer.optString("name").trim());
+            }
+            String performers = t.optString("performers", "");
+            if (!performers.isEmpty() && !"null".equals(performers)) {
+                extractQobuzRoles(performers, track);
+            }
+            if (t.optBoolean("hires") || depth > 16 || rate > 48000) track.put("audioQuality", "HI_RES_LOSSLESS");
+            else if (depth >= 16 && rate >= 44100) track.put("audioQuality", "LOSSLESS");
             if (performer != null) track.put("artist", new JSONObject().put("name", performer.optString("name")));
             if (album != null) {
                 track.put("album", new JSONObject().put("id", 0).put("title", album.optString("title"))
@@ -345,10 +366,38 @@ final class QobuzClient {
                 if (date.length() >= 4) track.put("year", date.substring(0, 4));
                 JSONObject genre = album.optJSONObject("genre");
                 if (genre != null) track.put("genre", genre.optString("name"));
+                JSONObject label = album.optJSONObject("label");
+                if (label != null && !label.optString("name").isEmpty()) {
+                    track.put("label", label.optString("name").trim());
+                }
             }
             result.add(new TidalClient.Track(track));
         }
         return result;
+    }
+
+    /** Qobuz lists credits as "Name, Role - Name, Role"; extract Conductor, Orchestra/Ensemble and Composer. */
+    static void extractQobuzRoles(String performers, JSONObject track) throws JSONException {
+        StringBuilder conductors = new StringBuilder();
+        StringBuilder ensembles = new StringBuilder();
+        for (String entry : performers.split("\\s+-\\s+")) {
+            int comma = entry.indexOf(',');
+            if (comma <= 0) continue;
+            String person = entry.substring(0, comma).trim();
+            String role = entry.substring(comma + 1).trim().toLowerCase(Locale.ROOT);
+            if (person.isEmpty()) continue;
+            if (role.contains("conductor") || role.contains("direction")) {
+                if (conductors.length() > 0) conductors.append(" / ");
+                conductors.append(person);
+            } else if (role.contains("orchestra") || role.contains("ensemble") || role.contains("choir") || role.contains("quartet")) {
+                if (ensembles.length() > 0) ensembles.append(" / ");
+                ensembles.append(person);
+            } else if (role.contains("composer") && track.optString("composer").isEmpty()) {
+                track.put("composer", person);
+            }
+        }
+        if (conductors.length() > 0) track.put("conductor", conductors.toString());
+        if (ensembles.length() > 0) track.put("ensemble", ensembles.toString());
     }
 
     static List<TidalClient.Collection> collections(JSONArray items, TidalClient.Collection.Kind kind) throws Exception {
@@ -406,17 +455,24 @@ final class QobuzClient {
         final int sampleRate;
         final boolean downgraded;
 
-        Audio(TidalClient.Stream stream, String format, int bitDepth, int sampleRate, boolean downgraded) {
-            this.stream = stream;
-            this.format = format;
-            this.bitDepth = bitDepth;
-            this.sampleRate = sampleRate;
-            this.downgraded = downgraded;
+        Audio(Uri uri, JSONObject reply, int requestedFormat) {
+            String mime = reply.isNull("mime_type") ? "" : reply.optString("mime_type").toLowerCase(Locale.ROOT);
+            format = mime.contains("flac") ? "flac" : mime.contains("mpeg") ? "mp3" : mime.replaceFirst(".*/", "");
+            bitDepth = reply.optInt("bit_depth");
+            sampleRate = (int) Math.round(reply.optDouble("sampling_rate", 0) * 1000);
+            JSONArray restrictions = reply.optJSONArray("restrictions");
+            int actualFormat = reply.optInt("format_id");
+            downgraded = restrictions != null && restrictions.length() > 0 && actualFormat > 0 && actualFormat != requestedFormat;
+            String quality = "";
+            if ("flac".equals(format)) {
+                quality = bitDepth > 16 || sampleRate > 48000 ? "HI_RES_LOSSLESS" : "LOSSLESS";
+            }
+            stream = new TidalClient.Stream(uri, null, format, quality, bitDepth, sampleRate, 0);
         }
 
         String resolution() {
-            return "mp3".equals(format) ? "MP3 320 kbps"
-                    : String.format(Locale.ROOT, "%d bit / %.1f kHz", bitDepth, sampleRate / 1000.0);
+            String summary = AudioSpec.reported(format, stream.quality, bitDepth, sampleRate, stream.bitrate).summary();
+            return summary.isEmpty() ? "音频参数未知" : summary;
         }
     }
 
@@ -444,16 +500,7 @@ final class QobuzClient {
                 throw new DownloadTasks.QualityUnavailable("Qobuz 没有返回音频地址，可能是地区或版权限制");
             }
             if (res.optBoolean("sample")) throw new DownloadTasks.QualityUnavailable("Qobuz 只提供 30 秒试听，需要有效订阅");
-            String mime = res.optString("mime_type");
-            String format = mime.contains("flac") ? "flac" : mime.contains("mpeg") ? "mp3" : mime.replaceFirst(".*/", "");
-            int depth = res.optInt("bit_depth", "flac".equals(format) ? 16 : 0);
-            int rate = (int) Math.round(res.optDouble("sampling_rate", 44.1) * 1000);
-            JSONArray restrictions = res.optJSONArray("restrictions");
-            boolean downgraded = restrictions != null && restrictions.length() > 0 && res.optInt("format_id") != formatId;
-            String quality = depth > 16 ? "HI_RES_LOSSLESS" : "flac".equals(format) ? "LOSSLESS" : "HIGH";
-            JSONObject data = new JSONObject().put("audioQuality", quality).put("bitDepth", depth).put("sampleRate", rate)
-                    .put("bitRate", "mp3".equals(format) ? 320000 : 0);
-            return new Audio(new TidalClient.Stream(Uri.parse(url), null, data, quality), format, depth, rate, downgraded);
+            return new Audio(Uri.parse(url), res, formatId);
         }
         // All secrets rejected: the web player probably changed; scrape again once.
         if (System.currentTimeMillis() - prefs.getLong("scraped_at", 0) > 60_000) {
@@ -507,7 +554,7 @@ final class QobuzClient {
             try {
                 Audio audio = audio(id, FORMATS[i]);
                 String head = head(audio.stream.uri);
-                out.line("✓ " + FORMAT_NAMES[i] + "：实际 " + audio.format.toUpperCase(Locale.ROOT) + " " + audio.resolution()
+                out.line("✓ " + FORMAT_NAMES[i] + "：实际 " + audio.resolution()
                         + (audio.downgraded ? "（已降级）" : "") + " · 文件头 " + head);
             } catch (Exception e) {
                 out.line("✗ " + FORMAT_NAMES[i] + "：" + readable(e));
@@ -518,7 +565,7 @@ final class QobuzClient {
 
     /** The first bytes of a stream ("fLaC" for FLAC), to confirm it is directly playable. */
     private static String head(Uri uri) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(uri.toString()).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(uri.toString()));
         try {
             connection.setConnectTimeout(12000);
             connection.setReadTimeout(15000);
@@ -559,7 +606,7 @@ final class QobuzClient {
             query.append('&').append(params[i]).append('=').append(Uri.encode(params[i + 1]));
         }
         String url = API + path + (post ? "" : "?" + query);
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(url));
         try {
             connection.setConnectTimeout(12000);
             connection.setReadTimeout(20000);
@@ -597,7 +644,7 @@ final class QobuzClient {
     }
 
     private static String fetch(String url, String accept) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(url));
         try {
             connection.setConnectTimeout(12000);
             connection.setReadTimeout(30000);

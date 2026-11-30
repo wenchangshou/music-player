@@ -64,23 +64,26 @@ final class AiChatScreens {
 
     /** Adds the floating button to the list area; not on the player page or while controlling another device. */
     void addFab(FrameLayout stage) {
-        if (stage == null || ui.page == Page.PLAYER || ui.remoteScreens.remoteMode()) return;
+        if (stage == null || ui.page == Page.PLAYER || PureLocal.on(ui) || ui.remoteScreens.remoteMode()) return;
         TextView fab = ui.text("✦", 22, ACCENT, true);
         fab.setGravity(Gravity.CENTER);
-        fab.setBackground(ui.shapeWithStroke(RAISED, 0x66d4a359, 1, 28));
+        fab.setBackground(ui.shapeWithStroke(ListeningRoomColors.CONTROL_SURFACE, ListeningRoomColors.ACCENT_BORDER, 1, 28));
         fab.setElevation(ui.dp(6));
         fab.setContentDescription("AI 音乐助理");
         fab.setOnClickListener(v -> open());
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(ui.dp(52), ui.dp(52), Gravity.END | Gravity.BOTTOM);
         params.setMargins(0, 0, ui.dp(18), ui.dp(18));
         stage.addView(fab, params);
+        // The last row must scroll above the floating action so its own controls stay reachable.
+        ui.content.setPadding(ui.content.getPaddingLeft(), ui.content.getPaddingTop(), ui.content.getPaddingRight(),
+                ui.content.getPaddingBottom() + params.height + params.bottomMargin);
     }
 
     // --- 对话框 ---
 
     void open() {
         if (dialog != null && dialog.isShowing()) return;
-        dialog = new Dialog(ui, android.R.style.Theme_DeviceDefault_NoActionBar);
+        dialog = new Dialog(ui, ListeningRoomColors.isLight() ? R.style.ListeningRoomLight : R.style.ListeningRoom);
         Window window = dialog.getWindow();
         LinearLayout page = ui.column();
         page.setBackgroundColor(BG);
@@ -115,7 +118,7 @@ final class AiChatScreens {
         input.setHintTextColor(MUTED);
         input.setTextSize(15);
         input.setMaxLines(4);
-        input.setBackground(ui.shapeWithStroke(SURFACE, 0x1affffff, 1, 14));
+        input.setBackground(ui.shapeWithStroke(SURFACE, ListeningRoomColors.BORDER, 1, 14));
         input.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10));
         input.setImeOptions(EditorInfo.IME_ACTION_SEND);
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
@@ -176,7 +179,7 @@ final class AiChatScreens {
         params.topMargin = ui.dp(12);
         box.setLayoutParams(params);
         if (m.user) {
-            TextView bubble = ui.text(m.text, 14, 0xff1a1206, false);
+            TextView bubble = ui.text(m.text, 14, ListeningRoomColors.ON_ACCENT, false);
             bubble.setBackground(ui.shape(ACCENT, 14));
             bubble.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
             box.setGravity(Gravity.END);
@@ -220,7 +223,7 @@ final class AiChatScreens {
 
     private View card(AiChat.Item item, String note) {
         LinearLayout card = ui.row();
-        card.setBackground(ui.shapeWithStroke(SURFACE, 0x1affffff, 1, 12));
+        card.setBackground(ui.shapeWithStroke(SURFACE, ListeningRoomColors.BORDER, 1, 12));
         card.setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8));
         ImageView art = new ImageView(ui);
         art.setScaleType(ImageView.ScaleType.CENTER_CROP);
@@ -434,14 +437,15 @@ final class AiChatScreens {
     }
 
     private String searchLocal(String query) {
-        if (ui.playback == null || ui.playback.localLibrary == null) return "本地曲库不可用";
+        if (ui.activeLibrary() == null) return "本地曲库不可用";
         return AiChat.describeAll(localItems(query), "本地曲库无结果");
     }
 
     private List<AiChat.Item> localItems(String query) {
         List<AiChat.Item> out = new ArrayList<>();
-        if (ui.playback == null || ui.playback.localLibrary == null) return out;
-        List<TidalClient.Track> tracks = ui.playback.localLibrary.search(query == null ? "" : query.trim(), null);
+        LocalLibrary lib = ui.activeLibrary();
+        if (lib == null) return out;
+        List<TidalClient.Track> tracks = lib.search(query == null ? "" : query.trim(), null);
         for (List<TidalClient.Track> album : AiChat.albums(tracks, 8)) {
             TidalClient.Track first = album.get(0);
             AiChat.Item item = chat.register("album", "local");

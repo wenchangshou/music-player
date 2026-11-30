@@ -43,9 +43,4 @@ final class PureLocal {
         on = enabled;
         prefs(context).edit().putBoolean(KEY, enabled).apply();
     }
-
-    /** Whether this song can play in pure local mode: files on this device only. */
-    static boolean playable(TidalClient.Track track) {
-        return track != null && track.isLocal();
-    }
 }

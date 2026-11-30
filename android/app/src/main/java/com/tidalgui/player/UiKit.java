@@ -1,19 +1,25 @@
 package com.tidalgui.player;
 
+import android.content.res.ColorStateList;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import androidx.activity.ComponentActivity;
+import androidx.core.view.ViewCompat;
 import androidx.media3.common.util.UnstableApi;
 import java.io.IOException;
 import java.util.Locale;
 import static com.tidalgui.player.ListeningRoomColors.ACCENT;
 import static com.tidalgui.player.ListeningRoomColors.BG;
+import static com.tidalgui.player.ListeningRoomColors.BORDER;
 import static com.tidalgui.player.ListeningRoomColors.GOLD;
 import static com.tidalgui.player.ListeningRoomColors.INK;
 import static com.tidalgui.player.ListeningRoomColors.MUTED;
@@ -25,6 +31,12 @@ import static com.tidalgui.player.ListeningRoomColors.SURFACE;
 abstract class UiKit extends ComponentActivity {
     ArtworkLoader artwork;
     LinearLayout content;
+
+    private ColorStateList actionText() {
+        return new ColorStateList(
+                new int[][] {new int[] {-android.R.attr.state_enabled}, new int[0]},
+                new int[] {MUTED, ACCENT});
+    }
 
     static String formatBytes(long bytes) {
         if (bytes <= 0) return "";
@@ -65,8 +77,8 @@ abstract class UiKit extends ComponentActivity {
         button.setScaleType(ImageView.ScaleType.CENTER);
         button.setContentDescription(description);
         button.setPadding(0, 0, 0, 0);
-        button.setMinimumWidth(0);
-        button.setMinimumHeight(0);
+        button.setMinimumWidth(dp(48));
+        button.setMinimumHeight(dp(48));
         button.setOnClickListener(v -> choose.run());
         return button;
     }
@@ -74,11 +86,12 @@ abstract class UiKit extends ComponentActivity {
     /** Tonal button: the standard style for secondary actions. */
     Button secondary(String label, Runnable choose) {
         Button button = action(label, label, choose);
-        button.setBackground(shapeWithStroke(RAISED, 0x1affffff, 1, 12));
-        button.setPadding(dp(12), 0, dp(12), 0);
-        button.setTextSize(12);
-        button.setMinHeight(0);
-        button.setMinimumHeight(0);
+        if (ListeningRoomColors.isLight()) {
+            button.setTextColor(INK);
+            button.setElevation(dp(1));
+        }
+        button.setBackground(shapeWithStroke(ListeningRoomColors.CONTROL_SURFACE, BORDER, 1, 12));
+        button.setPadding(dp(14), dp(4), dp(14), dp(4));
         return button;
     }
 
@@ -89,14 +102,12 @@ abstract class UiKit extends ComponentActivity {
     }
 
     /** A row of buttons with consistent height and spacing. */
-    android.widget.HorizontalScrollView toolbar(Button... buttons) {
-        android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(this);
+    HorizontalScrollView toolbar(Button... buttons) {
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setHorizontalScrollBarEnabled(false);
         LinearLayout bar = row();
         for (Button button : buttons) {
-            button.setMinHeight(0);
-            button.setMinimumHeight(0);
-            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(-2, dp(40));
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(-2, -2);
             cell.setMarginEnd(dp(6));
             bar.addView(button, cell);
         }
@@ -108,7 +119,6 @@ abstract class UiKit extends ComponentActivity {
         return scroll;
     }
 
-    /** Sleek compact pill button for player bottom bar. */
     /** Puts a larger copy of an artwork into the viewer. */
     interface ArtLoad {
         void into(ImageView image);
@@ -180,10 +190,11 @@ abstract class UiKit extends ComponentActivity {
 
     Button pillBtn(String label, String icon, Runnable choose) {
         Button button = action(label, label, choose);
-        button.setTextColor(0xccffffff);
+        button.setTextColor(ListeningRoomColors.CHIP_TEXT);
         button.setTextSize(11);
-        button.setBackground(shape(0x18ffffff, 8));
-        button.setCompoundDrawablesRelativeWithIntrinsicBounds(new PlayerIcon(icon, 0x99ffffff, dp(14)), null, null, null);
+        button.setBackground(shape(ListeningRoomColors.CHIP_BG, 8));
+        button.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                new PlayerIcon(icon, ListeningRoomColors.CHIP_ICON, dp(14)), null, null, null);
         button.setCompoundDrawablePadding(dp(4));
         button.setPadding(dp(8), 0, dp(8), 0);
         button.setMinHeight(dp(44));
@@ -192,79 +203,15 @@ abstract class UiKit extends ComponentActivity {
     }
 
     AudioBadge audioSpecBadge(TidalClient.Track track) {
-        if (track == null) return null;
-        if (track.isLocal() || track.isWebdav() || track.isSmb()) {
-            String filename = track.payload.optString("file_name", "").toLowerCase(Locale.ROOT);
-            if (filename.endsWith(".dsf") || filename.endsWith(".dff")) {
-                int rate = track.payload.optInt("sample_rate", 0);
-                String label = rate >= 11289600 ? "DSD256" : rate >= 5644800 ? "DSD128" : rate >= 2822400 ? "DSD64" : "DSD";
-                return new AudioBadge(label, GOLD, 0x22d4a359, GOLD);
-            }
-            if (filename.endsWith(".flac") || filename.endsWith(".ape") || filename.endsWith(".wav")
-                    || track.payload.optBoolean("lossless", false)) {
-                int rate = track.payload.optInt("sample_rate", 0);
-                int depth = track.payload.optInt("bit_depth", 0);
-                if (rate >= 96000 || depth >= 24) {
-                    String rStr = rate > 0 ? (rate / 1000) + "k" : "24b";
-                    return new AudioBadge("Hi-Res " + rStr, GOLD, 0x22d4a359, GOLD);
-                }
-                return new AudioBadge("FLAC", INK, 0x18ffffff, 0x33ffffff);
-            }
-            if (filename.endsWith(".mp3")) return new AudioBadge("MP3", MUTED, 0x10ffffff, 0x20ffffff);
-            if (filename.endsWith(".m4a") || filename.endsWith(".aac")) return new AudioBadge("AAC", MUTED, 0x10ffffff, 0x20ffffff);
-            return new AudioBadge("无损", INK, 0x18ffffff, 0x33ffffff);
-        }
-        if (track.isNetease()) {
-            String level = track.payload.optString("level", "");
-            if ("hires".equalsIgnoreCase(level) || "jymaster".equalsIgnoreCase(level)) {
-                return new AudioBadge("超清母带", GOLD, 0x22d4a359, GOLD);
-            }
-            if ("sky".equalsIgnoreCase(level) || "jyeffect".equalsIgnoreCase(level)) {
-                return new AudioBadge("沉浸声", GOLD, 0x22d4a359, GOLD);
-            }
-            if ("lossless".equalsIgnoreCase(level) || track.payload.optBoolean("lossless", true)) {
-                return new AudioBadge("无损", INK, 0x18ffffff, 0x33ffffff);
-            }
-            return new AudioBadge("极高", MUTED, 0x10ffffff, 0x20ffffff);
-        }
-        if (track.isQobuz()) {
-            int depth = track.payload.optInt("bitDepth");
-            int rate = track.payload.optInt("sampleRate");
-            if (depth > 16) return new AudioBadge(String.format(Locale.ROOT, "Hi-Res %d/%s", depth,
-                    rate % 1000 == 0 ? String.valueOf(rate / 1000) : String.format(Locale.ROOT, "%.1f", rate / 1000.0)), GOLD, 0x22d4a359, GOLD);
-            return new AudioBadge("CD 无损", INK, 0x18ffffff, 0x33ffffff);
-        }
-        // TIDAL
-        String q = track.payload.optString("audioQuality", "");
-        if ("HI_RES_LOSSLESS".equalsIgnoreCase(q) || "HI_RES".equalsIgnoreCase(q)) {
-            return new AudioBadge("Hi-Res MAX", GOLD, 0x22d4a359, GOLD);
-        }
-        if ("MQA".equalsIgnoreCase(q)) {
-            return new AudioBadge("MQA", GOLD, 0x22d4a359, GOLD);
-        }
-        if ("LOSSLESS".equalsIgnoreCase(q)) {
-            return new AudioBadge("LOSSLESS", INK, 0x18ffffff, 0x33ffffff);
-        }
-        return new AudioBadge("HIGH", MUTED, 0x10ffffff, 0x20ffffff);
+        return audioBadge(AudioSpec.catalogue(track));
     }
 
-    static String trackTag(TidalClient.Track track) {
-        if (track == null) return "";
-        if (track.isLocal()) {
-            String filename = track.payload.optString("file_name", "").toLowerCase(Locale.ROOT);
-            if (filename.endsWith(".flac")) return "FLAC";
-            if (filename.endsWith(".dsf") || filename.endsWith(".dff")) return "DSD";
-            if (filename.endsWith(".wav")) return "WAV";
-            if (filename.endsWith(".ape")) return "APE";
-            if (filename.endsWith(".mp3")) return "MP3";
-            if (filename.endsWith(".m4a")) return "AAC";
-            return track.payload.optBoolean("lossless", false) ? "FLAC" : "本地";
-        }
-        if (track.isNetease()) return "网易云";
-        if (track.isQobuz()) return "Qobuz";
-        if (track.isWebdav()) return "WebDAV";
-        if (track.isSmb()) return "SMB";
-        return "TIDAL";
+    AudioBadge audioBadge(AudioSpec spec) {
+        if (spec == null || spec.badge.isEmpty()) return null;
+        return spec.highlighted
+                ? new AudioBadge(spec.badge, GOLD, ListeningRoomColors.SELECTED_SURFACE,
+                        ListeningRoomColors.isLight() ? ListeningRoomColors.ACCENT_BORDER : GOLD)
+                : new AudioBadge(spec.badge, INK, RAISED, BORDER);
     }
 
     /** Icon above a short label, for secondary player actions. */
@@ -282,18 +229,19 @@ abstract class UiKit extends ComponentActivity {
     Button menuRow(String label, String description, Runnable choose) {
         Button button = action(label, description, choose);
         boolean destructive = label.startsWith("退出") || label.startsWith("关闭") || ActionSheet.isDestructive(label);
-        button.setTextColor(destructive ? ActionSheet.DANGER : INK);
+        button.setTextColor(destructive ? ListeningRoomColors.DANGER : INK);
         button.setTextSize(15);
         button.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        button.setBackground(shapeWithStroke(SURFACE, 0x0fffffff, 1, 12));
-        button.setPadding(dp(16), 0, dp(12), 0);
-        button.setSingleLine();
+        button.setBackground(shapeWithStroke(RAISED, BORDER, 1, 12));
+        button.setPadding(dp(14), dp(10), dp(12), dp(10));
+        button.setMaxLines(2);
         button.setEllipsize(TextUtils.TruncateAt.END);
         if (!destructive) {
             button.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
-                    new PlayerIcon("forward", 0x80ffffff, dp(14)), null);
+                    new PlayerIcon("forward", MUTED, dp(16)), null);
+            button.setCompoundDrawablePadding(dp(8));
         }
-        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, dp(52));
+        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
         layout.bottomMargin = dp(6);
         button.setLayoutParams(layout);
         return button;
@@ -304,7 +252,7 @@ abstract class UiKit extends ComponentActivity {
         Button button = action(label, label, choose);
         button.setTextColor(INK);
         button.setTextSize(12);
-        button.setBackground(shape(SURFACE, 12));
+        button.setBackground(ListeningRoomColors.isLight() ? shapeWithStroke(SURFACE, BORDER, 1, 12) : shape(SURFACE, 12));
         button.setCompoundDrawablesWithIntrinsicBounds(null, new PlayerIcon(icon, ACCENT, dp(18)), null, null);
         button.setCompoundDrawablePadding(dp(4));
         button.setPadding(0, dp(8), 0, dp(6));
@@ -312,12 +260,17 @@ abstract class UiKit extends ComponentActivity {
     }
 
     void empty(String heading, String detail) {
-        section(heading);
-        if (!detail.isEmpty()) content.addView(text(detail, 13, MUTED, false));
+        panel(heading, detail);
+    }
+
+    TextView sectionHeading(String value) {
+        TextView heading = text(value, 17, INK, true);
+        ViewCompat.setAccessibilityHeading(heading, true);
+        return heading;
     }
 
     void section(String value) {
-        TextView heading = text(value, 16, INK, true);
+        TextView heading = sectionHeading(value);
         heading.setPadding(0, dp(10), 0, dp(6));
         content.addView(heading);
     }
@@ -325,20 +278,22 @@ abstract class UiKit extends ComponentActivity {
     LinearLayout entry(String title, String detail, String art, Runnable choose) {
         LinearLayout entry = row();
         entry.setGravity(Gravity.CENTER_VERTICAL);
-        entry.setPadding(dp(6), dp(4), dp(4), dp(4));
-        entry.setBackground(shape(SURFACE, 10));
+        entry.setMinimumHeight(dp(56));
+        entry.setPadding(dp(8), dp(4), dp(4), dp(4));
+        entry.setBackground(ListeningRoomColors.isLight() ? shapeWithStroke(SURFACE, BORDER, 1, 10) : shape(SURFACE, 10));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.bottomMargin = dp(4);
         entry.setLayoutParams(params);
-        ImageView image = art(38);
+        ImageView image = art(40);
         artwork.load(image, art, 160, title);
         entry.addView(image);
         LinearLayout info = column();
         info.setPadding(dp(10), 0, dp(4), 0);
         info.addView(single(title, 14, INK, true));
-        info.addView(single(detail, 11, MUTED, false));
+        info.addView(single(detail, 12, MUTED, false));
         entry.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         // The whole row is the target, so the gaps respond and the press shows on the row.
+        entry.setFocusable(true);
         entry.setOnClickListener(v -> choose.run());
         return entry;
     }
@@ -371,12 +326,14 @@ abstract class UiKit extends ComponentActivity {
     Button action(String value, String description, Runnable choose) {
         Button button = new Button(this, null, android.R.attr.borderlessButtonStyle);
         button.setText(value);
-        button.setTextColor(ACCENT);
+        button.setTextColor(actionText());
         button.setTextSize(13);
         button.setAllCaps(false);
         button.setContentDescription(description);
         button.setMinWidth(0);
         button.setMinimumWidth(0);
+        button.setMinHeight(dp(48));
+        button.setMinimumHeight(dp(48));
         button.setPadding(dp(6), 0, dp(6), 0);
         button.setOnClickListener(v -> choose.run());
         return button;
@@ -384,32 +341,79 @@ abstract class UiKit extends ComponentActivity {
 
     Button iconButton(String icon, String description, Runnable choose) {
         Button button = action("", description, choose);
-        PlayerIcon image = new PlayerIcon(icon, ACCENT, dp(18));
-        button.setCompoundDrawablesWithIntrinsicBounds(null, image, null, null);
-        button.setPadding(dp(10), dp(10), dp(10), dp(10));
-        button.setMinHeight(dp(44));
-        button.setMinimumHeight(dp(44));
-        button.setMinWidth(dp(44));
-        button.setMinimumWidth(dp(44));
+        button.setForeground(new PlayerIcon(icon, ACCENT, dp(20)));
+        button.setForegroundGravity(Gravity.CENTER);
+        button.setPadding(0, 0, 0, 0);
+        button.setMinWidth(dp(48));
+        button.setMinimumWidth(dp(48));
         return button;
     }
 
     Button primary(String label, Runnable choose) {
         Button button = action(label, label, choose);
-        button.setTextColor(BG);
-        button.setPadding(dp(16), 0, dp(16), 0);
-        button.setBackground(shape(GOLD, 14));
+        button.setTextColor(ListeningRoomColors.isLight() ? ListeningRoomColors.ON_ACCENT : BG);
+        button.setPadding(dp(16), dp(4), dp(16), dp(4));
+        button.setBackground(shape(GOLD, 12));
+        if (ListeningRoomColors.isLight()) button.setElevation(dp(2));
         return button;
     }
 
+    /** A choice chip: the one style for picking a source or a mode anywhere in the app. */
     Button pill(String label, boolean active, Runnable choose) {
         Button button = action(label, label, choose);
+        button.setSelected(active);
         button.setTextColor(active ? GOLD : MUTED);
-        button.setTextSize(11);
-        if (active) button.setBackground(shapeWithStroke(0x22d4a359, GOLD, 1, 14));
-        else button.setBackground(shape(SURFACE, 14));
-        button.setPadding(dp(11), 0, dp(11), 0);
+        button.setTextSize(13);
+        button.setBackground(shapeWithStroke(active ? ListeningRoomColors.SELECTED_SURFACE : SURFACE,
+                active ? (ListeningRoomColors.isLight() ? ListeningRoomColors.ACCENT_BORDER : GOLD) : BORDER, 1, 24));
+        button.setPadding(dp(14), 0, dp(14), 0);
         return button;
+    }
+
+    /**
+     * Underlined tabs: the one style for switching what a page lists (songs, albums, artists…).
+     * Sources and modes use {@link #pills} instead.
+     */
+    HorizontalScrollView tabs(String[] labels, int selected, Choice choose) {
+        LinearLayout bar = row();
+        bar.setBaselineAligned(false);
+        for (int i = 0; i < labels.length; i++) {
+            int index = i;
+            boolean on = i == selected;
+            TextView label = text(labels[i], 15, on ? GOLD : MUTED, true);
+            label.setGravity(Gravity.CENTER);
+            label.setPadding(dp(12), dp(8), dp(12), dp(6));
+            label.setMinWidth(dp(48));
+            label.setMinHeight(dp(48));
+            label.setSelected(on);
+            label.setFocusable(true);
+            GradientDrawable mark = new GradientDrawable();
+            mark.setColor(on ? GOLD : 0x00000000);
+            mark.setCornerRadius(dp(1));
+            mark.setSize(dp(18), dp(2));
+            label.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, null, mark);
+            label.setCompoundDrawablePadding(dp(4));
+            label.setContentDescription(labels[i]);
+            label.setOnClickListener(v -> {
+                if (!label.isSelected()) choose.at(index);
+            });
+            bar.addView(label, new LinearLayout.LayoutParams(-2, -2));
+        }
+        return choiceStrip(bar, selected);
+    }
+
+    /** Changes the selection without moving or recreating the scrollable tab strip. */
+    void selectTab(HorizontalScrollView strip, int selected) {
+        LinearLayout bar = (LinearLayout) strip.getChildAt(0);
+        for (int i = 0; i < bar.getChildCount(); i++) {
+            TextView label = (TextView) bar.getChildAt(i);
+            boolean on = i == selected;
+            if (label.isSelected() == on) continue;
+            label.setSelected(on);
+            label.setTextColor(on ? GOLD : MUTED);
+            GradientDrawable mark = (GradientDrawable) label.getCompoundDrawablesRelative()[3];
+            mark.setColor(on ? GOLD : 0x00000000);
+        }
     }
 
     LinearLayout panel(String heading, String description) {
@@ -418,12 +422,14 @@ abstract class UiKit extends ComponentActivity {
 
     LinearLayout panel(LinearLayout parent, String heading, String description) {
         LinearLayout box = column();
-        box.setPadding(dp(16), dp(16), dp(16), dp(10));
-        box.setBackground(shape(SURFACE, 16));
-        box.addView(text(heading, 20, INK, true));
-        TextView detail = text(description, 14, MUTED, false);
-        detail.setPadding(0, dp(5), 0, dp(12));
-        box.addView(detail);
+        box.setPadding(dp(16), dp(14), dp(16), dp(14));
+        box.setBackground(shapeWithStroke(SURFACE, BORDER, 1, 16));
+        box.addView(sectionHeading(heading));
+        if (!TextUtils.isEmpty(description)) {
+            TextView detail = text(description, 14, MUTED, false);
+            detail.setPadding(0, dp(4), 0, dp(6));
+            box.addView(detail);
+        }
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.bottomMargin = dp(12);
         parent.addView(box, params);
@@ -461,6 +467,26 @@ abstract class UiKit extends ComponentActivity {
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_SHORT).show();
     }
 
+    void copyText(String label, String value) {
+        String text = value == null ? "" : value.trim();
+        if (text.isEmpty()) return;
+        android.content.ClipboardManager clipboard = getSystemService(android.content.ClipboardManager.class);
+        if (clipboard == null) return;
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText(label, text));
+        toast("已复制" + label + "：" + text);
+    }
+
+    void longPressToCopy(View view, String label, java.util.function.Supplier<String> value) {
+        view.setLongClickable(true);
+        view.setOnLongClickListener(v -> {
+            String text = value.get();
+            if (text == null || text.trim().isEmpty()) return false;
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            copyText(label, text);
+            return true;
+        });
+    }
+
     interface Change { void to(String text); }
 
     /**
@@ -469,7 +495,8 @@ abstract class UiKit extends ComponentActivity {
      */
     LinearLayout searchField(String hint, String value, Change change, Runnable submit, Runnable cleared) {
         LinearLayout box = row();
-        box.setBackground(shapeWithStroke(SURFACE, 0x1affffff, 1, 14));
+        box.setMinimumHeight(dp(48));
+        box.setBackground(shapeWithStroke(SURFACE, BORDER, 1, 14));
         box.setPadding(dp(12), 0, dp(4), 0);
         ImageView magnifier = new ImageView(this);
         magnifier.setImageDrawable(new PlayerIcon("search", MUTED, dp(16)));
@@ -481,10 +508,13 @@ abstract class UiKit extends ComponentActivity {
         field.setHintTextColor(MUTED);
         field.setHint(hint);
         field.setBackground(null);
-        field.setPadding(dp(8), 0, dp(4), 0);
+        field.setPadding(dp(8), dp(4), dp(4), dp(4));
+        field.setMinHeight(dp(48));
+        field.setOnFocusChangeListener((v, focused) ->
+                box.setBackground(shapeWithStroke(SURFACE, focused ? ACCENT : BORDER, 1, 14)));
         field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         field.setText(value);
-        box.addView(field, new LinearLayout.LayoutParams(0, -1, 1));
+        box.addView(field, new LinearLayout.LayoutParams(0, -2, 1));
         android.widget.ImageButton clear = glyph("close", MUTED, 14, "清除搜索", () -> {
             field.setText("");
             field.requestFocus();
@@ -493,7 +523,7 @@ abstract class UiKit extends ComponentActivity {
             if (cleared != null) cleared.run();
         });
         clear.setVisibility(value.isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
-        box.addView(clear, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        box.addView(clear, new LinearLayout.LayoutParams(dp(48), -1));
         field.addTextChangedListener(new android.text.TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
@@ -518,25 +548,33 @@ abstract class UiKit extends ComponentActivity {
     interface Choice { void at(int index); }
 
     /** A scrolling row of pills, one selected: the single style for every filter and scope. */
-    android.widget.HorizontalScrollView pills(String[] labels, int selected, Choice choose) {
-        android.widget.HorizontalScrollView scroll = new android.widget.HorizontalScrollView(this);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
+    HorizontalScrollView pills(String[] labels, int selected, Choice choose) {
         LinearLayout bar = row();
         for (int i = 0; i < labels.length; i++) {
             int index = i;
             Button chip = pill(labels[i], i == selected, () -> {
                 if (index != selected) choose.at(index);
             });
-            chip.setTextSize(12);
-            chip.setMinHeight(0);
-            chip.setMinimumHeight(0);
-            chip.setPadding(dp(14), 0, dp(14), 0);
-            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(-2, dp(32));
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(-2, -2);
             cell.setMarginEnd(dp(6));
             bar.addView(chip, cell);
         }
+        return choiceStrip(bar, selected);
+    }
+
+    private HorizontalScrollView choiceStrip(LinearLayout bar, int selected) {
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         scroll.addView(bar);
+        View chosen = bar.getChildAt(selected);
+        if (chosen != null) {
+            scroll.post(() -> {
+                Rect bounds = new Rect();
+                chosen.getHitRect(bounds);
+                scroll.requestChildRectangleOnScreen(bar, bounds, true);
+            });
+        }
         return scroll;
     }
 
@@ -562,7 +600,7 @@ abstract class UiKit extends ComponentActivity {
                 mask = shape(0xffffffff, 10);
             }
             view.setForeground(new android.graphics.drawable.RippleDrawable(
-                    android.content.res.ColorStateList.valueOf(PRESS_TINT), null, mask));
+                    android.content.res.ColorStateList.valueOf(ListeningRoomColors.PRESS_TINT), null, mask));
             if (view instanceof Button || view instanceof android.widget.ImageButton) {
                 view.setStateListAnimator(pressShrink());
             }

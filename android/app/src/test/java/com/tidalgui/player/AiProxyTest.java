@@ -16,6 +16,21 @@ public class AiProxyTest {
     }
 
     @Test
+    public void everyRequestAsksForChinese() throws Exception {
+        JSONArray alone = AiProxy.requestBody(chat("user", "hi"), "m", "https://x").getJSONArray("messages");
+        assertEquals(2, alone.length());
+        assertEquals("system", alone.getJSONObject(0).getString("role"));
+        assertEquals(AiProxy.CHINESE, alone.getJSONObject(0).getString("content"));
+        JSONObject input = new JSONObject().put("messages", new JSONArray()
+                .put(new JSONObject().put("role", "system").put("content", "你是音乐助理"))
+                .put(new JSONObject().put("role", "user").put("content", "hi")));
+        JSONArray joined = AiProxy.requestBody(input, "m", "https://x").getJSONArray("messages");
+        assertEquals(2, joined.length());
+        assertEquals("你是音乐助理\n\n" + AiProxy.CHINESE, joined.getJSONObject(0).getString("content"));
+        assertEquals("hi", joined.getJSONObject(1).getString("content"));
+    }
+
+    @Test
     public void requestKeepsOnlyConversationAndClampsLimits() throws Exception {
         JSONObject input = chat("user", "hi").put("model", "evil").put("endpoint", "http://10.0.0.1")
                 .put("temperature", 9).put("max_tokens", 99999);

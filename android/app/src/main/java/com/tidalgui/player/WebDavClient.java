@@ -368,9 +368,24 @@ final class WebDavClient {
     }
 
     static org.json.JSONObject lyrics(TidalClient.Track track) throws Exception {
+        return lyrics(null, track);
+    }
+
+    static org.json.JSONObject lyrics(Context context, TidalClient.Track track) throws Exception {
+        String cachedLrc = CloudOfflineCache.cachedLyricsText(context, track);
+        if (cachedLrc != null && !cachedLrc.isEmpty()) {
+            return new org.json.JSONObject().put("subtitles", cachedLrc).put("lyrics", cachedLrc);
+        }
         String url = track.payload.optString("lrc_url");
+        if (url.isEmpty() && MediaServerClient.isMediaServerStreamUrl(context, track.webdavUrl)) {
+            String base = context != null ? MediaServerClient.origin(context) : MediaServerClient.DEFAULT_ORIGIN;
+            url = base + "/api/lyrics/" + track.id + ".lrc";
+        }
         if (url.isEmpty()) throw new IOException("未找到同名 LRC。下载歌词后会保存到这首歌旁边。");
-        String text = readText(url, track.webdavAuth).trim();
+        String auth = (track.webdavAuth != null && !track.webdavAuth.isEmpty())
+                ? track.webdavAuth
+                : MediaServerClient.authHeaderForUrl(context, url);
+        String text = readText(url, auth).trim();
         if (text.isEmpty()) throw new IOException("LRC 文件为空");
         return new org.json.JSONObject().put("subtitles", text).put("lyrics", text);
     }
@@ -416,6 +431,10 @@ final class WebDavClient {
         if (doc == null) throw new IOException("无法在目标目录创建文件");
 
         Request.Builder builder = new Request.Builder().url(item.url);
+        String lowItemUrl = item.url.toLowerCase(Locale.ROOT);
+        if (lowItemUrl.contains(":5244") || lowItemUrl.contains("/baidu")) {
+            builder.header("User-Agent", "pan.baidu.com");
+        }
         String auth = server.authHeader();
         if (!auth.isEmpty()) builder.header("Authorization", auth);
 

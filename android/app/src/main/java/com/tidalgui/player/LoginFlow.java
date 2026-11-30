@@ -221,7 +221,6 @@ final class LoginFlow {
         ui.playback.changeAccount(session, saved);
         ui.importExport.clearFavorites();
         ui.toast(message);
-        ui.libraryFilter = 0;
-        ui.navigate(Page.LIBRARY);
+        ui.openLibrary(0);
     }
 }

@@ -2,11 +2,14 @@ package com.tidalgui.player;
 
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
 import androidx.media3.common.util.UnstableApi;
 import org.json.JSONObject;
@@ -28,10 +31,12 @@ final class SettingsScreens {
     String updateMessage = "";
 
     void tidalSettings() {
-        ui.section("账号状态");
-        ui.empty(ui.playback != null && ui.playback.client != null ? "已登录" : "尚未登录",
-                ui.playback != null && !ui.playback.error.isEmpty() ? ui.playback.error : "用设备链接在 TIDAL 网页完成授权，无需 PC");
-        ui.content.addView(ui.toolbar(ui.withIcon(ui.primary(ui.playback != null && ui.playback.client != null ? "重新登录" : "设备链接登录",
+        boolean signedIn = ui.playback != null && ui.playback.client != null;
+        String status = ui.playback == null ? "播放服务正在启动" : signedIn ? "已登录" : "尚未登录";
+        String detail = ui.playback != null && !ui.playback.error.isEmpty() ? ui.playback.error
+                : signedIn ? "" : "用设备链接在 TIDAL 网页完成授权。";
+        LinearLayout account = ui.panel("账号状态", detail.isEmpty() ? status : status + " · " + detail);
+        account.addView(ui.toolbar(ui.withIcon(ui.primary(signedIn ? "重新登录" : "设备链接登录",
                 ui.loginFlow::login), "user", BG)));
         ui.section("其他方式");
         ui.content.addView(ui.menuRow("浏览器登录", "浏览器登录", ui.loginFlow::startBrowserLogin));
@@ -55,39 +60,45 @@ final class SettingsScreens {
         }
     }
 
+    private Switch toggle(LinearLayout parent, String label, boolean checked,
+                          CompoundButton.OnCheckedChangeListener change) {
+        Switch control = new Switch(ui);
+        control.setText(label);
+        control.setTextColor(new ColorStateList(new int[][] {{-android.R.attr.state_enabled}, {}},
+                new int[] {MUTED, INK}));
+        control.setTextSize(15);
+        control.setMinHeight(ui.dp(48));
+        control.setSingleLine(false);
+        control.setSwitchPadding(ui.dp(12));
+        control.setPadding(0, ui.dp(6), 0, ui.dp(6));
+        control.setChecked(checked);
+        control.setOnCheckedChangeListener(change);
+        parent.addView(control, new LinearLayout.LayoutParams(-1, -2));
+        return control;
+    }
+
     /** 纯本地模式的开关，放在设置最上面。 */
     void pureLocalPanel() {
         boolean pure = PureLocal.on(ui);
-        LinearLayout box = ui.panel("纯本地模式", pure
-                ? "已开启 · 只播放本机的音乐，不使用网络。登录、下载记录和设置都保留。"
-                : "只播放本机的音乐，不使用网络：隐藏 TIDAL、网易云和网络存储，不连播放器账号的服务器，"
-                + "不用 AI，未完成的下载暂停。关闭后立刻恢复。");
-        android.widget.Switch main = new android.widget.Switch(ui);
-        main.setText("开启纯本地模式");
-        main.setTextColor(INK);
-        main.setChecked(pure);
-        main.setOnCheckedChangeListener((view, enabled) -> togglePureLocal(enabled));
-        box.addView(main, new LinearLayout.LayoutParams(-1, ui.dp(48)));
-        android.widget.Switch lan = new android.widget.Switch(ui);
-        lan.setText("纯本地模式下保留局域网遥控");
-        lan.setTextColor(INK);
-        lan.setChecked(PureLocal.lan(ui));
-        lan.setOnCheckedChangeListener((view, keep) -> {
+        LinearLayout box = ui.panel("播放模式", "纯本地模式只播放本机音乐，暂停在线服务和下载。关闭后即可恢复。");
+        toggle(box, "纯本地模式", pure, (view, enabled) -> togglePureLocal(enabled))
+                .setEnabled(ui.playback != null);
+        toggle(box, "纯本地模式下保留局域网遥控", PureLocal.lan(ui), (view, keep) -> {
             if (ui.playback != null) ui.playback.setPureLocalLan(keep);
             else PureLocal.prefs(ui).edit().putBoolean(PureLocal.LAN, keep).apply();
         });
-        box.addView(lan, new LinearLayout.LayoutParams(-1, ui.dp(48)));
-        TextView about = ui.text("默认关闭。打开后，同一局域网的电脑或手机仍可遥控本机播放本机的音乐（需已在“局域网遥控”中开启）。",
-                13, MUTED, false);
-        about.setPadding(0, 0, 0, ui.dp(6));
-        box.addView(about);
+        box.addView(ui.text("需同时开启下方的局域网遥控。", 13, MUTED, false));
     }
 
     /** Turn pure local mode on or off from the settings switch or the home page button. */
     void togglePureLocal(boolean enabled) {
         if (enabled == PureLocal.on(ui)) return;
-        if (ui.playback != null) ui.playback.setPureLocal(enabled);
-        else PureLocal.set(ui, enabled);
+        if (ui.playback == null) {
+            ui.toast("正在连接播放服务，请稍后切换");
+            return;
+        }
+        ui.playback.setPureLocal(enabled);
+        ui.navigation.clear();
         if (enabled) {
             ui.homeSource = SearchSource.LOCAL;
             ui.switchSearchSource(SearchSource.LOCAL);
@@ -119,26 +130,60 @@ final class SettingsScreens {
         return caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
     }
 
+    void themePanel() {
+        LinearLayout box = ui.panel("外观主题", "默认暗色，可随时切换为亮色主题。");
+        box.addView(ui.pills(new String[] {"暗色", "亮色"}, ListeningRoomColors.isLight() ? 1 : 0, index -> {
+            boolean light = index == 1;
+            if (light == ListeningRoomColors.isLight()) return;
+            ListeningRoomColors.save(ui, light);
+            ui.recreate();
+        }));
+    }
+
     void settings() {
         pureLocalPanel();
-        // 局域网遥控放在设置页最上面：一眼看到地址，一下开关。
+        themePanel();
         LinearLayout lan = ui.panel("局域网遥控", lanStatus());
-        lanRemoteControls(lan);
-        String version = "";
-        try {
-            version = ui.getPackageManager().getPackageInfo(ui.getPackageName(), 0).versionName;
-        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {}
-        LinearLayout updates = ui.panel("应用更新", "当前版本 " + version);
-        ui.checkUpdateButton = ui.primary("检查更新", this::checkUpdate);
-        updates.addView(ui.checkUpdateButton, new LinearLayout.LayoutParams(-2, ui.dp(44)));
-        ui.updateStatus = ui.text("", 13, MUTED, false);
-        ui.updateStatus.setPadding(0, ui.dp(8), 0, 0);
-        ui.updateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        updates.addView(ui.updateStatus);
-        syncUpdateControls();
+        lanRemoteControls(lan, false);
+        lan.addView(ui.menuRow("设备与连接", "管理播放器账号、配对与文件权限", () -> ui.open(Page.CONNECTIONS)));
+
+        String proxy = PlayerNetwork.endpoint(ui);
+        LinearLayout network = ui.panel("网络", "");
+        android.widget.CheckBox proxyEnabled = new android.widget.CheckBox(ui);
+        proxyEnabled.setText("启用应用内代理");
+        proxyEnabled.setChecked(PlayerNetwork.enabled(ui));
+        proxyEnabled.setEnabled(!proxy.isEmpty());
+        proxyEnabled.setOnClickListener(view -> {
+            if (!PlayerNetwork.setEnabled(ui, proxyEnabled.isChecked())) {
+                proxyEnabled.setChecked(PlayerNetwork.enabled(ui));
+                ui.toast("代理设置保存失败");
+            }
+        });
+        network.addView(proxyEnabled);
+        network.addView(ui.menuRow(proxy.isEmpty() ? "应用内代理 · 未配置" : "应用内代理 · " + proxy,
+                "为在线请求配置 HTTP 或 SOCKS5 代理", this::editAppProxy));
+
+        LinearLayout sound = ui.panel("播放设置", "");
+        toggle(sound, "无缝播放本地文件", ui.playback == null || ui.playback.gapless, (view, enabled) -> {
+            if (ui.playback != null) ui.playback.setGapless(enabled);
+        }).setEnabled(ui.playback != null);
+        toggle(sound, "记住长曲目播放位置", ui.playback == null || ui.playback.resumeLong, (view, enabled) -> {
+            if (ui.playback != null) ui.playback.setResumeLong(enabled);
+        }).setEnabled(ui.playback != null);
+        sound.addView(ui.text("适用于 10 分钟以上的本地歌曲。", 13, MUTED, false));
+        sound.addView(ui.menuRow("TIDAL 音质 · " + (ui.playback == null ? PlaybackService.QUALITY_NAMES[0]
+                : PlaybackService.QUALITY_NAMES[ui.playback.quality]), "选择 TIDAL 播放音质", ui.nowPlaying::chooseTidalQuality));
+        sound.addView(ui.menuRow("网易云音质 · " + (ui.playback == null ? "无损" : NeteaseClient.levelName(ui.playback.neteaseLevel)),
+                "选择网易云播放音质", ui.nowPlaying::chooseNeteaseQuality));
+        sound.addView(ui.menuRow("播放屏保 · " + ui.screensaver.timeoutLabel(),
+                "设置播放无操作自动进入极简屏保的等待时间", ui.screensaver::chooseTimeout));
+        sound.addView(ui.toolbar(ui.secondary("立即预览屏保", ui.screensaver::enter)));
+        sound.addView(ui.text("正在播放及屏保显示期间始终保持屏幕常亮不休眠；进入屏保后自动调暗亮度，上滑或点击右上角「退出」恢复。", 13, MUTED, false));
         Uri directory = MusicDownload.directory(ui);
-        LinearLayout download = ui.panel("下载目录", directory == null ? "系统默认下载目录"
-                : android.provider.DocumentsContract.getTreeDocumentId(directory));
+        LinearLayout download = ui.panel("音乐与存储", "下载目录 · " + (directory == null ? "系统默认"
+                : android.provider.DocumentsContract.getTreeDocumentId(directory)));
+        download.addView(ui.menuRow("管理标准音乐目录", "添加或重新扫描标准音乐库文件夹", () -> ui.importExport.chooseFolders(false)));
+        download.addView(ui.menuRow("管理古典音乐目录", "添加或重新扫描古典音乐馆文件夹（独立源）", () -> ui.importExport.chooseFolders(true)));
         download.addView(ui.menuRow("下载管理", "下载管理", () -> ui.open(Page.DOWNLOADS)));
         download.addView(ui.menuRow("同时下载 · " + ui.downloadTasks.parallel() + " 首", "设置同时下载的歌曲数",
                 ui.downloadScreens::chooseParallelDownloads));
@@ -152,89 +197,58 @@ final class SettingsScreens {
                 ui.render();
             }));
         }
-        LinearLayout storage = ui.panel("音乐目录", "添加或重新扫描文件夹。");
-        storage.addView(ui.menuRow("管理扫描目录", "管理扫描目录", ui.importExport::chooseFolders));
-        LinearLayout connection = ui.panel("设备与连接", "局域网遥控、文件管理和多端后台。");
-        connection.addView(ui.menuRow("设备与连接", "设备与连接", () -> ui.open(Page.CONNECTIONS)));
-        LinearLayout sound = ui.panel("播放设置", "TIDAL 默认流媒体音质。");
-        android.widget.Switch gapless = new android.widget.Switch(ui);
-        gapless.setText("无缝播放（本地文件）");
-        gapless.setTextColor(INK);
-        gapless.setChecked(ui.playback == null || ui.playback.gapless);
-        gapless.setOnCheckedChangeListener((view, enabled) -> {
-            if (ui.playback != null) ui.playback.setGapless(enabled);
-        });
-        sound.addView(gapless, new LinearLayout.LayoutParams(-1, ui.dp(48)));
-        android.widget.Switch resume = new android.widget.Switch(ui);
-        resume.setText("长曲目续播（10 分钟以上的本地歌曲记住播放位置）");
-        resume.setTextColor(INK);
-        resume.setChecked(ui.playback == null || ui.playback.resumeLong);
-        resume.setOnCheckedChangeListener((view, enabled) -> {
-            if (ui.playback != null) ui.playback.setResumeLong(enabled);
-        });
-        sound.addView(resume, new LinearLayout.LayoutParams(-1, ui.dp(56)));
-        sound.addView(ui.menuRow("TIDAL 音质 · " + (ui.playback == null ? PlaybackService.QUALITY_NAMES[0]
-                : PlaybackService.QUALITY_NAMES[ui.playback.quality]), "选择 TIDAL 播放音质", ui.nowPlaying::chooseTidalQuality));
-        sound.addView(ui.menuRow("网易云音质 · " + (ui.playback == null ? "无损" : NeteaseClient.levelName(ui.playback.neteaseLevel)),
-                "选择网易云播放音质", ui.nowPlaying::chooseNeteaseQuality));
         ui.aiScreens.settingsPanel();
+        LinearLayout updates = ui.panel("应用更新", "当前版本 " + BuildConfig.VERSION_NAME);
+        ui.checkUpdateButton = ui.secondary("检查更新", this::checkUpdate);
+        updates.addView(ui.toolbar(ui.checkUpdateButton));
+        ui.updateStatus = ui.text("", 13, MUTED, false);
+        ui.updateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        updates.addView(ui.updateStatus);
+        syncUpdateControls();
     }
 
     void connections() {
-        ui.section("播放器账号");
         android.content.SharedPreferences saved = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
         String username = saved.getString("player_account", "");
+        LinearLayout account = ui.panel("播放器账号", username.isEmpty()
+                ? "登录后可查看和遥控同一账号的设备。" : username);
         if (username.isEmpty()) {
-            ui.content.addView(ui.menuRow("登录播放器账号", "登录播放器账号", this::playerAccountLogin));
+            account.addView(ui.menuRow("登录播放器账号", "登录播放器账号", this::playerAccountLogin));
         } else {
-            ui.content.addView(ui.text(username, 17, INK, true));
-            ui.relayStatus = ui.text(ui.playback != null && ui.playback.relay != null ? ui.playback.relay.status : "正在连接…",
+            ui.relayStatus = ui.text(PureLocal.on(ui) ? "纯本地模式 · 已暂停连接"
+                    : ui.playback != null && ui.playback.relay != null ? ui.playback.relay.status : "正在连接…",
                     14, MUTED, false);
-            ui.content.addView(ui.relayStatus);
-            ui.content.addView(ui.menuRow("我的设备", "查看并遥控同一账号的所有设备", () -> ui.open(Page.DEVICES)));
+            ui.relayStatus.setPadding(0, 0, 0, ui.dp(8));
+            account.addView(ui.relayStatus);
+            account.addView(ui.menuRow("我的设备", "查看并遥控同一账号的所有设备", () -> ui.open(Page.DEVICES)));
             if (!PlayerAccount.ORIGIN.isEmpty()) {
-                ui.content.addView(ui.menuRow("网页遥控", "在浏览器打开多端遥控",
+                account.addView(ui.menuRow("网页遥控", "在浏览器打开多端遥控",
                         () -> ui.loginFlow.openTidalBrowser(Uri.parse(PlayerAccount.ORIGIN))));
             }
-            android.widget.Switch lend = new android.widget.Switch(ui);
-            lend.setText("允许我的其他设备使用本机的 TIDAL、网易云登录和下载");
-            lend.setTextColor(INK);
-            lend.setChecked(ui.playback != null && ui.playback.lendTidal);
-            lend.setOnCheckedChangeListener((view, enabled) -> {
+            toggle(account, "允许其他设备借用音乐账号", ui.playback != null && ui.playback.lendTidal, (view, enabled) -> {
                 if (ui.playback != null) ui.playback.setLendTidal(enabled);
-            });
-            ui.content.addView(lend);
-            ui.content.addView(ui.text("开启后，同一播放器账号的设备遥控本机时，可以通过本机的 TIDAL 登录浏览、收藏，"
-                    + "读取本机网易云账号的每日推荐和歌单，并在本机下载和管理下载。它们拿不到本机的登录凭据。", 13, MUTED, false));
-            ui.content.addView(ui.menuRow("退出播放器账号", "退出播放器账号", this::playerAccountLogout));
+            }).setEnabled(ui.playback != null);
+            account.addView(ui.text("同一播放器账号的设备可借用本机登录，浏览 TIDAL 收藏、网易云推荐和歌单。登录凭据保存在本机。", 13, MUTED, false));
+            account.addView(ui.menuRow("退出播放器账号", "退出播放器账号", this::playerAccountLogout));
         }
-        ui.section("局域网遥控");
+        LinearLayout lan = ui.panel("局域网遥控", lanStatus());
         boolean remoteEnabled = ui.playback != null && !ui.playback.remoteLink().isEmpty();
-        ui.content.addView(ui.text(lanStatus(), 13, MUTED, false));
-        lanRemoteControls(ui.content);
+        lanRemoteControls(lan, true);
         if (remoteEnabled) {
-            android.widget.Switch routed = new android.widget.Switch(ui);
-            routed.setText("允许其他私有网段");
-            routed.setTextColor(INK);
-            routed.setChecked(ui.playback.remoteRoutedLan);
-            routed.setOnCheckedChangeListener((view, allowed) -> {
+            toggle(lan, "允许其他私有网段", ui.playback.remoteRoutedLan, (view, allowed) -> {
                 if (ui.playback != null) ui.playback.setRemoteRoutedLan(allowed);
             });
-            ui.content.addView(routed);
-            ui.content.addView(ui.text("电脑与手机在不同私有网段时，且网络允许互访，可打开此项。", 13, MUTED, false));
+            lan.addView(ui.text("适用于网络允许互访的不同私有网段。", 13, MUTED, false));
         }
-        ui.section("远程文件管理");
-        android.widget.Switch files = new android.widget.Switch(ui);
-        files.setText("允许遥控网页管理音乐文件");
-        files.setTextColor(INK);
-        files.setEnabled(ui.playback != null && ui.playback.localLibrary.hasFolders());
-        files.setChecked(ui.playback != null && ui.playback.remoteFiles);
-        files.setOnCheckedChangeListener((view, enabled) -> {
+        boolean hasFolders = ui.playback != null && ui.playback.localLibrary.hasFolders();
+        LinearLayout storage = ui.panel("远程文件管理", hasFolders
+                ? "已配对的局域网网页可浏览和上传音乐，同账号云端网页可浏览已授权目录。"
+                : "先在扫描目录中授权音乐文件夹，再开启网页文件管理。");
+        toggle(storage, "允许遥控网页管理音乐文件", ui.playback != null && ui.playback.remoteFiles, (view, enabled) -> {
             if (ui.playback != null) ui.playback.setRemoteFiles(enabled);
-        });
-        ui.content.addView(files);
-        ui.content.addView(ui.text("已配对的局域网网页可浏览和上传；登录同一播放器账号的云端网页只能浏览。管理范围仅限已授权的音乐目录。", 13, MUTED, false));
-        ui.content.addView(ui.menuRow("管理扫描目录", "管理扫描目录", ui.importExport::chooseFolders));
+        }).setEnabled(hasFolders);
+        storage.addView(ui.menuRow("管理标准音乐目录", "管理标准音乐库扫描目录", () -> ui.importExport.chooseFolders(false)));
+        storage.addView(ui.menuRow("管理古典音乐目录", "管理古典音乐馆扫描目录", () -> ui.importExport.chooseFolders(true)));
     }
 
     void playerAccountLogin() {
@@ -257,10 +271,16 @@ final class SettingsScreens {
         submit.setOnClickListener(view -> {
             String name = username.getText().toString().trim();
             String pass = password.getText().toString();
+            if (name.isEmpty() || pass.isEmpty()) {
+                EditText missing = name.isEmpty() ? username : password;
+                missing.setError(name.isEmpty() ? "请输入用户名" : "请输入密码");
+                missing.requestFocus();
+                return;
+            }
             submit.setEnabled(false);
             ui.worker.submit(() -> {
                 try {
-                    JSONObject account = PlayerAccount.login(name, pass);
+                    JSONObject account = PlayerAccount.login(ui, name, pass);
                     ui.runOnUiThread(() -> {
                         if (ui.isDestroyed() || ui.playback == null || !dialog.isShowing()) return;
                         try {
@@ -405,23 +425,16 @@ final class SettingsScreens {
 
     String lanStatus() {
         if (ui.playback == null) return "播放服务正在启动";
-        if (!ui.playback.remoteLink().isEmpty()) return "已开启 · 同一 Wi-Fi 下用浏览器打开下面的地址即可遥控";
+        if (!ui.playback.remoteLink().isEmpty()) return "已开启 · 同一 Wi-Fi 下可用浏览器打开遥控地址。";
         if (ui.playback.remoteRequested()) return ui.playback.remoteIssue();
-        return "已关闭 · 开启后，同一 Wi-Fi 下的电脑或手机用浏览器即可点歌、调音量、管理下载";
+        return "已关闭 · 开启后可在同一 Wi-Fi 下点歌、调音量和管理下载。";
     }
 
-    /** Switch, address, port and pairing options; used on the settings page and on 设备与连接. */
-    void lanRemoteControls(LinearLayout into) {
+    /** Both pages show the connection details. The device page also contains its configuration. */
+    private void lanRemoteControls(LinearLayout into, boolean configure) {
         if (ui.playback == null) return;
         boolean running = !ui.playback.remoteLink().isEmpty();
-        boolean wanted = ui.playback.remoteRequested();
-        android.widget.Switch power = new android.widget.Switch(ui);
-        power.setText("局域网遥控");
-        power.setTextColor(INK);
-        power.setTextSize(15);
-        power.setChecked(wanted);
-        power.setPadding(0, ui.dp(6), 0, ui.dp(6));
-        power.setOnCheckedChangeListener((view, on) -> {
+        toggle(into, "开启局域网遥控", ui.playback.remoteRequested(), (view, on) -> {
             if (ui.playback == null) return;
             if (on) {
                 try {
@@ -434,38 +447,38 @@ final class SettingsScreens {
             }
             ui.render();
         });
-        into.addView(power);
+        boolean codeRequired = LanRemote.codeRequired(lanSettings());
         if (running) {
-            TextView address = ui.text(ui.playback.remoteAddress(), 20, INK, true);
+            TextView address = ui.text(ui.playback.remoteAddress(), 17, INK, true);
             address.setTextIsSelectable(true);
             address.setPadding(0, ui.dp(2), 0, ui.dp(4));
             into.addView(address);
-            into.addView(ui.menuRow("复制遥控地址", "复制遥控地址", () -> ui.loginFlow.copyAuthorization(ui.playback.remoteLink())));
+            Button copyAddress = ui.secondary("复制遥控地址", () -> ui.loginFlow.copyAuthorization(ui.playback.remoteLink()));
+            if (codeRequired) {
+                TextView code = ui.text("配对码  " + ui.playback.remoteCode(), 17, INK, true);
+                code.setTextIsSelectable(true);
+                into.addView(code);
+                into.addView(ui.toolbar(copyAddress,
+                        ui.secondary("复制配对码", () -> ui.loginFlow.copyAuthorization(ui.playback.remoteCode()))));
+            } else {
+                into.addView(ui.toolbar(copyAddress));
+            }
         }
+        if (!configure) return;
         int port = LanRemote.port(lanSettings());
-        into.addView(ui.menuRow("端口 · " + (port == 0 ? "首次开启时自动分配" : port + "（固定不变）"),
+        into.addView(ui.menuRow("遥控端口 · " + (port == 0 ? "自动分配" : port),
                 "修改局域网遥控端口", this::editLanPort));
-        boolean codeRequired = LanRemote.codeRequired(lanSettings());
-        android.widget.Switch code = new android.widget.Switch(ui);
-        code.setText("需要配对码");
-        code.setTextColor(INK);
-        code.setChecked(codeRequired);
-        code.setOnCheckedChangeListener((view, on) -> {
+        toggle(into, "需要配对码", codeRequired, (view, on) -> {
             lanSettings().edit().putBoolean("require_code", on).commit();
             ui.render();
         });
-        into.addView(code);
         into.addView(ui.text(codeRequired
-                ? "浏览器首次打开时需输入下面的配对码。"
-                : "同一 Wi-Fi 下打开地址即可使用，无需配对码。在咖啡馆、酒店、公司等公共 Wi-Fi 时建议开启。",
-                12, MUTED, false));
+                ? "浏览器首次连接时需输入配对码。"
+                : "同一 Wi-Fi 下打开地址即可遥控。在公共网络上建议启用配对码。",
+                13, MUTED, false));
         if (running && codeRequired) {
-            TextView digits = ui.text(ui.playback.remoteCode(), 25, INK, true);
-            digits.setTextIsSelectable(true);
-            into.addView(digits);
-            into.addView(ui.menuRow("复制配对码", "复制配对码", () -> ui.loginFlow.copyAuthorization(ui.playback.remoteCode())));
-            into.addView(ui.menuRow("刷新认证码", "刷新认证码", () ->
-                    new AlertDialog.Builder(ui).setTitle("刷新认证码？")
+            into.addView(ui.menuRow("刷新配对码", "刷新配对码", () ->
+                    new AlertDialog.Builder(ui).setTitle("刷新配对码？")
                             .setMessage("已配对的浏览器需要用新码重新配对。")
                             .setNegativeButton("取消", null).setPositiveButton("刷新", (dialog, button) -> {
                                 try {
@@ -478,6 +491,47 @@ final class SettingsScreens {
         }
     }
 
+    private void editAppProxy() {
+        EditText input = new EditText(ui);
+        input.setSingleLine(true);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        input.setHint("socks5://192.168.1.10:1080");
+        input.setText(PlayerNetwork.endpoint(ui));
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), 0);
+        box.addView(input);
+        android.widget.CheckBox enabled = new android.widget.CheckBox(ui);
+        enabled.setText("启用应用内代理");
+        enabled.setChecked(PlayerNetwork.enabled(ui) || PlayerNetwork.endpoint(ui).isEmpty());
+        box.addView(enabled);
+        box.addView(ui.text("下载使用代理的音源", 14, MUTED, true));
+        android.widget.CheckBox tidal = new android.widget.CheckBox(ui);
+        tidal.setText("TIDAL");
+        tidal.setChecked(PlayerNetwork.downloadProxyEnabled(ui, "TIDAL"));
+        box.addView(tidal);
+        android.widget.CheckBox qobuz = new android.widget.CheckBox(ui);
+        qobuz.setText("Qobuz");
+        qobuz.setChecked(PlayerNetwork.downloadProxyEnabled(ui, "Qobuz"));
+        box.addView(qobuz);
+        AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("应用内代理")
+                .setMessage("输入 http://主机:端口 或 socks5://主机:端口。关闭代理会保留地址。下方的音源勾选只影响对应下载。")
+                .setView(box).setNegativeButton("取消", null).setPositiveButton("保存", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            try {
+                if (!PlayerNetwork.save(ui, input.getText().toString(), enabled.isChecked(), tidal.isChecked(), qobuz.isChecked())) {
+                    input.setError("保存失败，请重试");
+                    return;
+                }
+            } catch (IllegalArgumentException invalid) {
+                input.setError("请输入有效的 HTTP 或 SOCKS5 代理地址");
+                return;
+            }
+            dialog.dismiss();
+            ui.render();
+        });
+    }
+
     /** Set the port by hand (1024–65535); a running remote restarts on it. */
     void editLanPort() {
         EditText input = new EditText(ui);
@@ -488,32 +542,34 @@ final class SettingsScreens {
         LinearLayout box = ui.column();
         box.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), 0);
         box.addView(input);
-        new AlertDialog.Builder(ui).setTitle("局域网遥控端口")
+        AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("局域网遥控端口")
                 .setMessage("端口固定后，浏览器书签里的地址一直有效。若提示端口被占用，换一个即可。")
                 .setView(box)
                 .setNegativeButton("取消", null)
-                .setPositiveButton("保存", (dialog, which) -> {
-                    int port;
-                    try {
-                        port = Integer.parseInt(input.getText().toString().trim());
-                    } catch (NumberFormatException bad) {
-                        port = -1;
-                    }
-                    if (!LanRemote.setPort(lanSettings(), port)) {
-                        ui.toast("端口需在 " + LanRemote.MIN_PORT + " 到 " + LanRemote.MAX_PORT + " 之间");
-                        return;
-                    }
-                    if (ui.playback != null && ui.playback.remoteRequested()) {
-                        // Restart on the new port with the existing service methods.
-                        ui.playback.disableRemote();
-                        try {
-                            ui.playback.enableRemote();
-                            ui.toast("局域网遥控已改用端口 " + port);
-                        } catch (Exception problem) {
-                            ui.toast("端口 " + port + " 暂时无法使用：" + UiKit.readable(problem));
-                        }
-                    }
-                    ui.render();
-                }).show();
+                .setPositiveButton("保存", null).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            int port;
+            try {
+                port = Integer.parseInt(input.getText().toString().trim());
+            } catch (NumberFormatException bad) {
+                port = -1;
+            }
+            if (!LanRemote.setPort(lanSettings(), port)) {
+                input.setError("请输入 " + LanRemote.MIN_PORT + " 到 " + LanRemote.MAX_PORT + " 之间的端口号");
+                input.requestFocus();
+                return;
+            }
+            dialog.dismiss();
+            if (ui.playback != null && ui.playback.remoteRequested()) {
+                ui.playback.disableRemote();
+                try {
+                    ui.playback.enableRemote();
+                    ui.toast("局域网遥控已改用端口 " + port);
+                } catch (Exception problem) {
+                    ui.toast("端口 " + port + " 暂时无法使用：" + UiKit.readable(problem));
+                }
+            }
+            ui.render();
+        });
     }
 }

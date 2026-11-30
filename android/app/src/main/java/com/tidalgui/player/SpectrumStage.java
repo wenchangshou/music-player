@@ -34,12 +34,13 @@ final class SpectrumStage {
 
     SpectrumStage(MainActivity ui) {
         this.ui = ui;
-        barPaint.setColor(ListeningRoomColors.GOLD);
-        peakPaint.setColor(0xfff3e2c2);
-        basePaint.setColor(0x22ffffff);
     }
 
     void mount(FrameLayout stage) {
+        barPaint.setColor(ListeningRoomColors.GOLD);
+        peakPaint.setColor(ListeningRoomColors.SPECTRUM_PEAK);
+        basePaint.setColor(ListeningRoomColors.TRACK_BG);
+        gradientHeight = 0;
         view = new FrameLayout(ui);
         bars = new View(ui) {
             @Override protected void onDraw(Canvas canvas) {
@@ -170,7 +171,7 @@ final class SpectrumStage {
         if (gradientHeight != height) {
             gradientHeight = height;
             barPaint.setShader(new LinearGradient(0, top, 0, bottom,
-                    new int[] {0xfff6e7c8, ListeningRoomColors.GOLD, 0xff8c6230},
+                    new int[] {ListeningRoomColors.SPECTRUM_TOP, ListeningRoomColors.GOLD, ListeningRoomColors.SPECTRUM_BOTTOM},
                     new float[] {0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
         }
         float gap = ui.dp(3);

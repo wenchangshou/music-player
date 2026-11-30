@@ -34,6 +34,11 @@ final class AudioTags {
     final String composer;
     final String lyricist;
     final String producer;
+    final String work;
+    final String part;
+    final String conductor;
+    final String ensemble;
+    final String discSubtitle;
 
     AudioTags(DownloadTasks.Job job, byte[] cover) {
         title = job.title;
@@ -53,6 +58,11 @@ final class AudioTags {
         composer = job.composer;
         lyricist = job.lyricist;
         producer = job.producer;
+        work = job.work;
+        part = job.part;
+        conductor = job.conductor;
+        ensemble = job.ensemble;
+        discSubtitle = job.discSubtitle;
     }
 
     /** A stream that writes {@code target} with these tags; other formats pass through untouched. */
@@ -93,6 +103,12 @@ final class AudioTags {
         field(fields, "COMPOSER", composer);
         field(fields, "LYRICIST", lyricist);
         field(fields, "PRODUCER", producer);
+        field(fields, "WORK", work);
+        field(fields, "PART", part);
+        field(fields, "MOVEMENTNAME", part);
+        field(fields, "CONDUCTOR", conductor);
+        field(fields, "ENSEMBLE", ensemble);
+        field(fields, "DISCSUBTITLE", discSubtitle);
         littleEndian(comment, fields.size());
         for (byte[] entry : fields) {
             littleEndian(comment, entry.length);
@@ -145,11 +161,17 @@ final class AudioTags {
         if (date != null && date.length() >= 4) text(frames, "TYER", date.substring(0, 4));
         text(frames, "TCOM", composer);
         text(frames, "TEXT", lyricist);
+        text(frames, "TPE3", conductor);
+        text(frames, "TIT1", work);
+        text(frames, "TSST", discSubtitle);
         text(frames, "TCOP", copyright);
         text(frames, "TPUB", label);
         comment(frames, description);
         named(frames, "UPC", upc);
         named(frames, "PRODUCER", producer);
+        named(frames, "WORK", work);
+        named(frames, "PART", part);
+        named(frames, "ENSEMBLE", ensemble);
         if (cover != null) {
             ByteArrayOutputStream picture = new ByteArrayOutputStream();
             picture.write(0);
@@ -424,7 +446,15 @@ final class AudioTags {
                     if (header.length < 4) return notes;
                     int type = header[0] & 0x7f;
                     int length = ((header[1] & 0xff) << 16) | ((header[2] & 0xff) << 8) | (header[3] & 0xff);
-                    if (type == 4) parseVorbis(readUpTo(input, length), notes);
+                    if (type == 0 && length == 34) {
+                        byte[] info = readUpTo(input, length);
+                        if (info.length != length) return notes;
+                        int rate = (info[10] & 0xff) << 12 | (info[11] & 0xff) << 4 | (info[12] & 0xf0) >> 4;
+                        int depth = (((info[12] & 1) << 4) | (info[13] & 0xf0) >> 4) + 1;
+                        if (rate > 0 && depth >= 4) {
+                            notes.put("codec", "audio/flac").put("sampleRate", rate).put("bitDepth", depth);
+                        }
+                    } else if (type == 4) parseVorbis(readUpTo(input, length), notes);
                     else skip(input, length);
                     if ((header[0] & 0x80) != 0) return notes;
                 }
@@ -474,6 +504,10 @@ final class AudioTags {
             position += 10 + size;
             if ("TCOM".equals(id)) remember(notes, "COMPOSER", textValue(body));
             else if ("TEXT".equals(id)) remember(notes, "LYRICIST", textValue(body));
+            else if ("TPE3".equals(id)) remember(notes, "CONDUCTOR", textValue(body));
+            else if ("TIT1".equals(id) || "GRP1".equals(id)) remember(notes, "WORK", textValue(body));
+            else if ("MVNM".equals(id)) remember(notes, "PART", textValue(body));
+            else if ("TSST".equals(id)) remember(notes, "DISCSUBTITLE", textValue(body));
             else if ("TCOP".equals(id)) remember(notes, "COPYRIGHT", textValue(body));
             else if ("TPUB".equals(id)) remember(notes, "LABEL", textValue(body));
             else if ("COMM".equals(id)) remember(notes, "DESCRIPTION", commentValue(body));
@@ -490,6 +524,12 @@ final class AudioTags {
         String value = decode(encoding, body, Math.min(body.length, end + step), body.length);
         if ("UPC".equalsIgnoreCase(name)) remember(notes, "UPC", value);
         else if ("PRODUCER".equalsIgnoreCase(name)) remember(notes, "PRODUCER", value);
+        else if ("WORK".equalsIgnoreCase(name)) remember(notes, "WORK", value);
+        else if ("PART".equalsIgnoreCase(name) || "MOVEMENTNAME".equalsIgnoreCase(name) || "MOVEMENT".equalsIgnoreCase(name)) {
+            remember(notes, "PART", value);
+        } else if ("CONDUCTOR".equalsIgnoreCase(name)) remember(notes, "CONDUCTOR", value);
+        else if ("ENSEMBLE".equalsIgnoreCase(name) || "ORCHESTRA".equalsIgnoreCase(name)) remember(notes, "ENSEMBLE", value);
+        else if ("DISCSUBTITLE".equalsIgnoreCase(name)) remember(notes, "DISCSUBTITLE", value);
     }
 
     private static void remember(JSONObject notes, String key, String value) {
@@ -502,11 +542,18 @@ final class AudioTags {
                 : key.equals("UPC") ? "upc"
                 : key.equals("COMPOSER") ? "composer"
                 : key.equals("LYRICIST") ? "lyricist"
-                : key.equals("PRODUCER") ? "producer" : "";
+                : key.equals("PRODUCER") ? "producer"
+                : key.equals("WORK") || key.equals("CONTENTGROUP") ? "work"
+                : key.equals("PART") || key.equals("MOVEMENTNAME") || key.equals("MOVEMENT") ? "part"
+                : key.equals("CONDUCTOR") ? "conductor"
+                : key.equals("ENSEMBLE") || key.equals("ORCHESTRA") ? "ensemble"
+                : key.equals("DISCSUBTITLE") || key.equals("SETSUBTITLE") ? "disc_subtitle" : "";
         if (stored.isEmpty()) return;
         try {
             String have = notes.optString(stored);
-            if (!have.isEmpty() && ("description".equals(stored) || "label".equals(stored) || have.equals(value))) return;
+            if (!have.isEmpty() && ("description".equals(stored) || "label".equals(stored)
+                    || "work".equals(stored) || "part".equals(stored) || "disc_subtitle".equals(stored)
+                    || have.equals(value))) return;
             notes.put(stored, have.isEmpty() ? value : have + "、" + value);
         } catch (org.json.JSONException ignored) {}
     }
