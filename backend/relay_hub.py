@@ -61,13 +61,25 @@ class UnifiedRelayHub:
         candidates = [
             explicit,
             os.environ.get("LISTENING_ROOM_RELEASES_DIR", ""),
-            "/var/lib/tidal-relay/releases",
             str(self.data_dir / "releases"),
+            "/var/lib/tidal-relay/releases",
         ]
+        first_readable: Optional[Path] = None
         for cand in candidates:
             c = str(cand or "").strip()
-            if c and Path(c).is_dir():
-                return Path(c)
+            if not c:
+                continue
+            p = Path(c)
+            try:
+                if p.is_dir() and os.access(p, os.R_OK | os.X_OK):
+                    if (p / "latest.json").is_file():
+                        return p
+                    if first_readable is None:
+                        first_readable = p
+            except OSError:
+                continue
+        if first_readable is not None:
+            return first_readable
         fallback = self.data_dir / "releases"
         fallback.mkdir(parents=True, exist_ok=True)
         return fallback
