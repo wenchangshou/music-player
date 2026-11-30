@@ -73,6 +73,7 @@ BACKEND_MODS=(
   library_health.py
   archive_manager.py
   lyrics_ai.py
+  relay_hub.py
   central_bridge.py
   streaming_services.py
   album_labels.py

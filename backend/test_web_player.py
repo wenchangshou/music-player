@@ -1501,14 +1501,14 @@ def test_same_album_different_artists_grouped_together():
         res = mirror.query_local("dev1", {"category": 1, "offset": 0, "limit": 50})
         assert res["total"] == 2
         by_title = {g["title"]: g for g in res["groups"]}
-        assert by_title["波西米亚狂想曲"]["count"] == 3
-        assert by_title["波西米亚狂想曲"]["detail"] == "皇后乐队"
-        assert "bohemian rhapsody" in by_title["波西米亚狂想曲"]["id"]
-        assert by_title["欢乐与和平之歌"]["count"] == 4
-        assert "4 位艺人" in by_title["欢乐与和平之歌"]["detail"]
+        assert by_title["波西米亚狂想曲-Bohemian Rhapsody"]["count"] == 3
+        assert by_title["波西米亚狂想曲-Bohemian Rhapsody"]["detail"] == "皇后乐队"
+        assert "bohemian rhapsody" in by_title["波西米亚狂想曲-Bohemian Rhapsody"]["id"]
+        assert by_title["欢乐与和平之歌-Songs of Joy & Peace"]["count"] == 4
+        assert "4 位艺人" in by_title["欢乐与和平之歌-Songs of Joy & Peace"]["detail"]
 
         # Opening the merged album returns all tracks across artists in track order
-        opened = mirror.query_local("dev1", {"category": 1, "group": by_title["波西米亚狂想曲"]["id"], "limit": 50})
+        opened = mirror.query_local("dev1", {"category": 1, "group": by_title["波西米亚狂想曲-Bohemian Rhapsody"]["id"], "limit": 50})
         assert [t["id"] for t in opened["tracks"]] == [-1, -2, -3]
     finally:
         mirror.close()
@@ -1831,4 +1831,85 @@ def test_ai_lyrics_translation_cache_merge_and_retranslate():
         finally:
             if engine.central:
                 engine.central.stop_worker()
+            store.close()
+
+
+def test_unified_sso_relay_hub_and_android_ota():
+    import hashlib
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        store = NetworkLibraryStore(td / "data")
+        engine = WebPlayerEngine(store, td / "data")
+        # Create a fake Android OTA release inside relay_hub.releases
+        apk_bytes = b"PK\x03\x04fake-apk-content-for-ota-test"
+        apk_sha = hashlib.sha256(apk_bytes).hexdigest()
+        (engine.relay_hub.releases / f"tidal-145-{apk_sha[:16]}.apk").write_bytes(apk_bytes)
+        (engine.relay_hub.releases / "latest.json").write_text(
+            json.dumps({"versionCode": 145, "versionName": "0.7.35", "sha256": apk_sha, "size": len(apk_bytes)}),
+            encoding="utf-8",
+        )
+
+        httpd = WebPlayerHTTPServer(("127.0.0.1", 0), engine)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+
+        def post_json(path, payload, token="", extra_headers=None):
+            hdrs = {"Content-Type": "application/json", **(extra_headers or {})}
+            if token:
+                hdrs["Authorization"] = f"Bearer {token}"
+            req = urllib.request.Request(f"{base}{path}", data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST")
+            return json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+
+        def get_json(path, token=""):
+            hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+            req = urllib.request.Request(f"{base}{path}", headers=hdrs)
+            return json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+
+        try:
+            # 1. Setup single SSO admin account
+            admin = post_json("/account/setup", {"username": "owner", "password": "password123"})
+            # 2. Home Server logs into the SAME SSO account with platform=desktop
+            home = post_json("/account/login", {
+                "username": "owner", "password": "password123",
+                "platform": "desktop", "name": "家庭无损主机", "device_uid": "home-server-uid-01",
+            })
+            assert home["id"] and home["key"] and home["username"] == "owner"
+
+            # 3. Home Server heartbeats via /device/poll & syncs mirror via /device/library-sync
+            poll0 = post_json(
+                "/device/poll",
+                {"state": {"playing": True, "index": 0, "queue": [{"title": "Moonlight", "artist": "Beethoven"}], "version": "2.0"}},
+                token=home["key"],
+                extra_headers={"X-Device-ID": home["id"]},
+            )
+            assert isinstance(poll0, dict)
+
+            # 4. Web/Android SSO client lists online devices via /api/devices
+            devs = get_json("/api/devices", token=admin["key"])
+            home_entry = next((d for d in devs["devices"] if d["id"] == home["id"]), None)
+            assert home_entry is not None and home_entry["online"] is True
+            assert home_entry["nowPlaying"]["title"] == "Moonlight"
+
+            # 5. Controller sends remote command via /api/control?device=<id>, device polls & returns receipt
+            queued = post_json(f"/api/control?device={home['id']}", {"op": "toggle"}, token=admin["key"])
+            assert queued["queued"] is True and queued["id"]
+            poll1 = post_json("/device/poll", {"state": {"playing": False}}, token=home["key"], extra_headers={"X-Device-ID": home["id"]})
+            assert poll1["id"] == queued["id"] and poll1["command"]["op"] == "toggle"
+            post_json("/device/receipt", {"id": queued["id"], "ok": True, "playing": False}, token=home["key"], extra_headers={"X-Device-ID": home["id"]})
+            rcpt = get_json(f"/api/receipt?device={home['id']}&command={queued['id']}", token=admin["key"])
+            assert rcpt["ok"] is True
+
+            # 6. Android OTA endpoints served natively by unified backend
+            ota_meta = get_json("/updates/android/latest.json")
+            assert ota_meta["versionCode"] == 145
+            apk_resp = urllib.request.urlopen(f"{base}/updates/android/apk?version=145&sha256={apk_sha}").read()
+            assert apk_resp == apk_bytes
+        finally:
+            if engine.central:
+                engine.central.stop_worker()
+            httpd.shutdown()
+            httpd.server_close()
+            engine.relay_hub.close()
             store.close()

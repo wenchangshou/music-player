@@ -39,6 +39,7 @@ from collections import deque
 from library_health import LibraryHealthService
 from lyrics_ai import LyricsAiTranslator
 from peq_service import PeqService
+from relay_hub import UnifiedRelayHub
 from contextlib import closing as _closing
 from download_manager import MultiTargetDownloadManager
 from network_sources import DEVICE_ID, NetworkLibraryStore
@@ -764,19 +765,28 @@ class WebAuthManager:
         res["permissions"] = self.get_user_permissions(uname, role="admin")
         return res
 
-    def login(self, username: str, password: str, client_name: str = "Web Browser", address: str = "127.0.0.1") -> dict:
+    def login(
+        self,
+        username: str,
+        password: str,
+        client_name: str = "Web Browser",
+        address: str = "127.0.0.1",
+        platform: str = "web",
+        device_uid: str = "",
+    ) -> dict:
         uname = (username or "").strip().lower()
         cname = (client_name or "Web Browser").strip()[:80] or "Web Browser"
+        plat = platform if platform in ("web", "android", "desktop") else "web"
         if not uname or not password:
             raise PermissionError("请输入用户名和密码")
         if not self.has_local_users():
             raise PermissionError("尚未初始化管理员账号，请先完成首次管理员注册")
         if self.is_user_disabled(uname):
             raise PermissionError("该账号已被管理员停用")
-        res = self.accounts.login(
-            {"username": uname, "password": password, "platform": "web", "name": cname},
-            address,
-        )
+        login_payload = {"username": uname, "password": password, "platform": plat, "name": cname}
+        if device_uid:
+            login_payload["device_uid"] = str(device_uid).strip()[:64]
+        res = self.accounts.login(login_payload, address)
         role = self.get_user_role(uname)
         res["role"] = role
         res["isAdmin"] = role == "admin"
@@ -896,6 +906,7 @@ class WebPlayerEngine:
             execute_ai_fn=lambda payload: self._execute_ai_completion(payload),
             error_cls=APIError,
         )
+        self.relay_hub = UnifiedRelayHub(self.auth.accounts, self.store.data_dir, error_cls=APIError)
 
         # Initialize default headless session (used only by MCP / CentralRelayBridge)
         self._get_session_locked(self.DEFAULT_SESSION_KEY)
@@ -1965,6 +1976,7 @@ class WebPlayerEngine:
             "cache": storage["audioCache"],
             "storage": storage,
             "centralRelay": self.central.status() if self.central else None,
+            "relayHub": self.relay_hub.summary(),
             "aiConfig": self._handle_ai_config({}),
             "mcp": {
                 "token": self.mcp_token,
@@ -3605,7 +3617,56 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if path in ("/updates/android/latest.json", "/updates/android/apk"):
+            self._serve_android_ota(path, query, head_only=head_only)
+            return
+
+        if path in ("/device/android/latest", "/device/android/apk"):
+            try:
+                dev = self.engine.relay_hub.device_for_token(
+                    self.headers.get("X-Device-ID", ""),
+                    self.headers.get("Authorization", ""),
+                )
+                if dev.platform != "android":
+                    raise APIError(403, "仅限 Android 设备访问")
+            except APIError as err:
+                self._send_json(err.status, {"error": str(err)})
+                return
+            self._serve_android_ota(path, query, head_only=head_only)
+            return
+
+        if path in ("/classic", "/classic/"):
+            html = (self.engine.assets_dir / "index.html").read_bytes()
+            html = html.replace(b"<html ", b'<html data-web-player="1" ', 1)
+            if b'data-web-player="1"' not in html:
+                html = html.replace(b"<html>", b'<html data-web-player="1">', 1)
+            if self.engine.auth.verify_headers(self.headers) is None:
+                html = html.replace(b"<body>", b'<body class="cloud-locked">', 1)
+                html = html.replace(b'id="adminPanel" hidden', b'id="adminPanel"', 1)
+            self._send_bytes(200, "text/html; charset=utf-8", html, cache="no-cache")
+            return
+
+        if path in ("/app", "/app/"):
+            dist_html = self.engine.admin_assets_dir / "dist" / "index.html"
+            if dist_html.is_file():
+                html = dist_html.read_bytes()
+                html = html.replace(b"<html ", b'<html data-web-player="1" ', 1)
+                if self.engine.auth.verify_headers(self.headers) is None:
+                    html = html.replace(b"<body>", b'<body class="cloud-locked">', 1)
+                self._send_bytes(200, "text/html; charset=utf-8", html, cache="no-cache")
+                return
+
         if path in ("/", "/index.html"):
+            dist_html = self.engine.admin_assets_dir / "dist" / "index.html"
+            if dist_html.is_file():
+                html = dist_html.read_bytes()
+                html = html.replace(b"<html ", b'<html data-web-player="1" ', 1)
+                if b'data-web-player="1"' not in html:
+                    html = html.replace(b"<html>", b'<html data-web-player="1">', 1)
+                if self.engine.auth.verify_headers(self.headers) is None:
+                    html = html.replace(b"<body>", b'<body class="cloud-locked">', 1)
+                self._send_bytes(200, "text/html; charset=utf-8", html, cache="no-cache")
+                return
             html = (self.engine.assets_dir / "index.html").read_bytes()
             # Stamp data-web-player="1" onto <html> so browser audio engine activates immediately
             html = html.replace(b"<html ", b'<html data-web-player="1" ', 1)
@@ -3695,6 +3756,22 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.engine.build_admin_overview(current_user=str(admin_sess.get("username") or "")))
             return
 
+        if path == "/account/me":
+            auth_sess = self._require_web_auth()
+            if not auth_sess:
+                return
+            self._send_json(
+                200,
+                {
+                    "username": str(auth_sess.get("username") or ""),
+                    "id": str(auth_sess.get("id") or ""),
+                    "role": str(auth_sess.get("role") or "user"),
+                    "isAdmin": bool(auth_sess.get("isAdmin")),
+                    "permissions": auth_sess.get("permissions"),
+                },
+            )
+            return
+
         if path == "/account/bootstrap":
             sess = self.engine.auth.verify_headers(self.headers)
             self._send_json(
@@ -3720,8 +3797,34 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
             skey = self._session_key_for(auth_sess, query)
             uname = str(auth_sess.get("username") or "")
 
+            if path == "/api/devices":
+                self._send_json(
+                    200,
+                    self.engine.relay_hub.list_devices(uname, current_session_id=str(auth_sess.get("id") or "")),
+                )
+                return
+
+            if path == "/api/receipt":
+                target_dev_id = query.get("device", [""])[0].strip()
+                cmd_id = query.get("command", [""])[0].strip()
+                wait_flag = query.get("wait", ["0"])[0] == "1"
+                try:
+                    dev = self.engine.relay_hub.target_device_for_user(uname, target_dev_id)
+                    self._send_json(200, self.engine.relay_hub.receipt(dev, cmd_id, wait=wait_flag))
+                except APIError as err:
+                    self._send_json(err.status, {"error": str(err)})
+                return
+
             if path == "/api/state":
+                target_dev_id = query.get("device", [""])[0].strip()
                 slim = query.get("slim", ["0"])[0] == "1"
+                if target_dev_id:
+                    try:
+                        dev = self.engine.relay_hub.target_device_for_user(uname, target_dev_id)
+                        self._send_json(200, self.engine.relay_hub.snapshot(dev, slim=slim))
+                    except APIError as err:
+                        self._send_json(err.status, {"error": str(err)})
+                    return
                 self._send_json(200, self.engine.build_state(slim=slim, session_key=skey, username=uname))
                 return
 
@@ -3765,7 +3868,7 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/artwork/ext":
-                raw_u = query.get("u", [""])[0].strip()
+                raw_u = (query.get("u", [""])[0] or query.get("url", [""])[0]).strip()
                 sp_u = urlsplit(raw_u)
                 if sp_u.scheme not in ("http", "https") or sp_u.hostname not in ("resources.tidal.com", "static.qobuz.com"):
                     self._send_bytes(403, "text/plain", b"forbidden host", cache="no-store")
@@ -3838,14 +3941,54 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(404, {"error": "Not found"})
 
+    def _serve_android_ota(self, path: str, query: dict, head_only: bool = False):
+        if path.endswith(".json") or path.endswith("/latest"):
+            meta = self.engine.relay_hub.latest_release_manifest()
+            if not meta:
+                self._send_json(404, {"error": "暂无已发布的 Android 安装包"})
+                return
+            self._send_json(200, meta)
+            return
+        apk = self.engine.relay_hub.resolve_apk_file(
+            version=query.get("version", [""])[0],
+            sha256=query.get("sha256", [""])[0],
+        )
+        if not apk or not apk.is_file():
+            self._send_json(404, {"error": "安装包不存在"})
+            return
+        size = apk.stat().st_size
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.android.package-archive")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition", f'attachment; filename="{apk.name}"')
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            if not head_only:
+                with open(apk, "rb") as fh:
+                    while True:
+                        chunk = fh.read(262144)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_POST(self):
         parsed = urlsplit(self.path)
         path = parsed.path
         length = int(self.headers.get("Content-Length") or 0)
-        if length > 4 * 1024 * 1024:
+        max_len = 16 * 1024 * 1024 if path == "/device/library-sync" else 4 * 1024 * 1024
+        if length > max_len:
             self._send_json(413, {"error": "请求体过大"})
             return
         raw_body = self.rfile.read(length) if length > 0 else b"{}"
+        if raw_body and (self.headers.get("Content-Encoding") or "").lower() == "gzip":
+            try:
+                raw_body = gzip.decompress(raw_body)
+            except Exception:
+                self._send_json(400, {"error": "无效 gzip 请求体"})
+                return
         try:
             body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
         except Exception:
@@ -3869,12 +4012,14 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
             uname = str(body.get("username") or "").strip()
             pw = str(body.get("password") or "")
             cname = str(body.get("name") or "Web Browser").strip()
+            plat = str(body.get("platform") or "web").strip().lower()
+            duid = str(body.get("device_uid") or "").strip()
             client_ip = (self.headers.get("X-Real-IP") or self.client_address[0] or "127.0.0.1").split(",")[0].strip()
             try:
                 if path == "/account/setup":
                     res = self.engine.auth.setup_first_admin(uname, pw, client_name=cname, address=client_ip)
                 else:
-                    res = self.engine.auth.login(uname, pw, client_name=cname, address=client_ip)
+                    res = self.engine.auth.login(uname, pw, client_name=cname, address=client_ip, platform=plat, device_uid=duid)
                 is_https = (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
                 cookie = f"{WebAuthManager.COOKIE_NAME}={res['key']}; Path=/; Max-Age=7776000; HttpOnly; SameSite=Lax"
                 if is_https:
@@ -3901,6 +4046,50 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
             self.engine.auth.logout_headers(self.headers)
             cookie = f"{WebAuthManager.COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
             self._send_json(200, {"ok": True}, extra_headers={"Set-Cookie": cookie})
+            return
+
+        if path == "/account/logout-others":
+            auth_sess = self._require_web_auth()
+            if not auth_sess:
+                return
+            self._send_json(
+                200,
+                self.engine.relay_hub.revoke_other_devices(
+                    str(auth_sess.get("username") or ""),
+                    str(auth_sess.get("id") or ""),
+                ),
+            )
+            return
+
+        if path == "/account/remove-device":
+            auth_sess = self._require_web_auth()
+            if not auth_sess:
+                return
+            try:
+                res = self.engine.relay_hub.revoke_device(
+                    str(auth_sess.get("username") or ""),
+                    str(body.get("id") or ""),
+                    drop_mirror=True,
+                )
+                self._send_json(200, res)
+            except APIError as err:
+                self._send_json(err.status, {"error": str(err)})
+            return
+
+        if path in ("/device/poll", "/device/receipt", "/device/library-sync"):
+            try:
+                dev = self.engine.relay_hub.device_for_token(
+                    self.headers.get("X-Device-ID", ""),
+                    self.headers.get("Authorization", ""),
+                )
+                if path == "/device/poll":
+                    self._send_json(200, self.engine.relay_hub.poll(dev, body))
+                elif path == "/device/receipt":
+                    self._send_json(200, self.engine.relay_hub.report_receipt(dev, body))
+                else:
+                    self._send_json(200, self.engine.relay_hub.library_sync(dev, body))
+            except APIError as err:
+                self._send_json(err.status, {"error": str(err)})
             return
 
         if path == "/api/pair":
@@ -3959,6 +4148,18 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/control":
             auth_sess = self._require_web_auth()
             if not auth_sess:
+                return
+            query = parse_qs(parsed.query)
+            target_dev_id = query.get("device", [""])[0].strip()
+            if target_dev_id:
+                try:
+                    dev = self.engine.relay_hub.target_device_for_user(
+                        str(auth_sess.get("username") or ""),
+                        target_dev_id,
+                    )
+                    self._send_json(200, self.engine.relay_hub.control(dev, body))
+                except APIError as err:
+                    self._send_json(err.status, {"error": str(err)})
                 return
             skey = self._session_key_for(auth_sess)
             try:
