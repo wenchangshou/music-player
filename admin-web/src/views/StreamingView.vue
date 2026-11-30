@@ -1,0 +1,550 @@
+<template>
+  <div>
+    <div class="page-header">
+      <div>
+        <h2>流媒体平台与海外代理</h2>
+        <p>仅 TIDAL 与 Qobuz 经由海外代理访问；网易云音乐、WebDAV 及局域网 SMB 自动保持国内直连。</p>
+      </div>
+      <n-button secondary :loading="loading" @click="loadStatus">刷新状态</n-button>
+    </div>
+
+    <!-- Overseas Proxy -->
+    <n-card title="🌐 海外网络代理（TIDAL / Qobuz 专用）" size="small" style="margin-bottom: 16px">
+      <template #header-extra>
+        <n-switch v-model:value="proxyEnabled">
+          <template #checked>已启用</template>
+          <template #unchecked>直连</template>
+        </n-switch>
+      </template>
+      <n-space wrap align="center">
+        <n-input
+          v-model:value="proxyUrl"
+          placeholder="http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080"
+          style="width: 380px; max-width: 100%"
+        />
+        <n-button secondary :loading="testingProxy" @click="testProxy">测试连通性</n-button>
+        <n-button type="primary" :loading="savingProxy" @click="saveProxy">保存代理</n-button>
+      </n-space>
+      <n-alert
+        v-if="proxyMsg"
+        :type="proxyMsg.ok ? 'success' : 'warning'"
+        :bordered="false"
+        style="margin-top: 10px"
+      >
+        {{ proxyMsg.text }}
+      </n-alert>
+    </n-card>
+
+    <div class="two-col-grid" style="margin-bottom: 16px">
+      <!-- TIDAL -->
+      <n-card title="TIDAL · Max Hi-Res 无损" size="small">
+        <template #header-extra>
+          <n-tag :type="status?.tidal?.loggedIn ? 'success' : 'default'" size="small" round :bordered="false">
+            {{
+              status?.tidal?.loggedIn
+                ? `✓ ${status.tidal.username || status.tidal.userId || "已登录"} (${status.tidal.country || "Global"})`
+                : "未登录"
+            }}
+          </n-tag>
+        </template>
+
+        <n-space style="margin-bottom: 10px">
+          <n-button type="primary" size="small" :loading="tidalStarting" @click="startTidalDevice">
+            扫码 / 设备码网页授权
+          </n-button>
+          <n-button v-if="status?.tidal?.loggedIn" size="small" type="error" secondary @click="logoutTidal">
+            退出登录
+          </n-button>
+        </n-space>
+
+        <div v-if="tidalDevice" class="qr-box">
+          <img :src="`/api/qr?data=${encodeURIComponent(tidalDevice.verificationUri)}&t=${tidalQrTs}`" class="qr-img" alt="TIDAL QR" />
+          <div style="flex: 1; min-width: 160px; font-size: 12.5px; line-height: 1.65">
+            <div>
+              打开：<a :href="tidalDevice.verificationUri" target="_blank" rel="noopener" style="color: #e5b869">{{
+                tidalDevice.verificationUri
+              }}</a>
+            </div>
+            <div>
+              设备授权码：<strong style="font-size: 16px; color: #e5b869; letter-spacing: 1px">{{ tidalDevice.userCode }}</strong>
+            </div>
+            <div style="opacity: 0.7">{{ tidalPollText }}</div>
+          </div>
+        </div>
+
+        <n-collapse style="margin-top: 10px">
+          <n-collapse-item title="高级：手动粘贴 Access Token / Refresh Token" name="tidal-token">
+            <n-space vertical :size="8">
+              <n-input v-model:value="tidalAccess" type="password" size="small" placeholder="TIDAL Access Token" />
+              <n-input
+                v-model:value="tidalRefresh"
+                type="password"
+                size="small"
+                placeholder="Refresh Token（可选，用于自动续期与 24-bit Max）"
+              />
+              <n-button size="small" secondary @click="saveTidalToken">验证并保存 Token</n-button>
+            </n-space>
+          </n-collapse-item>
+        </n-collapse>
+      </n-card>
+
+      <!-- NetEase -->
+      <n-card title="网易云音乐 · 黑胶 VIP / 母带" size="small">
+        <template #header-extra>
+          <n-tag :type="status?.netease?.loggedIn ? 'success' : 'default'" size="small" round :bordered="false">
+            {{ status?.netease?.loggedIn ? `✓ ${status.netease.nickname || "已登录"}` : "免登推荐 · 未绑 VIP" }}
+          </n-tag>
+        </template>
+
+        <n-space style="margin-bottom: 10px">
+          <n-button type="primary" size="small" :loading="neStarting" @click="startNeteaseQr">
+            网易云 App 扫码登录
+          </n-button>
+          <n-button v-if="status?.netease?.loggedIn" size="small" type="error" secondary @click="logoutNetease">
+            退出登录
+          </n-button>
+        </n-space>
+
+        <div v-if="neQr" class="qr-box">
+          <img :src="neQr.img" class="qr-img" alt="NetEase QR" />
+          <div style="flex: 1; min-width: 160px; font-size: 12.5px; line-height: 1.65">
+            <strong>请用手机「网易云音乐」扫一扫</strong>
+            <div style="opacity: 0.7; margin-top: 4px">{{ nePollText }}</div>
+          </div>
+        </div>
+
+        <n-collapse style="margin-top: 10px">
+          <n-collapse-item title="高级：手动粘贴 MUSIC_U Cookie" name="ne-cookie">
+            <n-space>
+              <n-input v-model:value="neCookie" type="password" size="small" placeholder="MUSIC_U=... 或完整 Cookie" style="width: 280px" />
+              <n-button size="small" secondary @click="saveNeteaseCookie">保存 Cookie</n-button>
+            </n-space>
+          </n-collapse-item>
+        </n-collapse>
+      </n-card>
+    </div>
+
+    <!-- Qobuz Multi-Account Pool -->
+    <n-card title="🎯 Qobuz · Studio 多账号防封轮询池" size="small">
+      <template #header-extra>
+        <n-space align="center">
+          <n-tag :type="qobuzAccounts.length ? 'success' : 'default'" size="small" round :bordered="false">
+            {{ qobuzAccounts.length ? `✓ ${status?.qobuz?.activeCount ?? 0} / ${qobuzAccounts.length} 可用` : "未配置号池" }}
+          </n-tag>
+          <n-button v-if="hasDeadQobuz" size="tiny" secondary type="warning" @click="purgeDeadQobuz">清理失效号</n-button>
+          <n-button v-if="qobuzAccounts.length" size="tiny" secondary type="error" @click="clearQobuzPool">清空号池</n-button>
+        </n-space>
+      </template>
+
+      <n-data-table
+        v-if="qobuzAccounts.length"
+        :columns="qobuzColumns"
+        :data="qobuzAccounts"
+        size="small"
+        :bordered="false"
+        :pagination="false"
+        style="margin-bottom: 14px"
+      />
+
+      <div class="qobuz-add-box">
+        <n-space justify="space-between" align="center" wrap style="margin-bottom: 8px">
+          <strong style="font-size: 13px; color: #e5b869">➕ 添加 Qobuz 账号入池（支持每行一个批量粘贴）</strong>
+          <n-space :size="8">
+            <n-button
+              tag="a"
+              size="tiny"
+              secondary
+              href="https://www.qobuz.com/signin/oauth?ext_app_id=798273057&redirect_url=https%3A%2F%2Fplay.qobuz.com%2Fdiscover"
+              target="_blank"
+            >
+              1. 打开 Qobuz 登录 ↗
+            </n-button>
+            <n-button size="tiny" secondary @click="copyQobuzExtractor">2. 复制 Console 提取命令</n-button>
+          </n-space>
+        </n-space>
+        <n-space vertical :size="8">
+          <n-input
+            v-model:value="qobuzTokenInput"
+            type="textarea"
+            :rows="3"
+            placeholder="在此粘贴 localuser JSON 或 X-User-Auth-Token（支持每行一个批量导入，不会覆盖已有账号）"
+          />
+          <n-space justify="end">
+            <n-button type="primary" :loading="addingQobuz" @click="addQobuzAccounts">+ 验证并加入轮询池</n-button>
+          </n-space>
+        </n-space>
+      </div>
+    </n-card>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, h, onMounted, onUnmounted, ref } from "vue";
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NCollapse,
+  NCollapseItem,
+  NDataTable,
+  NInput,
+  NSpace,
+  NSwitch,
+  NTag,
+  useDialog,
+  useMessage,
+  type DataTableColumns,
+} from "naive-ui";
+import { callControl } from "../api/client";
+import { useAdminStore } from "../stores/admin";
+import type { QobuzAccountItem, StreamingStatus } from "../types/api";
+
+const store = useAdminStore();
+const message = useMessage();
+const dialog = useDialog();
+
+const loading = ref(false);
+const status = ref<StreamingStatus | null>(store.overview?.streaming ?? null);
+
+// Proxy
+const proxyEnabled = ref(false);
+const proxyUrl = ref("");
+const testingProxy = ref(false);
+const savingProxy = ref(false);
+const proxyMsg = ref<{ ok: boolean; text: string } | null>(null);
+
+// TIDAL
+const tidalStarting = ref(false);
+const tidalDevice = ref<{ verificationUri: string; userCode: string } | null>(null);
+const tidalQrTs = ref(Date.now());
+const tidalPollText = ref("");
+const tidalAccess = ref("");
+const tidalRefresh = ref("");
+let tidalTimer: ReturnType<typeof setInterval> | null = null;
+
+// NetEase
+const neStarting = ref(false);
+const neQr = ref<{ img: string } | null>(null);
+const nePollText = ref("");
+const neCookie = ref("");
+let neTimer: ReturnType<typeof setInterval> | null = null;
+
+// Qobuz
+const qobuzTokenInput = ref("");
+const addingQobuz = ref(false);
+
+const qobuzAccounts = computed(() => status.value?.qobuz?.accounts ?? []);
+const hasDeadQobuz = computed(() => qobuzAccounts.value.some((a) => a.status && a.status !== "active"));
+
+const qobuzColumns: DataTableColumns<QobuzAccountItem> = [
+  { title: "#", key: "idx", width: 45, render: (_r, i) => `#${i + 1}` },
+  {
+    title: "账号",
+    key: "name",
+    render: (r) =>
+      h("div", [
+        h("strong", r.name || r.id),
+        h("div", { style: "font-size:11.5px; opacity:0.65" }, `${r.label || "Studio"} · ${r.country || "-"} ${r.hires ? "· Hi-Res" : ""}`),
+      ]),
+  },
+  {
+    title: "状态",
+    key: "status",
+    width: 110,
+    render: (r) => {
+      const ok = r.status === "active" || !r.status;
+      return h(
+        NTag,
+        { size: "tiny", type: ok ? "success" : "warning", bordered: false },
+        { default: () => (ok ? "正常" : r.cooldownLeft > 0 ? `冷却 ${r.cooldownLeft}s` : r.status) }
+      );
+    },
+  },
+  { title: "已调用", key: "usedCount", width: 80, render: (r) => `${r.usedCount ?? 0} 次` },
+  {
+    title: "备注 / 错误",
+    key: "lastError",
+    ellipsis: { tooltip: true },
+    render: (r) => r.lastError || "-",
+  },
+  {
+    title: "操作",
+    key: "actions",
+    width: 80,
+    render: (r) =>
+      h(
+        NButton,
+        { size: "tiny", secondary: true, type: "error", onClick: () => removeQobuzAccount(r.id) },
+        { default: () => "移除" }
+      ),
+  },
+];
+
+function applyStatus(st: StreamingStatus) {
+  status.value = st;
+  proxyEnabled.value = Boolean(st.proxy?.enabled);
+  proxyUrl.value = st.proxy?.url || "";
+  if (st.tidal?.loggedIn) tidalDevice.value = null;
+  if (st.netease?.loggedIn) neQr.value = null;
+  if (store.overview) store.overview.streaming = st;
+}
+
+function stopPolls() {
+  if (tidalTimer) { clearInterval(tidalTimer); tidalTimer = null; }
+  if (neTimer) { clearInterval(neTimer); neTimer = null; }
+}
+
+async function loadStatus() {
+  loading.value = true;
+  try {
+    const st = await callControl<StreamingStatus>("streaming-auth", { action: "status" });
+    applyStatus(st);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "获取流媒体状态失败");
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function testProxy() {
+  testingProxy.value = true;
+  proxyMsg.value = null;
+  try {
+    const u = proxyUrl.value.trim();
+    const res = await callControl<{ proxy: string; results: Record<string, { ok: boolean; ms?: number; error?: string }> }>(
+      "streaming-auth",
+      { action: "test-proxy", url: u, enabled: proxyEnabled.value || Boolean(u) }
+    );
+    const parts = Object.entries(res.results || {}).map(([k, v]) => (v.ok ? `${k}: ✓ ${v.ms}ms` : `${k}: ✕ ${v.error || "失败"}`));
+    const allOk = Object.values(res.results || {}).every((v) => v.ok);
+    proxyMsg.value = { ok: allOk, text: `测试完成 (${res.proxy}) — ${parts.join(" | ")}` };
+  } catch (err) {
+    proxyMsg.value = { ok: false, text: err instanceof Error ? err.message : "代理测试失败" };
+  } finally {
+    testingProxy.value = false;
+  }
+}
+
+async function saveProxy() {
+  savingProxy.value = true;
+  try {
+    const u = proxyUrl.value.trim();
+    if (u && !proxyEnabled.value) proxyEnabled.value = true;
+    const res = await callControl<{ status: StreamingStatus }>("streaming-auth", {
+      action: "save-proxy",
+      enabled: proxyEnabled.value,
+      url: u,
+    });
+    applyStatus(res.status);
+    message.success("海外代理设置已保存");
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "保存代理失败");
+  } finally {
+    savingProxy.value = false;
+  }
+}
+
+async function startTidalDevice() {
+  stopPolls();
+  tidalStarting.value = true;
+  try {
+    const res = await callControl<{ verificationUri: string; userCode: string }>("streaming-auth", {
+      action: "tidal-device-start",
+    });
+    tidalDevice.value = res;
+    tidalQrTs.value = Date.now();
+    tidalPollText.value = "请扫码或打开上方链接确认授权，自动检测中…";
+    tidalTimer = setInterval(async () => {
+      try {
+        const p = await callControl<{ pending?: boolean; status?: StreamingStatus }>("streaming-auth", {
+          action: "tidal-device-poll",
+        });
+        if (!p.pending && p.status) {
+          stopPolls();
+          applyStatus(p.status);
+          message.success("TIDAL 账号授权成功！");
+        }
+      } catch (err) {
+        stopPolls();
+        tidalPollText.value = err instanceof Error ? err.message : "授权终止";
+      }
+    }, 3500);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "获取 TIDAL 设备码失败");
+  } finally {
+    tidalStarting.value = false;
+  }
+}
+
+async function saveTidalToken() {
+  try {
+    const res = await callControl<{ status: StreamingStatus }>("streaming-auth", {
+      action: "tidal-token",
+      accessToken: tidalAccess.value.trim(),
+      refreshToken: tidalRefresh.value.trim(),
+    });
+    tidalAccess.value = "";
+    tidalRefresh.value = "";
+    applyStatus(res.status);
+    message.success("TIDAL Token 登录成功");
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "TIDAL 登录失败");
+  }
+}
+
+async function logoutTidal() {
+  const res = await callControl<{ status: StreamingStatus }>("streaming-auth", { action: "tidal-logout" });
+  applyStatus(res.status);
+  message.info("已退出 TIDAL 账号");
+}
+
+async function startNeteaseQr() {
+  stopPolls();
+  neStarting.value = true;
+  try {
+    const res = await callControl<{ qrImg?: string; qrUrl?: string }>("streaming-auth", { action: "netease-qr-start" });
+    neQr.value = { img: res.qrImg || `/api/qr?data=${encodeURIComponent(res.qrUrl || "")}&t=${Date.now()}` };
+    nePollText.value = "等待网易云音乐 App 扫码确认…";
+    neTimer = setInterval(async () => {
+      try {
+        const p = await callControl<{ pending?: boolean; code?: number; status?: StreamingStatus }>("streaming-auth", {
+          action: "netease-qr-poll",
+        });
+        if (!p.pending && p.status) {
+          stopPolls();
+          applyStatus(p.status);
+          message.success("网易云扫码登录成功！");
+        } else if (p.code === 802) {
+          nePollText.value = "已扫码！请在手机点击确认登录…";
+        }
+      } catch (err) {
+        stopPolls();
+        nePollText.value = err instanceof Error ? err.message : "扫码失效";
+      }
+    }, 2500);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "获取网易云二维码失败");
+  } finally {
+    neStarting.value = false;
+  }
+}
+
+async function saveNeteaseCookie() {
+  try {
+    const res = await callControl<{ status: StreamingStatus }>("streaming-auth", {
+      action: "netease-cookie",
+      cookie: neCookie.value.trim(),
+    });
+    neCookie.value = "";
+    applyStatus(res.status);
+    message.success("网易云 Cookie 保存成功");
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "Cookie 无效");
+  }
+}
+
+async function logoutNetease() {
+  const res = await callControl<{ status: StreamingStatus }>("streaming-auth", { action: "netease-logout" });
+  applyStatus(res.status);
+  message.info("已退出网易云账号");
+}
+
+async function copyQobuzExtractor() {
+  const snippet =
+    "if(location.hostname!=='play.qobuz.com'){location.href='https://www.qobuz.com/signin/oauth?ext_app_id=798273057&redirect_url=https%3A%2F%2Fplay.qobuz.com%2Fdiscover'}else{var _q=localStorage.getItem('localuser');if(_q){copy(_q);console.log('✅ 已复制 Qobuz localuser 凭证！')}else{location.href='https://www.qobuz.com/signin/oauth?ext_app_id=798273057&redirect_url=https%3A%2F%2Fplay.qobuz.com%2Fdiscover'}}";
+  try {
+    await navigator.clipboard.writeText(snippet);
+    message.success("已复制智能提取命令！请到 play.qobuz.com 的 F12 Console 运行");
+  } catch {
+    qobuzTokenInput.value = snippet;
+    message.info("已填入下方文本框，请手动复制");
+  }
+}
+
+async function addQobuzAccounts() {
+  if (!qobuzTokenInput.value.trim()) {
+    message.warning("请先粘贴 localuser JSON 或 Token");
+    return;
+  }
+  addingQobuz.value = true;
+  try {
+    const res = await callControl<{ status: StreamingStatus; addedCount?: number; resumedDownloads?: number }>(
+      "streaming-auth",
+      { action: "qobuz-login", token: qobuzTokenInput.value.trim() }
+    );
+    qobuzTokenInput.value = "";
+    applyStatus(res.status);
+    message.success(`成功导入 ${res.addedCount || 1} 个 Qobuz 账号至轮询池！`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "导入失败");
+  } finally {
+    addingQobuz.value = false;
+  }
+}
+
+async function removeQobuzAccount(id: string) {
+  try {
+    const res = await callControl<{ status: StreamingStatus }>("streaming-auth", {
+      action: "qobuz-remove",
+      accountId: id,
+    });
+    applyStatus(res.status);
+    message.success("已从号池移除该账号");
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "移除失败");
+  }
+}
+
+async function purgeDeadQobuz() {
+  const res = await callControl<{ status: StreamingStatus }>("streaming-auth", {
+    action: "qobuz-remove",
+    accountId: "__dead__",
+  });
+  applyStatus(res.status);
+  message.success("已清理所有失效/受限账号");
+}
+
+function clearQobuzPool() {
+  dialog.warning({
+    title: "清空 Qobuz 号池",
+    content: "确定移除号池中的全部 Qobuz 账号吗？",
+    positiveText: "确认清空",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      const res = await callControl<{ status: StreamingStatus }>("streaming-auth", { action: "qobuz-logout" });
+      applyStatus(res.status);
+      message.info("已清空 Qobuz 号池");
+    },
+  });
+}
+
+onMounted(() => loadStatus());
+onUnmounted(() => stopPolls());
+</script>
+
+<style scoped>
+.qr-box {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(128, 128, 128, 0.08);
+  border: 1px solid rgba(128, 128, 128, 0.16);
+}
+.qr-img {
+  width: 126px;
+  height: 126px;
+  background: #ffffff;
+  padding: 6px;
+  border-radius: 8px;
+  object-fit: contain;
+}
+.qobuz-add-box {
+  padding: 14px;
+  border-radius: 10px;
+  background: rgba(229, 184, 105, 0.05);
+  border: 1px dashed rgba(229, 184, 105, 0.35);
+}
+</style>
