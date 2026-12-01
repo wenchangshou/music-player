@@ -8,3 +8,4 @@ pub mod text;
 pub mod util;
 pub mod probe;
 pub mod sources;
+pub mod streaming;
