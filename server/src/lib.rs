@@ -19,3 +19,4 @@ pub mod archive;
 pub mod engine;
 pub mod mcp;
 pub mod central;
+pub mod legacy;
