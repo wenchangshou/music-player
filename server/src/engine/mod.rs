@@ -1,0 +1,1569 @@
+//! The web player engine (port of `WebPlayerEngine`): per-browser player sessions with
+//! persisted queues, state snapshots, the `/api/control` dispatcher with RBAC, cross-device
+//! handoff, library/lyrics/streaming actions, and wiring of every domain service.
+
+pub mod admin;
+
+use crate::ai::Ai;
+use crate::archive::Archive;
+use crate::audio::AudioCache;
+use crate::auth::Auth;
+use crate::downloads::{lrclib_search, Downloads};
+use crate::health::Health;
+use crate::relay::RelayHub;
+use crate::services::{self, AdminLog};
+use crate::sources::{Store, DEVICE_ID};
+use crate::streaming::{classify_online_track_id, StreamingHub};
+use crate::text::rx;
+use crate::util::{self, ApiError, ApiResult};
+use parking_lot::Mutex;
+use rand::seq::SliceRandom;
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, OnceLock};
+
+pub const DEFAULT_SESSION_KEY: &str = "__default__";
+static CLIENT_ID_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z0-9_.:-]{4,80}$"));
+const ADMIN_ONLY_OPS: &[&str] = &["web-users", "sources", "library-scan", "central-relay", "mcp-config", "files", "file-directory"];
+const ADMIN_ONLY_LIBRARY: &[&str] = &["genre-update", "lyrics-fill", "lyrics-stop", "lyrics-save"];
+
+#[derive(Debug, Clone)]
+pub struct PlayerSession {
+    pub session_key: String,
+    pub username: String,
+    pub queue: Vec<Value>,
+    pub unshuffled: Vec<Value>,
+    pub index: i64,
+    pub playing: bool,
+    pub shuffle: bool,
+    pub repeat: i64,
+    pub volume: i64,
+    pub quality: i64,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub state_time: f64,
+    pub queue_revision: i64,
+    pub auto_dj: bool,
+    pub last_active: f64,
+}
+
+impl PlayerSession {
+    fn new(key: &str, quality: i64, username: &str) -> Self {
+        Self {
+            session_key: key.to_string(),
+            username: username.to_string(),
+            queue: vec![],
+            unshuffled: vec![],
+            index: -1,
+            playing: false,
+            shuffle: false,
+            repeat: 0,
+            volume: 85,
+            quality: if (0..=3).contains(&quality) { quality } else { 3 },
+            position_ms: 0,
+            duration_ms: 0,
+            state_time: util::now_f64(),
+            queue_revision: 1,
+            auto_dj: true,
+            last_active: util::now_f64(),
+        }
+    }
+
+    pub fn current(&self) -> Option<&Value> {
+        if self.index >= 0 { self.queue.get(self.index as usize) } else { None }
+    }
+
+    pub fn position(&self) -> i64 {
+        if !self.playing {
+            return self.position_ms;
+        }
+        let pos = self.position_ms + ((util::now_f64() - self.state_time) * 1000.0).max(0.0) as i64;
+        if self.duration_ms > 0 && pos > self.duration_ms { self.duration_ms } else { pos }
+    }
+
+    fn peek_next(&self) -> Option<&Value> {
+        if self.queue.is_empty() || self.index < 0 {
+            return None;
+        }
+        if self.repeat == 2 {
+            return self.current();
+        }
+        let nxt = self.index as usize + 1;
+        if nxt < self.queue.len() {
+            return self.queue.get(nxt);
+        }
+        if self.repeat == 1 { self.queue.first() } else { None }
+    }
+}
+
+fn tid_of(v: &Value) -> i64 {
+    util::py_int(v.get("id").unwrap_or(&Value::Null), 0)
+}
+
+pub struct Engine {
+    pub started_at: f64,
+    pub store: Arc<Store>,
+    pub assets_dir: PathBuf,
+    pub admin_assets_dir: PathBuf,
+    pub logs: Arc<AdminLog>,
+    pub cache: Arc<AudioCache>,
+    pub hub: Arc<StreamingHub>,
+    pub downloads: Arc<Downloads>,
+    pub auth: Arc<Auth>,
+    pub ai: Arc<Ai>,
+    pub health: Arc<Health>,
+    pub archive: Arc<Archive>,
+    pub relay: Arc<RelayHub>,
+    pub pair_token: String,
+    pub mcp_token: Mutex<String>,
+    pub central: OnceLock<Arc<crate::central::Central>>,
+    sessions: Mutex<HashMap<String, PlayerSession>>,
+    default_quality: i64,
+    lrc_cache: Mutex<HashMap<String, Value>>,
+    pub(crate) radar: Mutex<(bool, String)>,
+}
+
+pub struct EngineConfig {
+    pub data_dir: PathBuf,
+    pub assets_dir: PathBuf,
+    pub admin_assets_dir: PathBuf,
+    pub netease_gateway: String,
+    pub releases_dir: String,
+    pub cache_max_bytes: u64,
+    pub ai_managed: Value,
+}
+
+impl Engine {
+    pub fn new(cfg: EngineConfig) -> anyhow::Result<Arc<Self>> {
+        let store = Store::open(&cfg.data_dir)?;
+        let logs = Arc::new(AdminLog::new(400));
+        logs.add("INFO", "server", &format!("流媒体服务器已启动 (dataDir={})", cfg.data_dir.display()), "");
+        let cache = AudioCache::new(store.clone(), cfg.cache_max_bytes);
+        let hub = StreamingHub::new(store.clone(), &cfg.netease_gateway);
+        let downloads = Downloads::new(store.clone(), hub.clone());
+        let auth = Arc::new(Auth::open(&cfg.data_dir.join("web_accounts.sqlite3"))?);
+        let pair_token = { let t = store.get_kv("lan_pair_token", ""); if t.is_empty() { util::token_urlsafe(24) } else { t } };
+        store.set_kv("lan_pair_token", &pair_token);
+        let mcp_token = { let t = store.get_kv("mcp_api_token", ""); if t.is_empty() { pair_token.clone() } else { t } };
+        store.set_kv("mcp_api_token", &mcp_token);
+        let ai = Ai::new(store.clone(), &cfg.ai_managed)?;
+        let health = Health::new(store.clone(), logs.clone(), ai.clone());
+        let archive = Archive::new(store.clone(), logs.clone());
+        let relay = Arc::new(RelayHub::new(auth.clone(), &cfg.data_dir, &cfg.releases_dir)?);
+        let default_quality = match store.get_kv("stream_quality", "3").trim().parse::<i64>() {
+            Ok(q) if (0..=3).contains(&q) => q,
+            _ => 3,
+        };
+        let eng = Arc::new(Self {
+            started_at: util::now_f64(),
+            store,
+            assets_dir: cfg.assets_dir,
+            admin_assets_dir: cfg.admin_assets_dir,
+            logs,
+            cache,
+            hub,
+            downloads,
+            auth,
+            ai,
+            health,
+            archive,
+            relay,
+            pair_token,
+            mcp_token: Mutex::new(mcp_token),
+            central: OnceLock::new(),
+            sessions: Mutex::new(HashMap::new()),
+            default_quality,
+            lrc_cache: Mutex::new(HashMap::new()),
+            radar: Mutex::new((false, String::new())),
+        });
+        eng.with_session(DEFAULT_SESSION_KEY, |_| ());
+        let central = crate::central::Central::new(Arc::downgrade(&eng));
+        let _ = eng.central.set(central);
+        eng.spawn_radar_scheduler();
+        eng.archive.spawn_scheduler();
+        // Build the mirrored classical catalogues before the first visitor opens the hall.
+        let relay = eng.relay.clone();
+        let store = eng.store.clone();
+        std::thread::spawn(move || {
+            relay.mirror.warm();
+            if let Some(e) = store.mirror_entry() {
+                store.mirror.classical_index(&e);
+            }
+        });
+        Ok(eng)
+    }
+
+    pub fn make_session_key(username: &str, client_id: &str) -> String {
+        let cid = client_id.trim();
+        let uname = username.trim().to_lowercase();
+        if !cid.is_empty() && CLIENT_ID_RE.is_match(cid) {
+            return format!("{}:{cid}", if uname.is_empty() { "anon" } else { &uname });
+        }
+        if !uname.is_empty() {
+            return format!("{uname}:main");
+        }
+        DEFAULT_SESSION_KEY.to_string()
+    }
+
+    fn restore_session(&self, key: &str) -> PlayerSession {
+        let uname = key.split_once(':').map(|(u, _)| u.to_string()).unwrap_or_default();
+        let mut ps = PlayerSession::new(key, self.default_quality, &uname);
+        let saved = self.store.get_kv_json(&format!("saved_queue_v2:{key}"));
+        if saved.is_object() {
+            let items = match saved.get("tracks").filter(|v| util::truthy(v)) {
+                Some(t) => util::as_arr(Some(t)).to_vec(),
+                None => util::as_arr(saved.get("ids")).to_vec(),
+            };
+            let mut restored = Vec::new();
+            for item in items.iter().take(500) {
+                let tid = if item.is_object() { util::py_int(item.get("id").unwrap_or(&Value::Null), 0) } else { util::py_int(item, 0) };
+                if tid < 0 {
+                    if let Some(rt) = self.store.get_remote_track(tid) {
+                        restored.push(rt);
+                    }
+                } else if item.is_object() && util::b(item, "title") {
+                    let mut tr = item.clone();
+                    tr["id"] = json!(tid);
+                    if !util::b(&tr, "kind") {
+                        tr["kind"] = json!(classify_online_track_id(tid).0);
+                    }
+                    tr["isLocal"] = json!(false);
+                    tr["streamUrl"] = json!(format!("/api/stream/{tid}"));
+                    restored.push(tr);
+                }
+            }
+            if !restored.is_empty() {
+                let n = restored.len() as i64;
+                ps.queue = restored;
+                ps.index = util::i(&saved, "index", 0).clamp(0, n - 1);
+                ps.volume = util::py_int(saved.get("volume").unwrap_or(&json!(85)), 85).clamp(0, 100);
+                ps.repeat = util::py_int(saved.get("repeat").unwrap_or(&json!(0)), 0).rem_euclid(3);
+                ps.shuffle = util::b(&saved, "shuffle");
+                let q = util::py_int(saved.get("quality").unwrap_or(&json!(self.default_quality)), self.default_quality);
+                if (0..=3).contains(&q) {
+                    ps.quality = q;
+                }
+                ps.duration_ms = ps.current().map(|c| util::i(c, "duration", 0) * 1000).unwrap_or(0);
+            }
+        }
+        ps
+    }
+
+    /// Run `f` with the (created or restored) session for `key`, holding the session lock.
+    pub fn with_session<R>(&self, key: &str, f: impl FnOnce(&mut PlayerSession) -> R) -> R {
+        let key = if key.is_empty() { DEFAULT_SESSION_KEY } else { key };
+        let mut sessions = self.sessions.lock();
+        if !sessions.contains_key(key) {
+            let ps = self.restore_session(key);
+            if sessions.len() >= 64 {
+                let oldest = sessions.iter().filter(|(k, _)| *k != DEFAULT_SESSION_KEY).min_by(|a, b| a.1.last_active.total_cmp(&b.1.last_active)).map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    sessions.remove(&k);
+                }
+            }
+            sessions.insert(key.to_string(), ps);
+        }
+        let ps = sessions.get_mut(key).unwrap();
+        ps.last_active = util::now_f64();
+        f(ps)
+    }
+
+    pub fn session_quality(&self, key: &str) -> i64 {
+        self.with_session(key, |ps| ps.quality)
+    }
+
+    pub fn sessions_snapshot(&self) -> Vec<PlayerSession> {
+        self.sessions.lock().values().cloned().collect()
+    }
+
+    /// Annotate every queued copy of an online track with its resolved stream spec.
+    pub fn badge_track(&self, tid: i64, bd: i64, sr: i64, label: &str) {
+        for ps in self.sessions.lock().values_mut() {
+            for qt in ps.queue.iter_mut() {
+                if tid_of(qt) == tid {
+                    if bd != 0 {
+                        qt["bitDepth"] = json!(bd);
+                    }
+                    if sr != 0 {
+                        qt["sampleRate"] = json!(sr);
+                    }
+                    qt["audioBadge"] = json!(label);
+                }
+            }
+        }
+    }
+
+    fn persist_queue(&self, ps: &PlayerSession) {
+        let keep = ["id", "kind", "source", "title", "artist", "album", "cover", "duration", "lossless", "qualityLabel"];
+        let payload = json!({
+            "ids": ps.queue.iter().take(500).filter(|t| t.get("id").is_some()).map(|t| t["id"].clone()).collect::<Vec<_>>(),
+            "tracks": ps.queue.iter().take(300).filter(|t| t.get("id").is_some()).map(|t| {
+                let mut m = Map::new();
+                for k in keep {
+                    if let Some(v) = t.get(k) {
+                        m.insert(k.into(), v.clone());
+                    }
+                }
+                Value::Object(m)
+            }).collect::<Vec<_>>(),
+            "index": ps.index, "volume": ps.volume, "repeat": ps.repeat, "shuffle": ps.shuffle, "quality": ps.quality,
+        });
+        self.store.set_kv(&format!("saved_queue_v2:{}", ps.session_key), &util::to_json(&payload));
+    }
+
+    fn select_index(&self, ps: &mut PlayerSession, idx: i64, play: bool) {
+        if ps.queue.is_empty() {
+            ps.index = -1;
+            ps.playing = false;
+            ps.position_ms = 0;
+            ps.duration_ms = 0;
+            return;
+        }
+        ps.index = idx.clamp(0, ps.queue.len() as i64 - 1);
+        let cur = ps.queue[ps.index as usize].clone();
+        ps.position_ms = 0;
+        ps.duration_ms = util::i(&cur, "duration", 0) * 1000;
+        ps.state_time = util::now_f64();
+        ps.playing = play;
+        self.store.record_play(tid_of(&cur), 0, "", "", 0);
+        self.persist_queue(ps);
+    }
+
+    fn attach_audiophile_meta(&self, track: Option<&Value>) -> Value {
+        let Some(t) = track else { return Value::Null };
+        let tid = tid_of(t);
+        if tid >= 0 {
+            return t.clone();
+        }
+        let Some(rec) = self.store.get_track_record(tid) else { return t.clone() };
+        let mut out = t.clone();
+        for k in ["rgTrackGain", "rgAlbumGain", "rgTrackPeak", "rgAlbumPeak", "lufs", "truePeakDb", "dr", "losslessCheck"] {
+            if let Some(v) = rec.meta.get(k).filter(|v| !v.is_null()) {
+                out[k] = v.clone();
+            }
+        }
+        out
+    }
+
+    pub fn build_state(&self, slim: bool, session_key: &str, username: &str) -> Value {
+        let ps = self.with_session(session_key, |ps| ps.clone());
+        let now = self.attach_audiophile_meta(ps.current());
+        let next = self.attach_audiophile_meta(ps.peek_next());
+        let pos = ps.position();
+        let dur = if ps.duration_ms != 0 { ps.duration_ms } else if now.is_object() { util::i(&now, "duration", 0) * 1000 } else { 0 };
+        let summary = match self.store.mirror.summary(DEVICE_ID) {
+            Value::Null => json!({"tracks": 0, "albums": 0}),
+            s => s,
+        };
+        let eff = if !username.is_empty() { username.to_string() } else { ps.username.clone() };
+        let role = if eff.is_empty() { "user".to_string() } else { self.auth.get_user_role(&eff) };
+        let perms = if eff.is_empty() { Auth::default_permissions(false) } else { self.auth.get_user_permissions(&eff, Some(&role)) };
+        let has_now = now.is_object();
+        let mut out = json!({
+            "webPlayer": true, "username": eff, "role": role, "isAdmin": role == "admin", "permissions": perms,
+            "clientSession": ps.session_key,
+            "deviceName": if eff.is_empty() { "本机无损直放".to_string() } else { format!("👤 {eff} · 独立播放端") },
+            "playing": ps.playing, "loading": false, "shuffle": ps.shuffle, "repeat": ps.repeat, "volume": ps.volume,
+            "position": pos, "duration": dur, "speed": 1, "autoDj": ps.auto_dj, "quality": ps.quality,
+            "requestedQuality": match ps.quality { 3 => "HI_RES_LOSSLESS", 0 => "LOSSLESS", _ => "HIGH" },
+            "actualLevel": if has_now { util::or(util::or(util::s(&now, "audioBadge"), &util::s(&now, "audioFormat")), "无损直通") } else { "无损直通".into() },
+            "audioSummary": if has_now { util::s(&now, "audioSummary") } else { String::new() },
+            "revision": ps.queue_revision, "queueRevision": ps.queue_revision,
+            "filesRevision": self.store.files_revision.load(std::sync::atomic::Ordering::SeqCst).to_string(),
+            "rawIndex": ps.index, "queueTotal": ps.queue.len(), "nowPlaying": now.clone(), "nextTrack": next,
+            "scanStatus": self.store.scan_snapshot(), "librarySummary": summary,
+            "sourcesCount": self.store.list_sources(true).iter().filter(|s| util::b(s, "enabled")).count(),
+            "downloadsActive": self.downloads.has_active(), "downloadsRevision": self.downloads.revision().to_string(),
+            "streamingStatus": self.hub.status_summary(),
+            "centralRelay": self.central.get().map(|c| c.status()).unwrap_or(Value::Null),
+        });
+        if slim {
+            out["slim"] = json!(true);
+            out["index"] = json!(if has_now { 0 } else { -1 });
+            out["queue"] = if has_now { json!([now]) } else { json!([]) };
+            out["queueOffset"] = json!(ps.index.max(0));
+        } else {
+            let n = ps.queue.len() as i64;
+            let offset = if ps.index >= 0 { (ps.index - 20).min((n - 100).max(0)).max(0) } else { 0 };
+            let slice: Vec<Value> = ps.queue.iter().skip(offset as usize).take(100).cloned().collect();
+            let len = slice.len() as i64;
+            out["slim"] = json!(false);
+            out["queueOffset"] = json!(offset);
+            out["queue"] = Value::Array(slice);
+            out["index"] = json!(if offset <= ps.index && ps.index < offset + len { ps.index - offset } else { -1 });
+        }
+        out
+    }
+
+    pub fn hydrate_track(&self, item: &Value) -> Option<Value> {
+        let raw = if item.is_object() { item.get("id").cloned().unwrap_or(Value::Null) } else { item.clone() };
+        let tid = match &raw {
+            Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
+            Value::String(s) => s.trim().parse().ok()?,
+            Value::Bool(b) => *b as i64,
+            _ => return None,
+        };
+        if tid < 0 {
+            if let Some(mut rt) = self.store.get_remote_track(tid) {
+                rt["isLocal"] = json!(true);
+                rt["streamUrl"] = json!(format!("/api/stream/{tid}"));
+                return Some(rt);
+            }
+            if item.is_object() && util::b(item, "title") {
+                let mut f = item.clone();
+                f["id"] = json!(tid);
+                f["isLocal"] = json!(true);
+                f["streamUrl"] = json!(format!("/api/stream/{tid}"));
+                return Some(f);
+            }
+            return None;
+        }
+        if tid > 0 {
+            let plat = classify_online_track_id(tid).0;
+            let src = match plat {
+                "netease" => "网易云",
+                "qobuz" => "Qobuz",
+                _ => "TIDAL",
+            };
+            if item.is_object() && util::b(item, "title") {
+                let mut o = item.clone();
+                o["id"] = json!(tid);
+                if !util::b(&o, "kind") {
+                    o["kind"] = json!(plat);
+                }
+                if !util::b(&o, "source") {
+                    o["source"] = json!(src);
+                }
+                o["isLocal"] = json!(false);
+                o["streamUrl"] = json!(format!("/api/stream/{tid}"));
+                return Some(o);
+            }
+            let info = match plat {
+                "tidal" => self.hub.tidal_track_info(tid).ok(),
+                "qobuz" => self.hub.qobuz_track_info(tid).ok(),
+                _ => None,
+            };
+            return Some(info.unwrap_or_else(|| json!({
+                "id": tid, "kind": plat, "source": src, "isLocal": false, "title": format!("{src} 曲目 {tid}"), "streamUrl": format!("/api/stream/{tid}"),
+            })));
+        }
+        None
+    }
+
+    pub fn export_mobile_library(&self, known_rev: &str) -> Value {
+        let sources = self.store.list_sources(true);
+        let std_n = sources.iter().filter(|s| util::b(s, "enabled") && util::s(s, "libraryType") != "classical").count();
+        let cls_n = sources.iter().filter(|s| util::b(s, "enabled") && util::s(s, "libraryType") == "classical").count();
+        let Some(entry) = self.store.mirror_entry() else {
+            return json!({"revision": "empty", "standardSources": std_n, "classicalSources": cls_n, "tracks": [], "playlists": {}});
+        };
+        if !known_rev.is_empty() && known_rev == entry.rev {
+            return json!({"upToDate": true, "revision": entry.rev, "standardSources": std_n, "classicalSources": cls_n});
+        }
+        let tracks: Vec<Value> = entry
+            .tracks
+            .iter()
+            .map(|t| {
+                let mut m = Map::new();
+                m.insert("id".into(), json!(t.id));
+                m.insert("title".into(), json!(t.title));
+                m.insert("artist".into(), json!(t.artist));
+                m.insert("album".into(), json!(t.album));
+                m.insert("cover".into(), json!(format!("/artwork/m/{}.jpg", crate::mirror::album_artwork_token(&entry.art_secret, t))));
+                m.insert("duration".into(), json!(t.duration));
+                m.insert("lossless".into(), json!(t.lossless));
+                m.insert("classical".into(), json!(t.classical == 1));
+                let mut put = |k: &str, v: &str| {
+                    if !v.is_empty() {
+                        m.insert(k.into(), json!(v));
+                    }
+                };
+                put("album_artist", &t.album_artist);
+                put("genre", &t.genre);
+                put("country", &t.country);
+                put("year", &t.year);
+                if t.track_number > 0 {
+                    m.insert("track_number".into(), json!(t.track_number.to_string()));
+                }
+                if t.disc_number > 0 {
+                    m.insert("disc_number".into(), json!(t.disc_number.to_string()));
+                }
+                if !t.audio_format.is_empty() {
+                    m.insert("codec".into(), json!(t.audio_format));
+                }
+                for (k, v) in [("sampleRate", t.sample_rate), ("bitDepth", t.bit_depth), ("bitrate", t.bitrate)] {
+                    if v > 0 {
+                        m.insert(k.into(), json!(v));
+                    }
+                }
+                if !t.lyrics.is_empty() && t.lyrics != "none" {
+                    m.insert("hasLyrics".into(), json!(true));
+                }
+                for (src, dst) in [(&t.composer, "composer"), (&t.work, "work"), (&t.part, "part"), (&t.conductor, "conductor"), (&t.ensemble, "ensemble"), (&t.disc_subtitle, "disc_subtitle")] {
+                    if !src.is_empty() {
+                        m.insert(dst.into(), json!(src));
+                    }
+                }
+                Value::Object(m)
+            })
+            .collect();
+        let mut pl = Map::new();
+        for (k, v) in &entry.playlists {
+            pl.insert(k.clone(), json!(v));
+        }
+        json!({"revision": entry.rev, "standardSources": std_n, "classicalSources": cls_n, "tracks": tracks, "playlists": pl})
+    }
+
+    pub fn platform_perm_key(plat: &str) -> &'static str {
+        match plat.trim().to_lowercase().as_str() {
+            "tidal" => "allowTidal",
+            "qobuz" => "allowQobuz",
+            "netease" => "allowNetease",
+            _ => "",
+        }
+    }
+
+    // ------------------------------------------------------------------ control dispatch
+
+    pub fn handle_control(self: &Arc<Self>, body: &Value, session_key: &str, username: &str, is_admin: bool, permissions: Option<&Map<String, Value>>) -> ApiResult<Value> {
+        let op = util::st(body, "op");
+        let slim = util::b(body, "slim");
+        let skey = if session_key.is_empty() { DEFAULT_SESSION_KEY } else { session_key };
+        let perms: Map<String, Value> = match permissions {
+            Some(p) => p.clone(),
+            None if is_admin => Auth::default_permissions(true),
+            None => self.auth.get_user_permissions(username, Some("user")),
+        };
+        let perm = |k: &str| perms.get(k).map(util::truthy).unwrap_or(false);
+        if !is_admin {
+            if ADMIN_ONLY_OPS.contains(&op.as_str()) {
+                return util::fail(403, "仅管理员可执行此后台管理操作");
+            }
+            if op == "streaming-auth" && util::or(util::st(body, "action"), "status") != "status" {
+                return util::fail(403, "仅管理员可修改流媒体账号与代理设置");
+            }
+            if op == "ai-config" && util::b(body, "save") {
+                return util::fail(403, "仅管理员可修改 AI 大模型配置");
+            }
+            if op == "download" {
+                if !perm("allowDownload") {
+                    return util::fail(403, "当前账号未获授权执行下载操作");
+                }
+                let src = util::st(body, "source").to_lowercase();
+                let pk = Self::platform_perm_key(&src);
+                if !pk.is_empty() && !perm(pk) {
+                    return util::fail(403, format!("当前账号未获授权下载 {} 音源", src.to_uppercase()));
+                }
+            }
+            if op == "downloads" {
+                let act = util::or(util::st(body, "action"), "list");
+                if !perm("allowDownload") {
+                    return util::fail(403, "当前账号未获授权访问下载管理");
+                }
+                if act == "settings" || act == "parallel" {
+                    return util::fail(403, "仅管理员可修改服务器下载落盘与并发配置");
+                }
+            }
+            if op == "library" {
+                let act = util::s(body, "action");
+                if ADMIN_ONLY_LIBRARY.contains(&act.as_str()) {
+                    return util::fail(403, "仅管理员可执行曲库整理操作");
+                }
+                if act.starts_with("tidal-") && !perm("allowTidal") {
+                    return util::fail(403, "当前账号未获授权访问 TIDAL 网络源");
+                }
+                if act.starts_with("qobuz-") && !perm("allowQobuz") {
+                    return util::fail(403, "当前账号未获授权访问 Qobuz 网络源");
+                }
+                if act.starts_with("netease-") && !perm("allowNetease") {
+                    return util::fail(403, "当前账号未获授权访问网易云音乐网络源");
+                }
+            }
+        }
+        let bad = |e: ApiError| ApiError::bad(e.message);
+        match op.as_str() {
+            "web-users" => return self.web_users(body, username),
+            "sources" => return self.handle_sources(body),
+            "library-scan" => return Ok(self.store.start_scan(&util::s(body, "sourceId"))),
+            "library" => return self.handle_library(body, skey, username),
+            "queue" => return Ok(self.queue_page(body, skey)),
+            "files" => return Ok(self.store.list_roots_for_explorer()),
+            "file-directory" => {
+                return self.store.browse_directory(&util::s(body, "root"), &util::s(body, "path"), &util::s(body, "preview"), &util::s(body, "name"), util::i(body, "id", 0))
+            }
+            "central-relay" => {
+                let c = self.central.get().ok_or_else(|| ApiError::internal("云中枢桥接器未初始化"))?;
+                return match util::or(util::s(body, "action"), "status").as_str() {
+                    "status" => Ok(c.status()),
+                    "login" => c
+                        .login(
+                            &util::s(body, "username"),
+                            &util::s(body, "password"),
+                            &util::or(util::s(body, "deviceName"), "家庭无损音乐服务器"),
+                            &util::or(util::s(body, "origin"), "https://music.5ifly.art"),
+                        )
+                        .map_err(bad),
+                    "disconnect" => Ok(c.disconnect()),
+                    a => util::fail(400, format!("未知 central-relay 操作: {a}")),
+                };
+            }
+            "mcp-config" => {
+                if util::b(body, "rotate") {
+                    let t = util::token_urlsafe(24);
+                    self.store.set_kv("mcp_api_token", &t);
+                    *self.mcp_token.lock() = t;
+                }
+                let tools = crate::mcp::tools();
+                return Ok(json!({
+                    "token": *self.mcp_token.lock(), "toolsCount": tools.len(),
+                    "tools": tools.iter().map(|t| t["name"].clone()).collect::<Vec<_>>(),
+                }));
+            }
+            "streaming-auth" => return self.streaming_auth(body),
+            "download" => return self.downloads.enqueue_request(body).map_err(bad),
+            "downloads" => return self.downloads.handle_action(body).map_err(bad),
+            "ai-config" => return Ok(self.ai.handle_config(body)),
+            "ai" => return self.ai.call(body),
+            "client-sync" => return Ok(self.client_sync(body, skey, username)),
+            "handoff" => return self.handoff(body, skey, username),
+            "peq" => return services::peq_handle(&self.store, body, username),
+            "listening-stats" => {
+                if util::or(util::st(body, "action"), "get").to_lowercase() == "record" {
+                    let tid = { let t = util::i(body, "trackId", 0); if t != 0 { t } else { util::i(body, "id", 0) } };
+                    if tid != 0 {
+                        self.store.record_play(tid, util::i(body, "playedMs", 0), &util::or(util::s(body, "device"), "client"), username, 0);
+                    }
+                    return Ok(json!({"ok": true}));
+                }
+                return Ok(self.store.get_listening_stats(util::i(body, "days", 30), &util::s(body, "username")));
+            }
+            "profile-sync" => {
+                return Ok(self.store.sync_profile(
+                    util::as_arr(body.get("favoritesAdd")),
+                    util::as_arr(body.get("favoritesRemove")),
+                    body.get("playlists"),
+                    util::as_arr(body.get("playlistsDelete")),
+                    util::as_arr(body.get("history")),
+                    &util::s(body, "device"),
+                    username,
+                ))
+            }
+            _ => {}
+        }
+        // Transport & queue mutations (isolated per browser session).
+        let early = self.with_session(skey, |ps| -> ApiResult<Option<Value>> {
+            match op.as_str() {
+                "toggle" => {
+                    if ps.index < 0 && !ps.queue.is_empty() {
+                        self.select_index(ps, 0, true);
+                    } else if ps.index >= 0 {
+                        ps.position_ms = ps.position();
+                        ps.state_time = util::now_f64();
+                        ps.playing = !ps.playing;
+                    }
+                }
+                "play" => {
+                    let idx = util::py_int(body.get("index").unwrap_or(&json!(0)), 0);
+                    let target = if body.get("offset").is_some() { idx + util::py_int(&body["offset"], 0) } else { idx };
+                    self.select_index(ps, target, true);
+                }
+                "next" => {
+                    if !ps.queue.is_empty() {
+                        if ps.index + 1 < ps.queue.len() as i64 {
+                            self.select_index(ps, ps.index + 1, true);
+                        } else if ps.repeat == 1 {
+                            self.select_index(ps, 0, true);
+                        } else {
+                            ps.position_ms = ps.duration_ms;
+                            ps.playing = false;
+                        }
+                    }
+                }
+                "previous" => {
+                    if !ps.queue.is_empty() {
+                        if ps.position() > 4000 {
+                            ps.position_ms = 0;
+                            ps.state_time = util::now_f64();
+                        } else if ps.index > 0 {
+                            self.select_index(ps, ps.index - 1, true);
+                        } else {
+                            let t = if ps.repeat == 1 { ps.queue.len() as i64 - 1 } else { 0 };
+                            self.select_index(ps, t, true);
+                        }
+                    }
+                }
+                "seek" => {
+                    let mut ms = util::py_int(body.get("ms").unwrap_or(&json!(0)), 0).max(0);
+                    if ps.duration_ms > 0 {
+                        ms = ms.min(ps.duration_ms);
+                    }
+                    ps.position_ms = ms;
+                    ps.state_time = util::now_f64();
+                }
+                "volume" => {
+                    ps.volume = util::py_int(body.get("value").unwrap_or(&json!(ps.volume)), ps.volume).clamp(0, 100);
+                    self.persist_queue(ps);
+                }
+                "shuffle" => {
+                    ps.shuffle = !ps.shuffle;
+                    if !ps.queue.is_empty() {
+                        let cur = ps.current().cloned();
+                        if ps.shuffle {
+                            ps.unshuffled = ps.queue.clone();
+                            let idx = ps.index;
+                            let mut rest: Vec<Value> = ps.queue.iter().enumerate().filter(|(i, _)| *i as i64 != idx).map(|(_, t)| t.clone()).collect();
+                            rest.shuffle(&mut rand::thread_rng());
+                            match cur {
+                                Some(c) => {
+                                    ps.queue = std::iter::once(c).chain(rest).collect();
+                                    ps.index = 0;
+                                }
+                                None => {
+                                    ps.queue = rest;
+                                    ps.index = -1;
+                                }
+                            }
+                        } else if !ps.unshuffled.is_empty() {
+                            ps.queue = ps.unshuffled.clone();
+                            if let Some(c) = cur {
+                                if let Some(i) = ps.queue.iter().position(|t| t["id"] == c["id"]) {
+                                    ps.index = i as i64;
+                                }
+                            }
+                        }
+                        ps.queue_revision += 1;
+                    }
+                    self.persist_queue(ps);
+                }
+                "repeat" => {
+                    ps.repeat = (ps.repeat + 1) % 3;
+                    self.persist_queue(ps);
+                }
+                "clear" => {
+                    ps.queue.clear();
+                    ps.unshuffled.clear();
+                    ps.index = -1;
+                    ps.playing = false;
+                    ps.position_ms = 0;
+                    ps.duration_ms = 0;
+                    ps.queue_revision += 1;
+                    self.persist_queue(ps);
+                }
+                "remove" => {
+                    let idx = util::py_int(body.get("index").unwrap_or(&json!(-1)), -1);
+                    if idx >= 0 && (idx as usize) < ps.queue.len() {
+                        ps.queue.remove(idx as usize);
+                        if ps.queue.is_empty() {
+                            ps.index = -1;
+                            ps.playing = false;
+                        } else if idx < ps.index {
+                            ps.index -= 1;
+                        } else if idx == ps.index {
+                            let play = ps.playing;
+                            self.select_index(ps, idx.min(ps.queue.len() as i64 - 1), play);
+                        }
+                        ps.queue_revision += 1;
+                        self.persist_queue(ps);
+                    }
+                }
+                "move" => {
+                    let (s, d) = (util::py_int(body.get("from").unwrap_or(&json!(-1)), -1), util::py_int(body.get("to").unwrap_or(&json!(-1)), -1));
+                    let n = ps.queue.len() as i64;
+                    if s >= 0 && s < n && d >= 0 && d < n && s != d {
+                        let cur_id = ps.current().map(|c| c["id"].clone());
+                        let item = ps.queue.remove(s as usize);
+                        ps.queue.insert(d as usize, item);
+                        if let Some(cid) = cur_id {
+                            if let Some(i) = ps.queue.iter().position(|t| t["id"] == cid) {
+                                ps.index = i as i64;
+                            }
+                        }
+                        ps.queue_revision += 1;
+                        self.persist_queue(ps);
+                    }
+                }
+                "add" => {
+                    let raw: Vec<Value> = match body.get("tracks").filter(|v| util::truthy(v)) {
+                        Some(Value::Array(a)) => a.clone(),
+                        Some(other) => vec![other.clone()],
+                        None => match body.get("ids") {
+                            Some(Value::Array(a)) => a.clone(),
+                            _ => vec![body.get("track").filter(|v| util::truthy(v)).or(body.get("id")).cloned().unwrap_or(Value::Null)],
+                        },
+                    };
+                    let play_next = util::b(body, "next");
+                    let added: Vec<Value> = raw.iter().filter(|x| !x.is_null()).filter_map(|x| self.hydrate_track(x)).collect();
+                    if !added.is_empty() {
+                        let was_empty = ps.queue.is_empty();
+                        if play_next && ps.index >= 0 && (ps.index as usize) < ps.queue.len() {
+                            for (o, tr) in added.into_iter().enumerate() {
+                                ps.queue.insert(ps.index as usize + 1 + o, tr);
+                            }
+                        } else {
+                            ps.queue.extend(added);
+                        }
+                        ps.queue_revision += 1;
+                        if was_empty {
+                            self.select_index(ps, 0, true);
+                        } else {
+                            self.persist_queue(ps);
+                        }
+                    }
+                }
+                "quality" => {
+                    if let Some(q) = body.get("value").map(|v| util::py_int(v, -1)).or(Some(ps.quality)) {
+                        if (0..=3).contains(&q) {
+                            ps.quality = q;
+                            self.persist_queue(ps);
+                        }
+                    }
+                }
+                "warm-next" => {
+                    let tid = util::i(body, "id", 0);
+                    let q = util::py_int(body.get("quality").unwrap_or(&json!(ps.quality)), 0);
+                    if tid < 0 {
+                        self.cache.warm_track_async(tid, q);
+                    }
+                    return Ok(Some(json!({"ok": true})));
+                }
+                _ => return util::fail(400, format!("不支持的控制指令: {op}")),
+            }
+            Ok(None)
+        })?;
+        if let Some(v) = early {
+            return Ok(v);
+        }
+        Ok(self.build_state(slim, skey, username))
+    }
+
+    fn web_users(&self, body: &Value, username: &str) -> ApiResult<Value> {
+        let me = username.trim().to_lowercase();
+        let lists = |extra: Value| {
+            let mut v = extra;
+            v["users"] = json!(self.auth.list_users());
+            v["usersDetailed"] = json!(self.auth.list_users_detailed());
+            v
+        };
+        match util::or(util::s(body, "action"), "list").as_str() {
+            "list" => Ok(json!({"users": self.auth.list_users(), "usersDetailed": self.auth.list_users_detailed(), "sessions": self.auth.list_sessions(), "currentUser": username})),
+            "create" => {
+                let role = body.get("role").filter(|r| !r.is_null()).map(util::py_str).filter(|r| !r.trim().is_empty());
+                let perms = body.get("permissions").filter(|p| p.is_object());
+                let created = self.auth.upsert_user(&util::s(body, "username"), &util::s(body, "password"), role.as_deref(), perms)?;
+                Ok(lists(json!({"ok": true, "username": created})))
+            }
+            "set-role" => {
+                let target = util::st(body, "username").to_lowercase();
+                let role = util::st(body, "role").to_lowercase();
+                if target == me && role != "admin" {
+                    return util::fail(400, "不能取消当前登录账号的管理员权限");
+                }
+                let r = self.auth.set_user_role(&target, &role)?;
+                Ok(lists(json!({"ok": true, "username": target, "role": r})))
+            }
+            "delete" => {
+                let target = util::st(body, "username").to_lowercase();
+                if !target.is_empty() && target == me {
+                    return util::fail(400, "不能删除当前正在登录的账号");
+                }
+                self.auth.delete_user(&target)?;
+                Ok(lists(json!({"ok": true})))
+            }
+            a => util::fail(400, format!("未知 web-users 操作: {a}")),
+        }
+    }
+
+    fn queue_page(&self, body: &Value, skey: &str) -> Value {
+        self.with_session(skey, |ps| {
+            let total = ps.queue.len() as i64;
+            let limit = util::py_int(body.get("limit").unwrap_or(&json!(100)), 100).clamp(1, 300);
+            let offset = if util::b(body, "aroundCurrent") && ps.index >= 0 {
+                (ps.index - limit / 3).min((total - limit).max(0)).max(0)
+            } else {
+                util::py_int(body.get("offset").unwrap_or(&json!(0)), 0).min(total.max(0)).max(0)
+            };
+            let items: Vec<Value> = ps.queue.iter().skip(offset as usize).take(limit as usize).cloned().collect();
+            let n = items.len() as i64;
+            json!({"revision": ps.queue_revision, "offset": offset, "total": total, "index": ps.index, "hasPrev": offset > 0, "hasMore": offset + n < total, "items": items})
+        })
+    }
+
+    fn handle_sources(&self, body: &Value) -> ApiResult<Value> {
+        let bad = |e: ApiError| ApiError::bad(e.message);
+        match util::or(util::s(body, "action"), "list").as_str() {
+            "list" => Ok(json!({"sources": self.store.list_sources(true), "scan": self.store.scan_snapshot()})),
+            "test" => self.store.test_source_config(&util::or(util::s(body, "kind"), "webdav"), body.get("config").unwrap_or(&json!({})), &util::s(body, "id")).map_err(bad),
+            "save" => {
+                let mut res = self.store.save_source(body).map_err(bad)?;
+                let id = util::s(&res, "id");
+                let enabled = self.store.get_source_raw(&id).map(|s| s.enabled).unwrap_or(true);
+                if util::b_or(body, "scanNow", true) && enabled {
+                    self.store.start_scan(&id);
+                }
+                res["scan"] = self.store.scan_snapshot();
+                Ok(res)
+            }
+            a @ ("toggle" | "set-enabled" | "enable" | "disable") => {
+                let sid = util::s(body, "id");
+                if sid.is_empty() {
+                    return util::fail(400, "缺少音源 ID");
+                }
+                let state = match a {
+                    "enable" => true,
+                    "disable" => false,
+                    _ if body.get("enabled").is_some() => util::b(body, "enabled"),
+                    _ => !self.store.get_source_raw(&sid).ok_or_else(|| ApiError::bad(format!("音源不存在: {sid}")))?.enabled,
+                };
+                self.store.set_source_enabled(&sid, state).map_err(bad)
+            }
+            "delete" => {
+                let sid = util::s(body, "id");
+                if sid.is_empty() {
+                    return util::fail(400, "缺少音源 ID");
+                }
+                self.store.delete_source(&sid)
+            }
+            "scan" => Ok(self.store.start_scan(&util::s(body, "id"))),
+            a => util::fail(400, format!("未知 sources 操作: {a}")),
+        }
+    }
+
+    fn streaming_auth(&self, body: &Value) -> ApiResult<Value> {
+        let hub = &self.hub;
+        let act = util::or(util::st(body, "action"), "status");
+        let r: ApiResult<Value> = (|| match act.as_str() {
+            "status" => Ok(hub.status_summary()),
+            "save-proxy" => {
+                let cfg = hub.save_proxy_config(util::b(body, "enabled"), &util::s(body, "url"))?;
+                Ok(json!({"proxy": cfg, "status": hub.status_summary()}))
+            }
+            "test-proxy" => hub.test_proxy(&util::s(body, "url"), util::b_or(body, "enabled", true)),
+            "tidal-device-start" => hub.tidal_device_start(),
+            "tidal-device-poll" => {
+                let mut r = hub.tidal_device_poll()?;
+                if !util::b(&r, "pending") {
+                    r["resumedDownloads"] = json!(self.downloads.on_platform_reauthenticated("tidal"));
+                }
+                Ok(r)
+            }
+            "tidal-token" => {
+                let st = hub.tidal_login_token(&util::s(body, "accessToken"), &util::s(body, "refreshToken"))?;
+                Ok(json!({"status": st, "resumedDownloads": self.downloads.on_platform_reauthenticated("tidal")}))
+            }
+            "tidal-logout" => Ok(json!({"status": hub.tidal_logout()})),
+            "qobuz-oauth-url" => hub.qobuz_oauth_url(),
+            "qobuz-login" => {
+                let st = hub.qobuz_login(&util::s(body, "email"), &util::s(body, "password"), &util::s(body, "token"), &util::s(body, "userId"))?;
+                Ok(json!({
+                    "status": st, "addedCount": st.get("addedCount").cloned().unwrap_or(json!(1)),
+                    "partialErrors": st.get("partialErrors").cloned().unwrap_or(json!([])),
+                    "resumedDownloads": self.downloads.on_platform_reauthenticated("qobuz"),
+                }))
+            }
+            "qobuz-remove" => Ok(json!({"status": hub.qobuz_remove_account(&util::s(body, "accountId"))})),
+            "qobuz-logout" => Ok(json!({"status": hub.qobuz_logout()})),
+            "netease-qr-start" => hub.netease_qr_start(),
+            "netease-qr-poll" => {
+                let mut r = hub.netease_qr_poll()?;
+                if !util::b(&r, "pending") {
+                    r["resumedDownloads"] = json!(self.downloads.on_platform_reauthenticated("netease"));
+                }
+                Ok(r)
+            }
+            "netease-cookie" => {
+                let mut r = hub.netease_login_cookie(&util::s(body, "cookie"))?;
+                r["resumedDownloads"] = json!(self.downloads.on_platform_reauthenticated("netease"));
+                Ok(r)
+            }
+            "netease-logout" => Ok(json!({"status": hub.netease_logout()})),
+            _ => Err(ApiError::new(0, "")),
+        })();
+        match r {
+            Err(e) if e.status == 0 => util::fail(400, format!("未知流媒体认证操作: {act}")),
+            Err(e) => util::fail(400, e.message),
+            ok => ok,
+        }
+    }
+
+    fn client_sync(&self, body: &Value, skey: &str, username: &str) -> Value {
+        self.with_session(skey, |ps| {
+            let cur_id = ps.current().map(tid_of);
+            if let (Some(cid), Some(t)) = (cur_id, body.get("trackId").filter(|v| !v.is_null())) {
+                if util::py_int(t, 0) != cid {
+                    return;
+                }
+            }
+            if body.get("duration").is_some() && util::i(body, "duration", 0) > 0 {
+                ps.duration_ms = util::i(body, "duration", 0);
+                let dur = ps.duration_ms;
+                let idx = ps.index;
+                if idx >= 0 {
+                    if let Some(c) = ps.queue.get_mut(idx as usize) {
+                        if !util::b(c, "duration") {
+                            c["duration"] = json!(util::py_round(dur as f64 / 1000.0));
+                        }
+                    }
+                }
+            }
+            if body.get("position").is_some() {
+                ps.position_ms = util::i(body, "position", 0).max(0);
+                ps.state_time = util::now_f64();
+            }
+            if let Some(Value::Bool(p)) = body.get("playing") {
+                ps.playing = *p;
+                ps.state_time = util::now_f64();
+            }
+            if util::b(body, "ended") && !ps.queue.is_empty() && ps.index >= 0 {
+                if ps.repeat == 2 {
+                    ps.position_ms = 0;
+                    ps.state_time = util::now_f64();
+                    ps.playing = true;
+                } else if ps.index + 1 < ps.queue.len() as i64 {
+                    self.select_index(ps, ps.index + 1, true);
+                } else if ps.repeat == 1 {
+                    self.select_index(ps, 0, true);
+                } else {
+                    ps.playing = false;
+                    ps.position_ms = 0;
+                }
+            }
+            if let Some(cur) = ps.current().cloned() {
+                if tid_of(&cur) < 0 {
+                    let pos = ps.position();
+                    if pos >= 15000 {
+                        self.store.record_play(tid_of(&cur), pos, "Web 无损播放端", username, 0);
+                    }
+                    if !username.is_empty() {
+                        self.save_handoff(username, ps, "Web 无损播放端");
+                    }
+                }
+            }
+        });
+        self.build_state(true, skey, username)
+    }
+
+    fn save_handoff(&self, username: &str, ps: &PlayerSession, device: &str) -> Value {
+        let Some(cur) = ps.current() else { return json!({}) };
+        let start = (ps.index - 15).max(0) as usize;
+        let slice: Vec<&Value> = ps.queue.iter().skip(start).take(60).collect();
+        let rel = (ps.index - start as i64).clamp(0, (slice.len() as i64 - 1).max(0));
+        let snap = json!({
+            "trackId": tid_of(cur), "title": util::s(cur, "title"), "artist": util::s(cur, "artist"), "album": util::s(cur, "album"),
+            "queueIds": slice.iter().map(|t| tid_of(t)).filter(|i| *i != 0).collect::<Vec<_>>(), "index": rel,
+            "positionMs": ps.position(), "playing": ps.playing, "deviceName": util::clip(&util::or(device.to_string(), "Web 无损播放端"), 64),
+            "updatedAt": util::now_secs(),
+        });
+        self.store.set_kv(&format!("handoff_v1:{}", username.to_lowercase()), &util::to_json(&snap));
+        snap
+    }
+
+    fn handoff(&self, body: &Value, skey: &str, username: &str) -> ApiResult<Value> {
+        let uname = util::or(username.trim().to_lowercase(), "default");
+        let action = util::or(util::st(body, "action"), "get").to_lowercase();
+        let kv = format!("handoff_v1:{uname}");
+        if action == "push" || action == "save" {
+            let tid = util::i(body, "trackId", 0);
+            if tid != 0 {
+                let raw = match body.get("queueIds").filter(|v| util::truthy(v)) {
+                    Some(Value::Array(a)) => a.clone(),
+                    _ => vec![json!(tid)],
+                };
+                let mut ids: Vec<i64> = raw.iter().take(80).filter_map(|x| match x {
+                    Value::Number(n) => n.as_i64(),
+                    Value::String(s) => s.trim().parse().ok(),
+                    _ => None,
+                }).collect();
+                if ids.is_empty() {
+                    ids = vec![tid];
+                }
+                let idx = util::i(body, "index", 0).clamp(0, ids.len() as i64 - 1);
+                let meta = if tid < 0 { self.store.get_track_record(tid).map(|r| Value::Object(r.meta)).unwrap_or(json!({})) } else { json!({}) };
+                let pick = |k: &str| util::or(util::s(body, k), &util::s(&meta, k));
+                let snap = json!({
+                    "trackId": tid, "title": pick("title"), "artist": pick("artist"), "album": pick("album"), "queueIds": ids, "index": idx,
+                    "positionMs": util::i(body, "positionMs", 0).max(0), "playing": util::b_or(body, "playing", true),
+                    "deviceName": util::clip(&util::or(util::s(body, "deviceName"), "移动端 APK"), 64), "updatedAt": util::now_secs(),
+                });
+                self.store.set_kv(&kv, &util::to_json(&snap));
+                return Ok(json!({"ok": true, "handoff": snap}));
+            }
+            let dev = util::or(util::s(body, "deviceName"), "Web 无损播放端");
+            let snap = self.with_session(skey, |ps| self.save_handoff(&uname, ps, &dev));
+            if !util::truthy(&snap) {
+                return util::fail(400, "当前没有正在播放的曲目可推送");
+            }
+            return Ok(json!({"ok": true, "handoff": snap}));
+        }
+        let mut snap = match self.store.get_kv_json(&kv) {
+            v @ Value::Object(_) if util::truthy(&v) => Some(v),
+            _ => None,
+        };
+        if snap.is_none() {
+            let best = {
+                let sessions = self.sessions.lock();
+                sessions
+                    .iter()
+                    .filter(|(k, ps)| ps.current().is_some() && (ps.username.to_lowercase() == uname || k.as_str() == skey))
+                    .max_by(|a, b| a.1.last_active.total_cmp(&b.1.last_active))
+                    .map(|(_, ps)| ps.clone())
+            };
+            if let Some(ps) = best {
+                snap = Some(self.save_handoff(&uname, &ps, "Web 无损播放端"));
+            }
+        }
+        match action.as_str() {
+            "get" => Ok(json!({"ok": true, "handoff": snap})),
+            "resume" => {
+                let snap = snap.filter(|s| util::b(s, "queueIds")).ok_or_else(|| ApiError::not_found("暂无可接力的跨端播放记录"))?;
+                let hydrated: Vec<Value> = util::as_arr(snap.get("queueIds")).iter().take(80).filter_map(|q| self.hydrate_track(q)).collect();
+                if hydrated.is_empty() {
+                    return util::fail(404, "接力记录中的曲目已不在当前曲库中");
+                }
+                let target_tid = util::i(&snap, "trackId", 0);
+                let mut idx = util::i(&snap, "index", 0);
+                if let Some(i) = hydrated.iter().position(|t| tid_of(t) == target_tid) {
+                    idx = i as i64;
+                }
+                let idx = idx.clamp(0, hydrated.len() as i64 - 1);
+                let pos = util::i(&snap, "positionMs", 0).max(0);
+                let key = self.with_session(skey, |ps| {
+                    ps.queue = hydrated.clone();
+                    ps.unshuffled = hydrated;
+                    ps.shuffle = false;
+                    ps.queue_revision += 1;
+                    self.select_index(ps, idx, true);
+                    ps.position_ms = pos;
+                    ps.state_time = util::now_f64();
+                    self.persist_queue(ps);
+                    ps.session_key.clone()
+                });
+                Ok(self.build_state(false, &key, username))
+            }
+            a => util::fail(400, format!("未知 handoff 操作: {a}")),
+        }
+    }
+
+    // ------------------------------------------------------------------ library actions
+
+    fn handle_library(self: &Arc<Self>, body: &Value, skey: &str, username: &str) -> ApiResult<Value> {
+        let action = util::or(util::s(body, "action"), "local");
+        let store = &self.store;
+        match action.as_str() {
+            "local" => {
+                let res = store.mirror.query_local(DEVICE_ID, body).unwrap_or_else(|| json!({"tracks": [], "groups": [], "total": 0, "next": -1, "playlists": []}));
+                if util::b(body, "group") {
+                    let ids: Vec<i64> = util::as_arr(res.get("tracks")).iter().take(20).map(tid_of).collect();
+                    if !ids.is_empty() {
+                        store.trigger_enrich_tracks(&ids);
+                    }
+                }
+                return Ok(res);
+            }
+            "classical" => {
+                let res = store.mirror.query_classical(DEVICE_ID, body).unwrap_or_else(|| json!({
+                    "stats": {"works": 0, "composers": 0, "performers": 0, "albums": 0, "tracks": 0},
+                    "composers": [], "performers": [], "albums": [], "works": [], "shuffledTracks": [],
+                }));
+                if util::b(body, "album") {
+                    let ids: Vec<i64> = util::as_arr(res.get("tracks")).iter().take(20).map(tid_of).collect();
+                    if !ids.is_empty() {
+                        store.trigger_enrich_tracks(&ids);
+                    }
+                }
+                return Ok(res);
+            }
+            "recent" => {
+                let tracks = store.recent_tracks(util::py_int(body.get("limit").unwrap_or(&json!(100)), 100));
+                return Ok(json!({"tracks": tracks, "total": tracks.len(), "next": -1}));
+            }
+            "play-list" => {
+                let hydrated: Vec<Value> = util::as_arr(body.get("tracks")).iter().filter_map(|t| self.hydrate_track(t)).collect();
+                if hydrated.is_empty() {
+                    return util::fail(400, "没有可播放的曲目");
+                }
+                let start = util::py_int(body.get("index").unwrap_or(&json!(0)), 0).clamp(0, hydrated.len() as i64 - 1);
+                let shuffle = util::b(body, "shuffle");
+                let has_index = body.get("index").is_some();
+                self.with_session(skey, |ps| {
+                    ps.unshuffled = hydrated.clone();
+                    if shuffle {
+                        ps.shuffle = true;
+                        let picked = if has_index { hydrated[start as usize].clone() } else { hydrated.choose(&mut rand::thread_rng()).cloned().unwrap() };
+                        let mut rest: Vec<Value> = hydrated.iter().filter(|t| t["id"] != picked["id"]).cloned().collect();
+                        rest.shuffle(&mut rand::thread_rng());
+                        ps.queue = std::iter::once(picked).chain(rest).collect();
+                        ps.queue_revision += 1;
+                        self.select_index(ps, 0, true);
+                    } else {
+                        ps.queue = hydrated;
+                        ps.queue_revision += 1;
+                        self.select_index(ps, start, true);
+                    }
+                });
+                return Ok(self.build_state(false, skey, username));
+            }
+            "song" => {
+                let item = body.get("track").filter(|v| util::truthy(v)).or(body.get("id")).cloned().unwrap_or(Value::Null);
+                let tr = self.hydrate_track(&item).ok_or_else(|| ApiError::not_found("找不到该曲目"))?;
+                let mode = util::or(util::s(body, "mode"), "play").to_lowercase();
+                self.with_session(skey, |ps| {
+                    let insert_at = if ps.index >= 0 && (ps.index as usize) < ps.queue.len() { ps.index as usize + 1 } else { ps.queue.len() };
+                    if mode == "next" {
+                        let was_empty = ps.queue.is_empty();
+                        ps.queue.insert(insert_at, tr);
+                        ps.queue_revision += 1;
+                        if was_empty {
+                            self.select_index(ps, 0, true);
+                        } else {
+                            self.persist_queue(ps);
+                        }
+                        return;
+                    }
+                    if let Some(i) = ps.queue.iter().position(|e| e["id"] == tr["id"]) {
+                        self.select_index(ps, i as i64, true);
+                        return;
+                    }
+                    ps.queue.insert(insert_at, tr);
+                    ps.queue_revision += 1;
+                    self.select_index(ps, insert_at as i64, true);
+                });
+                return Ok(self.build_state(false, skey, username));
+            }
+            "lyrics" => {
+                let tid = util::py_int(body.get("id").unwrap_or(&json!(0)), 0);
+                if tid > 0 {
+                    let mut res = match classify_online_track_id(tid).0 {
+                        "tidal" => self.hub.tidal_lyrics(tid),
+                        "netease" => self.hub.netease_lyrics(tid),
+                        _ => json!({"lyrics": "", "subtitles": ""}),
+                    };
+                    if !util::b(&res, "lyrics") {
+                        let q_tr = self.with_session(skey, |ps| ps.queue.iter().find(|t| tid_of(t) == tid).cloned());
+                        if let Some(q) = q_tr.filter(|q| util::b(q, "title")) {
+                            let qs = format!("{} {}", util::s(&q, "title"), util::s(&q, "artist")).trim().to_string();
+                            for it in lrclib_search(&self.hub.direct, &qs, 6).iter().take(3) {
+                                let txt = util::or(util::s(it, "syncedLyrics"), &util::s(it, "plainLyrics"));
+                                if !txt.is_empty() {
+                                    res = json!({"lyrics": txt, "subtitles": util::s(it, "syncedLyrics")});
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(services::attach_cached_translation(store, tid, res));
+                }
+                return Ok(services::attach_cached_translation(store, tid, store.read_lyrics(tid, false)));
+            }
+            "lyrics-translate" => {
+                return services::translate_lyrics(store, &self.hub, &self.ai, util::py_int(body.get("id").unwrap_or(&json!(0)), 0), &util::st(body, "lyrics"), util::b(body, "force"))
+            }
+            "listening-guide" => {
+                let tid = util::py_int(body.get("id").unwrap_or(&json!(0)), 0);
+                if util::b(body, "generate") {
+                    return self.start_listening_guide(tid);
+                }
+                if util::b(body, "job") {
+                    return self.ai.job(&util::s(body, "job")).ok_or_else(|| ApiError::not_found("导聆任务不存在"));
+                }
+                return Ok(store.read_lyrics(tid, true));
+            }
+            "lyrics-missing" => return Ok(store.mirror.query_lyrics_missing(DEVICE_ID, body).unwrap_or_else(|| json!({"tracks": [], "total": 0, "next": -1}))),
+            "lyrics-candidates" => {
+                let ct = body.get("title").filter(|v| !v.is_null()).map(|v| util::py_str(v).trim().to_string());
+                let ca = body.get("artist").filter(|v| !v.is_null()).map(|v| util::py_str(v).trim().to_string());
+                return self.search_lyrics_candidates(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), ct, ca, &util::st(body, "query"));
+            }
+            "lyrics-preview" => return Ok(self.fetch_candidate_lyrics(&util::s(body, "source"), &util::s(body, "track"))),
+            "verify-lossless" => {
+                let ids = match body.get("ids").filter(|v| util::truthy(v)) {
+                    Some(Value::Array(a)) => a.clone(),
+                    _ => if util::b(body, "id") { vec![body["id"].clone()] } else { vec![] },
+                };
+                return self.verify_tracks_lossless(&ids, username);
+            }
+            "release-radar" => return Ok(self.get_release_radar()),
+            "release-radar-scan" => return Ok(self.trigger_release_radar_scan(body.get("artists"), util::b(body, "sync"), username)),
+            "release-radar-watchlist" => return Ok(self.save_release_radar_config(body.get("watchlist"), body.get("autoScanHours"), username)),
+            "lyrics-save" => {
+                let tid = util::py_int(body.get("id").unwrap_or(&json!(0)), 0);
+                let cand = util::s(body, "track");
+                let mut text = util::st(body, "lyrics");
+                if text.is_empty() && !cand.is_empty() {
+                    let f = self.fetch_candidate_lyrics(&util::s(body, "source"), &cand);
+                    text = util::st(&f, "synced");
+                    if text.is_empty() && (util::b(body, "plain") || !util::b(&f, "synced")) {
+                        text = util::or(util::s(&f, "plain"), &util::s(&f, "lyrics")).trim().to_string();
+                    }
+                }
+                if text.is_empty() {
+                    return util::fail(400, "歌词内容为空");
+                }
+                let res = store.save_lyrics(tid, &text, false)?;
+                for ps in self.sessions.lock().values_mut() {
+                    let mut changed = false;
+                    for qt in ps.queue.iter_mut().chain(ps.unshuffled.iter_mut()) {
+                        if tid_of(qt) == tid {
+                            qt["lyrics"] = json!("synced");
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        ps.queue_revision += 1;
+                    }
+                }
+                return Ok(res);
+            }
+            "listening-stats" => return Ok(store.get_listening_stats(util::i(body, "days", 30), &util::s(body, "username"))),
+            "lyrics-status" => {
+                let st = self.health.enrich_status();
+                return Ok(json!({"running": st["running"], "done": st["done"], "total": st["total"], "matched": st["fixed"], "current": st["current"]}));
+            }
+            "lyrics-stop" => {
+                let st = self.health.stop_batch_enrich();
+                return Ok(json!({"running": st["running"], "done": st["done"], "total": st["total"], "matched": st["fixed"]}));
+            }
+            "lyrics-fill" => {
+                let st = self.health.start_batch_enrich("lyrics", util::i(body, "limit", 100), username);
+                return Ok(json!({"running": st["running"], "done": st["done"], "total": st["total"], "matched": st["fixed"]}));
+            }
+            "album-notes" => {
+                let tid = util::py_int(body.get("id").unwrap_or(&json!(0)), 0);
+                let key = store
+                    .get_track_record(tid)
+                    .map(|r| util::or(util::s(&Value::Object(r.meta), "album"), &tid.to_string()).to_lowercase())
+                    .unwrap_or_else(|| tid.to_string());
+                if util::b(body, "notes") {
+                    store.set_kv(&format!("album_notes:{key}"), &util::to_json(&body["notes"]));
+                    return Ok(json!({"ok": true}));
+                }
+                let saved = store.get_kv(&format!("album_notes:{key}"), "");
+                if saved.is_empty() {
+                    return Ok(json!({"notes": null}));
+                }
+                return Ok(json!({"notes": serde_json::from_str::<Value>(&saved).unwrap_or(json!(saved))}));
+            }
+            "create" => return store.create_playlist(&util::s(body, "name")),
+            "delete" => return store.delete_playlist(&util::or(util::s(body, "name"), &util::s(body, "playlist"))),
+            "playlist-add" | "playlist-remove" => {
+                let ids: Vec<i64> = match body.get("ids") {
+                    Some(Value::Array(a)) => a.iter().filter(|x| !x.is_null()).map(|x| util::py_int(x, 0)).collect(),
+                    _ => body.get("id").filter(|v| !v.is_null()).map(|v| vec![util::py_int(v, 0)]).unwrap_or_default(),
+                };
+                return store.playlist_modify(&util::s(body, "playlist"), &ids, action == "playlist-add");
+            }
+            "local-favorite" => {
+                let fav = body.get("favorite").filter(|v| !v.is_null()).map(util::truthy);
+                return store.toggle_favorite(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), fav);
+            }
+            "genre-update" => return Ok(store.update_genres(body.get("albumGenres"), body.get("trackGenres"))),
+            _ => {}
+        }
+        let q = util::st(body, "query");
+        let offset = util::i(body, "offset", 0).max(0);
+        let kind = util::or(util::s(body, "kind"), "ALBUM").to_uppercase();
+        let col = util::or(util::s(body, "collection"), &util::s(body, "id"));
+        let hub = &self.hub;
+        let r: ApiResult<Value> = match action.as_str() {
+            "tidal-search" => hub.tidal_search_tracks(&q, offset).map(|t| json!({"tracks": t})),
+            "tidal-collections" => hub.tidal_collections(&kind, &q, offset).map(|c| json!({"collections": c})),
+            "tidal-collection" => hub.tidal_collection_tracks(&kind, &col, offset).map(|t| json!({"tracks": t})),
+            "tidal-artist-albums" => hub.tidal_artist_albums(&col).map(|c| json!({"collections": c})),
+            "tidal-favorites" => hub.tidal_favorites(offset),
+            "tidal-favorite" => hub.tidal_toggle_favorite(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), util::b_or(body, "enabled", true)),
+            "tidal-audio-spec" => hub
+                .tidal_resolve_stream(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), "HI_RES_LOSSLESS")
+                .map(|s| json!({"bitDepth": s.get("bitDepth").cloned().unwrap_or(json!(0)), "sampleRate": s.get("sampleRate").cloned().unwrap_or(json!(0))})),
+            "qobuz-search" => hub.qobuz_search_tracks(&q, offset).map(|t| json!({"tracks": t})),
+            "qobuz-collections" => hub.qobuz_collections(&kind, &q, offset).map(|c| json!({"collections": c})),
+            "qobuz-collection" => hub.qobuz_collection_tracks(&kind, &col, offset).map(|t| json!({"tracks": t})),
+            "qobuz-artist-albums" => hub.qobuz_artist_albums(&col).map(|c| json!({"collections": c})),
+            "netease-recommended" => hub.netease_recommended(),
+            "netease-search" => hub.netease_search_tracks(&q, offset).map(|t| json!({"tracks": t})),
+            "netease-collections" => hub.netease_collections(&kind, &q, offset).map(|c| json!({"collections": c})),
+            "netease-collection" => hub.netease_collection_tracks(&kind, &col, offset).map(|t| json!({"tracks": t})),
+            "netease-artist-albums" => hub.netease_artist_albums(&col).map(|c| json!({"collections": c})),
+            _ => return Ok(json!({"ok": true})),
+        };
+        r.map_err(|e| ApiError::bad(e.message))
+    }
+
+    fn start_listening_guide(self: &Arc<Self>, tid: i64) -> ApiResult<Value> {
+        let rec = self.store.get_track_record(tid).ok_or_else(|| ApiError::not_found("找不到该曲目"))?;
+        let m = Value::Object(rec.meta);
+        let py = |k: &str| match m.get(k) {
+            None | Some(Value::Null) => "None".to_string(),
+            Some(v) => util::py_str(v),
+        };
+        let prompt = format!(
+            "请为无损曲目《{}》（艺人：{}，专辑：{}，作曲：{}，时长：{}秒）撰写带 LRC 时间轴（[mm:ss.00] 导聆文字）的中文分段聆听指南，8到14行，只输出 LRC 行。",
+            py("title"),
+            py("artist"),
+            py("album"),
+            util::or(util::s(&m, "composer"), "未知"),
+            if util::b(&m, "duration") { util::py_str(&m["duration"]) } else { "180".into() }
+        );
+        let (endpoint_ok, _) = (true, ());
+        let _ = endpoint_ok;
+        let store = self.store.clone();
+        let job = self.ai.spawn_job(
+            json!({"messages": [{"role": "user", "content": prompt}]}),
+            Some(Box::new(move |rec: &mut Value| {
+                let content = util::s(rec, "content");
+                if !content.is_empty() {
+                    let _ = store.save_lyrics(tid, &content, true);
+                    rec["lyrics"] = json!(content);
+                    rec["subtitles"] = json!(content);
+                }
+            })),
+        );
+        Ok(json!({"job": job, "pending": true}))
+    }
+
+    // ------------------------------------------------------------------ lyrics candidates
+
+    pub fn fetch_candidate_lyrics(&self, source: &str, cand: &str) -> Value {
+        if let Some(c) = self.lrc_cache.lock().get(cand).cloned() {
+            let mut synced = util::st(&c, "synced");
+            let mut plain = util::st(&c, "plain");
+            if synced.is_empty() && plain.is_empty() {
+                let raw = util::st(&c, "lyrics");
+                if is_synced_lrc(&raw) {
+                    synced = raw;
+                } else {
+                    plain = raw;
+                }
+            }
+            let lyr = util::or(synced.clone(), &plain);
+            return json!({"synced": synced, "plain": plain, "lyrics": lyr, "subtitles": synced});
+        }
+        let src = source.trim().to_lowercase();
+        let parse_id = |c: &str| c.split_once(':').map(|(_, b)| b).unwrap_or(c).parse::<i64>().ok();
+        let raw = if cand.starts_with("netease:") || src == "网易云" || src == "netease" {
+            parse_id(cand).map(|t| { let r = self.hub.netease_lyrics(t); util::or(util::s(&r, "subtitles"), &util::s(&r, "lyrics")) }).unwrap_or_default()
+        } else if cand.starts_with("tidal:") || src == "tidal" {
+            parse_id(cand).map(|t| { let r = self.hub.tidal_lyrics(t); util::or(util::s(&r, "subtitles"), &util::s(&r, "lyrics")) }).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let raw = raw.trim().to_string();
+        let synced = if is_synced_lrc(&raw) { raw.clone() } else { String::new() };
+        let plain = if synced.is_empty() { raw.clone() } else { String::new() };
+        if !raw.is_empty() && !cand.is_empty() {
+            self.lrc_cache.lock().insert(cand.to_string(), json!({"synced": synced, "plain": plain, "lyrics": raw}));
+        }
+        json!({"synced": synced, "plain": plain, "lyrics": raw, "subtitles": synced})
+    }
+
+    fn search_lyrics_candidates(&self, tid: i64, custom_title: Option<String>, custom_artist: Option<String>, custom_query: &str) -> ApiResult<Value> {
+        let rec = self.store.get_track_record(tid).ok_or_else(|| ApiError::not_found("找不到该曲目"))?;
+        let meta = Value::Object(rec.meta);
+        let (dt, da) = (util::st(&meta, "title"), util::st(&meta, "artist"));
+        let dur = util::i(&meta, "duration", 0);
+        let custom = custom_title.is_some() || custom_artist.is_some();
+        let st = custom_title.unwrap_or(dt.clone());
+        let sa = custom_artist.unwrap_or(da.clone());
+        let q = if custom { format!("{st} {sa}").trim().to_string() } else if !custom_query.is_empty() { custom_query.to_string() } else { format!("{dt} {da}").trim().to_string() };
+        if q.is_empty() {
+            return Ok(json!({"candidates": []}));
+        }
+        {
+            let mut c = self.lrc_cache.lock();
+            if c.len() > 500 {
+                c.clear();
+            }
+        }
+        let want_t = norm_lyrics_key(&clean_lyrics_title(if st.is_empty() { &q } else { &st }));
+        let want_a = norm_lyrics_key(&sa);
+        let is_match = |t: &str, a: &str, d: i64| -> bool {
+            let tk = norm_lyrics_key(&clean_lyrics_title(t));
+            if want_t.is_empty() || tk.is_empty() {
+                return false;
+            }
+            if !(tk == want_t || tk.contains(&want_t) || want_t.contains(&tk)) {
+                return false;
+            }
+            if !want_a.is_empty() {
+                let ak = norm_lyrics_key(a);
+                if !ak.is_empty() && !ak.contains(&want_a) && !want_a.contains(&ak) {
+                    return false;
+                }
+            }
+            !(dur > 0 && d > 0 && (dur - d).abs() > 18)
+        };
+        let mut cands: Vec<Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut run = |qt: &str, cands: &mut Vec<Value>| {
+            if let Ok(tracks) = self.hub.netease_search_tracks(qt, 0) {
+                for t in tracks.iter().take(10) {
+                    let cid = format!("netease:{}", tid_of(t));
+                    if !seen.insert(cid.clone()) {
+                        continue;
+                    }
+                    let (ct, ca, cd) = (util::s(t, "title"), util::s(t, "artist"), util::i(t, "duration", 0));
+                    cands.push(json!({"id": cid, "source": "网易云", "title": ct, "artist": ca, "album": util::s(t, "album"), "duration": cd, "synced": true, "match": is_match(&ct, &ca, cd)}));
+                }
+            }
+            for it in lrclib_search(&self.hub.direct, qt, 5).iter().take(10) {
+                let synced = util::st(it, "syncedLyrics");
+                let plain = util::st(it, "plainLyrics");
+                let lrc = util::or(synced.clone(), &plain);
+                if lrc.is_empty() {
+                    continue;
+                }
+                let cid = format!("lrclib:{}", util::py_str(it.get("id").unwrap_or(&Value::Null)));
+                if !seen.insert(cid.clone()) {
+                    continue;
+                }
+                self.lrc_cache.lock().insert(cid.clone(), json!({"synced": synced, "plain": plain, "lyrics": lrc}));
+                let (ct, ca) = (util::s(it, "trackName"), util::s(it, "artistName"));
+                let cd = util::py_round(util::f(it, "duration", 0.0));
+                cands.push(json!({"id": cid, "source": "LRCLIB", "title": ct, "artist": ca, "album": util::s(it, "albumName"), "duration": cd, "synced": !synced.is_empty(), "match": is_match(&ct, &ca, cd)}));
+            }
+            if util::b(self.hub.status_summary().get("tidal").unwrap_or(&Value::Null), "loggedIn") {
+                if let Ok(tracks) = self.hub.tidal_search_tracks(qt, 0) {
+                    for t in tracks.iter().take(6) {
+                        let cid = format!("tidal:{}", tid_of(t));
+                        if !seen.insert(cid.clone()) {
+                            continue;
+                        }
+                        let (ct, ca, cd) = (util::s(t, "title"), util::s(t, "artist"), util::i(t, "duration", 0));
+                        cands.push(json!({"id": cid, "source": "TIDAL", "title": ct, "artist": ca, "album": util::s(t, "album"), "duration": cd, "synced": true, "match": is_match(&ct, &ca, cd)}));
+                    }
+                }
+            }
+        };
+        run(&q, &mut cands);
+        if cands.is_empty() {
+            let cleaned = clean_lyrics_title(&st);
+            let fb = if cleaned.is_empty() { String::new() } else { format!("{cleaned} {sa}").trim().to_string() };
+            if !fb.is_empty() && fb != q {
+                run(&fb, &mut cands);
+            }
+            if cands.is_empty() && !cleaned.is_empty() && cleaned != q && cleaned != fb {
+                run(&cleaned, &mut cands);
+            }
+        }
+        cands.sort_by_key(|c| (!util::b(c, "match"), util::s(c, "source") != "网易云"));
+        Ok(json!({"candidates": cands}))
+    }
+}
+
+static CLEAN_TITLE: LazyLock<Regex> =
+    LazyLock::new(|| rx(r"(?i)\s*[\(\[（【][^)\]）】]*(?:live|remaster|deluxe|version|ver\.|edit|mix|现场|伴奏)[^)\]）】]*[\)\]）】]"));
+static NORM_LYR: LazyLock<Regex> = LazyLock::new(|| rx(r#"[\s\-_.,'"!?()（）【】\[\]/·•]+"#));
+static SYNCED_LRC: LazyLock<Regex> = LazyLock::new(|| rx(r"(?m)^\s*\[\d{1,4}:\d{2}"));
+static WS: LazyLock<Regex> = LazyLock::new(|| rx(r"\s+"));
+
+pub fn clean_lyrics_title(t: &str) -> String {
+    WS.replace_all(&CLEAN_TITLE.replace_all(t, ""), " ").trim().to_string()
+}
+
+pub fn norm_lyrics_key(t: &str) -> String {
+    NORM_LYR.replace_all(&t.to_lowercase(), "").into_owned()
+}
+
+pub fn is_synced_lrc(t: &str) -> bool {
+    SYNCED_LRC.is_match(t)
+}

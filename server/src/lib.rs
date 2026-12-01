@@ -16,3 +16,6 @@ pub mod services;
 pub mod downloads;
 pub mod health;
 pub mod archive;
+pub mod engine;
+pub mod mcp;
+pub mod central;

@@ -1,0 +1,507 @@
+[
+ {
+  "name": "player_status",
+  "description": "读取听音室当前播放状态、正在播放曲目、队列概览、曲库统计、下载状态、存储源与流媒体登录状态。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "include_queue": {
+     "type": "boolean",
+     "description": "是否返回队列列表（最多100首），默认 false"
+    }
+   },
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "player_control",
+  "description": "控制播放器：播放/暂停切换、上下首、进度跳转、音量调节、随机/循环切换、切换无损音质档位或清空队列。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "toggle",
+      "play_index",
+      "next",
+      "previous",
+      "seek",
+      "volume",
+      "shuffle",
+      "repeat",
+      "quality",
+      "clear"
+     ],
+     "description": "控制动作"
+    },
+    "value": {
+     "type": "integer",
+     "description": "参数值：play_index 为队列下标；seek 为毫秒位置；volume 为 0-100；quality 为 3(Hi-Res原盘)/0(48k稳流FLAC)/1(320k AAC)"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "player_select_track",
+  "description": "立即播放、设为下一首或加入队列（支持本地/WebDAV/SMB 曲目及 TIDAL / Qobuz / 网易云 在线无损曲目）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "mode": {
+     "type": "string",
+     "enum": [
+      "play",
+      "next",
+      "add"
+     ],
+     "description": "play=立即播放, next=下一首播放, add=追加到队尾"
+    },
+    "track": {
+     "type": "object",
+     "description": "music_search 或 music_album_tracks 返回的单首曲目对象（至少包含 id）"
+    },
+    "tracks": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "批量播放或入队的多首曲目对象数组（可选，传入时可批量替换播放列表或入队）"
+    },
+    "start_index": {
+     "type": "integer",
+     "description": "当传入 tracks 且 mode='play' 时，从第几首开始播放（默认 0）"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "mode"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "music_search",
+  "description": "在本地/云端媒体库、TIDAL、Qobuz、网易云音乐中搜索歌曲、专辑、歌单或艺人；source 传 'all' 可跨全平台并发检索。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "source": {
+     "type": "string",
+     "enum": [
+      "all",
+      "local",
+      "tidal",
+      "qobuz",
+      "netease"
+     ],
+     "description": "搜索平台（all=跨全部已登录音源联合搜索）"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "TRACK",
+      "ALBUM",
+      "PLAYLIST",
+      "ARTIST"
+     ],
+     "description": "搜索类型：TRACK(单曲)、ALBUM(专辑)、PLAYLIST(歌单)、ARTIST(艺人)"
+    },
+    "query": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 160,
+     "description": "搜索关键词（歌名、专辑名、歌手、作曲家等）"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "分页偏移量，默认 0"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "source",
+    "kind",
+    "query"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "music_album_tracks",
+  "description": "读取指定专辑、歌单或艺人的曲目列表（兼容 local / tidal / qobuz / netease）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "source": {
+     "type": "string",
+     "enum": [
+      "local",
+      "tidal",
+      "qobuz",
+      "netease"
+     ],
+     "description": "音源平台"
+    },
+    "album_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 160,
+     "description": "专辑 ID、歌单 ID 或艺人 ID（music_search 返回的 id 或 uuid）"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "ALBUM",
+      "PLAYLIST",
+      "ARTIST"
+     ],
+     "description": "集合类型，默认 ALBUM"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "source",
+    "album_id"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "classical_hall_browse",
+  "description": "检索与浏览 4D 古典音乐馆（作曲家、作品与多版本对比、指挥/乐团/独奏家、古典唱片）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "query": {
+     "type": "string",
+     "description": "可选过滤词（如 贝多芬、卡拉扬、BWV 988）"
+    },
+    "album_key": {
+     "type": "string",
+     "description": "传入具体古典专辑 key 以读取完整分乐章曲目"
+    }
+   },
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "music_lyrics",
+  "description": "读取任意本地或在线曲目的 LRC 动态歌词或聆听指南。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "track_id": {
+     "type": "integer",
+     "description": "曲目 ID（本地为负数，在线为正数）"
+    },
+    "guide": {
+     "type": "boolean",
+     "description": "是否读取 AI 导聆指南，默认 false"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "track_id"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "music_download",
+  "description": "将 TIDAL / Qobuz / 网易云 的无损/Hi-Res 单曲、整张专辑或歌单加入后台归档下载队列，自动内嵌 1000x1000 封面与歌词，直接写入指定的本地文件夹、WebDAV（如 /115/音乐下载）或 Samba 存储源并秒级入库。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "source": {
+     "type": "string",
+     "enum": [
+      "tidal",
+      "qobuz",
+      "netease"
+     ],
+     "description": "音源平台"
+    },
+    "track_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "要下载的单曲 ID 数组（TIDAL / Qobuz / 网易云 曲目 ID）"
+    },
+    "tracks": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "可选：直接传入搜索返回的完整曲目对象数组（网易云单曲推荐传此字段以保留完整封面与歌手元数据）"
+    },
+    "album_id": {
+     "type": "string",
+     "description": "整张专辑下载：传入专辑 ID（如 qobuz:xxx 或数字 ID）"
+    },
+    "playlist_id": {
+     "type": "string",
+     "description": "整个歌单下载：传入歌单 ID 或 UUID"
+    },
+    "target_source_id": {
+     "type": "string",
+     "description": "可选：指定落盘的目标存储源 ID（留空则使用当前默认目标源，如 src_115_music_dl 对应 /115/音乐下载）"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "source"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "download_tasks",
+  "description": "查询和管理无损下载队列及默认落盘存储设置（查看进度、修改默认落盘目录/WebDAV/Samba、重试失败任务、取消、置顶、清理已完成记录）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "list",
+      "settings",
+      "set_target",
+      "retry",
+      "cancel",
+      "remove",
+      "prioritize",
+      "clear"
+     ],
+     "description": "操作类型"
+    },
+    "job_ids": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "任务 ID 列表（retry 不传 job_ids 时将自动重试所有失败/已取消任务）"
+    },
+    "target_source_id": {
+     "type": "string",
+     "description": "action='set_target' 时设置默认落盘存储源 ID（可通过 storage_sources 查看所有可用 ID）"
+    },
+    "auto_route_classical": {
+     "type": "boolean",
+     "description": "action='set_target' 时设置是否将古典专辑自动分流至古典馆目录"
+    },
+    "parallel": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 4,
+     "description": "action='set_target' 时设置并发下载线程数 (1-4)"
+    },
+    "qobuz_safe_mode": {
+     "type": "string",
+     "enum": [
+      "balanced",
+      "strict",
+      "fast"
+     ],
+     "description": "action='set_target' 时设置 Qobuz 防封策略：balanced(默认均衡防封 90首/h)、strict(严格拟人保号 45首/h)、fast(极速小批量)"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 500,
+     "description": "返回任务条数上限，默认 100"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "storage_sources",
+  "description": "管理听音室挂载的存储源（支持本地文件夹 local、WebDAV 网盘 webdav、局域网 Samba smb）：查看列表、新增/修改存储目录、测试连接或触发增量扫描。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "list",
+      "save",
+      "test",
+      "scan",
+      "delete"
+     ],
+     "description": "操作类型"
+    },
+    "id": {
+     "type": "string",
+     "description": "存储源 ID（修改、扫描单个源或删除时传入；新增可留空自动生成）"
+    },
+    "name": {
+     "type": "string",
+     "description": "save 时的显示名称（如 '115网盘 · 音乐下载' 或 'NAS 无损库'）"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "local",
+      "webdav",
+      "smb"
+     ],
+     "description": "存储协议类型"
+    },
+    "library_type": {
+     "type": "string",
+     "enum": [
+      "standard",
+      "classical"
+     ],
+     "description": "归属曲库分区：standard(标准曲库) 或 classical(古典音乐馆)"
+    },
+    "rate_limited": {
+     "type": "boolean",
+     "description": "网盘防风控模式（百度/115挂载建议 true，纯本地或局域网 NAS 可设 false）"
+    },
+    "config": {
+     "type": "object",
+     "description": "连接参数：local 传 {path}；webdav 传 {url, subpath, username, password}；smb 传 {host, port, share, subpath, username, password}"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "streaming_manage",
+  "description": "管理 TIDAL / Qobuz / 网易云 账号状态与海外代理（仅 TIDAL/Qobuz 走代理，网易云与国内网盘直连）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "status",
+      "set_proxy",
+      "test_proxy",
+      "qobuz_login",
+      "qobuz_remove",
+      "tidal_token",
+      "netease_cookie"
+     ],
+     "description": "操作类型"
+    },
+    "proxy_enabled": {
+     "type": "boolean",
+     "description": "set_proxy / test_proxy：是否启用海外代理"
+    },
+    "proxy_url": {
+     "type": "string",
+     "description": "set_proxy / test_proxy：代理地址，如 http://127.0.0.1:7890 或 socks5://192.168.11.210:1082"
+    },
+    "credential": {
+     "type": "string",
+     "description": "qobuz_login 传 localuser JSON 或 token；tidal_token 传 Access Token；netease_cookie 传 MUSIC_U"
+    },
+    "refresh_token": {
+     "type": "string",
+     "description": "tidal_token 可选传入 Refresh Token 以派生 24-bit Max 令牌"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "central_relay_manage",
+  "description": "将当前听音室无损音乐服务器接入 music.5ifly.art 多端云控中枢（查询在线状态、登录上线以同步全量曲库并支持远程搜歌/播放/下载控制，或断开连接）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "status",
+      "login",
+      "disconnect"
+     ],
+     "description": "操作类型"
+    },
+    "origin": {
+     "type": "string",
+     "description": "云中枢地址，默认 https://music.5ifly.art"
+    },
+    "device_name": {
+     "type": "string",
+     "description": "在 music.5ifly.art 设备列表中显示的名称，如 '家庭无损音乐服务器'"
+    },
+    "username": {
+     "type": "string",
+     "description": "login 时的 music.5ifly.art 账号用户名"
+    },
+    "password": {
+     "type": "string",
+     "description": "login 时的 music.5ifly.art 账号密码"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ }
+]

@@ -1763,3 +1763,18 @@ pub fn query_classical_index(_entry: &Entry, idx: &ClassicalIndex, command: &Val
     })
 }
 
+
+impl MTrack {
+    /// The normalized track dict as uploaded to another relay's `/device/library-sync`.
+    pub fn to_norm_json(&self) -> Value {
+        json!({
+            "id": self.id, "title": self.title, "artist": self.artist, "album": self.album, "albumArtist": self.album_artist,
+            "genre": self.genre, "countryExplicit": self.country_explicit, "country": self.country, "year": self.year,
+            "duration": self.duration, "trackNumber": self.track_number, "discNumber": self.disc_number, "lossless": self.lossless,
+            "lyrics": self.lyrics, "audioFormat": self.audio_format, "audioBadge": self.audio_badge, "audioSummary": self.audio_summary,
+            "bitDepth": self.bit_depth, "sampleRate": self.sample_rate, "bitrate": self.bitrate, "classical": self.classical,
+            "composer": self.composer, "work": self.work, "part": self.part, "conductor": self.conductor, "ensemble": self.ensemble,
+            "discSubtitle": self.disc_subtitle,
+        })
+    }
+}
