@@ -1,0 +1,1779 @@
+{
+"composers": [
+[
+"cpe_bach",
+"C.P.E. 巴赫 · C.P.E. Bach",
+[
+"carl philipp emanuel bach",
+"c.p.e. bach",
+"c. p. e. bach"
+]
+],
+[
+"bach",
+"巴赫 · J. S. Bach",
+[
+"johann sebastian bach",
+"j. s. bach",
+"j.s. bach",
+"j.s.bach",
+"bach",
+"巴赫"
+]
+],
+[
+"beethoven",
+"贝多芬 · L. v. Beethoven",
+[
+"beethoven",
+"贝多芬"
+]
+],
+[
+"mozart",
+"莫扎特 · W. A. Mozart",
+[
+"mozart",
+"莫扎特"
+]
+],
+[
+"chopin",
+"肖邦 · Frédéric Chopin",
+[
+"chopin",
+"肖邦"
+]
+],
+[
+"mahler",
+"马勒 · Gustav Mahler",
+[
+"mahler",
+"马勒"
+]
+],
+[
+"wagner",
+"瓦格纳 · Richard Wagner",
+[
+"wagner",
+"瓦格纳"
+]
+],
+[
+"brahms",
+"勃拉姆斯 · Johannes Brahms",
+[
+"brahms",
+"勃拉姆斯"
+]
+],
+[
+"tchaikovsky",
+"柴可夫斯基 · P. I. Tchaikovsky",
+[
+"tchaikovsky",
+"tschaikowsky",
+"柴可夫斯基",
+"柴科夫斯基"
+]
+],
+[
+"schubert",
+"舒伯特 · Franz Schubert",
+[
+"schubert",
+"舒伯特"
+]
+],
+[
+"schumann",
+"舒曼 · Robert Schumann",
+[
+"schumann",
+"舒曼"
+]
+],
+[
+"haydn",
+"海顿 · Joseph Haydn",
+[
+"haydn",
+"海顿"
+]
+],
+[
+"handel",
+"亨德尔 · G. F. Handel",
+[
+"handel",
+"händel",
+"亨德尔"
+]
+],
+[
+"vivaldi",
+"维瓦尔第 · Antonio Vivaldi",
+[
+"vivaldi",
+"维瓦尔第"
+]
+],
+[
+"debussy",
+"德彪西 · Claude Debussy",
+[
+"debussy",
+"德彪西"
+]
+],
+[
+"ravel",
+"拉威尔 · Maurice Ravel",
+[
+"ravel",
+"拉威尔"
+]
+],
+[
+"rachmaninoff",
+"拉赫玛尼诺夫 · S. Rachmaninoff",
+[
+"rachmaninoff",
+"rachmaninov",
+"拉赫玛尼诺夫"
+]
+],
+[
+"prokofiev",
+"普罗科菲耶夫 · S. Prokofiev",
+[
+"prokofiev",
+"普罗科菲耶夫"
+]
+],
+[
+"shostakovich",
+"肖斯塔科维奇 · D. Shostakovich",
+[
+"shostakovich",
+"肖斯塔科维奇"
+]
+],
+[
+"stravinsky",
+"斯特拉文斯基 · Igor Stravinsky",
+[
+"stravinsky",
+"斯特拉文斯基"
+]
+],
+[
+"dvorak",
+"德沃夏克 · Antonín Dvořák",
+[
+"dvorak",
+"dvořák",
+"德沃夏克"
+]
+],
+[
+"sibelius",
+"西贝柳斯 · Jean Sibelius",
+[
+"sibelius",
+"西贝柳斯"
+]
+],
+[
+"liszt",
+"李斯特 · Franz Liszt",
+[
+"liszt",
+"李斯特"
+]
+],
+[
+"mendelssohn",
+"门德尔松 · Felix Mendelssohn",
+[
+"mendelssohn",
+"门德尔松"
+]
+],
+[
+"bruckner",
+"布鲁克纳 · Anton Bruckner",
+[
+"bruckner",
+"布鲁克纳"
+]
+],
+[
+"strauss",
+"理查·施特劳斯 · Richard Strauss",
+[
+"richard strauss",
+"r. strauss",
+"理查·施特劳斯",
+"施特劳斯"
+]
+],
+[
+"verdi",
+"威尔第 · Giuseppe Verdi",
+[
+"verdi",
+"威尔第"
+]
+],
+[
+"puccini",
+"普契尼 · Giacomo Puccini",
+[
+"puccini",
+"普契尼"
+]
+],
+[
+"elgar",
+"埃尔加 · Edward Elgar",
+[
+"elgar",
+"埃尔加"
+]
+],
+[
+"bartok",
+"巴托克 · Béla Bartók",
+[
+"bartok",
+"bartók",
+"巴托克"
+]
+],
+[
+"paganini",
+"帕格尼尼 · Niccolò Paganini",
+[
+"paganini",
+"帕格尼尼"
+]
+],
+[
+"saint-saens",
+"圣-桑 · Camille Saint-Saëns",
+[
+"saint-saens",
+"saint-saëns",
+"圣桑",
+"圣-桑"
+]
+],
+[
+"grieg",
+"格里格 · Edvard Grieg",
+[
+"grieg",
+"格里格"
+]
+],
+[
+"berlioz",
+"柏辽兹 · Hector Berlioz",
+[
+"berlioz",
+"柏辽兹"
+]
+],
+[
+"satie",
+"萨蒂 · Erik Satie",
+[
+"erik satie",
+"萨蒂"
+]
+],
+[
+"holst",
+"霍尔斯特 · Gustav Holst",
+[
+"gustav holst",
+"霍尔斯特"
+]
+],
+[
+"vaughan-williams",
+"沃恩·威廉斯 · Vaughan Williams",
+[
+"vaughan williams",
+"沃恩·威廉斯"
+]
+],
+[
+"mussorgsky",
+"穆索尔斯基 · M. Mussorgsky",
+[
+"mussorgsky",
+"穆索尔斯基"
+]
+],
+[
+"rimsky-korsakov",
+"里姆斯基-科萨科夫 · Rimsky-Korsakov",
+[
+"rimsky-korsakov",
+"里姆斯基"
+]
+],
+[
+"rossini",
+"罗西尼 · Gioachino Rossini",
+[
+"rossini",
+"罗西尼"
+]
+],
+[
+"scarlatti",
+"斯卡拉蒂 · Domenico Scarlatti",
+[
+"scarlatti",
+"斯卡拉蒂"
+]
+],
+[
+"telemann",
+"泰勒曼 · Georg Philipp Telemann",
+[
+"telemann",
+"泰勒曼"
+]
+],
+[
+"purcell",
+"珀塞尔 · Henry Purcell",
+[
+"purcell",
+"珀塞尔"
+]
+],
+[
+"faure",
+"福雷 · Gabriel Fauré",
+[
+"fauré",
+"gabriel faure",
+"福雷"
+]
+],
+[
+"bizet",
+"比才 · Georges Bizet",
+[
+"bizet",
+"比才"
+]
+],
+[
+"smetana",
+"斯美塔那 · Bedřich Smetana",
+[
+"smetana",
+"斯美塔那"
+]
+],
+[
+"scriabin",
+"斯克里亚宾 · Alexander Scriabin",
+[
+"scriabin",
+"斯克里亚宾"
+]
+],
+[
+"poulenc",
+"普朗克 · Francis Poulenc",
+[
+"poulenc",
+"普朗克"
+]
+],
+[
+"messiaen",
+"梅西安 · Olivier Messiaen",
+[
+"messiaen",
+"梅西安"
+]
+],
+[
+"glass",
+"菲利普·格拉斯 · Philip Glass",
+[
+"philip glass",
+"菲利普·格拉斯"
+]
+],
+[
+"part",
+"阿沃·帕特 · Arvo Pärt",
+[
+"arvo pärt",
+"arvo part",
+"阿沃·帕特"
+]
+],
+[
+"respighi",
+"雷斯皮基 · Ottorino Respighi",
+[
+"respighi",
+"雷斯皮基"
+]
+],
+[
+"delibes",
+"德利布 · Léo Delibes",
+[
+"delibes",
+"德利布"
+]
+],
+[
+"adam",
+"亚当 · Adolphe Adam",
+[
+"adolphe adam",
+"亚当"
+]
+],
+[
+"gorecki",
+"古雷茨基 · Henryk Górecki",
+[
+"gorecki",
+"górecki",
+"古雷茨基"
+]
+],
+[
+"einaudi",
+"埃伊纳乌迪 · Ludovico Einaudi",
+[
+"einaudi",
+"埃伊纳乌迪"
+]
+],
+[
+"max-richter",
+"马克斯·里希特 · Max Richter",
+[
+"max richter",
+"马克斯·里希特"
+]
+],
+[
+"chen-gang",
+"陈钢 · Chen Gang",
+[
+"chen gang",
+"陈钢"
+]
+],
+[
+"he-zhanhao",
+"何占豪 · He Zhanhao",
+[
+"he zhanhao",
+"he zhang hao",
+"何占豪"
+]
+]
+],
+"performer_labels": [
+[
+[
+"herbert von karajan",
+"von karajan"
+],
+"卡拉扬"
+],
+[
+[
+"andris nelsons"
+],
+"尼尔森斯"
+],
+[
+[
+"berliner philharmoniker",
+"berlin philharmonic"
+],
+"柏林爱乐乐团"
+],
+[
+[
+"wiener philharmonic orchestra",
+"wiener philharmoniker",
+"vienna philharmonic"
+],
+"维也纳爱乐乐团"
+],
+[
+[
+"wiener singverein"
+],
+"维也纳歌唱协会"
+],
+[
+[
+"boston symphony orchestra"
+],
+"波士顿交响乐团"
+],
+[
+[
+"san francisco symphony"
+],
+"旧金山交响乐团"
+],
+[
+[
+"czech philharmonic"
+],
+"捷克爱乐乐团"
+],
+[
+[
+"london philharmonic orchestra"
+],
+"伦敦爱乐乐团"
+],
+[
+[
+"budapest festival orchestra"
+],
+"布达佩斯节日乐团"
+],
+[
+[
+"cincinnati symphony orchestra"
+],
+"辛辛那提交响乐团"
+],
+[
+[
+"st. louis symphony orchestra",
+"saint louis symphony orchestra"
+],
+"圣路易斯交响乐团"
+],
+[
+[
+"new world symphony"
+],
+"新世界交响乐团"
+],
+[
+[
+"orchestra of the royal opera house, covent garden"
+],
+"科文特花园皇家歌剧院管弦乐团"
+],
+[
+[
+"academy of st martin in the fields chorus",
+"academy of st. martin in the fields chorus"
+],
+"圣马丁室内乐团合唱团"
+],
+[
+[
+"academy of st martin in the fields",
+"academy of st. martin in the fields"
+],
+"圣马丁室内乐团"
+],
+[
+[
+"tonkunstler-orchester",
+"tonkünstler-orchester"
+],
+"下奥地利音协乐团"
+],
+[
+[
+"phoenix chorale"
+],
+"凤凰合唱团"
+],
+[
+[
+"john alldis choir"
+],
+"奥尔迪斯合唱团"
+],
+[
+[
+"kronos quartet"
+],
+"克罗诺斯四重奏"
+],
+[
+[
+"attacca quartet"
+],
+"阿塔卡四重奏"
+],
+[
+[
+"bay brass"
+],
+"海湾铜管乐团"
+],
+[
+[
+"alarm will sound"
+],
+"警报将响"
+],
+[
+[
+"gundula janowitz"
+],
+"雅诺维茨"
+],
+[
+[
+"hilde rossel-majdan",
+"hilde rössel-majdan"
+],
+"勒塞尔-迈丹"
+],
+[
+[
+"waldemar kmentt"
+],
+"克门特"
+],
+[
+[
+"walter berry"
+],
+"瓦尔特·贝里"
+],
+[
+[
+"glenn gould"
+],
+"古尔德"
+],
+[
+[
+"andras schiff",
+"andrás schiff"
+],
+"希夫"
+],
+[
+[
+"maurizio pollini"
+],
+"波利尼"
+],
+[
+[
+"yo-yo ma",
+"yoyo ma"
+],
+"马友友"
+],
+[
+[
+"alfred brendel"
+],
+"布伦德尔"
+],
+[
+[
+"chloe chua"
+],
+"蔡珂宜"
+],
+[
+[
+"pablo casals"
+],
+"卡萨尔斯"
+],
+[
+[
+"janos starker",
+"jános starker"
+],
+"施塔克"
+],
+[
+[
+"anastasia kobekina"
+],
+"科别金娜"
+],
+[
+[
+"yunchan lim",
+"lim yunchan"
+],
+"林允灿"
+],
+[
+[
+"zhu xiao-mei",
+"zhu xiaomei"
+],
+"朱晓玫"
+],
+[
+[
+"raphael pichon",
+"raphaël pichon"
+],
+"皮雄"
+],
+[
+[
+"lazar berman"
+],
+"贝尔曼"
+],
+[
+[
+"ivo pogorelich",
+"ivo pogorelić"
+],
+"波格雷里奇"
+],
+[
+[
+"tom hicks"
+],
+"汤姆·希克斯"
+],
+[
+[
+"meng-chieh liu",
+"liu meng-chieh"
+],
+"刘孟捷"
+],
+[
+[
+"arthur rubinstein"
+],
+"鲁宾斯坦"
+],
+[
+[
+"nikolaus harnoncourt"
+],
+"哈农库特"
+],
+[
+[
+"alice sara ott"
+],
+"爱丽丝·纱良·奥特"
+],
+[
+[
+"anna lapwood"
+],
+"拉普伍德"
+],
+[
+[
+"arthur grumiaux"
+],
+"格吕米欧"
+],
+[
+[
+"emil gilels"
+],
+"吉列尔斯"
+],
+[
+[
+"joshua bell"
+],
+"约书亚·贝尔"
+],
+[
+[
+"maxim emelyanychev"
+],
+"叶梅利亚尼切夫"
+],
+[
+[
+"yuja wang"
+],
+"王羽佳"
+],
+[
+[
+"geza anda",
+"géza anda"
+],
+"安达"
+],
+[
+[
+"martha argerich"
+],
+"阿格里奇"
+],
+[
+[
+"charles dutoit"
+],
+"迪图瓦"
+],
+[
+[
+"lahav shani"
+],
+"沙尼"
+],
+[
+[
+"seong-jin cho",
+"cho seong-jin"
+],
+"赵成珍"
+],
+[
+[
+"allison charney"
+],
+"查尼"
+],
+[
+[
+"dame joan sutherland",
+"joan sutherland"
+],
+"萨瑟兰"
+],
+[
+[
+"helene grimaud",
+"hélène grimaud"
+],
+"格里莫"
+],
+[
+[
+"clarice jensen"
+],
+"克拉丽斯·詹森"
+],
+[
+[
+"friedrich gulda"
+],
+"古尔达"
+],
+[
+[
+"krystian zimerman"
+],
+"齐默尔曼"
+],
+[
+[
+"teodor currentzis"
+],
+"库伦齐斯"
+],
+[
+[
+"luciano pavarotti"
+],
+"帕瓦罗蒂"
+],
+[
+[
+"tom krause"
+],
+"克劳泽"
+],
+[
+[
+"christian ferras"
+],
+"费拉斯"
+],
+[
+[
+"john wilson"
+],
+"约翰·威尔逊"
+],
+[
+[
+"montserrat caballe",
+"montserrat caballé"
+],
+"卡瓦列"
+],
+[
+[
+"nicolai ghiaurov",
+"nicolaï ghiaurov",
+"nicolai ghiaurov"
+],
+"吉奥罗夫"
+],
+[
+[
+"sabin markov"
+],
+"马尔科夫"
+],
+[
+[
+"sasha cooke"
+],
+"萨莎·库克"
+],
+[
+[
+"anna tomowa-sintow"
+],
+"托莫娃-辛托"
+],
+[
+[
+"ian bousfield"
+],
+"鲍斯菲尔德"
+],
+[
+[
+"ileana cotrubas"
+],
+"科特鲁巴什"
+],
+[
+[
+"jess gillam"
+],
+"吉勒姆"
+],
+[
+[
+"measha brueggergosman-lee",
+"measha brueggergosman"
+],
+"布吕格戈斯曼"
+],
+[
+[
+"michel schwalbe",
+"michel schwalbé"
+],
+"施瓦尔贝"
+],
+[
+[
+"peter pears"
+],
+"皮尔斯"
+],
+[
+[
+"felix ayo"
+],
+"阿约"
+],
+[
+[
+"janine jansen"
+],
+"扬森"
+],
+[
+[
+"arturo benedetti michelangeli"
+],
+"米凯兰杰利"
+],
+[
+[
+"ludovico einaudi"
+],
+"埃伊纳乌迪"
+],
+[
+[
+"henryk gorecki",
+"henryk górecki"
+],
+"古雷茨基"
+],
+[
+[
+"max richter"
+],
+"里希特"
+],
+[
+[
+"hector berlioz"
+],
+"柏辽兹"
+],
+[
+[
+"bayerisches staatsorchester"
+],
+"巴伐利亚国家乐团"
+],
+[
+[
+"bruno walter"
+],
+"布鲁诺·瓦尔特"
+],
+[
+[
+"catarina ligendza"
+],
+"利根扎"
+],
+[
+[
+"catherine gayer"
+],
+"盖尔"
+],
+[
+[
+"hans graf"
+],
+"汉斯·格拉夫"
+],
+[
+[
+"singapore symphony orchestra"
+],
+"新加坡交响乐团"
+],
+[
+[
+"ziyu he"
+],
+"何子毓"
+],
+[
+[
+"jin ta",
+"ta jin"
+],
+"金塔"
+],
+[
+[
+"rodolfo barraez",
+"rodolfo barráez"
+],
+"巴拉埃斯"
+],
+[
+[
+"ng pei-sian",
+"ng pei sian",
+"pei-sian ng"
+],
+"吴沛轩"
+],
+[
+[
+"mario venzago"
+],
+"文扎戈"
+],
+[
+[
+"christa ludwig"
+],
+"克丽斯塔·路德维希"
+],
+[
+[
+"clara haskil"
+],
+"哈斯基尔"
+],
+[
+[
+"columbia symphony orchestra"
+],
+"哥伦比亚交响乐团"
+],
+[
+[
+"david oistrakh",
+"david oïstrakh"
+],
+"奥伊斯特拉赫"
+],
+[
+[
+"dawn upshaw"
+],
+"厄普肖"
+],
+[
+[
+"dietrich fischer-dieskau"
+],
+"菲舍尔-迪斯考"
+],
+[
+[
+"donald grobe"
+],
+"格罗贝"
+],
+[
+[
+"edda moser"
+],
+"埃达·莫泽"
+],
+[
+[
+"emerson string quartet"
+],
+"爱默生弦乐四重奏"
+],
+[
+[
+"ernest ansermet"
+],
+"安塞美"
+],
+[
+[
+"orchestre de la suisse romande"
+],
+"瑞士罗曼德乐团"
+],
+[
+[
+"erwin wohlfahrt"
+],
+"沃尔法特"
+],
+[
+[
+"gala orchestra"
+],
+"加拉乐团"
+],
+[
+[
+"george szell"
+],
+"塞尔"
+],
+[
+[
+"gerhard stolze"
+],
+"施托尔策"
+],
+[
+[
+"hagen quartett",
+"hagen quartet"
+],
+"哈根四重奏"
+],
+[
+[
+"helen donath"
+],
+"海伦·多纳特"
+],
+[
+[
+"helga dernesch"
+],
+"德内施"
+],
+[
+[
+"helge brilioth"
+],
+"布里利奥特"
+],
+[
+[
+"hilary cronin"
+],
+"希拉里·克罗宁"
+],
+[
+[
+"itzhak perlman"
+],
+"帕尔曼"
+],
+[
+[
+"jascha heifetz"
+],
+"海菲兹"
+],
+[
+[
+"jess thomas"
+],
+"杰斯·托马斯"
+],
+[
+[
+"joe hisaishi"
+],
+"久石让"
+],
+[
+[
+"jon vickers"
+],
+"乔恩·维克斯"
+],
+[
+[
+"josephine veasey"
+],
+"约瑟芬·维齐"
+],
+[
+[
+"karl ridderbusch"
+],
+"里德布什"
+],
+[
+[
+"kathryn stott"
+],
+"凯瑟琳·斯托特"
+],
+[
+[
+"le choeur des femmes de l'orchestre symphonique de montreal",
+"le choeur des femmes de l’orchestre symphonique de montréal"
+],
+"蒙特利尔交响乐团女声合唱团"
+],
+[
+[
+"orchestre symphonique de montreal",
+"orchestre symphonique de montréal"
+],
+"蒙特利尔交响乐团"
+],
+[
+[
+"leon spierer"
+],
+"施皮雷尔"
+],
+[
+[
+"leonard bernstein"
+],
+"伯恩斯坦"
+],
+[
+[
+"liselotte rebmann"
+],
+"雷布曼"
+],
+[
+[
+"london sinfonietta soloists",
+"london sinfonietta"
+],
+"伦敦小交响乐团"
+],
+[
+[
+"louisa fuller"
+],
+"路易莎·富勒"
+],
+[
+[
+"mario del monaco"
+],
+"德尔·莫纳科"
+],
+[
+[
+"martti talvela"
+],
+"塔尔韦拉"
+],
+[
+[
+"mstislav rostropovich"
+],
+"罗斯特罗波维奇"
+],
+[
+[
+"new york philharmonic",
+"new york philharmonic orchestra"
+],
+"纽约爱乐乐团"
+],
+[
+[
+"oralia dominguez"
+],
+"多明格斯"
+],
+[
+[
+"orchestre philharmonique de monte-carlo",
+"orchestre philharmonique de monte‐carlo"
+],
+"蒙特卡洛爱乐乐团"
+],
+[
+[
+"renata tebaldi"
+],
+"泰巴尔迪"
+],
+[
+[
+"robert kerns"
+],
+"罗伯特·克恩斯"
+],
+[
+[
+"royal concertgebouw orchestra"
+],
+"皇家音乐厅管弦乐团"
+],
+[
+[
+"regine crespin",
+"régine crespin"
+],
+"克雷斯潘"
+],
+[
+[
+"simone mangelsdorff"
+],
+"曼格尔斯多夫"
+],
+[
+[
+"thomas stewart"
+],
+"托马斯·斯图尔特"
+],
+[
+[
+"vladimir horowitz"
+],
+"霍洛维茨"
+],
+[
+[
+"wilhelm kempff"
+],
+"肯普夫"
+],
+[
+[
+"yundi li",
+"li yundi"
+],
+"李云迪"
+],
+[
+[
+"zoltan kelemen",
+"zoltán kelemen"
+],
+"凯莱门"
+],
+[
+[
+"alberto erede"
+],
+"埃雷德"
+],
+[
+[
+"eugen jochum"
+],
+"约胡姆"
+],
+[
+[
+"fausto cleva"
+],
+"克莱瓦"
+],
+[
+[
+"francesco molinari-pradelli"
+],
+"莫利纳里-普拉代利"
+],
+[
+[
+"franco capuana"
+],
+"卡普安纳"
+],
+[
+[
+"gianandrea gavazzeni"
+],
+"加瓦泽尼"
+],
+[
+[
+"lamberto gardelli"
+],
+"加尔代利"
+],
+[
+[
+"oliviero de fabritiis"
+],
+"德·法布里蒂斯"
+],
+[
+[
+"richard bonynge"
+],
+"博宁吉"
+],
+[
+[
+"sir georg solti",
+"georg solti"
+],
+"索尔蒂"
+],
+[
+[
+"sir malcolm sargent",
+"malcolm sargent"
+],
+"萨金特"
+],
+[
+[
+"tullio serafin"
+],
+"塞拉芬"
+],
+[
+[
+"coro dell'accademia nazionale di santa cecilia"
+],
+"圣切奇利亚学院合唱团"
+],
+[
+[
+"orchestra dell'accademia nazionale di santa cecilia"
+],
+"圣切奇利亚学院乐团"
+],
+[
+[
+"new philharmonia orchestra"
+],
+"新爱乐乐团"
+],
+[
+[
+"orchestra del maggio musicale fiorentino"
+],
+"佛罗伦萨五月音乐节乐团"
+],
+[
+[
+"orchestra of the royal opera house"
+],
+"皇家歌剧院管弦乐团"
+],
+[
+[
+"the cleveland orchestra",
+"cleveland orchestra"
+],
+"克利夫兰乐团"
+],
+[
+[
+"wiener philharmoniker"
+],
+"维也纳爱乐乐团"
+]
+],
+"confirmed_releases": [
+[
+"Beethoven : 9 Symphonies (1963)",
+1,
+1,
+4,
+"beethoven",
+"Symphony No. 1 in C major, Op. 21"
+],
+[
+"Beethoven : 9 Symphonies (1963)",
+1,
+5,
+8,
+"beethoven",
+"Symphony No. 2 in D major, Op. 36"
+],
+[
+"Beethoven : 9 Symphonies (1963)",
+2,
+1,
+4,
+"beethoven",
+"Symphony No. 3 in E-flat major, Op. 55 \"Eroica\""
+],
+[
+"Beethoven : 9 Symphonies (1963)",
+2,
+5,
+8,
+"beethoven",
+"Symphony No. 4 in B-flat major, Op. 60"
+],
+[
+"Beethoven : 9 Symphonies (1963)",
+3,
+1,
+4,
+"beethoven",
+"Symphony No. 5 in C minor, Op. 67"
+],
+[
+"Beethoven : 9 Symphonies (1963)",
+3,
+5,
+9,
+"beethoven",
+"Symphony No. 6 in F major, Op. 68 \"Pastoral\""
+],
+[
+"Beethoven : 9 Symphonies (1963)",
+4,
+1,
+4,
+"beethoven",
+"Symphony No. 7 in A major, Op. 92"
+],
+[
+"Beethoven : 9 Symphonies (1963)",
+4,
+5,
+8,
+"beethoven",
+"Symphony No. 8 in F major, Op. 93"
+],
+[
+"Beethoven : 9 Symphonies (1963)",
+5,
+1,
+5,
+"beethoven",
+"Symphony No. 9 in D minor, Op. 125 \"Choral\""
+],
+[
+"Brahms : The Four Symphonies",
+1,
+1,
+4,
+"brahms",
+"Symphony No. 1 in C minor, Op. 68"
+],
+[
+"Brahms : The Four Symphonies",
+1,
+5,
+8,
+"brahms",
+"Symphony No. 2 in D major, Op. 73"
+],
+[
+"Brahms : The Four Symphonies",
+1,
+9,
+12,
+"brahms",
+"Symphony No. 3 in F major, Op. 90"
+],
+[
+"Brahms : The Four Symphonies",
+1,
+13,
+16,
+"brahms",
+"Symphony No. 4 in E minor, Op. 98"
+],
+[
+"Tchaikovsky : Symphonies No. 1-6",
+1,
+1,
+4,
+"tchaikovsky",
+"Symphony No. 1 in G minor, Op. 13 \"Winter Daydreams\""
+],
+[
+"Tchaikovsky : Symphonies No. 1-6",
+1,
+14,
+17,
+"tchaikovsky",
+"Symphony No. 4 in F minor, Op. 36"
+],
+[
+"Tchaikovsky : Symphonies No. 1-6",
+1,
+27,
+27,
+"tchaikovsky",
+"Capriccio italien, Op. 45"
+],
+[
+"Shostakovich: Symphonies Nos. 5, 8 & 9; Suite From \"Hamlet\"",
+1,
+1,
+5,
+"shostakovich",
+"Symphony No. 9 in E-flat major, Op. 70"
+],
+[
+"Shostakovich: Symphonies Nos. 5, 8 & 9; Suite From \"Hamlet\"",
+1,
+6,
+9,
+"shostakovich",
+"Symphony No. 5 in D minor, Op. 47"
+],
+[
+"Shostakovich: Symphonies Nos. 5, 8 & 9; Suite From \"Hamlet\"",
+1,
+17,
+21,
+"shostakovich",
+"Symphony No. 8 in C minor, Op. 65"
+]
+],
+"release_cast": [
+[
+"Beethoven : 9 Symphonies (1963)",
+[
+[
+"Herbert von Karajan",
+"指挥"
+],
+[
+"Berliner Philharmoniker",
+"乐团"
+]
+]
+],
+[
+"Brahms : The Four Symphonies",
+[
+[
+"Herbert von Karajan",
+"指挥"
+],
+[
+"Berliner Philharmoniker",
+"乐团"
+]
+]
+],
+[
+"Tchaikovsky : Symphonies No. 1-6",
+[
+[
+"Herbert von Karajan",
+"指挥"
+],
+[
+"Berliner Philharmoniker",
+"乐团"
+]
+]
+],
+[
+"Shostakovich: Symphonies Nos. 5, 8 & 9; Suite From \"Hamlet\"",
+[
+[
+"Andris Nelsons",
+"指挥"
+],
+[
+"Boston Symphony Orchestra",
+"乐团"
+]
+]
+]
+],
+"work_cast": [
+[
+"Beethoven : 9 Symphonies (1963)",
+"Symphony No. 9 in D minor, Op. 125 \"Choral\"",
+[
+[
+"Gundula Janowitz",
+"演奏家"
+],
+[
+"Hilde Rössel-Majdan",
+"演奏家"
+],
+[
+"Waldemar Kmentt",
+"演奏家"
+],
+[
+"Walter Berry",
+"演奏家"
+],
+[
+"Wiener Singverein",
+"合唱团"
+]
+]
+]
+]
+}

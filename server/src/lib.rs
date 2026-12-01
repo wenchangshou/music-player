@@ -1,0 +1,8 @@
+//! 听音室 unified backend (Rust): web player, relay hub, library mirror, downloads, AI gateway.
+pub mod auth;
+pub mod catalogue;
+pub mod labels;
+pub mod mirror;
+pub mod relay;
+pub mod text;
+pub mod util;
