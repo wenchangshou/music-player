@@ -14,3 +14,5 @@ pub mod audio;
 pub mod ai;
 pub mod services;
 pub mod downloads;
+pub mod health;
+pub mod archive;
