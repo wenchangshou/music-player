@@ -1,0 +1,24 @@
+[Unit]
+Description=听音室 unified backend (Rust): web player, relay hub, downloads, AI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/listening-room-web
+EnvironmentFile=-/opt/listening-room-web/data/webplayer.env
+# Optional relay config (origin, netease_api_url, ai, tidal_device, tidal_hires, tidal_browser, releases).
+# Remove this line if /etc/tidal-relay/config.json does not exist on the host.
+LoadCredential=relay.json:/etc/tidal-relay/config.json
+ExecStart=/opt/listening-room-web/bin/listening-room \
+  --host 127.0.0.1 --port 8880 \
+  --data-dir /opt/listening-room-web/data \
+  --assets /opt/listening-room-web/assets \
+  --admin-assets /opt/listening-room-web/backend/admin_ui
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
