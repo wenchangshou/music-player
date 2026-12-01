@@ -350,3 +350,12 @@ pub fn py_round_n(x: f64, n: usize) -> f64 {
 pub fn jf(x: f64) -> serde_json::Value {
     serde_json::Number::from_f64(x).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null)
 }
+
+/// Python `s or default` for strings.
+pub fn or(s: String, default: &str) -> String {
+    if s.is_empty() {
+        default.to_string()
+    } else {
+        s
+    }
+}
