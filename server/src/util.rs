@@ -324,3 +324,29 @@ mod tests {
         assert_eq!(token_hex(16).len(), 32);
     }
 }
+
+/// Python `round(x)` (round half to even) as an integer.
+pub fn py_round(x: f64) -> i64 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let t = x.trunc();
+    if (x - t).abs() == 0.5 {
+        (2.0 * (x / 2.0).round()) as i64
+    } else {
+        x.round() as i64
+    }
+}
+
+/// Python `round(x, n)` for n >= 0 (correctly rounded, half to even on the exact value).
+pub fn py_round_n(x: f64, n: usize) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    format!("{:.*}", n, x).parse().unwrap_or(x)
+}
+
+/// A JSON number that prints like Python's float repr for rounded values.
+pub fn jf(x: f64) -> serde_json::Value {
+    serde_json::Number::from_f64(x).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null)
+}
