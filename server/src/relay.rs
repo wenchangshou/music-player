@@ -187,6 +187,14 @@ impl RelayHub {
         }
     }
 
+    pub fn stats_summary(&self) -> (usize, usize, usize) {
+        let inner = self.inner.lock();
+        let total = inner.devices.len();
+        let online = inner.devices.values().filter(|d| d.online()).count();
+        let artworks = inner.artworks.len();
+        (total, online, artworks)
+    }
+
     pub fn revoke_device(&self, username: &str, device_id: &str, drop_mirror: bool) -> ApiResult<Value> {
         if !ID_RE.is_match(device_id) {
             return util::fail(400, "设备标识无效");

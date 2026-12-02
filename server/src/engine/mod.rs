@@ -292,6 +292,29 @@ impl Engine {
         self.sessions.lock().values().cloned().collect()
     }
 
+    /// Lightweight live runtime telemetry (O(1) memory/cache gauges, no full DB scans).
+    pub fn runtime_stats(&self) -> Value {
+        let sessions = self.sessions.lock().len();
+        let lrc_cache = self.lrc_cache.lock().len();
+        let mobile_cache_bytes = self.mobile_cache.lock().as_ref().map(|(_, b)| b.raw.len() + b.gz.len()).unwrap_or(0);
+        let active_streams = self.store.active_streams.load(std::sync::atomic::Ordering::Relaxed);
+        let (relay_devices, relay_online, relay_artworks) = self.relay.stats_summary();
+        let mirror = self.store.mirror.summary(crate::sources::DEVICE_ID);
+        json!({
+            "sessions": sessions,
+            "lrcCache": lrc_cache,
+            "mobileCacheBytes": mobile_cache_bytes,
+            "activeStreams": active_streams,
+            "audioCacheJobs": self.cache.active_jobs(),
+            "audioCache": self.cache.stats(),
+            "relayDevices": relay_devices,
+            "relayOnline": relay_online,
+            "relayArtworks": relay_artworks,
+            "downloadsActive": self.downloads.has_active(),
+            "mirror": mirror,
+        })
+    }
+
     /// Annotate every queued copy of an online track with its resolved stream spec.
     pub fn badge_track(&self, tid: i64, bd: i64, sr: i64, label: &str) {
         for ps in self.sessions.lock().values_mut() {

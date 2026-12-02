@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST=/opt/listening-room-web
 STAMP="$(date +%Y%m%d-%H%M%S)"
 
-echo "== 1. 测试并构建 =="
+echo "== 1. 单元与集成回归测试并构建 =="
 (cd "$ROOT/server" && cargo test --release -q && cargo build --release -q)
 
 echo "== 2. 上传二进制与 systemd 单元 =="
@@ -22,18 +22,22 @@ scp -q "$ROOT/server/listening-room.service" "$HOST:/tmp/listening-room-$STAMP.s
 ssh "$HOST" "sudo install -m 0755 /tmp/listening-room-$STAMP $DEST/bin/listening-room && sudo install -m 0644 /tmp/listening-room-$STAMP.service /etc/systemd/system/listening-room.service && rm -f /tmp/listening-room-$STAMP*"
 
 rollback() {
-  echo "!! 验证失败，回滚到 Python 服务"
-  ssh "$HOST" "sudo systemctl stop listening-room; sudo systemctl disable listening-room; sudo systemctl enable --now listening-room-web; sudo journalctl -u listening-room -n 30 --no-pager"
+  echo "!! 验证失败，执行回滚"
+  ssh "$HOST" "if [ -f $DEST/bin/listening-room.bak-$STAMP ]; then sudo install -m 0755 $DEST/bin/listening-room.bak-$STAMP $DEST/bin/listening-room && sudo systemctl restart listening-room; else sudo systemctl stop listening-room; sudo systemctl disable listening-room; sudo systemctl enable --now listening-room-web; fi; sudo journalctl -u listening-room -n 30 --no-pager"
   exit 1
 }
 
-echo "== 3. 切换服务 =="
-ssh "$HOST" "sudo systemctl daemon-reload && sudo systemctl stop listening-room-web && sudo systemctl disable listening-room-web && sudo systemctl enable listening-room && sudo systemctl restart listening-room && sleep 2 && sudo systemctl is-active listening-room" || rollback
+echo "== 3. 重启服务并检查反向代理 =="
+ssh "$HOST" "sudo systemctl daemon-reload && sudo systemctl stop listening-room-web 2>/dev/null || true; sudo systemctl disable listening-room-web 2>/dev/null || true; sudo systemctl enable listening-room && sudo systemctl restart listening-room && sleep 2 && sudo systemctl is-active --quiet listening-room && sudo systemctl is-active --quiet caddy" || rollback
 
-echo "== 4. 验证 ($ORIGIN) =="
+echo "== 4. 线上回归验证 ($ORIGIN) =="
 boot=$(curl -fsS -m 15 "$ORIGIN/account/bootstrap") || rollback
 [[ "$boot" == *'"isAdmin"'* ]] || rollback
 [[ "$(curl -s -m 15 -o /dev/null -w '%{http_code}' "$ORIGIN/admin/api/overview")" == 401 ]] || rollback
+[[ "$(curl -s -m 15 -o /dev/null -w '%{http_code}' "$ORIGIN/metrics")" == 401 ]] || rollback
 [[ "$(curl -fsS -m 15 "$ORIGIN/health")" == '{"ok":true}' ]] || rollback
 [[ "$(curl -s -m 15 -o /dev/null -w '%{http_code}' "$ORIGIN/")" == 200 ]] || rollback
+metrics=$(ssh "$HOST" "curl -fsS -m 10 http://127.0.0.1:8880/metrics") || rollback
+[[ "$metrics" == *'"rssBytes"'* ]] || rollback
 echo "✅ Rust 后端已上线：$ORIGIN （旧二进制备份后缀 bak-$STAMP）"
+echo "   实时指标：$(echo "$metrics" | tr -d '\n' | cut -c1-240)"

@@ -1,0 +1,340 @@
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
+use bytes::Bytes;
+use listening_room_server::audio::{
+    handle_online_stream, is_lossy_ext, local_track_fits_lossy_tier, upstream_quality_for_tier, Cached, StreamCtx,
+};
+use listening_room_server::engine::{Engine, EngineConfig};
+use listening_room_server::legacy::TidalBroker;
+use listening_room_server::reply::{Body as RBody, Reply};
+use listening_room_server::server::{route, AppState, Metrics, Req};
+use listening_room_server::sources::TrackRecord;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("lr-reg-{tag}-{}-{}", std::process::id(), listening_room_server::util::token_hex(4)));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_state(tmp: &TempDir) -> Arc<AppState> {
+    let assets = tmp.0.join("assets");
+    let admin_assets = tmp.0.join("admin");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::create_dir_all(admin_assets.join("dist")).unwrap();
+    std::fs::write(assets.join("index.html"), "<html><body>ok</body></html>").unwrap();
+    std::fs::write(admin_assets.join("dist/index.html"), "<html><body>admin</body></html>").unwrap();
+
+    let eng = Engine::new(EngineConfig {
+        data_dir: tmp.0.join("data"),
+        assets_dir: assets,
+        admin_assets_dir: admin_assets,
+        releases_dir: tmp.0.join("releases").to_string_lossy().into_owned(),
+        cache_max_bytes: 64 * 1024 * 1024,
+        ai_managed: json!({}),
+    })
+    .unwrap();
+    let null = Value::Null;
+    let tidal = TidalBroker::new(&null, &null, &null, "http://127.0.0.1:8880").unwrap();
+    Arc::new(AppState { eng, tidal, metrics: Metrics::default() })
+}
+
+fn req(method: Method, path: &str, query: &[(&str, &str)], headers: &[(&str, &str)], body: &[u8], peer: &str) -> Req {
+    let mut hm = HeaderMap::new();
+    for (k, v) in headers {
+        hm.insert(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+    }
+    let qmap: HashMap<String, String> = query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let raw_query = query.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+    Req {
+        method,
+        path: path.to_string(),
+        raw_query,
+        query: qmap,
+        headers: hm,
+        body: Bytes::copy_from_slice(body),
+        peer: peer.to_string(),
+    }
+}
+
+fn reply_bytes(rep: Reply) -> Vec<u8> {
+    match rep.body {
+        RBody::Empty => vec![],
+        RBody::Bytes(b) => b,
+        RBody::Stream(mut rx) => {
+            let mut out = Vec::new();
+            while let Some(item) = rx.blocking_recv() {
+                if let Ok(chunk) = item {
+                    out.extend_from_slice(&chunk);
+                }
+            }
+            out
+        }
+    }
+}
+
+fn reply_json(rep: Reply) -> (u16, Value) {
+    let status = rep.status;
+    let gz = rep.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v.eq_ignore_ascii_case("gzip"));
+    let raw = reply_bytes(rep);
+    let plain = if gz { listening_room_server::util::gunzip_bytes(&raw).unwrap() } else { raw };
+    (status, serde_json::from_slice(&plain).unwrap_or(Value::Null))
+}
+
+fn hdr<'a>(rep: &'a Reply, key: &str) -> &'a str {
+    rep.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str()).unwrap_or("")
+}
+
+#[test]
+fn health_auth_and_metrics_access_control() {
+    let tmp = TempDir::new("metrics");
+    let st = make_state(&tmp);
+
+    // 1. /health exact contract
+    let rep = route(&st, req(Method::GET, "/health", &[], &[], b"", "203.0.113.5"));
+    assert_eq!(rep.status, 200);
+    assert_eq!(reply_bytes(rep), br#"{"ok":true}"#);
+
+    // 2. Unauthenticated external requests blocked on admin & metrics
+    let rep = route(&st, req(Method::GET, "/admin/api/overview", &[], &[], b"", "203.0.113.5"));
+    assert_eq!(rep.status, 401);
+
+    let rep = route(&st, req(Method::GET, "/metrics", &[], &[("x-forwarded-for", "203.0.113.5")], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 401);
+
+    // 3. Direct loopback allowed on /metrics (JSON + Prometheus)
+    let rep = route(&st, req(Method::GET, "/metrics", &[], &[], b"", "127.0.0.1"));
+    let (code, body) = reply_json(rep);
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    assert!(body["memory"]["rssBytes"].as_u64().unwrap_or(0) > 0);
+    assert!(body["engine"]["audioCache"].is_object());
+
+    let rep = route(&st, req(Method::GET, "/metrics", &[("format", "prom")], &[], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 200);
+    let prom = String::from_utf8(reply_bytes(rep)).unwrap();
+    assert!(prom.contains("listening_room_process_rss_bytes "));
+    assert!(prom.contains("listening_room_http_requests_total "));
+
+    // 4. First admin setup & authenticated /metrics via proxy
+    let setup = serde_json::to_vec(&json!({"username": "admin", "password": "test-password-123", "name": "RegTest"})).unwrap();
+    let rep = route(&st, req(Method::POST, "/account/setup", &[], &[], &setup, "203.0.113.5"));
+    let (code, body) = reply_json(rep);
+    assert_eq!(code, 200);
+    let tok = body["key"].as_str().unwrap().to_string();
+    let auth_hdr = format!("Bearer {tok}");
+
+    let rep = route(&st, req(Method::GET, "/metrics", &[], &[("x-forwarded-for", "203.0.113.5"), ("authorization", &auth_hdr)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 200);
+
+    let rep = route(&st, req(Method::GET, "/admin/api/overview", &[], &[("authorization", &auth_hdr)], b"", "203.0.113.5"));
+    assert_eq!(rep.status, 200);
+
+    // 5. /api/mobile-library caches & honors gzip
+    let rep = route(&st, req(Method::GET, "/api/mobile-library", &[], &[("authorization", &auth_hdr), ("accept-encoding", "gzip")], b"", "127.0.0.1"));
+    let (code, body) = reply_json(rep);
+    assert_eq!(code, 200);
+    assert!(body["tracks"].is_array());
+}
+
+#[test]
+fn audio_quality_mapping_prefers_native_streams() {
+    assert_eq!(upstream_quality_for_tier("tidal", 3), "HI_RES_LOSSLESS");
+    assert_eq!(upstream_quality_for_tier("tidal", 0), "LOSSLESS");
+    assert_eq!(upstream_quality_for_tier("tidal", 1), "HIGH");
+    assert_eq!(upstream_quality_for_tier("tidal", 2), "LOW");
+
+    assert_eq!(upstream_quality_for_tier("qobuz", 3), "27");
+    assert_eq!(upstream_quality_for_tier("qobuz", 0), "6");
+    assert_eq!(upstream_quality_for_tier("qobuz", 1), "5");
+    assert_eq!(upstream_quality_for_tier("qobuz", 2), "5");
+
+    assert_eq!(upstream_quality_for_tier("netease", 3), "jymaster");
+    assert_eq!(upstream_quality_for_tier("netease", 0), "lossless");
+    assert_eq!(upstream_quality_for_tier("netease", 1), "exhigh");
+    assert_eq!(upstream_quality_for_tier("netease", 2), "standard");
+
+    assert!(is_lossy_ext(".m4a"));
+    assert!(is_lossy_ext(".mp3"));
+    assert!(is_lossy_ext(".aac"));
+    assert!(!is_lossy_ext(".flac"));
+
+    let mut meta = Map::new();
+    meta.insert("bitrate".into(), json!(128));
+    let rec = TrackRecord {
+        id: -1,
+        source_id: "src".into(),
+        rel_path: "a.m4a".into(),
+        file_name: "a.m4a".into(),
+        file_size: 2_000_000,
+        fingerprint: String::new(),
+        cover_rel_path: String::new(),
+        lrc_rel_path: String::new(),
+        guide_rel_path: String::new(),
+        notes_rel_path: String::new(),
+        tags_enriched: 1,
+        favorite: 0,
+        ord: 0,
+        meta,
+        source_kind: "local".into(),
+        source_name: "Local".into(),
+        library_type: "standard".into(),
+        rate_limited: false,
+    };
+    assert!(local_track_fits_lossy_tier(&rec, ".m4a", 1));
+    assert!(local_track_fits_lossy_tier(&rec, ".m4a", 2));
+    assert!(!local_track_fits_lossy_tier(&rec, ".flac", 1));
+}
+
+#[test]
+fn online_tier_cache_serves_raw_ranges_without_transcoding() {
+    let tmp = TempDir::new("stream-tiers");
+    let st = make_state(&tmp);
+    let cache = &st.eng.cache;
+    let tid = 987654321i64;
+
+    // Seed separate cached tiers: raw FLAC + native q1 M4A + native q2 M4A
+    std::fs::write(cache.raw_cache_path(tid, ".flac"), b"FLAC-RAW-PAYLOAD-0123456789").unwrap();
+    std::fs::write(cache.transcoded_cache_path(tid, "q1", ".m4a"), b"M4A-320K-NATIVE-PAYLOAD").unwrap();
+    std::fs::write(cache.transcoded_cache_path(tid, "q2", ".m4a"), b"M4A-96K-NATIVE-PAYLOAD").unwrap();
+
+    let mk_ctx = |q: &str, range: Option<&str>| StreamCtx {
+        range: range.map(String::from),
+        head: false,
+        user_agent: "RegTest".into(),
+        https: true,
+        query: HashMap::from([("q".into(), q.into())]),
+    };
+
+    // q=1 serves native q1 .m4a with HTTP 206 range support, no transcoding
+    let rep = handle_online_stream(&st.eng.hub, cache, tid, 3, &mk_ctx("1", Some("bytes=0-7")), &|_, _, _| {});
+    assert_eq!(rep.status, 206);
+    assert_eq!(hdr(&rep, "Content-Type"), "audio/mp4");
+    assert_eq!(hdr(&rep, "X-Audio-Cache"), "HIT-ONLINE-Q1");
+    assert!(hdr(&rep, "X-Audio-Transcode").is_empty());
+    assert_eq!(reply_bytes(rep), b"M4A-320K");
+
+    // q=2 serves native q2 .m4a
+    let rep = handle_online_stream(&st.eng.hub, cache, tid, 3, &mk_ctx("2", None), &|_, _, _| {});
+    assert_eq!(rep.status, 200);
+    assert_eq!(hdr(&rep, "Content-Type"), "audio/mp4");
+    assert_eq!(hdr(&rep, "X-Audio-Cache"), "HIT-ONLINE-Q2");
+    assert_eq!(reply_bytes(rep), b"M4A-96K-NATIVE-PAYLOAD");
+
+    // q=3 still serves full raw FLAC (tier caches do not pollute MAX Hi-Res)
+    let rep = handle_online_stream(&st.eng.hub, cache, tid, 3, &mk_ctx("3", None), &|_, _, _| {});
+    assert_eq!(rep.status, 200);
+    assert_eq!(hdr(&rep, "Content-Type"), "audio/flac");
+    assert_eq!(hdr(&rep, "X-Audio-Cache"), "HIT-ONLINE");
+    assert_eq!(reply_bytes(rep), b"FLAC-RAW-PAYLOAD-0123456789");
+}
+
+#[test]
+fn url_download_caches_per_tier_and_replays_instantly() {
+    let tmp = TempDir::new("url-cache");
+    let st = make_state(&tmp);
+    let payload: Vec<u8> = (0..65536).map(|i| (i % 251) as u8).collect();
+    let payload_srv = payload.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut req_buf = [0u8; 2048];
+            let _ = sock.read(&mut req_buf);
+            let total = payload_srv.len();
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                total - 1,
+                total,
+                total
+            );
+            let _ = sock.write_all(header.as_bytes());
+            let _ = sock.write_all(&payload_srv);
+        }
+    });
+
+    let url = format!("http://{addr}/track.m4a");
+    let dst = st.eng.cache.transcoded_cache_path(555, "q1", ".m4a");
+    let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+    match st.eng.cache.ensure_url_download_to("q1_555".into(), dst.clone(), &url, client.clone()) {
+        Cached::Ready(_) => panic!("expected fresh download job"),
+        Cached::Job(job) => {
+            job.wait_for(10.0, |s| s.finished);
+            assert!(job.state.lock().completed);
+        }
+    }
+    assert_eq!(std::fs::read(&dst).unwrap(), payload);
+
+    // Second request hits disk cache immediately with zero network traffic
+    match st.eng.cache.ensure_url_download_to("q1_555".into(), dst.clone(), &url, client) {
+        Cached::Ready(p) => assert_eq!(p, dst),
+        Cached::Job(_) => panic!("expected instant cache hit"),
+    }
+}
+
+#[test]
+fn local_lossy_track_serves_original_at_q1_without_ffmpeg() {
+    let tmp = TempDir::new("local-lossy");
+    let music_dir = tmp.0.join("music");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    let payload = b"FAKE-M4A-LOCAL-AUDIO-BYTES-0123456789";
+    std::fs::write(music_dir.join("song.m4a"), payload).unwrap();
+
+    let st = make_state(&tmp);
+    let setup = serde_json::to_vec(&json!({"username": "admin", "password": "test-password-123", "name": "RegTest"})).unwrap();
+    let (_, body) = reply_json(route(&st, req(Method::POST, "/account/setup", &[], &[], &setup, "127.0.0.1")));
+    let auth_hdr = format!("Bearer {}", body["key"].as_str().unwrap());
+
+    // Register local source and scan
+    st.eng
+        .store
+        .save_source(&json!({
+            "id": "src_local_test",
+            "name": "Local Test",
+            "kind": "local",
+            "libraryType": "standard",
+            "config": {"path": music_dir.to_string_lossy()}
+        }))
+        .unwrap();
+    st.eng.store.scan_source_sync("src_local_test").unwrap();
+
+    let tid: i64 = st
+        .eng
+        .store
+        .db()
+        .query_row("SELECT id FROM source_tracks WHERE file_name='song.m4a'", [], |r| r.get(0))
+        .unwrap();
+    assert!(tid < 0);
+
+    // Stream with q=1 (320k AAC) and Range header: must serve original bytes directly, no transcoding
+    let rep = route(
+        &st,
+        req(
+            Method::GET,
+            &format!("/api/stream/{tid}"),
+            &[("q", "1")],
+            &[("authorization", &auth_hdr), ("range", "bytes=0-7")],
+            b"",
+            "127.0.0.1",
+        ),
+    );
+    assert_eq!(rep.status, 206);
+    assert_eq!(hdr(&rep, "Content-Type"), "audio/mp4");
+    assert!(hdr(&rep, "X-Audio-Transcode").is_empty());
+    assert_eq!(reply_bytes(rep), b"FAKE-M4A");
+}

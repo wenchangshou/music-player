@@ -152,9 +152,11 @@ impl AudioCache {
         sr > 48000 || (sr == 0 && bd > 16) || (dur > 0 && size > 0 && (size as f64 * 8.0 / dur as f64) > 1_650_000.0) || (dur == 0 && size > 52 * 1024 * 1024)
     }
 
-    fn begin_job(&self, tid: i64, ext: &str, known: i64) -> Result<PathBuf, (Arc<RawJob>, bool)> {
-        let final_path = self.raw_cache_path(tid, ext);
-        let key = format!("raw_{tid}");
+    pub fn active_jobs(&self) -> usize {
+        self.jobs.lock().len()
+    }
+
+    fn begin_job_at(&self, key: String, final_path: PathBuf, known: i64) -> Result<PathBuf, (Arc<RawJob>, bool)> {
         let mut jobs = self.jobs.lock();
         if nonempty_file(&final_path) {
             return Ok(final_path);
@@ -162,8 +164,10 @@ impl AudioCache {
         if let Some(j) = jobs.get(&key) {
             return Err((j.clone(), false));
         }
+        let mut part_name = final_path.as_os_str().to_os_string();
+        part_name.push(".part");
         let job = Arc::new(RawJob {
-            part_path: self.cache_dir.join(format!("raw_{tid}{ext}.part")),
+            part_path: PathBuf::from(part_name),
             final_path,
             state: Mutex::new(JobState { total_size: known.max(0), ..Default::default() }),
             cv: Condvar::new(),
@@ -172,9 +176,17 @@ impl AudioCache {
         Err((job, true))
     }
 
-    fn end_job(&self, tid: i64, job: &RawJob) {
-        self.jobs.lock().remove(&format!("raw_{tid}"));
+    fn begin_job(&self, tid: i64, ext: &str, known: i64) -> Result<PathBuf, (Arc<RawJob>, bool)> {
+        self.begin_job_at(format!("raw_{tid}"), self.raw_cache_path(tid, ext), known)
+    }
+
+    fn end_job_key(&self, key: &str, job: &RawJob) {
+        self.jobs.lock().remove(key);
         job.update(|s| s.finished = true);
+    }
+
+    fn end_job(&self, tid: i64, job: &RawJob) {
+        self.end_job_key(&format!("raw_{tid}"), job);
     }
 
     /// Download a library track into the read-ahead cache in the background.
@@ -264,7 +276,12 @@ impl AudioCache {
 
     /// Download an online stream URL into the cache with resumable 8 MB range chunks.
     pub fn ensure_url_download(self: &Arc<Self>, tid: i64, url: &str, ext: &str, client: Client) -> Cached {
-        let job = match self.begin_job(tid, ext, 0) {
+        self.ensure_url_download_to(format!("raw_{tid}"), self.raw_cache_path(tid, ext), url, client)
+    }
+
+    /// Download an online stream URL to a specific cache path/key with resumable 8 MB range chunks.
+    pub fn ensure_url_download_to(self: &Arc<Self>, job_key: String, final_path: PathBuf, url: &str, client: Client) -> Cached {
+        let job = match self.begin_job_at(job_key.clone(), final_path, 0) {
             Ok(p) => return Cached::Ready(p),
             Err((j, false)) => return Cached::Job(j),
             Err((j, true)) => j,
@@ -272,8 +289,9 @@ impl AudioCache {
         let me = self.clone();
         let url = url.to_string();
         let j2 = job.clone();
+        let tname = format!("online-cache-{job_key}");
         std::thread::Builder::new()
-            .name(format!("online-cache-{tid}"))
+            .name(tname)
             .spawn(move || {
                 let job = j2;
                 let res = download_url_resumable(&client, &url, &job);
@@ -299,7 +317,7 @@ impl AudioCache {
                         let _ = std::fs::remove_file(&job.part_path);
                     }
                 }
-                me.end_job(tid, &job);
+                me.end_job_key(&job_key, &job);
             })
             .ok();
         Cached::Job(job)
@@ -938,8 +956,13 @@ fn run_ffmpeg_stream(mut cmd: Command, feed: Option<FeedSource>, cache: Arc<Audi
                     done();
                 }
                 FeedSource::Urls(urls, client) => {
+                    let multi = urls.len() > 1;
                     'outer: for u in urls {
-                        let resp = client.get(&u).timeout(Duration::from_secs(52)).send();
+                        let mut rb = client.get(&u);
+                        if multi {
+                            rb = rb.timeout(Duration::from_secs(60));
+                        }
+                        let resp = rb.send();
                         let mut resp = match resp {
                             Ok(r) if r.status().is_success() => r,
                             _ => {
@@ -1025,6 +1048,61 @@ fn run_ffmpeg_stream(mut cmd: Command, feed: Option<FeedSource>, cache: Arc<Audi
         .with_body(sr.body)
 }
 
+/// Returns true when the file extension is already a compact lossy audio format.
+pub fn is_lossy_ext(ext: &str) -> bool {
+    matches!(ext.to_ascii_lowercase().as_str(), ".m4a" | ".mp3" | ".aac" | ".ogg" | ".opus")
+}
+
+/// Returns true when a local/WebDAV track is already compact enough for the requested AAC tier,
+/// so we serve the original stream directly instead of double-lossy transcoding.
+pub fn local_track_fits_lossy_tier(rec: &TrackRecord, ext: &str, q_tier: i64) -> bool {
+    if !is_lossy_ext(ext) {
+        return false;
+    }
+    if q_tier == 1 {
+        return true;
+    }
+    if q_tier == 2 {
+        let m = Value::Object(rec.meta.clone());
+        let br = util::i(&m, "bitrate", 0);
+        let dur = util::i(&m, "duration", 0);
+        let est_kbps = if br > 0 {
+            if br > 2000 { br / 1000 } else { br }
+        } else if dur > 0 && rec.file_size > 0 {
+            (rec.file_size * 8) / (dur * 1000)
+        } else {
+            0
+        };
+        return est_kbps > 0 && est_kbps <= 160;
+    }
+    false
+}
+
+/// Choose the upstream native quality parameter for each platform and UI tier.
+/// Prefers native compressed streams (TIDAL HIGH/LOW, Qobuz 5, NetEase exhigh/standard) and
+/// native CD lossless (TIDAL LOSSLESS, Qobuz 6) to avoid unnecessary FFmpeg transcoding.
+pub fn upstream_quality_for_tier(plat: &str, q_tier: i64) -> &'static str {
+    match plat {
+        "tidal" => match q_tier {
+            3 => "HI_RES_LOSSLESS",
+            0 => "LOSSLESS",
+            1 => "HIGH",
+            _ => "LOW",
+        },
+        "qobuz" => match q_tier {
+            3 => "27",
+            0 => "6",
+            _ => "5",
+        },
+        _ => match q_tier {
+            3 => "jymaster",
+            0 => "lossless",
+            1 => "exhigh",
+            _ => "standard",
+        },
+    }
+}
+
 /// `/api/stream/<id>` for the server's own (negative id) library tracks.
 pub fn handle_local_stream(store: &Arc<Store>, cache: &Arc<AudioCache>, tid: i64, default_q: i64, ctx: &StreamCtx) -> Reply {
     let Some(rec) = store.get_track_record(tid) else { return Reply::error(404, "曲目不存在") };
@@ -1036,7 +1114,7 @@ pub fn handle_local_stream(store: &Arc<Store>, cache: &Arc<AudioCache>, tid: i64
     let raw_override = ctx.q("raw") == "1";
     let proxy_forced = ctx.q("proxy") == "1";
     let q_tier = quality_param(ctx, default_q);
-    if !raw_override && (q_tier == 1 || q_tier == 2) {
+    if !raw_override && (q_tier == 1 || q_tier == 2) && !local_track_fits_lossy_tier(&rec, &ext, q_tier) {
         let p = cache.transcoded_cache_path(tid, &format!("q{q_tier}"), ".aac");
         if nonempty_file(&p) {
             return serve_local_file_range(&p, "audio/aac", ctx, "HIT-AAC");
@@ -1093,14 +1171,22 @@ pub fn handle_online_stream(hub: &Arc<StreamingHub>, cache: &Arc<AudioCache>, ti
     let start_sec = ctx.q("start").parse::<f64>().unwrap_or(0.0).max(0.0);
     let q_tier = quality_param(ctx, default_q);
     if q_tier == 1 || q_tier == 2 {
-        let p = cache.transcoded_cache_path(tid, &format!("q{q_tier}"), ".aac");
-        if nonempty_file(&p) {
-            return serve_local_file_range(&p, "audio/aac", ctx, "HIT-ONLINE-AAC");
+        let tier = format!("q{q_tier}");
+        let tag = if q_tier == 1 { "HIT-ONLINE-Q1" } else { "HIT-ONLINE-Q2" };
+        for e in [".m4a", ".mp3", ".aac", ".ogg", ".opus"] {
+            let p = cache.transcoded_cache_path(tid, &tier, e);
+            if nonempty_file(&p) {
+                let mime = probe::mime_by_ext(e).unwrap_or("audio/aac");
+                return serve_local_file_range(&p, mime, ctx, tag);
+            }
         }
     } else if q_tier == 0 {
-        let p = cache.transcoded_cache_path(tid, "q0", ".flac");
-        if nonempty_file(&p) {
-            return serve_local_file_range(&p, "audio/flac", ctx, "HIT-ONLINE-Q0");
+        for e in [".flac", ".m4a", ".mp3", ".aac"] {
+            let p = cache.transcoded_cache_path(tid, "q0", e);
+            if nonempty_file(&p) {
+                let mime = probe::mime_by_ext(e).unwrap_or("audio/flac");
+                return serve_local_file_range(&p, mime, ctx, "HIT-ONLINE-Q0");
+            }
         }
     }
     let mut existing: Option<(PathBuf, &str)> = None;
@@ -1113,7 +1199,7 @@ pub fn handle_online_stream(hub: &Arc<StreamingHub>, cache: &Arc<AudioCache>, ti
     }
     if let Some((p, e)) = &existing {
         let mime = probe::mime_by_ext(e).unwrap_or("audio/flac");
-        if q_tier == 3 || *e != ".flac" {
+        if q_tier == 3 || (q_tier == 0 && *e != ".flac") {
             return serve_local_file_range(p, mime, ctx, "HIT-ONLINE");
         }
         if q_tier == 0 {
@@ -1129,10 +1215,11 @@ pub fn handle_online_stream(hub: &Arc<StreamingHub>, cache: &Arc<AudioCache>, ti
         }
     }
     let (plat, _) = classify_online_track_id(tid);
+    let uq = upstream_quality_for_tier(plat, q_tier);
     let res = match plat {
-        "tidal" => hub.tidal_resolve_stream(tid, if q_tier == 0 || q_tier == 3 { "HI_RES_LOSSLESS" } else { "HIGH" }).map(|s| (s, hub.overseas())),
-        "qobuz" => hub.qobuz_resolve_stream(tid, if q_tier == 0 || q_tier == 3 { 27 } else { 5 }).map(|s| (s, hub.overseas())),
-        _ => hub.netease_resolve_stream(tid, if q_tier == 3 { "jymaster" } else if q_tier == 0 { "lossless" } else { "exhigh" }).map(|s| (s, hub.direct.clone())),
+        "tidal" => hub.tidal_resolve_stream(tid, uq).map(|s| (s, hub.overseas())),
+        "qobuz" => hub.qobuz_resolve_stream(tid, uq.parse().unwrap_or(27)).map(|s| (s, hub.overseas())),
+        _ => hub.netease_resolve_stream(tid, uq).map(|s| (s, hub.direct.clone())),
     };
     let (sinfo, client) = match res {
         Ok(r) => r,
@@ -1155,11 +1242,22 @@ pub fn handle_online_stream(hub: &Arc<StreamingHub>, cache: &Arc<AudioCache>, ti
         return Reply::new(200).header("Content-Type", ctype);
     }
     let need_q0 = q_tier == 0 && sr > 48000 && ext == ".flac";
-    let need_aac = q_tier == 1 || q_tier == 2;
+    // Prefer the upstream's native lossy stream (TIDAL HIGH/LOW M4A, Qobuz/NetEase MP3) without FFmpeg re-encoding.
+    let need_aac = (q_tier == 1 || q_tier == 2) && !is_lossy_ext(&ext);
     let kind = util::s(&sinfo, "kind");
+    let cache_tag = match q_tier {
+        0 => "HIT-ONLINE-Q0",
+        1 => "HIT-ONLINE-Q1",
+        2 => "HIT-ONLINE-Q2",
+        _ => "HIT-ONLINE",
+    };
+    let (job_key, direct_cache_path) = match q_tier {
+        0 | 1 | 2 => (format!("q{q_tier}_{tid}"), cache.transcoded_cache_path(tid, &format!("q{q_tier}"), &ext)),
+        _ => (format!("raw_{tid}"), cache.raw_cache_path(tid, &ext)),
+    };
     if kind == "direct" && !need_q0 && !need_aac && start_sec == 0.0 {
-        match cache.ensure_url_download(tid, &util::s(&sinfo, "url"), &ext, client.clone()) {
-            Cached::Ready(p) => return serve_local_file_range(&p, &ctype, ctx, "HIT-ONLINE"),
+        match cache.ensure_url_download_to(job_key, direct_cache_path, &util::s(&sinfo, "url"), client.clone()) {
+            Cached::Ready(p) => return serve_local_file_range(&p, &ctype, ctx, cache_tag),
             Cached::Job(job) => {
                 job.wait_for(15.0, |s| s.headers_ready || s.completed || s.finished);
                 let (completed, err, total) = {
@@ -1167,24 +1265,29 @@ pub fn handle_online_stream(hub: &Arc<StreamingHub>, cache: &Arc<AudioCache>, ti
                     (s.completed, s.error.clone(), s.total_size)
                 };
                 if completed && job.final_path.is_file() {
-                    return serve_local_file_range(&job.final_path, &ctype, ctx, "HIT-ONLINE");
+                    return serve_local_file_range(&job.final_path, &ctype, ctx, cache_tag);
                 }
                 if err.is_empty() && total > 0 {
-                    return tail_job(job, &ctype, ctx, "");
+                    return tail_job(job, &ctype, ctx, "MISS-ONLINE-STREAM");
                 }
             }
         }
     }
-    let out_mime = if need_aac { "audio/aac".to_string() } else if ext == ".flac" { "audio/flac".to_string() } else { ctype.clone() };
-    let out_ext = if need_aac { ".aac".to_string() } else { ext.clone() };
-    let mode = if need_aac { format!("q{q_tier}") } else if need_q0 { "q0".into() } else { "raw".into() };
+    let dash_aac_copy = !need_aac && !need_q0 && ext != ".flac" && is_lossy_ext(&ext);
+    let out_mime = if need_aac || dash_aac_copy { "audio/aac".to_string() } else if ext == ".flac" { "audio/flac".to_string() } else { ctype.clone() };
+    let out_ext = if need_aac || dash_aac_copy { ".aac".to_string() } else { ext.clone() };
+    let mode = match q_tier {
+        0 | 1 | 2 => format!("q{q_tier}"),
+        _ => "raw".into(),
+    };
+    let use_existing = existing.as_ref().filter(|(_, e)| *e == ".flac" && (need_aac || need_q0));
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     if start_sec > 0.0 {
         cmd.args(["-ss", &format!("{start_sec:.3}")]);
     }
     cmd.arg("-i");
-    match &existing {
+    match use_existing {
         Some((p, _)) => cmd.arg(p),
         None => cmd.arg("pipe:0"),
     };
@@ -1195,10 +1298,12 @@ pub fn handle_online_stream(hub: &Arc<StreamingHub>, cache: &Arc<AudioCache>, ti
         cmd.args(["-af", Q0_FILTER, "-sample_fmt", "s16", "-c:a", "flac", "-compression_level", "4", "-f", "flac", "pipe:1"]);
     } else if ext == ".flac" {
         cmd.args(["-c:a", "flac", "-compression_level", "3", "-f", "flac", "pipe:1"]);
+    } else if dash_aac_copy {
+        cmd.args(["-c:a", "copy", "-f", "adts", "pipe:1"]);
     } else {
-        cmd.args(["-c:a", "copy", "-f", if out_ext == ".aac" { "adts" } else { "mp4" }, "pipe:1"]);
+        cmd.args(["-c:a", "copy", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"]);
     }
-    let feed = if existing.is_some() {
+    let feed = if use_existing.is_some() {
         None
     } else {
         let urls = if kind == "dash" { util::as_arr(sinfo.get("urls")).iter().map(util::py_str).collect() } else { vec![util::s(&sinfo, "url")] };

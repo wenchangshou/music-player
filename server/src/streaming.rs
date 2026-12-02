@@ -961,6 +961,9 @@ impl StreamingHub {
         if s >= 400 && quality == "HI_RES_LOSSLESS" {
             (s, info) = get(&token, "LOSSLESS")?;
         }
+        if s >= 400 && (quality == "LOSSLESS" || quality == "LOW") {
+            (s, info) = get(&token, "HIGH")?;
+        }
         if s >= 400 {
             return Err(rt_err(format!("TIDAL 音频流获取失败 (HTTP {s})")));
         }
@@ -972,9 +975,17 @@ impl StreamingHub {
         let tier = if bd > 16 || sr > 48000 { "Max · Hi-Res" } else { "High" };
         if mmime == "application/dash+xml" {
             let (urls, codecs) = parse_tidal_dash_segments(&String::from_utf8_lossy(&manifest))?;
+            let is_flac = codecs == "flac";
+            let res = if is_flac {
+                format!("{tier} FLAC · {bd} bit / {} kHz", khz(sr))
+            } else if aq == "LOW" {
+                "96k AAC".to_string()
+            } else {
+                "320k AAC".to_string()
+            };
             return Ok(json!({
-                "kind": "dash", "urls": urls, "codecs": codecs, "ext": if codecs == "flac" { "flac" } else { "m4a" },
-                "bitDepth": bd, "sampleRate": sr, "audioQuality": aq, "resolution": format!("{tier} FLAC · {bd} bit / {} kHz", khz(sr)),
+                "kind": "dash", "urls": urls, "codecs": codecs, "ext": if is_flac { "flac" } else { "m4a" },
+                "bitDepth": if is_flac { bd } else { 0 }, "sampleRate": sr, "audioQuality": aq, "resolution": res,
             }));
         }
         let m: Value = serde_json::from_slice(&manifest).map_err(|_| rt_err("TIDAL 清单解析失败"))?;
@@ -985,9 +996,18 @@ impl StreamingHub {
         let url = util::as_arr(m.get("urls")).first().map(util::py_str).unwrap_or_default();
         let mime = { let x = util::s(&m, "mimeType"); if x.is_empty() { "audio/flac".to_string() } else { x.to_lowercase() } };
         let ext = if mime.contains("flac") { "flac" } else if mime.contains("mp4") { "m4a" } else { "aac" };
+        let is_lossless = ext == "flac";
+        let res = if is_lossless {
+            format!("{tier} FLAC · {bd} bit / {} kHz", khz(sr))
+        } else if aq == "LOW" {
+            "96k AAC".to_string()
+        } else {
+            "320k AAC".to_string()
+        };
         Ok(json!({
-            "kind": "direct", "url": url, "mime": mime, "ext": ext, "bitDepth": bd, "sampleRate": sr, "audioQuality": aq,
-            "resolution": format!("{tier} {} · {bd} bit / {} kHz", ext.to_uppercase(), khz(sr)),
+            "kind": "direct", "url": url, "mime": mime, "ext": ext,
+            "bitDepth": if is_lossless { bd } else { 0 }, "sampleRate": sr, "audioQuality": aq,
+            "resolution": res,
         }))
     }
 

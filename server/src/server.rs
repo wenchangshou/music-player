@@ -21,7 +21,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 static MIRROR_ART: LazyLock<Regex> = LazyLock::new(|| rx(r"^/artwork/m/([A-Za-z0-9_-]{16,40})\.jpg$"));
 static RELAY_ART: LazyLock<Regex> = LazyLock::new(|| rx(r"^/artwork/r/([A-Za-z0-9_-]{24})\.jpg$"));
@@ -29,9 +31,41 @@ static TRACK_ART: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/artwork/(-?\d+)$
 static STREAM: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/stream/(-?\d+)$"));
 static LYRICS_RAW: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/lyrics/(-?\d+)\.lrc$"));
 
+#[derive(Default)]
+pub struct Metrics {
+    pub requests_total: AtomicU64,
+    pub requests_4xx: AtomicU64,
+    pub requests_5xx: AtomicU64,
+    pub requests_inflight: AtomicU64,
+    pub stream_requests: AtomicU64,
+    pub stream_cache_hits: AtomicU64,
+    pub stream_transcodes: AtomicU64,
+    pub stream_direct_302: AtomicU64,
+    pub total_latency_ms: AtomicU64,
+}
+
+impl Metrics {
+    fn snapshot(&self) -> Value {
+        let total = self.requests_total.load(Ordering::Relaxed);
+        let lat = self.total_latency_ms.load(Ordering::Relaxed);
+        json!({
+            "requestsTotal": total,
+            "requests4xx": self.requests_4xx.load(Ordering::Relaxed),
+            "requests5xx": self.requests_5xx.load(Ordering::Relaxed),
+            "requestsInflight": self.requests_inflight.load(Ordering::Relaxed),
+            "avgLatencyMs": if total > 0 { lat / total } else { 0 },
+            "streamRequests": self.stream_requests.load(Ordering::Relaxed),
+            "streamCacheHits": self.stream_cache_hits.load(Ordering::Relaxed),
+            "streamTranscodes": self.stream_transcodes.load(Ordering::Relaxed),
+            "streamDirect302": self.stream_direct_302.load(Ordering::Relaxed),
+        })
+    }
+}
+
 pub struct AppState {
     pub eng: Arc<Engine>,
     pub tidal: TidalBroker,
+    pub metrics: Metrics,
 }
 
 /// One parsed HTTP request.
@@ -67,27 +101,87 @@ impl Req {
     }
 }
 
+fn header_val<'a>(reply: &'a Reply, name: &str) -> &'a str {
+    reply.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).unwrap_or("")
+}
+
 pub async fn handle(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
+    let started = Instant::now();
     let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return to_response(Reply::error(413, "请求体过大")),
+    let method = parts.method.clone();
+    let path = parts.uri.path().to_string();
+    let peer_ip = parts
+        .headers
+        .get("x-real-ip")
+        .or_else(|| parts.headers.get("x-forwarded-for"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| peer.ip().to_string());
+    st.metrics.requests_inflight.fetch_add(1, Ordering::Relaxed);
+    let reply = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+        Ok(bytes) => {
+            let raw_query = parts.uri.query().unwrap_or("").to_string();
+            let mut query = HashMap::new();
+            for (k, v) in url::form_urlencoded::parse(raw_query.as_bytes()) {
+                query.entry(k.into_owned()).or_insert_with(|| v.into_owned());
+            }
+            let r = Req {
+                method: parts.method,
+                path: path.clone(),
+                raw_query,
+                query,
+                headers: parts.headers,
+                body: bytes,
+                peer: peer.ip().to_string(),
+            };
+            let st2 = st.clone();
+            tokio::task::spawn_blocking(move || route(&st2, r)).await.unwrap_or_else(|_| Reply::error(500, "内部错误"))
+        }
+        Err(_) => Reply::error(413, "请求体过大"),
     };
-    let raw_query = parts.uri.query().unwrap_or("").to_string();
-    let mut query = HashMap::new();
-    for (k, v) in url::form_urlencoded::parse(raw_query.as_bytes()) {
-        query.entry(k.into_owned()).or_insert_with(|| v.into_owned());
+    let status = reply.status;
+    let ms = started.elapsed().as_millis() as u64;
+    st.metrics.requests_inflight.fetch_sub(1, Ordering::Relaxed);
+    st.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    st.metrics.total_latency_ms.fetch_add(ms, Ordering::Relaxed);
+    if status >= 500 {
+        st.metrics.requests_5xx.fetch_add(1, Ordering::Relaxed);
+    } else if status >= 400 {
+        st.metrics.requests_4xx.fetch_add(1, Ordering::Relaxed);
     }
-    let r = Req {
-        method: parts.method,
-        path: parts.uri.path().to_string(),
-        raw_query,
-        query,
-        headers: parts.headers,
-        body: bytes,
-        peer: peer.ip().to_string(),
-    };
-    let reply = tokio::task::spawn_blocking(move || route(&st, r)).await.unwrap_or_else(|_| Reply::error(500, "内部错误"));
+    let is_stream = path.starts_with("/api/stream/");
+    if is_stream {
+        st.metrics.stream_requests.fetch_add(1, Ordering::Relaxed);
+        let cache_hdr = header_val(&reply, "X-Audio-Cache");
+        let transcode_hdr = header_val(&reply, "X-Audio-Transcode");
+        let mode_hdr = header_val(&reply, "X-Stream-Mode");
+        if cache_hdr.starts_with("HIT") {
+            st.metrics.stream_cache_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        if !transcode_hdr.is_empty() {
+            st.metrics.stream_transcodes.fetch_add(1, Ordering::Relaxed);
+        }
+        if mode_hdr == "direct-302" {
+            st.metrics.stream_direct_302.fetch_add(1, Ordering::Relaxed);
+        }
+        if status >= 500 {
+            tracing::error!(method = %method, path = %path, status, ms, ip = %peer_ip, cache = cache_hdr, transcode = transcode_hdr, mode = mode_hdr, "stream");
+        } else if status >= 400 {
+            tracing::warn!(method = %method, path = %path, status, ms, ip = %peer_ip, cache = cache_hdr, transcode = transcode_hdr, mode = mode_hdr, "stream");
+        } else {
+            tracing::info!(method = %method, path = %path, status, ms, ip = %peer_ip, cache = cache_hdr, transcode = transcode_hdr, mode = mode_hdr, "stream");
+        }
+    } else if status >= 500 {
+        tracing::error!(method = %method, path = %path, status, ms, ip = %peer_ip, "http");
+    } else if status >= 400 {
+        tracing::warn!(method = %method, path = %path, status, ms, ip = %peer_ip, "http");
+    } else if path == "/health" || path == "/metrics" || path == "/admin/api/metrics" || path == "/device/poll" {
+        tracing::debug!(method = %method, path = %path, status, ms, ip = %peer_ip, "http");
+    } else {
+        tracing::info!(method = %method, path = %path, status, ms, ip = %peer_ip, "http");
+    }
     to_response(reply)
 }
 
@@ -252,6 +346,102 @@ pub fn route(st: &AppState, r: Req) -> Reply {
     }
 }
 
+fn process_memory_stats() -> Value {
+    let mut vm_peak_kb = 0u64;
+    let mut vm_rss_kb = 0u64;
+    let mut rss_anon_kb = 0u64;
+    let mut rss_file_kb = 0u64;
+    let mut vm_swap_kb = 0u64;
+    let mut threads = 0u64;
+    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+        for line in text.lines() {
+            let Some((k, rest)) = line.split_once(':') else { continue };
+            let val: u64 = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            match k {
+                "VmPeak" => vm_peak_kb = val,
+                "VmRSS" => vm_rss_kb = val,
+                "RssAnon" => rss_anon_kb = val,
+                "RssFile" => rss_file_kb = val,
+                "VmSwap" => vm_swap_kb = val,
+                "Threads" => threads = val,
+                _ => {}
+            }
+        }
+    }
+    let open_fds = std::fs::read_dir("/proc/self/fd").map(|rd| rd.count() as u64).unwrap_or(0);
+    json!({
+        "rssBytes": vm_rss_kb * 1024,
+        "rssAnonBytes": rss_anon_kb * 1024,
+        "rssFileBytes": rss_file_kb * 1024,
+        "vmPeakBytes": vm_peak_kb * 1024,
+        "swapBytes": vm_swap_kb * 1024,
+        "threads": threads,
+        "openFds": open_fds,
+    })
+}
+
+fn is_direct_loopback(r: &Req) -> bool {
+    (r.peer == "127.0.0.1" || r.peer == "::1") && r.h("x-forwarded-for").is_empty() && r.h("x-real-ip").is_empty()
+}
+
+fn metrics_reply(st: &AppState, r: &Req) -> Reply {
+    if !is_direct_loopback(r) {
+        if let Err(rep) = admin(st, r) {
+            return rep;
+        }
+    }
+    let uptime = (util::now_f64() - st.eng.started_at).max(0.0) as u64;
+    let mem = process_memory_stats();
+    let http = st.metrics.snapshot();
+    let engine = st.eng.runtime_stats();
+    if r.q("format") == "prom" || (r.h("accept").contains("text/plain") && !r.h("accept").contains("application/json")) {
+        let out = format!(
+            concat!(
+                "# TYPE listening_room_uptime_seconds gauge\nlistening_room_uptime_seconds {}\n",
+                "# TYPE listening_room_process_rss_bytes gauge\nlistening_room_process_rss_bytes {}\n",
+                "# TYPE listening_room_process_rss_anon_bytes gauge\nlistening_room_process_rss_anon_bytes {}\n",
+                "# TYPE listening_room_process_threads gauge\nlistening_room_process_threads {}\n",
+                "# TYPE listening_room_process_open_fds gauge\nlistening_room_process_open_fds {}\n",
+                "# TYPE listening_room_http_requests_total counter\nlistening_room_http_requests_total {}\n",
+                "# TYPE listening_room_http_requests_4xx_total counter\nlistening_room_http_requests_4xx_total {}\n",
+                "# TYPE listening_room_http_requests_5xx_total counter\nlistening_room_http_requests_5xx_total {}\n",
+                "# TYPE listening_room_http_requests_inflight gauge\nlistening_room_http_requests_inflight {}\n",
+                "# TYPE listening_room_stream_requests_total counter\nlistening_room_stream_requests_total {}\n",
+                "# TYPE listening_room_stream_cache_hits_total counter\nlistening_room_stream_cache_hits_total {}\n",
+                "# TYPE listening_room_stream_transcodes_total counter\nlistening_room_stream_transcodes_total {}\n",
+                "# TYPE listening_room_active_streams gauge\nlistening_room_active_streams {}\n",
+                "# TYPE listening_room_audio_cache_jobs gauge\nlistening_room_audio_cache_jobs {}\n",
+                "# TYPE listening_room_sessions gauge\nlistening_room_sessions {}\n",
+                "# TYPE listening_room_relay_devices_online gauge\nlistening_room_relay_devices_online {}\n"
+            ),
+            uptime,
+            util::i(&mem, "rssBytes", 0),
+            util::i(&mem, "rssAnonBytes", 0),
+            util::i(&mem, "threads", 0),
+            util::i(&mem, "openFds", 0),
+            util::i(&http, "requestsTotal", 0),
+            util::i(&http, "requests4xx", 0),
+            util::i(&http, "requests5xx", 0),
+            util::i(&http, "requestsInflight", 0),
+            util::i(&http, "streamRequests", 0),
+            util::i(&http, "streamCacheHits", 0),
+            util::i(&http, "streamTranscodes", 0),
+            util::i(&engine, "activeStreams", 0),
+            util::i(&engine, "audioCacheJobs", 0),
+            util::i(&engine, "sessions", 0),
+            util::i(&engine, "relayOnline", 0),
+        );
+        return Reply::bytes(200, "text/plain; version=0.0.4; charset=utf-8", out.into_bytes(), "no-store");
+    }
+    r.json(200, &json!({
+        "ok": true,
+        "uptimeSecs": uptime,
+        "memory": mem,
+        "http": http,
+        "engine": engine,
+    }))
+}
+
 fn get(st: &AppState, r: &Req, head: bool) -> Reply {
     let eng = &st.eng;
     let path = r.path.as_str();
@@ -270,6 +460,7 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
     }
     match path {
         "/health" => return r.json(200, &json!({"ok": true})),
+        "/metrics" | "/admin/api/metrics" => return metrics_reply(st, r),
         "/updates/android/latest.json" | "/updates/android/apk" => return ota(st, r, head),
         "/device/android/latest" | "/device/android/apk" => {
             return match eng.relay.device_for_token(r.h("x-device-id"), r.h("authorization")) {

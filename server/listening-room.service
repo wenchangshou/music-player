@@ -21,7 +21,9 @@ ExecStart=/opt/listening-room-web/bin/listening-room \
 Restart=always
 RestartSec=3
 MemoryMax=700M
-Environment=RUST_LOG=warn
+Environment=RUST_LOG=info,hyper=warn,reqwest=warn,rustls=warn,h2=warn
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 
 [Install]
 WantedBy=multi-user.target

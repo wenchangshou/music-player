@@ -114,6 +114,7 @@ fn main() -> anyhow::Result<()> {
     let state = Arc::new(AppState {
         tidal: TidalBroker::new(cfg.get("tidal_device").unwrap_or(&null), cfg.get("tidal_hires").unwrap_or(&null), cfg.get("tidal_browser").unwrap_or(&null), &origin)?,
         eng,
+        metrics: Default::default(),
     });
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().max_blocking_threads(1024).build()?;
     rt.block_on(async move {
