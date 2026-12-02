@@ -205,7 +205,15 @@ impl Engine {
             if let Some(e) = store.mirror_entry() {
                 store.mirror.classical_index(&e);
             }
+            util::trim_heap();
         });
+        std::thread::Builder::new()
+            .name("heap-trim".into())
+            .spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(180));
+                util::trim_heap();
+            })
+            .ok();
         Ok(eng)
     }
 
@@ -532,6 +540,8 @@ impl Engine {
         let gz = util::gzip_bytes(&raw);
         let body = Arc::new(MobileBody { raw, gz });
         *cache = Some((key, body.clone()));
+        drop(cache);
+        util::trim_heap();
         MobileLibrary::Body(body)
     }
 

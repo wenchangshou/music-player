@@ -338,6 +338,7 @@ impl LibraryMirror {
         let conn = if memory { Connection::open_in_memory()? } else { Connection::open(db_path)? };
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let _ = conn.pragma_update(None, "cache_size", -4000);
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mirror_devices (
                 device_id TEXT PRIMARY KEY, revision TEXT NOT NULL, updated_at INTEGER NOT NULL,
@@ -655,7 +656,11 @@ impl LibraryMirror {
                 }
             }
         }
-        s.cache.insert(device_id.to_string(), new_entry);
+        let old = s.cache.insert(device_id.to_string(), new_entry);
+        drop(s);
+        drop(g);
+        drop(old);
+        util::trim_heap();
         Ok(json!({"ok": true, "revision": rev, "count": count}))
     }
 

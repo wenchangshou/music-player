@@ -35,7 +35,7 @@ if [[ "$SYNC_ASSETS" == "1" ]]; then
 fi
 
 echo "== 3. 上传二进制与 systemd 单元 =="
-ssh "$HOST" "sudo mkdir -p $DEST/bin && if [ -f $DEST/bin/listening-room ]; then sudo cp -a $DEST/bin/listening-room $DEST/bin/listening-room.bak-$STAMP; fi"
+ssh "$HOST" "sudo mkdir -p $DEST/bin && if [ -f $DEST/bin/listening-room ]; then sudo cp -a $DEST/bin/listening-room $DEST/bin/listening-room.bak-$STAMP; fi && ls -1t $DEST/bin/listening-room.bak-* 2>/dev/null | tail -n +4 | xargs -r sudo rm -f"
 scp -q "$ROOT/server/target/release/listening-room" "$HOST:/tmp/listening-room-$STAMP"
 ssh "$HOST" "/tmp/listening-room-$STAMP --help >/dev/null" || { echo "!! 二进制文件无法在目标机运行"; exit 1; }
 scp -q "$ROOT/server/listening-room.service" "$HOST:/tmp/listening-room-$STAMP.service"

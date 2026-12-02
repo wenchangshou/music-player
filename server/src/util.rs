@@ -85,6 +85,18 @@ pub fn now_ms() -> i64 {
     (now_f64() * 1000.0) as i64
 }
 
+/// Ask glibc on Linux to return freed heap arena pages to the OS after large transient allocations
+/// (e.g. rebuilding the 10k-track library mirror or mobile library export).
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        malloc_trim(0);
+    }
+}
+
 /// `secrets.token_bytes(n)`
 pub fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
