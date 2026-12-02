@@ -109,9 +109,16 @@ fn health_auth_and_metrics_access_control() {
     assert_eq!(rep.status, 200);
     assert_eq!(reply_bytes(rep), br#"{"ok":true}"#);
 
-    // 2. Unauthenticated external requests blocked on admin & metrics
+    // 2. Unauthenticated external requests blocked on admin, metrics, and /api/artwork
     let rep = route(&st, req(Method::GET, "/admin/api/overview", &[], &[], b"", "203.0.113.5"));
     assert_eq!(rep.status, 401);
+
+    let rep = route(&st, req(Method::GET, "/api/artwork/-1", &[], &[], b"", "203.0.113.5"));
+    assert_eq!(rep.status, 401);
+
+    // HMAC-tokenized mirror covers are capability URLs (must not 401 for notification/cover loaders)
+    let rep = route(&st, req(Method::GET, "/artwork/m/tuLmb_UfAhfyVtV8jDKDDJve.jpg", &[], &[], b"", "203.0.113.5"));
+    assert_eq!(rep.status, 404);
 
     let rep = route(&st, req(Method::GET, "/metrics", &[], &[("x-forwarded-for", "203.0.113.5")], b"", "127.0.0.1"));
     assert_eq!(rep.status, 401);

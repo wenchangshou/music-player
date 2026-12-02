@@ -42,18 +42,20 @@ pub struct Metrics {
     pub stream_transcodes: AtomicU64,
     pub stream_direct_302: AtomicU64,
     pub total_latency_ms: AtomicU64,
+    pub latency_samples: AtomicU64,
 }
 
 impl Metrics {
     fn snapshot(&self) -> Value {
         let total = self.requests_total.load(Ordering::Relaxed);
+        let samples = self.latency_samples.load(Ordering::Relaxed);
         let lat = self.total_latency_ms.load(Ordering::Relaxed);
         json!({
             "requestsTotal": total,
             "requests4xx": self.requests_4xx.load(Ordering::Relaxed),
             "requests5xx": self.requests_5xx.load(Ordering::Relaxed),
             "requestsInflight": self.requests_inflight.load(Ordering::Relaxed),
-            "avgLatencyMs": if total > 0 { lat / total } else { 0 },
+            "avgLatencyMs": if samples > 0 { lat / samples } else { 0 },
             "streamRequests": self.stream_requests.load(Ordering::Relaxed),
             "streamCacheHits": self.stream_cache_hits.load(Ordering::Relaxed),
             "streamTranscodes": self.stream_transcodes.load(Ordering::Relaxed),
@@ -145,7 +147,10 @@ pub async fn handle(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectI
     let ms = started.elapsed().as_millis() as u64;
     st.metrics.requests_inflight.fetch_sub(1, Ordering::Relaxed);
     st.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-    st.metrics.total_latency_ms.fetch_add(ms, Ordering::Relaxed);
+    if path != "/device/poll" {
+        st.metrics.total_latency_ms.fetch_add(ms, Ordering::Relaxed);
+        st.metrics.latency_samples.fetch_add(1, Ordering::Relaxed);
+    }
     if status >= 500 {
         st.metrics.requests_5xx.fetch_add(1, Ordering::Relaxed);
     } else if status >= 400 {
@@ -566,6 +571,15 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
         }
         return Reply::bytes(200, &ct, raw, "public, max-age=31536000, immutable");
     }
+    // Mirror album covers use an unguessable HMAC token (`art_secret`), so image/MediaSession loaders
+    // without Cookie/Bearer headers can fetch them directly.
+    if let Some(c) = MIRROR_ART.captures(path) {
+        let b = eng.store.fetch_artwork_by_token(&c[1]).or_else(|| eng.relay.fetch_mirror_artwork(&c[1]));
+        return match b {
+            Some(b) => Reply::bytes(200, "image/jpeg", b, "public, max-age=604800, immutable"),
+            None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=300"),
+        };
+    }
     if path.starts_with("/api/") || path.starts_with("/artwork/") {
         return api_get(st, r, head);
     }
@@ -687,13 +701,6 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         return match eng.relay.artwork_bytes(&c[1]) {
             Some(b) => Reply::bytes(200, "image/jpeg", b, "private, max-age=86400, immutable"),
             None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "no-store"),
-        };
-    }
-    if let Some(c) = MIRROR_ART.captures(path) {
-        let b = eng.store.fetch_artwork_by_token(&c[1]).or_else(|| eng.relay.fetch_mirror_artwork(&c[1]));
-        return match b {
-            Some(b) => Reply::bytes(200, "image/jpeg", b, "public, max-age=604800, immutable"),
-            None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=300"),
         };
     }
     if let Some(c) = TRACK_ART.captures(path) {
