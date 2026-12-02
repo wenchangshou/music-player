@@ -526,8 +526,8 @@ pub struct NeteaseGateway {
 
 impl NeteaseGateway {
     /// The gateway runs the NetEase protocol in-process (formerly the Node sidecar).
-    pub fn new() -> anyhow::Result<Self> {
-        Ok(Self { client: crate::netease::NeteaseClient::new()?, slots: AtomicUsize::new(0) })
+    pub fn new(state_dir: Option<&std::path::Path>) -> anyhow::Result<Self> {
+        Ok(Self { client: crate::netease::NeteaseClient::new(state_dir)?, slots: AtomicUsize::new(0) })
     }
 
     pub fn enabled(&self) -> bool {
@@ -664,7 +664,7 @@ mod tests {
         assert!(NeteaseGateway::parse("lyric", "id=123").is_ok());
         assert!(NeteaseGateway::parse("lyric", "id=0123").is_err());
         assert!(NeteaseGateway::parse("top/playlist", "cat=华语&limit=50").is_ok());
-        let g = NeteaseGateway::new().unwrap();
+        let g = NeteaseGateway::new(None).unwrap();
         assert_eq!(g.fetch("/netease/user/account", "", None, None).unwrap_err().0, 401);
         assert_eq!(g.fetch("/netease/login/qr/poll", "", None, Some("bad")).unwrap_err().0, 400);
     }

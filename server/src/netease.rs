@@ -250,7 +250,8 @@ struct State {
     ss_key: String,
     nmtid: String,
     nmtid_tries: u8,
-    init_failed_at: f64,
+    key_failed_at: f64,
+    guest_failed_at: f64,
 }
 
 enum Crypto {
@@ -268,6 +269,7 @@ pub struct NeteaseClient {
     st: Mutex<State>,
     init: Mutex<()>,
     qr_secret: [u8; 32],
+    guest_file: Option<std::path::PathBuf>,
 }
 
 pub struct Answer {
@@ -276,7 +278,19 @@ pub struct Answer {
 }
 
 impl NeteaseClient {
-    pub fn new() -> anyhow::Result<Self> {
+    /// `state_dir`: where the guest session (device id + `MUSIC_A`) is kept across restarts,
+    /// because NetEase rate-limits guest registration per IP.
+    pub fn new(state_dir: Option<&std::path::Path>) -> anyhow::Result<Self> {
+        let guest_file = state_dir.map(|d| d.join("netease_guest.json"));
+        let saved: Value = guest_file.as_ref().and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let saved_dev = util::s(&saved, "deviceId");
+        let saved_a = util::s(&saved, "MUSIC_A");
+        let (device_id, music_a) = if saved_dev.len() == 52 { (saved_dev, saved_a) } else { (gen_device_id(), String::new()) };
+        let xkey = saved.get("xeapiKey").and_then(|k| {
+            let public_key = B64.decode(util::s(k, "publicKey")).ok().filter(|p| p.len() == 32)?;
+            let sk = util::s(k, "sk");
+            (!sk.is_empty()).then(|| XKey { version: util::s(k, "version"), public_key, sk })
+        });
         let nuid = random_hex(32);
         let now = util::now_ms();
         let mut r = rand::thread_rng();
@@ -285,13 +299,14 @@ impl NeteaseClient {
         r.fill_bytes(&mut qr_secret);
         Ok(Self {
             http: Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(25)).gzip(true).build()?,
-            device_id: gen_device_id(),
+            device_id,
             nnid: format!("{nuid},{now}"),
             nuid,
             wnmcid: format!("{wnmcid}.{now}.01.0"),
-            st: Mutex::new(State { nmtid_tries: 3, ..Default::default() }),
+            st: Mutex::new(State { nmtid_tries: 3, music_a, xkey, ..Default::default() }),
             init: Mutex::new(()),
             qr_secret,
+            guest_file,
         })
     }
 
@@ -526,44 +541,69 @@ impl NeteaseClient {
         Ok(XKey { version: js_str(k.get("version").unwrap_or(&Value::Null)), public_key, sk })
     }
 
-    /// Fetch the xeapi server key and register a guest (`MUSIC_A`) session once; retried
-    /// at most once a minute after a failure.
-    pub fn ensure_guest(&self) -> bool {
-        if self.st.lock().xkey.is_some() {
-            return true;
+    fn save_state(&self) {
+        let Some(f) = &self.guest_file else { return };
+        let st = self.st.lock();
+        let key = st.xkey.as_ref().map(|k| json!({"version": k.version, "publicKey": B64.encode(&k.public_key), "sk": k.sk})).unwrap_or(Value::Null);
+        let body = json!({"deviceId": self.device_id, "MUSIC_A": st.music_a, "xeapiKey": key}).to_string();
+        drop(st);
+        let _ = util::atomic_write(f, body.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600));
         }
-        let _g = self.init.lock();
+    }
+
+    /// Fetch the xeapi server key (retried after 60 s on failure) and, separately, register a
+    /// guest `MUSIC_A` session (retried after 5 min: NetEase rate-limits registration per IP).
+    /// Requests proceed without a guest token while it is missing, as the Node library did.
+    /// Returns whether xeapi (playback URLs) is usable.
+    pub fn ensure_guest(&self) -> bool {
         {
             let st = self.st.lock();
-            if st.xkey.is_some() {
+            if st.xkey.is_some() && (!st.music_a.is_empty() || util::now_f64() - st.guest_failed_at < 300.0) {
                 return true;
             }
-            if util::now_f64() - st.init_failed_at < 60.0 {
-                return false;
+        }
+        let _g = self.init.lock();
+        let now = util::now_f64();
+        let (need_key, need_guest) = {
+            let st = self.st.lock();
+            (st.xkey.is_none() && now - st.key_failed_at >= 60.0, st.music_a.is_empty() && now - st.guest_failed_at >= 300.0)
+        };
+        if need_key {
+            match self.fetch_xeapi_key("") {
+                Ok(k) => {
+                    self.st.lock().xkey = Some(k);
+                    self.save_state();
+                }
+                Err(e) => {
+                    tracing::warn!("NetEase xeapi key fetch failed: {e}");
+                    self.st.lock().key_failed_at = now;
+                }
             }
         }
-        let res = (|| -> Result<(), String> {
-            let key = self.fetch_xeapi_key("")?;
-            self.st.lock().xkey = Some(key);
-            let encoded = B64.encode(format!("{} {}", self.device_id, encode_device_id(&self.device_id)));
-            let mut data = Map::new();
-            data.insert("username".into(), json!(encoded));
-            let ans = self.request("/api/register/anonimous", data, Crypto::Xeapi, None)?;
-            let token = set_cookie_value(&ans.cookies, "MUSIC_A")
-                .ok_or_else(|| format!("NetEase did not issue a guest session (code {}, cookies {:?})", ans.body.get("code").cloned().unwrap_or(Value::Null), ans.cookies.iter().map(|c| c.split('=').next().unwrap_or("")).collect::<Vec<_>>()))?;
-            self.st.lock().music_a = token;
-            Ok(())
-        })();
-        match res {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!("NetEase guest session initialization failed: {e}");
-                let mut st = self.st.lock();
-                st.xkey = None;
-                st.init_failed_at = util::now_f64();
-                false
+        if need_guest && self.st.lock().xkey.is_some() {
+            let res = (|| -> Result<String, String> {
+                let encoded = B64.encode(format!("{} {}", self.device_id, encode_device_id(&self.device_id)));
+                let mut data = Map::new();
+                data.insert("username".into(), json!(encoded));
+                let ans = self.request("/api/register/anonimous", data, Crypto::Xeapi, None)?;
+                set_cookie_value(&ans.cookies, "MUSIC_A").ok_or_else(|| format!("no guest session issued ({})", ans.body))
+            })();
+            match res {
+                Ok(token) => {
+                    self.st.lock().music_a = token;
+                    self.save_state();
+                }
+                Err(e) => {
+                    tracing::warn!("NetEase guest registration failed (will retry in 5 min): {e}");
+                    self.st.lock().guest_failed_at = now;
+                }
             }
         }
+        self.st.lock().xkey.is_some()
     }
 
     // -------------------------------------------------------------- QR login
@@ -754,10 +794,28 @@ mod tests {
         assert_eq!(rsa_no_padding_hex(b"a").len(), 256);
         let url = NeteaseClient::qr_png_data_url("https://music.163.com/login?codekey=abcdef0123").unwrap();
         assert!(url.starts_with("data:image/png;base64,"));
-        let c = NeteaseClient::new().unwrap();
+        let c = NeteaseClient::new(None).unwrap();
         let payload = format!("abcdefgh.{}", util::now_ms() + 10_000);
         let proof = format!("{payload}.{}", c.qr_sign(&payload));
         assert_eq!(c.qr_key(&proof).as_deref(), Some("abcdefgh"));
         assert!(c.qr_key(&proof.replace("abcdefgh", "abcdefgx")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Live registration loop against NetEase: `cargo test --release live_guest -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_guest() {
+        use super::*;
+        // Key only (no guest registration): playback URLs must still resolve.
+        let c = NeteaseClient::new(None).unwrap();
+        c.st.lock().xkey = Some(c.fetch_xeapi_key("").unwrap());
+        c.st.lock().guest_failed_at = util::now_f64();
+        let v = c.call("song/url/v1", &[("id".into(), "2668397359".into()), ("level".into(), "lossless".into())], None, None).unwrap();
+        println!("song/url without MUSIC_A: {}", v.to_string().chars().take(140).collect::<String>());
+        let v = c.call("album", &[("id".into(), "18915".into())], None, None).unwrap();
+        println!("album without MUSIC_A: code {}", v["code"]);
     }
 }

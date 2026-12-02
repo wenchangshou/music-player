@@ -140,7 +140,7 @@ impl Engine {
         let logs = Arc::new(AdminLog::new(400));
         logs.add("INFO", "server", &format!("流媒体服务器已启动 (dataDir={})", cfg.data_dir.display()), "");
         let cache = AudioCache::new(store.clone(), cfg.cache_max_bytes);
-        let netease = Arc::new(crate::legacy::NeteaseGateway::new()?);
+        let netease = Arc::new(crate::legacy::NeteaseGateway::new(Some(&cfg.data_dir))?);
         netease.warm();
         let hub = StreamingHub::new(store.clone(), netease);
         let downloads = Downloads::new(store.clone(), hub.clone());
