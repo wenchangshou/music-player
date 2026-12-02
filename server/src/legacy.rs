@@ -520,27 +520,26 @@ fn public_comment(c: &Value) -> Value {
 }
 
 pub struct NeteaseGateway {
-    base: String,
-    client: Client,
+    client: crate::netease::NeteaseClient,
     slots: AtomicUsize,
 }
 
 impl NeteaseGateway {
-    pub fn new(base: &str) -> anyhow::Result<Self> {
-        let base = base.trim_end_matches('/').to_string();
-        if !base.is_empty() {
-            let u = url::Url::parse(&base)?;
-            let host = u.host_str().unwrap_or("");
-            let loopback = u.scheme() == "http" && ["127.0.0.1", "[::1]", "::1"].contains(&host);
-            if host.is_empty() || !u.username().is_empty() || u.password().is_some() || u.query().is_some() || u.fragment().is_some() || (u.scheme() != "https" && !loopback) {
-                anyhow::bail!("netease_api_url must be an HTTPS or loopback HTTP base URL");
-            }
-        }
-        Ok(Self { base, client: Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8)).build()?, slots: AtomicUsize::new(0) })
+    /// The gateway runs the NetEase protocol in-process (formerly the Node sidecar).
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self { client: crate::netease::NeteaseClient::new()?, slots: AtomicUsize::new(0) })
     }
 
     pub fn enabled(&self) -> bool {
-        !self.base.is_empty()
+        true
+    }
+
+    /// Register the guest session in the background so the first request is fast.
+    pub fn warm(self: &std::sync::Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            me.client.ensure_guest();
+        });
     }
 
     fn parse(ep: &str, query: &str) -> Result<Vec<(String, String)>, (u16, String)> {
@@ -582,7 +581,7 @@ impl NeteaseGateway {
     /// Validate and forward a `/netease/<endpoint>` request. `Err((status, message))` on failure.
     pub fn fetch(&self, path: &str, query: &str, session: Option<&str>, proof: Option<&str>) -> Result<Value, (u16, String)> {
         let ep = path.strip_prefix(NETEASE_PREFIX).unwrap_or(path);
-        let mut params = Self::parse(ep, query)?;
+        let params = Self::parse(ep, query)?;
         let mut up: Vec<(&str, String)> = Vec::new();
         if (ep == "user/account" || ep == "user/playlist") && session.map(|s| s.is_empty()).unwrap_or(true) {
             return Err((401, "请先登录网易云".into()));
@@ -602,30 +601,13 @@ impl NeteaseGateway {
                 up.push(("X-Netease-Session", s.to_string()));
             }
         }
-        if self.base.is_empty() {
-            return Err((503, "网易云服务暂未启用".into()));
-        }
         if self.slots.fetch_add(1, Ordering::SeqCst) >= 4 {
             self.slots.fetch_sub(1, Ordering::SeqCst);
             return Err((503, "网易云服务繁忙，请稍后重试".into()));
         }
-        if ep == "comment/floor" {
-            params.push(("type".into(), "0".into()));
-        }
+        let session = up.iter().find(|(k, _)| *k == "X-Netease-Session").map(|(_, v)| v.clone());
         let res = (|| -> Option<Value> {
-            let mut rb = self.client.get(format!("{}/{ep}", self.base)).query(&params).header("Accept", "application/json");
-            for (k, v) in &up {
-                rb = rb.header(*k, v);
-            }
-            let resp = rb.send().ok()?;
-            if resp.status().as_u16() >= 300 {
-                return None;
-            }
-            let bytes = resp.bytes().ok()?;
-            if bytes.len() > 8 * 1024 * 1024 {
-                return None;
-            }
-            let mut data: Value = serde_json::from_slice(&bytes).ok()?;
+            let mut data = self.client.call(ep, &params, session.as_deref(), proof)?;
             if !data.is_object() {
                 return None;
             }
@@ -682,8 +664,8 @@ mod tests {
         assert!(NeteaseGateway::parse("lyric", "id=123").is_ok());
         assert!(NeteaseGateway::parse("lyric", "id=0123").is_err());
         assert!(NeteaseGateway::parse("top/playlist", "cat=华语&limit=50").is_ok());
-        let g = NeteaseGateway::new("").unwrap();
-        assert_eq!(g.fetch("/netease/lyric", "id=1", None, None).unwrap_err().0, 503);
-        assert!(NeteaseGateway::new("http://example.com").is_err());
+        let g = NeteaseGateway::new().unwrap();
+        assert_eq!(g.fetch("/netease/user/account", "", None, None).unwrap_err().0, 401);
+        assert_eq!(g.fetch("/netease/login/qr/poll", "", None, Some("bad")).unwrap_err().0, 400);
     }
 }

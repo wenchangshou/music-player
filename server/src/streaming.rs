@@ -16,7 +16,6 @@ use std::time::Duration;
 
 pub const QOBUZ_ID_BASE: i64 = 1 << 51;
 pub const NETEASE_ID_BASE: i64 = 1 << 52;
-pub const DEFAULT_NETEASE_GATEWAY: &str = "https://music.5ifly.art/netease";
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const TIDAL_HIRES_CID: &str = "6BDSRdpK9hqEBTgU";
 const TIDAL_HIRES_SEC: &str = "xeuPmY7nbpZ9IIbLAcQ93shka1VNheUAqN6IcszjTG8=";
@@ -470,7 +469,7 @@ static SESSION_PAT: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z0-9._~%+-]{1
 pub struct StreamingHub {
     store: Arc<Store>,
     lock: ReentrantMutex<()>,
-    netease_gateway: String,
+    pub netease: Arc<crate::legacy::NeteaseGateway>,
     overseas: RwLock<Client>,
     pub direct: Client,
     tidal_grant: Mutex<Option<Value>>,
@@ -484,12 +483,12 @@ fn rt_err(msg: impl Into<String>) -> ApiError {
 }
 
 impl StreamingHub {
-    pub fn new(store: Arc<Store>, netease_gateway: &str) -> Arc<Self> {
+    pub fn new(store: Arc<Store>, netease: Arc<crate::legacy::NeteaseGateway>) -> Arc<Self> {
         let direct = Client::builder().no_proxy().user_agent(UA).connect_timeout(Duration::from_secs(8)).timeout(None::<Duration>).build().expect("client");
         let hub = Arc::new(Self {
             store,
             lock: ReentrantMutex::new(()),
-            netease_gateway: netease_gateway.trim_end_matches('/').to_string(),
+            netease,
             overseas: RwLock::new(direct.clone()),
             direct,
             tidal_grant: Mutex::new(None),
@@ -1637,26 +1636,16 @@ impl StreamingHub {
 
     fn netease_get(&self, endpoint: &str, params: &[(&str, String)], extra: &[(&str, String)]) -> ApiResult<Value> {
         let sess = self.load_session("netease_session");
-        let mut rb = self
-            .direct
-            .get(format!("{}/{}", self.netease_gateway, endpoint.trim_start_matches('/')))
-            .query(params)
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(23));
-        if util::b(&sess, "session") {
-            rb = rb.header("X-Netease-Session", util::s(&sess, "session"));
+        let session = util::s(&sess, "session");
+        let mut q = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in params {
+            q.append_pair(k, v);
         }
-        for (k, v) in extra {
-            rb = rb.header(*k, v);
-        }
-        let resp = rb.send()?;
-        let s = resp.status().as_u16();
-        let j: Value = resp.json().unwrap_or(json!({}));
-        if s >= 400 {
-            let msg = util::s(&j, "error");
-            return Err(rt_err(format!("网易云请求失败 (HTTP {s}){}", if msg.is_empty() { String::new() } else { format!(": {msg}") })));
-        }
-        Ok(j)
+        let proof = extra.iter().find(|(k, _)| k.eq_ignore_ascii_case("X-Netease-QR-Proof")).map(|(_, v)| v.as_str());
+        let path = format!("{}{}", crate::legacy::NETEASE_PREFIX, endpoint.trim_start_matches('/'));
+        self.netease
+            .fetch(&path, &q.finish(), (!session.is_empty()).then_some(session.as_str()), proof)
+            .map_err(|(s, msg)| rt_err(format!("网易云请求失败 (HTTP {s}){}", if msg.is_empty() { String::new() } else { format!(": {msg}") })))
     }
 
     pub fn netease_qr_start(&self) -> ApiResult<Value> {

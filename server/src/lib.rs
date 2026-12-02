@@ -21,3 +21,4 @@ pub mod mcp;
 pub mod central;
 pub mod legacy;
 pub mod server;
+pub mod netease;

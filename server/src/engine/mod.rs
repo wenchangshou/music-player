@@ -129,7 +129,6 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub assets_dir: PathBuf,
     pub admin_assets_dir: PathBuf,
-    pub netease_gateway: String,
     pub releases_dir: String,
     pub cache_max_bytes: u64,
     pub ai_managed: Value,
@@ -141,7 +140,9 @@ impl Engine {
         let logs = Arc::new(AdminLog::new(400));
         logs.add("INFO", "server", &format!("流媒体服务器已启动 (dataDir={})", cfg.data_dir.display()), "");
         let cache = AudioCache::new(store.clone(), cfg.cache_max_bytes);
-        let hub = StreamingHub::new(store.clone(), &cfg.netease_gateway);
+        let netease = Arc::new(crate::legacy::NeteaseGateway::new()?);
+        netease.warm();
+        let hub = StreamingHub::new(store.clone(), netease);
         let downloads = Downloads::new(store.clone(), hub.clone());
         let auth = Arc::new(Auth::open(&cfg.data_dir.join("web_accounts.sqlite3"))?);
         let pair_token = { let t = store.get_kv("lan_pair_token", ""); if t.is_empty() { util::token_urlsafe(24) } else { t } };

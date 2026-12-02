@@ -4,7 +4,7 @@
 
 use clap::Parser;
 use listening_room_server::engine::{Engine, EngineConfig};
-use listening_room_server::legacy::{NeteaseGateway, TidalBroker};
+use listening_room_server::legacy::TidalBroker;
 use listening_room_server::server::{handle, AppState};
 use listening_room_server::util;
 use serde_json::{json, Value};
@@ -32,9 +32,6 @@ struct Args {
     /// Relay configuration JSON (origin, netease_api_url, ai, tidal_device, tidal_hires, tidal_browser, releases).
     #[arg(long, env = "TIDAL_RELAY_CONFIG")]
     config: Option<PathBuf>,
-    /// NetEase gateway the streaming hub calls (defaults to this server's /netease when an upstream is configured).
-    #[arg(long, env = "WEB_PLAYER_NETEASE_GATEWAY")]
-    netease_gateway: Option<String>,
     /// Audio read-ahead cache size limit in bytes.
     #[arg(long, default_value_t = 2_684_354_560, env = "WEB_PLAYER_CACHE_BYTES")]
     cache_bytes: u64,
@@ -92,20 +89,14 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
     let args = Args::parse();
     let cfg = load_config(args.config.as_deref())?;
-    let upstream = util::s(&cfg, "netease_api_url");
-    let gateway = args.netease_gateway.clone().unwrap_or_else(|| {
-        if upstream.is_empty() {
-            listening_room_server::streaming::DEFAULT_NETEASE_GATEWAY.to_string()
-        } else {
-            format!("http://127.0.0.1:{}/netease", args.port)
-        }
-    });
+    if !util::s(&cfg, "netease_api_url").is_empty() {
+        println!("[listening-room] netease_api_url is ignored: NetEase now runs in-process (the Node sidecar can be stopped).");
+    }
     let origin = util::or(util::s(&cfg, "origin"), &format!("http://127.0.0.1:{}", args.port));
     let eng = Engine::new(EngineConfig {
         data_dir: args.data_dir.clone(),
         assets_dir: args.assets.clone(),
         admin_assets_dir: args.admin_assets.clone(),
-        netease_gateway: gateway,
         releases_dir: util::s(&cfg, "releases"),
         cache_max_bytes: args.cache_bytes,
         ai_managed: cfg.get("ai").cloned().unwrap_or(json!({})),
@@ -114,7 +105,6 @@ fn main() -> anyhow::Result<()> {
     let null = Value::Null;
     let state = Arc::new(AppState {
         tidal: TidalBroker::new(cfg.get("tidal_device").unwrap_or(&null), cfg.get("tidal_hires").unwrap_or(&null), cfg.get("tidal_browser").unwrap_or(&null), &origin)?,
-        netease: NeteaseGateway::new(&upstream)?,
         eng,
     });
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().max_blocking_threads(1024).build()?;

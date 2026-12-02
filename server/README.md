@@ -1,6 +1,6 @@
 # 听音室 · Rust 统一后端 (`listening-room`)
 
-一个进程取代原来的四个后端模块：
+一个进程取代原来的五个后端进程（Python 网页播放器、Python 中继、TIDAL 登录、网易云网关、Node 网易云上游）：
 
 | 原 Python 模块 | Rust 模块 |
 | --- | --- |
@@ -16,6 +16,7 @@
 | `lyrics_ai.py` / `peq_service.py` / `ai_gateway.py` | `services.rs` / `ai.rs` |
 | `web_mcp.py` / `central_bridge.py` | `mcp.rs` / `central.rs` |
 | `tidal_auth.py` / `tidal_browser.py` / `netease_gateway.py` | `legacy.rs`（并入同一进程：`/auth/tidal/*`、`/netease/*`、`/health`） |
+| `netease_upstream.cjs`（Node 边车，`tidal-netease.service`） | `netease.rs`（weapi / eapi / xeapi 加密、游客会话、扫码登录） |
 
 数据目录与 SQLite 表结构保持不变（`web_player.sqlite3`、`library_mirror.sqlite3`、`web_accounts.sqlite3`、`relay_mirror.db`），可直接替换 Python 服务。
 
@@ -29,10 +30,10 @@ cargo build --release
 ```
 
 参数与环境变量和 `web_player_server.py` 相同（`WEB_PLAYER_PORT`、`WEB_PLAYER_DATA_DIR`、`TIDAL_REMOTE_ASSETS`、`DEFAULT_WEBDAV_*`…）。
-可选的中继配置文件启用 TIDAL 设备登录代理（`tidal_device`/`tidal_hires`/`tidal_browser`）、网易云网关（`netease_api_url`）与服务端托管 AI（`ai`）。
+可选的中继配置文件启用 TIDAL 设备登录代理（`tidal_device`/`tidal_hires`/`tidal_browser`）与服务端托管 AI（`ai`）。`netease_api_url` 不再需要（网易云协议已在进程内实现）。
 
 外部依赖：`ffmpeg`/`ffprobe`（转码、频谱验真）；SMB 音源需要系统 `libsmbclient`（运行时加载，缺失时仅 SMB 不可用）。
-网易云上游仍是 Node 边车 `backend/netease_upstream.cjs`（第三方协议库封装），Rust 网关在其前面做参数校验与字段过滤。
+网易云协议移植自 `@neteasecloudmusicapienhanced/api` 4.41.1，仅实现网关开放的接口；网易云更换协议时需对照该库更新 `netease.rs`。
 
 不再保留的旧中继功能：配置文件中按 token 定义的设备与 `admin_token` 访问、六位配对码（均已被账号 SSO 会话取代）。
 

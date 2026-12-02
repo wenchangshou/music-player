@@ -6,7 +6,7 @@
 use crate::audio::{self, StreamCtx};
 use crate::auth::{Auth, LoginError, Session, COOKIE_NAME};
 use crate::engine::Engine;
-use crate::legacy::{self, NeteaseGateway, TidalBroker, TidalError};
+use crate::legacy::{self, TidalBroker, TidalError};
 use crate::reply::{Body as RBody, Reply};
 use crate::streaming::classify_online_track_id;
 use crate::text::rx;
@@ -32,7 +32,6 @@ static LYRICS_RAW: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/lyrics/(-?\d+)\
 pub struct AppState {
     pub eng: Arc<Engine>,
     pub tidal: TidalBroker,
-    pub netease: NeteaseGateway,
 }
 
 /// One parsed HTTP request.
@@ -357,7 +356,7 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
     if path.starts_with(legacy::NETEASE_PREFIX) {
         let session = r.headers.get("x-netease-session").and_then(|v| v.to_str().ok());
         let proof = r.headers.get("x-netease-qr-proof").and_then(|v| v.to_str().ok());
-        return match st.netease.fetch(path, &r.raw_query, session, proof) {
+        return match st.eng.hub.netease.fetch(path, &r.raw_query, session, proof) {
             Ok(v) => r.json(200, &v),
             Err((s, m)) => r.json(s, &json!({"error": m})),
         };
