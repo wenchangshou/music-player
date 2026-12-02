@@ -92,18 +92,24 @@ impl Engine {
         json!({"audioCache": audio, "extArtCache": ext, "mirrorArt": mirror, "dlStaging": staging, "databases": {"files": db_files, "bytes": db_bytes}, "totalBytes": total})
     }
 
-    fn all_rows(&self, sql: &str, param: Option<&str>) -> Vec<(i64, String, String, String, i64, String, i64, i64, String)> {
+    /// Visit `source_tracks` rows one at a time, so a scan of the whole library (each row
+    /// carries its full `meta_json`, lyrics included) never holds every row in memory at once.
+    fn each_row(&self, sql: &str, param: Option<&str>, mut f: impl FnMut((i64, String, String, String, i64, String, i64, i64, String))) {
         let db = self.store.db();
-        let Ok(mut st) = db.prepare(sql) else { return vec![] };
+        let Ok(mut st) = db.prepare(sql) else { return };
         let map = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?));
-        match param {
-            Some(p) => st.query_map([p], map).map(|it| it.flatten().collect()).unwrap_or_default(),
-            None => st.query_map([], map).map(|it| it.flatten().collect()).unwrap_or_default(),
+        let rows = match param {
+            Some(p) => st.query_map([p], map),
+            None => st.query_map([], map),
+        };
+        if let Ok(rows) = rows {
+            for row in rows.flatten() {
+                f(row);
+            }
         }
     }
 
     pub fn admin_library_stats(&self) -> Value {
-        let rows = self.all_rows("SELECT id, source_id, rel_path, file_name, file_size, lrc_rel_path, tags_enriched, favorite, meta_json FROM source_tracks", None);
         let mut formats: Vec<(String, i64)> = Vec::new();
         let mut genres: Vec<(String, i64)> = Vec::new();
         let mut countries: Vec<(String, i64)> = Vec::new();
@@ -112,8 +118,9 @@ impl Engine {
             None => v.push((k, 1)),
         };
         let (mut hires, mut cd, mut other, mut missing, mut enriched, mut total_bytes) = (0, 0, 0, 0, 0, 0i64);
-        let total = rows.len();
-        for (_, _, _, fname, size, lrc, te, _, mj) in rows {
+        let mut total = 0usize;
+        self.each_row("SELECT id, source_id, rel_path, file_name, file_size, lrc_rel_path, tags_enriched, favorite, meta_json FROM source_tracks", None, |(_, _, _, fname, size, lrc, te, _, mj)| {
+            total += 1;
             total_bytes += size;
             if te != 0 {
                 enriched += 1;
@@ -141,7 +148,7 @@ impl Engine {
             if lrc.is_empty() && (lyr.is_empty() || lyr == "none") {
                 missing += 1;
             }
-        }
+        });
         formats.sort_by(|a, b| b.1.cmp(&a.1));
         genres.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
         countries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
@@ -170,27 +177,29 @@ impl Engine {
             .prepare("SELECT id, name, library_type FROM sources")
             .and_then(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))).map(|it| it.flatten().collect()))
             .unwrap_or_default();
-        let rows = if sid_f.is_empty() {
-            self.all_rows("SELECT id, source_id, rel_path, file_name, file_size, lrc_rel_path, tags_enriched, favorite, meta_json FROM source_tracks ORDER BY source_id ASC, ord ASC", None)
+        let (sql, param) = if sid_f.is_empty() {
+            ("SELECT id, source_id, rel_path, file_name, file_size, lrc_rel_path, tags_enriched, favorite, meta_json FROM source_tracks ORDER BY source_id ASC, ord ASC", None)
         } else {
-            self.all_rows("SELECT id, source_id, rel_path, file_name, file_size, lrc_rel_path, tags_enriched, favorite, meta_json FROM source_tracks WHERE source_id=? ORDER BY ord ASC", Some(&sid_f))
+            ("SELECT id, source_id, rel_path, file_name, file_size, lrc_rel_path, tags_enriched, favorite, meta_json FROM source_tracks WHERE source_id=? ORDER BY ord ASC", Some(sid_f.as_str()))
         };
         let (gl, cl) = (genre_f.to_lowercase(), country_f.to_lowercase());
-        let mut matched = Vec::new();
-        for (id, sid, rel, fname, size, lrc, te, fav, mj) in rows {
+        // Count every match but build JSON only for the requested page.
+        let mut total = 0usize;
+        let mut page: Vec<Value> = Vec::with_capacity(limit);
+        self.each_row(sql, param, |(id, sid, rel, fname, size, lrc, te, fav, mj)| {
             let (sname, slt) = src_map.get(&sid).cloned().unwrap_or((sid.clone(), "standard".into()));
             if (lt_f == "standard" || lt_f == "classical") && slt != lt_f {
-                continue;
+                return;
             }
             let meta = util::parse_json_or(&mj, json!({}));
             let lyr = util::s(&meta, "lyrics");
             let has_lrc = !lrc.is_empty() || (!lyr.is_empty() && lyr != "none");
             if missing_only && has_lrc {
-                continue;
+                return;
             }
             let fmt = util::or(util::s(&meta, "audioFormat"), probe::ext_of(&fname).trim_start_matches('.')).to_uppercase();
             if !fmt_f.is_empty() && fmt != fmt_f {
-                continue;
+                return;
             }
             let title = util::or(util::s(&meta, "title"), &fname);
             let (artist, album, genre) = (util::s(&meta, "artist"), util::s(&meta, "album"), util::s(&meta, "genre"));
@@ -200,20 +209,24 @@ impl Engine {
             if !genre_f.is_empty() {
                 if genre_f == "__empty__" {
                     if !genre.trim().is_empty() {
-                        continue;
+                        return;
                     }
                 } else if genre.trim().to_lowercase() != gl {
-                    continue;
+                    return;
                 }
             }
             if !country_f.is_empty() && region.trim().to_lowercase() != cl {
-                continue;
+                return;
             }
             if !q.is_empty() && !format!("{title} {artist} {album} {genre} {region} {composer} {work} {rel}").to_lowercase().contains(&q) {
-                continue;
+                return;
+            }
+            total += 1;
+            if total <= offset || page.len() >= limit {
+                return;
             }
             let g = |k: &str| meta.get(k).cloned().unwrap_or(Value::Null);
-            matched.push(json!({
+            page.push(json!({
                 "id": id, "sourceId": sid, "sourceName": sname, "libraryType": slt, "relPath": rel, "fileName": fname,
                 "fileSize": size, "hasLyrics": has_lrc, "tagsEnriched": te != 0, "favorite": fav != 0, "title": title,
                 "artist": artist, "album": album, "albumArtist": util::s(&meta, "albumArtist"), "genre": genre,
@@ -223,9 +236,7 @@ impl Engine {
                 "ensemble": util::s(&meta, "ensemble"), "lufs": g("lufs"), "dr": g("dr"), "rgTrackGain": g("rgTrackGain"),
                 "losslessCheck": g("losslessCheck"),
             }));
-        }
-        let total = matched.len();
-        let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+        });
         json!({"tracks": page, "total": total, "offset": offset, "limit": limit})
     }
 

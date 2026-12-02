@@ -102,6 +102,17 @@ fn tid_of(v: &Value) -> i64 {
     util::py_int(v.get("id").unwrap_or(&Value::Null), 0)
 }
 
+/// Serialized `/api/mobile-library` body: plain and gzip-compressed JSON.
+pub struct MobileBody {
+    pub raw: Vec<u8>,
+    pub gz: Vec<u8>,
+}
+
+pub enum MobileLibrary {
+    Small(Value),
+    Body(Arc<MobileBody>),
+}
+
 pub struct Engine {
     pub started_at: f64,
     pub store: Arc<Store>,
@@ -122,6 +133,7 @@ pub struct Engine {
     sessions: Mutex<HashMap<String, PlayerSession>>,
     default_quality: i64,
     lrc_cache: Mutex<HashMap<String, Value>>,
+    mobile_cache: Mutex<Option<(String, Arc<MobileBody>)>>,
     pub(crate) radar: Mutex<(bool, String)>,
 }
 
@@ -177,6 +189,7 @@ impl Engine {
             sessions: Mutex::new(HashMap::new()),
             default_quality,
             lrc_cache: Mutex::new(HashMap::new()),
+            mobile_cache: Mutex::new(None),
             radar: Mutex::new((false, String::new())),
         });
         eng.with_session(DEFAULT_SESSION_KEY, |_| ());
@@ -453,68 +466,94 @@ impl Engine {
         None
     }
 
-    pub fn export_mobile_library(&self, known_rev: &str) -> Value {
+    /// The Android app's full library export. The serialized and gzipped body is built once per
+    /// library revision and shared by concurrent requests: building it allocates ~75 MB of JSON
+    /// values for a 10k-track library, which the allocator does not hand back to the system.
+    pub fn mobile_library(&self, known_rev: &str) -> MobileLibrary {
         let sources = self.store.list_sources(true);
         let std_n = sources.iter().filter(|s| util::b(s, "enabled") && util::s(s, "libraryType") != "classical").count();
         let cls_n = sources.iter().filter(|s| util::b(s, "enabled") && util::s(s, "libraryType") == "classical").count();
         let Some(entry) = self.store.mirror_entry() else {
-            return json!({"revision": "empty", "standardSources": std_n, "classicalSources": cls_n, "tracks": [], "playlists": {}});
+            return MobileLibrary::Small(json!({"revision": "empty", "standardSources": std_n, "classicalSources": cls_n, "tracks": [], "playlists": {}}));
         };
         if !known_rev.is_empty() && known_rev == entry.rev {
-            return json!({"upToDate": true, "revision": entry.rev, "standardSources": std_n, "classicalSources": cls_n});
+            return MobileLibrary::Small(json!({"upToDate": true, "revision": entry.rev, "standardSources": std_n, "classicalSources": cls_n}));
         }
-        let tracks: Vec<Value> = entry
-            .tracks
-            .iter()
-            .map(|t| {
-                let mut m = Map::new();
-                m.insert("id".into(), json!(t.id));
-                m.insert("title".into(), json!(t.title));
-                m.insert("artist".into(), json!(t.artist));
-                m.insert("album".into(), json!(t.album));
-                m.insert("cover".into(), json!(format!("/artwork/m/{}.jpg", crate::mirror::album_artwork_token(&entry.art_secret, t))));
-                m.insert("duration".into(), json!(t.duration));
-                m.insert("lossless".into(), json!(t.lossless));
-                m.insert("classical".into(), json!(t.classical == 1));
-                let mut put = |k: &str, v: &str| {
-                    if !v.is_empty() {
-                        m.insert(k.into(), json!(v));
-                    }
-                };
-                put("album_artist", &t.album_artist);
-                put("genre", &t.genre);
-                put("country", &t.country);
-                put("year", &t.year);
-                if t.track_number > 0 {
-                    m.insert("track_number".into(), json!(t.track_number.to_string()));
-                }
-                if t.disc_number > 0 {
-                    m.insert("disc_number".into(), json!(t.disc_number.to_string()));
-                }
-                if !t.audio_format.is_empty() {
-                    m.insert("codec".into(), json!(t.audio_format));
-                }
-                for (k, v) in [("sampleRate", t.sample_rate), ("bitDepth", t.bit_depth), ("bitrate", t.bitrate)] {
-                    if v > 0 {
-                        m.insert(k.into(), json!(v));
-                    }
-                }
-                if !t.lyrics.is_empty() && t.lyrics != "none" {
-                    m.insert("hasLyrics".into(), json!(true));
-                }
-                for (src, dst) in [(&t.composer, "composer"), (&t.work, "work"), (&t.part, "part"), (&t.conductor, "conductor"), (&t.ensemble, "ensemble"), (&t.disc_subtitle, "disc_subtitle")] {
-                    if !src.is_empty() {
-                        m.insert(dst.into(), json!(src));
-                    }
-                }
-                Value::Object(m)
-            })
-            .collect();
-        let mut pl = Map::new();
-        for (k, v) in &entry.playlists {
-            pl.insert(k.clone(), json!(v));
+        let key = format!("{}|{std_n}|{cls_n}", entry.rev);
+        let mut cache = self.mobile_cache.lock();
+        if let Some((k, body)) = cache.as_ref() {
+            if *k == key {
+                return MobileLibrary::Body(body.clone());
+            }
         }
-        json!({"revision": entry.rev, "standardSources": std_n, "classicalSources": cls_n, "tracks": tracks, "playlists": pl})
+        *cache = None; // release the previous revision before building the next one
+        let mut raw: Vec<u8> = Vec::with_capacity(entry.tracks.len() * 400);
+        raw.extend_from_slice(format!("{{\"revision\":{},\"standardSources\":{std_n},\"classicalSources\":{cls_n},\"tracks\":[", serde_json::to_string(&entry.rev).unwrap_or_default()).as_bytes());
+        for (i, t) in entry.tracks.iter().enumerate() {
+            if i > 0 {
+                raw.push(b',');
+            }
+            let _ = serde_json::to_writer(&mut raw, &Self::mobile_track(&entry, t));
+        }
+        raw.extend_from_slice(b"],\"playlists\":{");
+        for (i, (k, v)) in entry.playlists.iter().enumerate() {
+            if i > 0 {
+                raw.push(b',');
+            }
+            let _ = serde_json::to_writer(&mut raw, k);
+            raw.push(b':');
+            let _ = serde_json::to_writer(&mut raw, v);
+        }
+        raw.extend_from_slice(b"}}");
+        raw.shrink_to_fit();
+        let gz = util::gzip_bytes(&raw);
+        let body = Arc::new(MobileBody { raw, gz });
+        *cache = Some((key, body.clone()));
+        MobileLibrary::Body(body)
+    }
+
+    fn mobile_track(entry: &crate::mirror::Entry, t: &crate::mirror::MTrack) -> Value {
+        let mut m = Map::new();
+        m.insert("id".into(), json!(t.id));
+        m.insert("title".into(), json!(t.title));
+        m.insert("artist".into(), json!(t.artist));
+        m.insert("album".into(), json!(t.album));
+        m.insert("cover".into(), json!(format!("/artwork/m/{}.jpg", crate::mirror::album_artwork_token(&entry.art_secret, t))));
+        m.insert("duration".into(), json!(t.duration));
+        m.insert("lossless".into(), json!(t.lossless));
+        m.insert("classical".into(), json!(t.classical == 1));
+        let mut put = |k: &str, v: &str| {
+            if !v.is_empty() {
+                m.insert(k.into(), json!(v));
+            }
+        };
+        put("album_artist", &t.album_artist);
+        put("genre", &t.genre);
+        put("country", &t.country);
+        put("year", &t.year);
+        if t.track_number > 0 {
+            m.insert("track_number".into(), json!(t.track_number.to_string()));
+        }
+        if t.disc_number > 0 {
+            m.insert("disc_number".into(), json!(t.disc_number.to_string()));
+        }
+        if !t.audio_format.is_empty() {
+            m.insert("codec".into(), json!(t.audio_format));
+        }
+        for (k, v) in [("sampleRate", t.sample_rate), ("bitDepth", t.bit_depth), ("bitrate", t.bitrate)] {
+            if v > 0 {
+                m.insert(k.into(), json!(v));
+            }
+        }
+        if !t.lyrics.is_empty() && t.lyrics != "none" {
+            m.insert("hasLyrics".into(), json!(true));
+        }
+        for (src, dst) in [(&t.composer, "composer"), (&t.work, "work"), (&t.part, "part"), (&t.conductor, "conductor"), (&t.ensemble, "ensemble"), (&t.disc_subtitle, "disc_subtitle")] {
+            if !src.is_empty() {
+                m.insert(dst.into(), json!(src));
+            }
+        }
+        Value::Object(m)
     }
 
     pub fn platform_perm_key(plat: &str) -> &'static str {

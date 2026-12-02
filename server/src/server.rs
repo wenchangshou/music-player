@@ -435,7 +435,19 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
             c["managed"] = json!(true);
             return r.json(200, &c);
         }
-        "/api/mobile-library" => return r.json(200, &eng.export_mobile_library(r.q("rev").trim())),
+        "/api/mobile-library" => {
+            return match eng.mobile_library(r.q("rev").trim()) {
+                crate::engine::MobileLibrary::Small(v) => r.json(200, &v),
+                crate::engine::MobileLibrary::Body(b) => {
+                    let (bytes, gz) = if r.gzip_ok() { (b.gz.clone(), true) } else { (b.raw.clone(), false) };
+                    let mut rep = Reply::new(200).header("Content-Type", "application/json; charset=utf-8").header("Cache-Control", "no-store");
+                    if gz {
+                        rep = rep.header("Content-Encoding", "gzip");
+                    }
+                    rep.header("Content-Length", bytes.len().to_string()).with_body(RBody::Bytes(bytes))
+                }
+            };
+        }
         "/api/qr" => {
             let data = util::clip(r.q("data").trim(), 512);
             if data.is_empty() {
