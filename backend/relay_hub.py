@@ -9,6 +9,7 @@ under ONE shared Accounts SSO database, ONE process, and ONE token:
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -20,11 +21,17 @@ from pathlib import Path
 from library_mirror import LibraryMirror
 
 
-ONLINE_TIMEOUT = 15.0
-POLL_HOLD = 25.0
+# The Android relay client uses a 15 s read timeout, so a held poll must return well before
+# that, and a device counts as online for longer than one hold plus the client's 1.5 s pause.
+ONLINE_TIMEOUT = 25.0
+POLL_HOLD = 2.5
 COMMAND_TTL = 15.0
 RECEIPT_TTL = 60.0
 ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+ARTWORK_KEY_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
+ARTWORK_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{24}$")
+MAX_ARTWORK = 96 * 1024
+DEVICE_ART_RE = re.compile(r"^/api/artwork/(-?\d+)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -42,6 +49,8 @@ class RelayDevice:
         self.inflight: dict[str, float] = {}
         self.receipts: dict[str, tuple[float, dict]] = {}
         self.revoked = False
+        # (artwork_key, token or None) for the cover of the device's current local track.
+        self.artwork: tuple[str, str | None] | None = None
 
 
 class UnifiedRelayHub:
@@ -54,6 +63,10 @@ class UnifiedRelayHub:
         self.lock = threading.Lock()
         self.signal = threading.Condition(self.lock)
         self.devices: dict[str, RelayDevice] = {}
+        # Cover thumbnails of the devices' current local tracks, served at /artwork/r/<token>.jpg.
+        self.artworks: dict[str, bytes] = {}
+        # Album covers of mirrored libraries being fetched from their device (one fetch per token).
+        self.mirror_art_inflight: dict[str, threading.Event] = {}
         self.mirror = LibraryMirror(str(self.data_dir / "relay_mirror.db"))
         self.releases = self._resolve_releases_dir(releases_dir)
 
@@ -162,6 +175,7 @@ class UnifiedRelayHub:
             dev = self.devices.pop(device_id, None)
             if dev is not None:
                 dev.revoked = True
+                self._drop_artwork_locked(dev)
                 self.signal.notify_all()
             if drop_mirror:
                 self.mirror.delete_device(device_id)
@@ -173,6 +187,7 @@ class UnifiedRelayHub:
                 dev = self.devices.pop(ident, None)
                 if dev is not None:
                     dev.revoked = True
+                    self._drop_artwork_locked(dev)
                 self.mirror.delete_device(ident)
             self.signal.notify_all()
         return {"ok": True}
@@ -183,27 +198,35 @@ class UnifiedRelayHub:
         state = payload.get("state")
         result = payload.get("result")
         long_poll = payload.get("wait") is True
+        state = self._viewer_covers(dev, state)
+        result = self._viewer_covers(dev, result)
         now = time.monotonic()
         with self.lock:
             if dev.revoked:
                 self._raise(401, "设备已移除，请重新登录")
             self._cleanup_locked(dev, now)
             dev.last_seen = now
+            reply: dict = {}
+            lib_rev = payload.get("library_rev")
+            if lib_rev is not None and _library_rev_differs(self.mirror.revision(dev.id), lib_rev):
+                reply["library_sync_needed"] = True
             if isinstance(state, dict):
-                dev.state = state
+                state = self._merge_unchanged_queue_locked(dev, state, reply)
+                dev.state = self._sync_artwork_locked(dev, payload, state, reply)
             if isinstance(result, dict):
                 cid = str(result.get("id") or "")
                 if cid:
                     dev.inflight.pop(cid, None)
-                    dev.receipts[cid] = (now + RECEIPT_TTL, result)
+                    dev.receipts[cid] = (now + RECEIPT_TTL, self._stamp_receipt_cover_locked(dev, result))
                     self.signal.notify_all()
 
-            reply: dict = {}
             if long_poll:
                 reply["wait"] = True
             if result is not None and not dev.pending:
                 return reply
-            if long_poll and not dev.pending:
+            # A device asked for its cover or full queue should answer right away, not after the hold.
+            needs_upload = bool(reply.get("artwork_needed") or reply.get("queue_needed"))
+            if long_poll and not dev.pending and not needs_upload:
                 self.signal.wait_for(lambda: bool(dev.pending) or dev.revoked, POLL_HOLD)
                 if dev.revoked:
                     self._raise(401, "设备已移除，请重新登录")
@@ -220,14 +243,204 @@ class UnifiedRelayHub:
         cid = str(payload.get("id") or "")
         if not cid:
             self._raise(400, "回执缺少命令 ID")
+        payload = self._viewer_covers(dev, payload)
         now = time.monotonic()
         with self.lock:
             self._cleanup_locked(dev, now)
             dev.last_seen = now
             dev.inflight.pop(cid, None)
-            dev.receipts[cid] = (now + RECEIPT_TTL, payload)
+            dev.receipts[cid] = (now + RECEIPT_TTL, self._stamp_receipt_cover_locked(dev, payload))
             self.signal.notify_all()
         return {"ok": True}
+
+    # ─── Queue & cover helpers (callers hold self.lock) ──────────────────
+
+    @staticmethod
+    def _merge_unchanged_queue_locked(dev: RelayDevice, state: dict, reply: dict) -> dict:
+        """The device leaves the queue out while it is unchanged; keep the last one it sent,
+        or ask for it again when there is none."""
+        if not state.get("queueUnchanged"):
+            return state
+        queue = dev.state.get("queue")
+        if not isinstance(queue, list):
+            reply["queue_needed"] = True
+            return state
+        merged = {
+            **state,
+            "queue": queue,
+            "queueOffset": dev.state.get("queueOffset", 0),
+            "queueTotal": state.get("queueTotal", dev.state.get("queueTotal", len(queue))),
+        }
+        merged.pop("queueUnchanged", None)
+        return merged
+
+    def _viewer_covers(self, dev: RelayDevice, value):
+        """Device results name local covers /api/artwork/<track id>, which only the phone serves.
+        Point them at the album cover of the device's mirrored library instead."""
+        found: set[int] = set()
+
+        def collect(node):
+            if isinstance(node, dict):
+                for v in node.values():
+                    collect(v)
+            elif isinstance(node, list):
+                for v in node:
+                    collect(v)
+            elif isinstance(node, str):
+                m = DEVICE_ART_RE.match(node)
+                if m:
+                    found.add(int(m.group(1)))
+
+        collect(value)
+        if not found:
+            return value
+        try:
+            urls = self.mirror.album_cover_urls(dev.id, found)
+        except Exception:
+            return value
+        if not urls:
+            return value
+
+        def swap(node):
+            if isinstance(node, dict):
+                return {k: swap(v) for k, v in node.items()}
+            if isinstance(node, list):
+                return [swap(v) for v in node]
+            if isinstance(node, str):
+                m = DEVICE_ART_RE.match(node)
+                if m:
+                    return urls.get(int(m.group(1)), node)
+            return node
+
+        return swap(value)
+
+    def _drop_artwork_locked(self, dev: RelayDevice) -> None:
+        if dev.artwork and dev.artwork[1]:
+            self.artworks.pop(dev.artwork[1], None)
+        dev.artwork = None
+
+    def _sync_artwork_locked(self, dev: RelayDevice, message: dict, state: dict, reply: dict) -> dict:
+        """Store a cover the device uploaded and link it from its current local track. Asks for
+        the cover with ``artwork_needed`` whenever the current track changes."""
+        key = message.get("artwork_key")
+        if not isinstance(key, str) or not ARTWORK_KEY_RE.fullmatch(key):
+            return state
+        upload = message.get("artwork")
+        if isinstance(upload, dict) and upload.get("key") == key:
+            data = None
+            jpeg = upload.get("jpeg")
+            if isinstance(jpeg, str) and len(jpeg) <= MAX_ARTWORK * 4 // 3 + 4:
+                try:
+                    data = base64.b64decode(jpeg, validate=True)
+                except ValueError:
+                    data = None
+            self._drop_artwork_locked(dev)
+            if data and len(data) <= MAX_ARTWORK and data.startswith(b"\xff\xd8\xff"):
+                token = secrets.token_urlsafe(18)
+                self.artworks[token] = data
+                dev.artwork = (key, token)
+            else:
+                dev.artwork = (key, None)
+        if dev.artwork is None or dev.artwork[0] != key:
+            reply["artwork_needed"] = key
+            return state
+        token = dev.artwork[1]
+        if not token:
+            return state
+        cover_url = f"/artwork/r/{token}.jpg"
+        queue, index = state.get("queue"), state.get("index")
+        if (isinstance(queue, list) and type(index) is int and 0 <= index < len(queue)
+                and isinstance(queue[index], dict) and not _is_web_url(queue[index].get("cover"))):
+            queue = list(queue)
+            queue[index] = {**queue[index], "cover": cover_url}
+            state = {**state, "queue": queue}
+        now_playing = state.get("nowPlaying")
+        if isinstance(now_playing, dict) and not _is_web_url(now_playing.get("cover")):
+            state = {**state, "nowPlaying": {**now_playing, "cover": cover_url}}
+        return state
+
+    def _stamp_receipt_cover_locked(self, dev: RelayDevice, result: dict) -> dict:
+        """Control receipts carry the device's own /api/artwork/<id> for local covers, which only
+        the phone can serve; point them at the relay thumbnail instead."""
+        payload = result.get("payload")
+        if not isinstance(payload, dict) or not dev.artwork or not dev.artwork[1]:
+            return result
+        now_playing = payload.get("nowPlaying")
+        if not isinstance(now_playing, dict) or _is_web_url(now_playing.get("cover")):
+            return result
+        if str(now_playing.get("id", "")) != str(dev.artwork[0]).split(":", 1)[0]:
+            return result
+        cover_url = f"/artwork/r/{dev.artwork[1]}.jpg"
+        return {**result, "payload": {**payload, "nowPlaying": {**now_playing, "cover": cover_url}}}
+
+    def fetch_mirror_artwork(self, token: str) -> bytes | None:
+        """Album cover of a mirrored library: cached on disk, or asked once from its online device."""
+        kind, found = self.mirror.lookup_artwork(token)
+        if kind == "hit":
+            return found
+        if kind != "miss":
+            return None
+        device_id, track_id = found
+        with self.lock:
+            event = self.mirror_art_inflight.get(token)
+            leader = event is None
+            if leader:
+                event = threading.Event()
+                self.mirror_art_inflight[token] = event
+        if not leader:
+            event.wait(7.0)
+            kind, found = self.mirror.lookup_artwork(token)
+            return found if kind == "hit" else None
+        try:
+            payload = self._ask_device_for_artwork(device_id, track_id)
+            if not isinstance(payload, dict) or payload.get("error"):
+                return None
+            data = None
+            jpeg = payload.get("jpeg")
+            if isinstance(jpeg, str) and len(jpeg) <= MAX_ARTWORK * 4 // 3 + 4:
+                try:
+                    data = base64.b64decode(jpeg, validate=True)
+                except ValueError:
+                    data = None
+            if data and len(data) <= MAX_ARTWORK and data.startswith(b"\xff\xd8\xff"):
+                self.mirror.store_artwork(token, data)
+                return data
+            if payload.get("none") is True:
+                self.mirror.store_artwork(token, None)
+            return None
+        finally:
+            with self.lock:
+                self.mirror_art_inflight.pop(token, None)
+            event.set()
+
+    def _ask_device_for_artwork(self, device_id: str, track_id) -> dict | None:
+        cid = secrets.token_urlsafe(12)
+        with self.lock:
+            dev = self.devices.get(device_id)
+            if dev is None or not self.is_online(dev):
+                return None
+            now = time.monotonic()
+            self._cleanup_locked(dev, now)
+            # Leave room for the user's own commands when a page asks for many covers at once.
+            if len(dev.pending) + len(dev.inflight) >= 48:
+                return None
+            dev.pending.append((now + 10.0, cid, {"op": "artwork", "id": track_id}))
+            self.signal.notify_all()
+            deadline = now + 6.5
+            while True:
+                hit = dev.receipts.pop(cid, None)
+                if hit is not None:
+                    return hit[1].get("payload")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.signal.wait(remaining)
+
+    def artwork_bytes(self, token: str) -> bytes | None:
+        if not ARTWORK_TOKEN_RE.fullmatch(token or ""):
+            return None
+        with self.lock:
+            return self.artworks.get(token)
 
     def library_sync(self, dev: RelayDevice, payload: dict) -> dict:
         with self.lock:
@@ -276,7 +489,8 @@ class UnifiedRelayHub:
     def control(self, dev: RelayDevice, command: dict) -> dict:
         op = str(command.get("op") or "")
         # Serve local mirror queries directly when device synced its mirror
-        if op == "library" and command.get("action") == "local" and self.mirror.summary(dev.id)["tracks"] > 0:
+        mirrored = self.mirror.summary(dev.id) if op == "library" and command.get("action") == "local" else None
+        if mirrored and mirrored.get("tracks", 0) > 0:
             res = self.mirror.query_local(dev.id, command)
             if res is not None:
                 return {"ok": True, "result": res, "mirrored": True}
@@ -288,7 +502,8 @@ class UnifiedRelayHub:
             self._cleanup_locked(dev, now)
             dev.pending.append((now + COMMAND_TTL, cid, command))
             self.signal.notify_all()
-        return {"id": cid, "queued": True}
+        # "command" is the field name the classic phone remote (/remote) reads.
+        return {"id": cid, "command": cid, "queued": True}
 
     def receipt(self, dev: RelayDevice, command_id: str, wait: bool = False) -> dict:
         cid = str(command_id or "").strip()
@@ -301,9 +516,12 @@ class UnifiedRelayHub:
                 self._cleanup_locked(dev, now)
                 hit = dev.receipts.get(cid)
                 if hit is not None:
-                    return hit[1]
+                    # The classic remote reads "result"; the Vue remote reads "payload".
+                    done = dict(hit[1])
+                    done.setdefault("result", done.get("payload") if isinstance(done.get("payload"), dict) else {})
+                    return done
                 if not wait or now >= deadline or not self.is_online(dev):
-                    return {"pending": True, "id": cid}
+                    return {"pending": True, "held": bool(wait), "id": cid}
                 self.signal.wait(timeout=min(1.0, max(0.05, deadline - now)))
 
     # ─── Android OTA Distribution (/updates/android/*) ────────────────────
@@ -350,3 +568,20 @@ class UnifiedRelayHub:
                 "notes": ota.get("notes", ""),
             } if ota else None,
         }
+
+
+def _is_web_url(value) -> bool:
+    return isinstance(value, str) and value.startswith(("https://", "http://"))
+
+
+_REV_PREFIX = re.compile(r"^v\d+:")
+
+
+def _library_rev_differs(stored, reported) -> bool:
+    """The app polls with "v2:<rev>" but uploads its mirror as "v3:<rev>"; compare the counter only."""
+    reported = str(reported or "").strip()
+    if not reported:
+        return False
+    if stored is None:
+        return True
+    return _REV_PREFIX.sub("", str(stored)) != _REV_PREFIX.sub("", reported)

@@ -6,8 +6,21 @@
   // --- State & Session ---
   const hashVal = location.hash.slice(1);
   let sharedCode = /^[0-9]{6}$/.test(hashVal) ? hashVal : "";
-  const central = document.documentElement.dataset.central === "1";
-  let webPlayerMode = document.documentElement.dataset.webPlayer === "1";
+  // The unified page (/remote) plays either in this browser or on a device of the account.
+  // Which one is chosen in the "播放到" switcher and kept here; switching reloads the page.
+  const unifiedPage = document.documentElement.dataset.unified === "1";
+  const OUTPUT_KEY = "listening_room_output";
+  const savedOutput = (() => {
+    try { return localStorage.getItem(OUTPUT_KEY) || ""; } catch { return ""; }
+  })();
+  const central = unifiedPage
+    ? Boolean(savedOutput) && savedOutput !== "browser"
+    : document.documentElement.dataset.central === "1";
+  let webPlayerMode = unifiedPage ? !central : document.documentElement.dataset.webPlayer === "1";
+  if (unifiedPage) {
+    if (central) document.documentElement.dataset.central = "1";
+    else document.documentElement.dataset.webPlayer = "1";
+  }
   let key = (!webPlayerMode && !sharedCode && !hashVal.startsWith("/") && hashVal.length > 10) ? hashVal : "";
   const sessionKey = "tidal-lan-pair";
   const webAuthStorageKey = "listening_room_web_auth";
@@ -63,13 +76,14 @@
 
   function readLanPair() {
     try {
-      if (webPlayerMode) return localStorage.getItem(webAuthStorageKey) || "";
+      // Both outputs of the unified page share one account session.
+      if (webPlayerMode || unifiedPage) return localStorage.getItem(webAuthStorageKey) || "";
       return localStorage.getItem(sessionKey) || sessionStorage.getItem(sessionKey) || "";
     } catch { return ""; }
   }
   function saveLanPair(val) {
     try {
-      if (webPlayerMode) {
+      if (webPlayerMode || unifiedPage) {
         if (val) localStorage.setItem(webAuthStorageKey, val);
         else localStorage.removeItem(webAuthStorageKey);
         return;
@@ -182,6 +196,10 @@
   });
 
   $("btnDevices").addEventListener("click", () => {
+    if (unifiedPage && key) {
+      openOutputSwitcher();
+      return;
+    }
     if (webPlayerMode) {
       if (!key && typeof webRequireLogin === "function") {
         webRequireLogin();

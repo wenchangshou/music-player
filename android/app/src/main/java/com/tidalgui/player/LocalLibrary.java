@@ -299,13 +299,78 @@ final class LocalLibrary {
         String detail = "";
         switch (category) {
             case 1:
-                label = unknown(track.album, "未知专辑");
-                detail = albumArtist.isEmpty() && track.album.isEmpty() ? track.artist : albumArtist;
+                String rawAlbum = track.album == null ? "" : track.album.trim();
+                if (!rawAlbum.isEmpty()) {
+                    detail = !albumArtist.isEmpty() ? albumArtist : (track.artist == null ? "" : track.artist);
+                    return new LocalGroup((rawAlbum + "\u0000").toLowerCase(Locale.ROOT), rawAlbum, detail, category);
+                }
+                label = "未知专辑";
+                detail = !albumArtist.isEmpty() ? albumArtist : (track.artist == null ? "" : track.artist);
                 break;
             case 5: label = unknown(track.payload.optString("genre"), "未知流派"); break;
             default: label = unknown(track.payload.optString("year"), "未知年份"); break;
         }
         return new LocalGroup((label + "\u0000" + detail).toLowerCase(Locale.ROOT), label, detail, category);
+    }
+
+    static String trackGenre(TidalClient.Track track) {
+        if (track == null || track.payload == null) return "";
+        return track.payload.optString("genre", "").trim();
+    }
+
+    static String trackCountry(TidalClient.Track track) {
+        if (track == null || track.payload == null) return "";
+        String explicit = track.payload.optString("country", "").trim();
+        if (!explicit.isEmpty()) return explicit;
+        String genre = trackGenre(track).toLowerCase(Locale.ROOT);
+        if (genre.contains("华语") || genre.contains("国语") || genre.contains("粤语") || genre.contains("民乐")) return "华语/中国";
+        if (genre.contains("日本") || genre.contains("日系") || genre.contains("j-pop") || genre.contains("anime")) return "日本";
+        if (genre.contains("韩国") || genre.contains("k-pop")) return "韩国";
+        String hay = (track.payload.optString("album_artist", "") + " " + track.artist + " " + track.album + " " + track.title);
+        boolean hasHan = false, hasLatin = false;
+        for (int i = 0; i < hay.length(); i++) {
+            char ch = hay.charAt(i);
+            if ((ch >= '\u3040' && ch <= '\u30ff')) return "日本";
+            if ((ch >= '\uac00' && ch <= '\ud7af')) return "韩国";
+            if ((ch >= '\u4e00' && ch <= '\u9fff')) hasHan = true;
+            else if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) hasLatin = true;
+        }
+        if (hasHan) return "华语/中国";
+        if (hasLatin) return "欧美/国际";
+        return "";
+    }
+
+    static String trackDecade(TidalClient.Track track) {
+        if (track == null || track.payload == null) return "";
+        String yr = track.payload.optString("year", "").trim();
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(19|20)\\d{2}").matcher(yr);
+        if (!m.find()) return "";
+        int y = Integer.parseInt(m.group());
+        return y < 1970 ? "1960s及以前" : ((y / 10) * 10) + "s";
+    }
+
+    static String dominantField(List<TidalClient.Track> members, String field) {
+        if (members == null || members.isEmpty()) return "";
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, String> labels = new HashMap<>();
+        for (TidalClient.Track t : members) {
+            String v = "genre".equals(field) ? trackGenre(t)
+                    : "country".equals(field) ? trackCountry(t)
+                    : t.payload.optString(field, "").trim();
+            if (v.isEmpty()) continue;
+            String k = v.toLowerCase(Locale.ROOT);
+            counts.put(k, counts.getOrDefault(k, 0) + 1);
+            if (!labels.containsKey(k)) labels.put(k, v);
+        }
+        String bestK = "";
+        int bestN = 0;
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            if (e.getValue() > bestN) {
+                bestN = e.getValue();
+                bestK = e.getKey();
+            }
+        }
+        return bestK.isEmpty() ? "" : labels.get(bestK);
     }
 
     /**
@@ -514,6 +579,7 @@ final class LocalLibrary {
         }
         String query = filter.trim().toLowerCase(Locale.ROOT);
         if (!query.isEmpty()) {
+            String[] tokens = query.split("\\s+");
             long currentRev = revision;
             if (searchKeysRevision != currentRev) {
                 searchKeys.clear();
@@ -532,11 +598,20 @@ final class LocalLibrary {
                             + track.payload.optString("part") + "\n"
                             + track.payload.optString("conductor") + "\n"
                             + track.payload.optString("ensemble") + "\n"
-                            + track.payload.optString("genre") + "\n"
-                            + track.payload.optString("year")).toLowerCase(Locale.ROOT);
+                            + trackGenre(track) + "\n"
+                            + trackCountry(track) + "\n"
+                            + track.payload.optString("year") + "\n"
+                            + trackDecade(track)).toLowerCase(Locale.ROOT);
                     searchKeys.put(track.id, key);
                 }
-                if (!key.contains(query)) result.remove(i);
+                boolean matchedAll = true;
+                for (String tok : tokens) {
+                    if (!tok.isEmpty() && !key.contains(tok)) {
+                        matchedAll = false;
+                        break;
+                    }
+                }
+                if (!matchedAll) result.remove(i);
             }
         }
         return result;

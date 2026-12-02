@@ -42,8 +42,7 @@ final class DownloadScreens {
     int downloadFilter;
 
     void showNeteaseComments(TidalClient.Track track) {
-        if (ui.playback == null || track == null || !track.isNetease()) return;
-        new NeteaseCommentsDialog(ui, ui.playback.netease(), track, ui.worker).show();
+        NeteaseCommentsDialog.open(ui, track);
     }
 
     // ---- Starting downloads: songs, albums, 网易云 playlists and artists, here or on the controlled device ----

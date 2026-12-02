@@ -1135,6 +1135,7 @@ class NetworkLibraryStore:
         self._enrich_inflight: set[int] = set()
         self._active_streams = 0
         self._scan_lock = threading.Lock()
+        self._mirror_sync_lock = threading.Lock()
         self.scan_status = {
             "active": False,
             "sourceId": "",
@@ -1463,8 +1464,8 @@ class NetworkLibraryStore:
                         updates.append((json.dumps(m, ensure_ascii=False, separators=(",", ":")), r["id"]))
                     if updates:
                         self.conn.executemany("UPDATE source_tracks SET meta_json = ? WHERE id = ?", updates)
-            if old:
-                self._sync_mirror_from_db()
+        if old:
+            self._sync_mirror_from_db()
         return {"ok": True, "id": sid, "sources": self.list_sources()}
 
     def set_source_enabled(self, source_id: str, enabled: bool) -> dict:
@@ -1478,7 +1479,7 @@ class NetworkLibraryStore:
                 self._art_semaphores.pop(source_id, None)
             with self.conn:
                 self.conn.execute("UPDATE sources SET enabled = ? WHERE id = ?", (flag, source_id))
-            self._sync_mirror_from_db()
+        self._sync_mirror_from_db()
         return {"ok": True, "id": source_id, "enabled": bool(flag), "sources": self.list_sources()}
 
     def delete_source(self, source_id: str) -> dict:
@@ -1488,7 +1489,7 @@ class NetworkLibraryStore:
             with self.conn:
                 self.conn.execute("DELETE FROM source_tracks WHERE source_id = ?", (source_id,))
                 self.conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
-            self._sync_mirror_from_db()
+        self._sync_mirror_from_db()
         return {"ok": True, "sources": self.list_sources()}
 
     # ─── Scanning & Mirror Sync ───────────────────────────────────────────
@@ -1718,7 +1719,7 @@ class NetworkLibraryStore:
                     "UPDATE sources SET last_scan_at = ?, track_count = ?, last_error = '' WHERE id = ?",
                     (now, len(new_rows), source_id),
                 )
-            self._sync_mirror_from_db()
+        self._sync_mirror_from_db()
 
         self.scan_status.update({
             "processed": total,
@@ -1728,41 +1729,42 @@ class NetworkLibraryStore:
         return {"ok": True, "sourceId": source_id, "total": len(new_rows)}
 
     def _sync_mirror_from_db(self):
-        with self.lock:
-            rows = self.conn.execute(
-                """SELECT st.id, st.favorite, st.lrc_rel_path, st.meta_json, s.library_type
-                   FROM source_tracks st
-                   JOIN sources s ON s.id = st.source_id
-                   WHERE s.enabled = 1
-                   ORDER BY s.rowid ASC, st.ord ASC"""
-            ).fetchall()
-            pl_rows = self.conn.execute("SELECT name, ids_json FROM playlists ORDER BY updated_at DESC").fetchall()
+        with self._mirror_sync_lock:
+            with self.lock:
+                rows = self.conn.execute(
+                    """SELECT st.id, st.favorite, st.lrc_rel_path, st.meta_json, s.library_type
+                       FROM source_tracks st
+                       JOIN sources s ON s.id = st.source_id
+                       WHERE s.enabled = 1
+                       ORDER BY s.rowid ASC, st.ord ASC"""
+                ).fetchall()
+                pl_rows = self.conn.execute("SELECT name, ids_json FROM playlists ORDER BY updated_at DESC").fetchall()
 
-        raw_tracks = []
-        fav_ids = []
-        for r in rows:
-            tid = int(r["id"])
-            meta = json.loads(r["meta_json"])
-            meta["id"] = tid
-            meta["classical"] = 1 if r["library_type"] == "classical" else 0
-            if r["lrc_rel_path"]:
-                meta["lyrics"] = "synced"
-            raw_tracks.append(meta)
-            if r["favorite"]:
-                fav_ids.append(tid)
+            raw_tracks = []
+            fav_ids = []
+            for r in rows:
+                tid = int(r["id"])
+                meta = json.loads(r["meta_json"])
+                meta["id"] = tid
+                meta["classical"] = 1 if r["library_type"] == "classical" else 0
+                if r["lrc_rel_path"]:
+                    meta["lyrics"] = "synced"
+                raw_tracks.append(meta)
+                if r["favorite"]:
+                    fav_ids.append(tid)
 
-        playlists: dict[str, list[int]] = {}
-        if fav_ids:
-            playlists["♥ 我喜欢的音乐"] = fav_ids
-        for pr in pl_rows:
-            try:
-                playlists[pr["name"]] = [int(x) for x in json.loads(pr["ids_json"])]
-            except Exception:
-                pass
+            playlists: dict[str, list[int]] = {}
+            if fav_ids:
+                playlists["♥ 我喜欢的音乐"] = fav_ids
+            for pr in pl_rows:
+                try:
+                    playlists[pr["name"]] = [int(x) for x in json.loads(pr["ids_json"])]
+                except Exception:
+                    pass
 
-        self.files_revision = int(time.time() * 1000)
-        rev = f"v3:{self.files_revision}"
-        self.mirror.sync(DEVICE_ID, rev, raw_tracks, playlists)
+            self.files_revision = int(time.time() * 1000)
+            rev = f"v3:{self.files_revision}"
+            self.mirror.sync(DEVICE_ID, rev, raw_tracks, playlists, persist_tracks=False)
 
     # ─── Track Lookup, Streaming & On-Demand Enrichment ───────────────────
 
@@ -2224,7 +2226,7 @@ class NetworkLibraryStore:
                 self.conn.execute(
                     "UPDATE sources SET track_count = ? WHERE id = ?", (int(cnt), source_id)
                 )
-            self._sync_mirror_from_db()
+        self._sync_mirror_from_db()
         return tid
 
     def enrich_from_header_bytes(self, track_id: int, header: bytes) -> bool:
@@ -2462,7 +2464,7 @@ class NetworkLibraryStore:
             next_val = (0 if row["favorite"] else 1) if favorite is None else (1 if favorite else 0)
             with self.conn:
                 self.conn.execute("UPDATE source_tracks SET favorite = ? WHERE id = ?", (next_val, int(track_id)))
-            self._sync_mirror_from_db()
+        self._sync_mirror_from_db()
         return {"ok": True, "favorite": bool(next_val)}
 
     def create_playlist(self, name: str) -> dict:

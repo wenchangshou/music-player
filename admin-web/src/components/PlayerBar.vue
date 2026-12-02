@@ -232,10 +232,8 @@ async function handleHandoff() {
 
 <style scoped>
 .player-dock {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  flex-shrink: 0;
+  width: 100%;
   height: 76px;
   z-index: 90;
   display: grid;
@@ -243,7 +241,7 @@ async function handleHandoff() {
   align-items: center;
   gap: 14px;
   padding: 0 18px;
-  background: rgba(17, 19, 24, 0.94);
+  background: rgba(17, 19, 24, 0.96);
   backdrop-filter: blur(18px);
   border-top: 1px solid rgba(255, 255, 255, 0.09);
 }

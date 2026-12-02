@@ -2232,21 +2232,21 @@
       toast("已退出网易云账号");
     });
 
-    // 5. Central Cloud Relay (music.5ifly.art)
+    // 5. Central Cloud Relay (stream.5ifly.art)
     const doCentralConnect = async () => {
       const btn = $("btnStmCentralConnect");
       if (btn) btn.disabled = true;
       try {
         const res = await call("central-relay", {
           action: "login",
-          origin: $("stmCentralOrigin")?.value.trim() || "https://music.5ifly.art",
+          origin: $("stmCentralOrigin")?.value.trim() || "https://stream.5ifly.art",
           deviceName: $("stmCentralDeviceName")?.value.trim() || "家庭无损音乐服务器",
           username: $("stmCentralUser")?.value.trim() || "",
           password: $("stmCentralPass")?.value || "",
         });
         if ($("stmCentralPass")) $("stmCentralPass").value = "";
         renderCentralRelayUI(res);
-        toast("已接入 music.5ifly.art 云中枢！正在自动同步曲库镜像…", "i-check");
+        toast("已接入 stream.5ifly.art 云中枢！正在自动同步曲库镜像…", "i-check");
         setTimeout(refreshCentralRelayUI, 1800);
       } catch (err) {
         toast(`接入云中枢失败：${err.message}`, "i-trash");
@@ -2265,7 +2265,7 @@
       try {
         const res = await call("central-relay", { action: "disconnect" });
         renderCentralRelayUI(res);
-        toast("已从 music.5ifly.art 云中枢断开");
+        toast("已从 stream.5ifly.art 云中枢断开");
       } catch (err) {
         toast(`断开失败：${err.message}`, "i-trash");
       }

@@ -1592,6 +1592,8 @@ def test_local_facets_and_multidimensional_filtering():
 
 
 def test_admin_library_genre_country_filter_and_batch_meta():
+    import time
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         store = NetworkLibraryStore(tmp_path / "data")
@@ -1636,6 +1638,37 @@ def test_admin_library_genre_country_filter_and_batch_meta():
             assert res_batch["updated"] == 2
             mirrored = engine.handle_control({"op": "library", "action": "local", "category": 0, "genre": "器乐摇滚", "country": "日本"})
             assert mirrored["total"] == 2
+
+            # Batch metadata enrichment (rule + AI fallback) fills missing genre & specific country
+            with store.lock, store.conn:
+                for tid, title, artist, album in (
+                    (-503, "Glasgow Mega-Snake", "Mogwai", "Mr Beast"),
+                    (-504, "Mystery Song", "Unknown Indie Trio", "Obscure Tape"),
+                ):
+                    meta = {"title": title, "artist": artist, "album": album, "genre": "", "year": "2006"}
+                    store.conn.execute(
+                        """INSERT INTO source_tracks
+                           (id, source_id, rel_path, file_name, file_size, fingerprint,
+                            cover_rel_path, lrc_rel_path, guide_rel_path, notes_rel_path,
+                            tags_enriched, favorite, ord, meta_json)
+                           VALUES (?, 'src_meta_test', ?, ?, 1000, ?, '', '', '', '', 1, 0, ?, ?)""",
+                        (tid, f"{album}/{title}.flac", f"{title}.flac", f"fp{tid}", abs(tid), json.dumps(meta, ensure_ascii=False)),
+                    )
+            engine.health._execute_ai = lambda _p: {
+                "text": json.dumps({"items": [{"idx": 0, "genre": "独立摇滚", "country": "法国"}]}, ensure_ascii=False)
+            }
+            engine.handle_admin_action({"action": "library-batch-enrich", "mode": "metadata", "limit": 50}, current_user="admin")
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                st_en = engine.handle_admin_action({"action": "library-batch-enrich-status"}, current_user="admin")
+                if not st_en.get("running"):
+                    break
+                time.sleep(0.05)
+            assert st_en["fixed"] >= 2
+            tr_mogwai = engine.handle_admin_action({"action": "library-tracks", "query": "Glasgow"}, current_user="admin")["tracks"][0]
+            assert tr_mogwai["genre"] == "后摇" and tr_mogwai["country"] == "英国"
+            tr_ai = engine.handle_admin_action({"action": "library-tracks", "query": "Mystery"}, current_user="admin")["tracks"][0]
+            assert tr_ai["genre"] == "独立摇滚" and tr_ai["country"] == "法国"
         finally:
             if engine.central:
                 engine.central.stop_worker()
@@ -1913,3 +1946,132 @@ def test_unified_sso_relay_hub_and_android_ota():
             httpd.server_close()
             engine.relay_hub.close()
             store.close()
+
+
+def test_resumable_chunked_download_recovers_from_incomplete_read_and_expired_url():
+    import requests
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from download_manager import MultiTargetDownloadManager
+    from streaming_services import StreamingHub
+
+    payload = bytes(((i * 31 + 7) % 251) for i in range(25000))
+    state = {"reqs": 0, "dropped_first": False, "dropped_mid": False, "re_resolved": 0}
+
+    class FlakyRangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            state["reqs"] += 1
+            rng = self.headers.get("Range") or ""
+            if self.path == "/no-range":
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            start, end = 0, len(payload) - 1
+            if rng.startswith("bytes="):
+                spec = rng[6:].split(",")[0].strip()
+                a, b = spec.split("-", 1)
+                start = int(a) if a else 0
+                end = min(len(payload) - 1, int(b)) if b else (len(payload) - 1)
+            # Simulate expired signed URL mid-download on /v1 once past 8192 bytes
+            if self.path == "/v1" and start >= 8192:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            chunk = payload[start : end + 1]
+
+            # Exact failure mode: advertise full chunk Content-Length, send only 1 byte, then close socket!
+            if not state["dropped_first"] and start == 0:
+                state["dropped_first"] = True
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(chunk[:1])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+
+            # Also simulate a mid-chunk drop on the second chunk
+            if not state["dropped_mid"] and start >= 4096:
+                state["dropped_mid"] = True
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(chunk[:100])
+                self.wfile.flush()
+                self.close_connection = True
+                return
+
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.end_headers()
+            self.wfile.write(chunk)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FlakyRangeHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        store = NetworkLibraryStore(td / "data")
+        hub = StreamingHub(store)
+        dm = MultiTargetDownloadManager(store, hub)
+        sess = requests.Session()
+        try:
+            dest1 = td / "out_resumed.flac"
+            job1 = {"total": 0, "bytes": 0}
+            progress = []
+
+            def re_resolve():
+                state["re_resolved"] += 1
+                return f"http://127.0.0.1:{port}/v2"
+
+            n1 = dm._download_direct_resumable(
+                sess=sess,
+                url=f"http://127.0.0.1:{port}/v1",
+                dest_path=dest1,
+                plat="qobuz",
+                jid="job_test_1",
+                job=job1,
+                record_progress=lambda b, t: progress.append((b, t)),
+                re_resolve_fn=re_resolve,
+                chunked_range=True,
+                range_chunk_bytes=4096,
+            )
+            assert n1 == len(payload)
+            assert dest1.read_bytes() == payload
+            assert state["dropped_first"] is True
+            assert state["dropped_mid"] is True
+            assert state["re_resolved"] == 1
+            assert job1["total"] == len(payload)
+
+            # Non-Range 200 OK fallback works cleanly too
+            dest2 = td / "out_norange.flac"
+            n2 = dm._download_direct_resumable(
+                sess=sess,
+                url=f"http://127.0.0.1:{port}/no-range",
+                dest_path=dest2,
+                plat="netease",
+                jid="job_test_2",
+                job={"total": 0, "bytes": 0},
+                record_progress=lambda _b, _t: None,
+                chunked_range=False,
+            )
+            assert n2 == len(payload)
+            assert dest2.read_bytes() == payload
+        finally:
+            sess.close()
+            srv.shutdown()
+            srv.server_close()
+            store.close()
+

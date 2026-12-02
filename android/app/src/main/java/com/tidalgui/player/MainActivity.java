@@ -835,11 +835,16 @@ public final class MainActivity extends UiKit {
                     () -> settingsScreens.togglePureLocal(!pure));
         }
         if (page == Page.HOME || page == Page.SOURCES) {
+            boolean allowDl = MediaServerClient.canDownload(this);
             if (compact && !pure) {
-                headerButton(header, "more", INK, "更多选项", () -> ActionSheet.show(this, "更多选项",
-                        new String[]{"下载管理", "设置"}, index -> open(index == 0 ? Page.DOWNLOADS : Page.SETTINGS)));
+                if (allowDl) {
+                    headerButton(header, "more", INK, "更多选项", () -> ActionSheet.show(this, "更多选项",
+                            new String[]{"下载管理", "设置"}, index -> open(index == 0 ? Page.DOWNLOADS : Page.SETTINGS)));
+                } else {
+                    headerButton(header, "settings", INK, "设置", () -> open(Page.SETTINGS));
+                }
             } else {
-                headerButton(header, "download", INK, "下载管理", () -> open(Page.DOWNLOADS));
+                if (allowDl) headerButton(header, "download", INK, "下载管理", () -> open(Page.DOWNLOADS));
                 if (!pure) headerButton(header, "settings", INK, "设置", () -> open(Page.SETTINGS));
             }
         }
@@ -906,7 +911,7 @@ public final class MainActivity extends UiKit {
         boolean cloudMode = !PureLocal.on(this) && !remoteScreens.remoteMode() && MediaServerClient.isActive(this);
         String hint = searchSource == SearchSource.LOCAL
                 ? (remoteScreens.remoteMode() ? "搜索 " + devices.targetName() + " 的音乐"
-                : (cloudMode ? "搜索云端曲库歌曲、专辑或艺人" : "搜索本地歌曲、专辑或艺人"))
+                : (cloudMode ? "搜索云端歌曲、专辑、流派或国家" : "搜索本地歌曲、专辑、流派或国家"))
                 : "搜索 " + searchSource.label + " 的歌曲、专辑或艺人";
         LinearLayout box = searchField(hint, input, text -> input = text, () -> submitSearch(input), () -> {
             input = "";
@@ -925,14 +930,17 @@ public final class MainActivity extends UiKit {
             });
         }
         if (PureLocal.on(this)) return; // pure local mode searches this device's music only
-        SearchSource[] sources = SearchSource.values();
-        String[] names = new String[sources.length];
+        List<SearchSource> allowed = allowedSearchSources();
+        if (!allowed.contains(searchSource)) searchSource = SearchSource.LOCAL;
+        if (allowed.size() <= 1) return;
+        String[] names = new String[allowed.size()];
         int current = 0;
-        for (int i = 0; i < sources.length; i++) {
-            names[i] = (sources[i] == SearchSource.LOCAL && cloudMode) ? "云端曲库" : sources[i].label;
-            if (sources[i] == searchSource) current = i;
+        for (int i = 0; i < allowed.size(); i++) {
+            SearchSource src = allowed.get(i);
+            names[i] = (src == SearchSource.LOCAL && cloudMode) ? "云端曲库" : src.label;
+            if (src == searchSource) current = i;
         }
-        android.widget.HorizontalScrollView scopes = pills(names, current, index -> openSearch(sources[index]));
+        android.widget.HorizontalScrollView scopes = pills(names, current, index -> openSearch(allowed.get(index)));
         scopes.setPadding(dp(16), 0, dp(16), dp(2));
         scopes.setClipToPadding(false);
         root.addView(scopes);
@@ -1067,10 +1075,23 @@ public final class MainActivity extends UiKit {
         }
     }
 
+    List<SearchSource> allowedSearchSources() {
+        List<SearchSource> out = new ArrayList<>();
+        for (SearchSource s : SearchSource.values()) {
+            if (MediaServerClient.isSourceAllowed(this, s)) out.add(s);
+        }
+        if (out.isEmpty()) out.add(SearchSource.LOCAL);
+        return out;
+    }
+
     void enterSource(SearchSource source) {
         if (PureLocal.on(this) && source != SearchSource.LOCAL) {
             toast("纯本地模式下只使用本机音乐，可在首页右上角或设置中关闭");
             return;
+        }
+        if (!MediaServerClient.isSourceAllowed(this, source)) {
+            toast("当前账号未获授权访问 " + source.label);
+            source = SearchSource.LOCAL;
         }
         homeSource = source;
         getPreferences(MODE_PRIVATE).edit().putString(HOME_SOURCE, source.name()).apply();
@@ -1080,18 +1101,21 @@ public final class MainActivity extends UiKit {
 
     /** The music sources, as the same chips the search page uses to pick one. */
     void buildHomeSources() {
-        SearchSource[] sources = SearchSource.values();
+        List<SearchSource> allowed = allowedSearchSources();
+        if (!allowed.contains(homeSource)) homeSource = SearchSource.LOCAL;
+        if (allowed.size() <= 1) return;
         boolean cloudMode = !PureLocal.on(this) && !remoteScreens.remoteMode() && MediaServerClient.isActive(this);
-        String[] names = new String[sources.length];
+        String[] names = new String[allowed.size()];
         int current = 0;
-        for (int i = 0; i < sources.length; i++) {
-            names[i] = (sources[i] == SearchSource.LOCAL && cloudMode) ? "云端曲库" : sources[i].label;
-            if (sources[i] == homeSource) current = i;
+        for (int i = 0; i < allowed.size(); i++) {
+            SearchSource s = allowed.get(i);
+            names[i] = (s == SearchSource.LOCAL && cloudMode) ? "云端曲库" : s.label;
+            if (s == homeSource) current = i;
         }
-        android.widget.HorizontalScrollView selector = pills(names, current, index -> enterSource(sources[index]));
+        android.widget.HorizontalScrollView selector = pills(names, current, index -> enterSource(allowed.get(index)));
         LinearLayout chips = (LinearLayout) selector.getChildAt(0);
         for (int i = 0; i < chips.getChildCount(); i++) {
-            chips.getChildAt(i).setContentDescription("切换到" + sources[i].homeTitle() + "首页");
+            chips.getChildAt(i).setContentDescription("切换到" + allowed.get(i).homeTitle() + "首页");
         }
         LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
         layout.bottomMargin = dp(12);

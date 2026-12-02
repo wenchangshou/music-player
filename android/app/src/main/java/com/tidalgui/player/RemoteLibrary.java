@@ -740,7 +740,16 @@ final class RemoteLibrary {
             Map<Long, TidalClient.Track> known, boolean keepUnavailable) throws Exception {
         if (id == 0) throw new IOException("无效曲目");
         if (PureLocal.on(player)) return offlineTrack(player, main, id, sent, known, keepUnavailable);
-        if (id < 0) return player.localLibrary.track(id);
+        if (sent != null && "cloud".equals(sent.optString("kind"))) return cloudTrack(player, id);
+        if (id < 0) {
+            try {
+                return player.localLibrary.track(id);
+            } catch (IOException notOnDevice) {
+                // Cloud library songs also have negative ids; they are played from the server.
+                if (player.mediaServerLibrary == null) throw notOnDevice;
+                return cloudTrack(player, id);
+            }
+        }
         if (QobuzClient.owns(id)) {
             if (sent == null || sent.optString("title").isEmpty()) return player.qobuz().track(id);
             return summary(id, sent);
@@ -756,7 +765,14 @@ final class RemoteLibrary {
         return api.track(id);
     }
 
-    private static Map<Long, TidalClient.Track> knownTracks(PlaybackService player, Dispatcher main) throws Exception {
+    /** A song of the cloud library this device has synced, which it streams from the server. */
+    private static TidalClient.Track cloudTrack(PlaybackService player, long id) throws IOException {
+        LocalLibrary cloud = player.mediaServerLibrary;
+        if (cloud == null) throw new IOException("此设备未登录云端曲库");
+        return cloud.track(id);
+    }
+
+        private static Map<Long, TidalClient.Track> knownTracks(PlaybackService player, Dispatcher main) throws Exception {
         return main.run(() -> {
             Map<Long, TidalClient.Track> known = new HashMap<>();
             for (TidalClient.Track track : player.history) known.put(track.id, track);

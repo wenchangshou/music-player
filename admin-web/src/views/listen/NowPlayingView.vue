@@ -346,7 +346,7 @@ async function savePickedLyrics() {
   grid-template-columns: minmax(280px, 420px) minmax(0, 1fr);
   gap: 36px;
   align-items: center;
-  min-height: calc(100vh - 200px);
+  min-height: min(560px, calc(100dvh - 180px));
 }
 .stage-left {
   display: flex;

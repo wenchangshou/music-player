@@ -1103,6 +1103,157 @@ class MultiTargetDownloadManager:
                 pass
         return ""
 
+    @staticmethod
+    def _parse_content_range(header_val: str) -> tuple[int, int, int] | None:
+        m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", (header_val or "").strip(), re.I)
+        if not m:
+            return None
+        start = int(m.group(1))
+        end = int(m.group(2))
+        total = int(m.group(3)) if m.group(3).isdigit() else 0
+        return start, end, total
+
+    def _download_direct_resumable(
+        self,
+        sess,
+        url: str,
+        dest_path: Path,
+        plat: str,
+        jid: str,
+        job: dict,
+        record_progress,
+        re_resolve_fn=None,
+        chunked_range: bool = True,
+        range_chunk_bytes: int = 8 * 1024 * 1024,
+    ) -> int:
+        """Download a direct audio URL using 8 MB Range chunks + fresh-socket resume on IncompleteRead."""
+        cur_url = url
+        total_size = 0
+        downloaded = 0
+        use_range = bool(chunked_range)
+        force_close_conn = False
+        consecutive_errs = 0
+        total_retries = 0
+        re_resolved = 0
+
+        with open(dest_path, "wb") as wf:
+            while True:
+                if jid in self._cancel_flags:
+                    raise RuntimeError("已取消")
+                hdrs: dict[str, str] = {"Accept-Encoding": "identity"}
+                if plat == "qobuz":
+                    hdrs["Referer"] = "https://play.qobuz.com/"
+                if force_close_conn:
+                    hdrs["Connection"] = "close"
+                if use_range:
+                    end_byte = (
+                        min(total_size - 1, downloaded + range_chunk_bytes - 1)
+                        if total_size > 0
+                        else (downloaded + range_chunk_bytes - 1)
+                    )
+                    hdrs["Range"] = f"bytes={downloaded}-{end_byte}"
+                elif downloaded > 0:
+                    hdrs["Range"] = f"bytes={downloaded}-"
+
+                r = None
+                chunk_bytes = 0
+                try:
+                    r = sess.get(cur_url, headers=hdrs, stream=True, timeout=(15, 60))
+                    if r.status_code in (401, 403, 410) and re_resolve_fn is not None and re_resolved < 2:
+                        re_resolved += 1
+                        cur_url = re_resolve_fn()
+                        force_close_conn = True
+                        time.sleep(0.8)
+                        continue
+                    if r.status_code == 416:
+                        if total_size > 0 and downloaded >= total_size:
+                            break
+                        downloaded = 0
+                        total_size = 0
+                        wf.seek(0)
+                        wf.truncate(0)
+                        use_range = False
+                        force_close_conn = True
+                        continue
+                    r.raise_for_status()
+
+                    if r.status_code == 206:
+                        cr = self._parse_content_range(r.headers.get("Content-Range") or "")
+                        if cr:
+                            cr_start, _cr_end, cr_total = cr
+                            if cr_total > 0:
+                                total_size = cr_total
+                                with self.lock:
+                                    job["total"] = total_size
+                            if cr_start != downloaded:
+                                downloaded = cr_start
+                                wf.seek(downloaded)
+                                wf.truncate(downloaded)
+                    else:
+                        # Server returned full 200 OK (non-Range or full file)
+                        if downloaded > 0:
+                            downloaded = 0
+                            wf.seek(0)
+                            wf.truncate(0)
+                        clen = int(r.headers.get("Content-Length") or 0)
+                        if clen > 0:
+                            total_size = clen
+                            with self.lock:
+                                job["total"] = total_size
+
+                    for ch in r.iter_content(chunk_size=131072):
+                        if jid in self._cancel_flags:
+                            raise RuntimeError("已取消")
+                        if not ch:
+                            continue
+                        wf.write(ch)
+                        chunk_bytes += len(ch)
+                        downloaded += len(ch)
+                        record_progress(downloaded, total_size if total_size > 0 else downloaded)
+
+                    wf.flush()
+                    if r.status_code == 200:
+                        if total_size > 0 and downloaded < total_size:
+                            raise IOError(f"连接提前断开：已读取 {downloaded}/{total_size} 字节")
+                        break
+                    # HTTP 206 Partial Content chunk finished cleanly
+                    if chunk_bytes > 0:
+                        consecutive_errs = 0
+                        force_close_conn = False
+                    if total_size > 0 and downloaded >= total_size:
+                        break
+                    if chunk_bytes == 0:
+                        if total_size > 0 and downloaded < total_size:
+                            raise IOError(f"分片返回空数据：{downloaded}/{total_size}")
+                        break
+                except Exception as err:
+                    if "已取消" in str(err):
+                        raise
+                    err_resp = getattr(err, "response", None)
+                    if getattr(err_resp, "status_code", None) in (400, 401, 403, 404, 410, 429):
+                        raise
+                    wf.flush()
+                    consecutive_errs += 1
+                    total_retries += 1
+                    if consecutive_errs > 6 or total_retries > 16:
+                        raise
+                    if consecutive_errs == 3 and re_resolve_fn is not None and re_resolved < 2:
+                        try:
+                            cur_url = re_resolve_fn()
+                            re_resolved += 1
+                        except Exception:
+                            pass
+                    force_close_conn = True
+                    use_range = True
+                    time.sleep(min(5.0, 0.8 * consecutive_errs))
+                finally:
+                    if r is not None:
+                        try:
+                            r.close()
+                        except Exception:
+                            pass
+        return downloaded
+
     def _execute_job(self, job: dict):
         jid = job["id"]
         tid = int(job["track"])
@@ -1177,7 +1328,7 @@ class MultiTargetDownloadManager:
                     job["speedBps"] = int(round(ema_bps))
 
             if sinfo["kind"] == "dash":
-                # Download MPD segments and remux losslessly to standalone FLAC
+                # Download MPD segments with per-segment retry and remux losslessly to standalone FLAC
                 urls = sinfo["urls"]
                 fmp4_path = tmp_root / "segments.mp4"
                 est_seg_size = 0
@@ -1186,20 +1337,43 @@ class MultiTargetDownloadManager:
                     for idx, seg_url in enumerate(urls):
                         if jid in self._cancel_flags:
                             raise RuntimeError("已取消")
-                        r = sess.get(seg_url, stream=True, timeout=(12, 40))
-                        try:
-                            r.raise_for_status()
-                            for ch in r.iter_content(chunk_size=131072):
-                                if not ch:
-                                    continue
-                                wf.write(ch)
-                                downloaded += len(ch)
-                                if idx >= 1 and est_seg_size == 0:
-                                    est_seg_size = max(65536, downloaded // max(1, idx))
-                                est_total = max(downloaded, est_seg_size * len(urls)) if est_seg_size > 0 else None
-                                _record_progress(downloaded, est_total)
-                        finally:
-                            r.close()
+                        seg_buf = bytearray()
+                        last_seg_err: Exception | None = None
+                        for seg_try in range(4):
+                            if jid in self._cancel_flags:
+                                raise RuntimeError("已取消")
+                            seg_buf.clear()
+                            hdrs = {"Accept-Encoding": "identity"}
+                            if seg_try > 0:
+                                hdrs["Connection"] = "close"
+                            r = None
+                            try:
+                                r = sess.get(seg_url, headers=hdrs, stream=True, timeout=(12, 45))
+                                r.raise_for_status()
+                                for ch in r.iter_content(chunk_size=131072):
+                                    if jid in self._cancel_flags:
+                                        raise RuntimeError("已取消")
+                                    if ch:
+                                        seg_buf.extend(ch)
+                                last_seg_err = None
+                                break
+                            except Exception as err:
+                                if "已取消" in str(err):
+                                    raise
+                                last_seg_err = err
+                                if seg_try < 3:
+                                    time.sleep(min(4.0, 0.8 * (seg_try + 1)))
+                            finally:
+                                if r is not None:
+                                    r.close()
+                        if last_seg_err is not None:
+                            raise last_seg_err
+                        wf.write(seg_buf)
+                        downloaded += len(seg_buf)
+                        if idx >= 1 and est_seg_size == 0:
+                            est_seg_size = max(65536, downloaded // max(1, idx))
+                        est_total = max(downloaded, est_seg_size * len(urls)) if est_seg_size > 0 else None
+                        _record_progress(downloaded, est_total)
                 if ext == "flac":
                     with self.lock:
                         job["stage"] = "remuxing"
@@ -1212,26 +1386,25 @@ class MultiTargetDownloadManager:
                 else:
                     os.replace(fmp4_path, final_local_audio)
             else:
-                # Direct single-URL stream
-                dl_hdrs = {"Referer": "https://play.qobuz.com/"} if plat == "qobuz" else None
-                r = sess.get(sinfo["url"], headers=dl_hdrs, stream=True, timeout=(12, 60))
-                try:
-                    r.raise_for_status()
-                    clen = int(r.headers.get("Content-Length") or 0)
-                    with self.lock:
-                        job["total"] = clen
-                    downloaded = 0
-                    with open(final_local_audio, "wb") as wf:
-                        for ch in r.iter_content(chunk_size=131072):
-                            if jid in self._cancel_flags:
-                                raise RuntimeError("已取消")
-                            if not ch:
-                                continue
-                            wf.write(ch)
-                            downloaded += len(ch)
-                            _record_progress(downloaded, downloaded if clen <= 0 else clen)
-                finally:
-                    r.close()
+                # Direct single-URL stream with 8 MB Range-chunked resume (immune to proxy/CDN ~100 MB resets & IncompleteRead)
+                def _re_resolve_direct_url() -> str:
+                    if plat == "tidal":
+                        return self.hub.tidal_resolve_stream(tid, "HI_RES_LOSSLESS")["url"]
+                    if plat == "qobuz":
+                        return self.hub.qobuz_resolve_stream(tid, 27)["url"]
+                    return self.hub.netease_resolve_stream(tid, "jymaster")["url"]
+
+                self._download_direct_resumable(
+                    sess=sess,
+                    url=sinfo["url"],
+                    dest_path=final_local_audio,
+                    plat=plat,
+                    jid=jid,
+                    job=job,
+                    record_progress=_record_progress,
+                    re_resolve_fn=_re_resolve_direct_url,
+                    chunked_range=use_overseas,
+                )
 
             if not final_local_audio.is_file() or final_local_audio.stat().st_size < 1024:
                 raise RuntimeError("下载的音频文件为空或损坏")

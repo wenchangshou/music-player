@@ -68,6 +68,7 @@ final class TrackExtras {
         // Pure local mode: no online lyrics search; the item reads as unavailable rather than vanishing,
         // so the positions of the others stay the same.
         String[] options = {"下一首播放", "追加到队列", "加入本地歌单",
+                PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论",
                 PureLocal.on(ui) ? "下载/匹配歌词（纯本地模式下不可用）" : "下载/匹配歌词", remove};
         ActionSheet.show(ui, track.title, options, choice -> {
                     if (ui.playback == null) return;
@@ -87,6 +88,9 @@ final class TrackExtras {
                                     }
                                 });
                     } else if (choice == 3) {
+                        NeteaseCommentsDialog.open(ui, track);
+                        return;
+                    } else if (choice == 4) {
                         if (PureLocal.on(ui)) ui.toast("纯本地模式下不联网查找歌词");
                         else downloadLyricsDialog(track);
                     } else {

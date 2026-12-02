@@ -713,7 +713,12 @@ final class RemoteScreens {
 
     void remoteLibraryMenu(JSONObject track) {
         String name = ui.devices.targetName();
-        ActionSheet.show(ui, track.optString("title"), new String[]{"下一首播放", "追加到队列"}, choice -> {
+        String commentLabel = PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论";
+        ActionSheet.show(ui, track.optString("title"), new String[]{"下一首播放", "追加到队列", commentLabel}, choice -> {
+                    if (choice == 2) {
+                        NeteaseCommentsDialog.open(ui, NeteaseCommentMatcher.Target.fromRemoteJson(track));
+                        return;
+                    }
                     if (!remoteMode()) return;
                     try {
                         remoteLibrarySend(new JSONObject().put("op", "library").put("action", "song")
@@ -956,16 +961,23 @@ final class RemoteScreens {
     void editRemoteQueue(int at, RemoteDevices.Track track) {
         String target = ui.devices.target;
         Object revision = ui.devices.state.revision;
-        ActionSheet.show(ui, track.title, new String[]{"移到上一位", "移到下一位", "移除"}, choice -> {
+        long durationMs = ui.devices.state == null ? 0 : ui.devices.state.durationMs;
+        String commentLabel = PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论";
+        ActionSheet.show(ui, track.title, new String[]{"查看评论".equals(commentLabel) ? "查看评论" : commentLabel,
+                "移到上一位", "移到下一位", "移除"}, choice -> {
+                    if (choice == 0) {
+                        NeteaseCommentsDialog.open(ui, NeteaseCommentMatcher.Target.fromRemotePlaying(track, durationMs));
+                        return;
+                    }
                     RemoteDevices.State state = remoteMode() ? ui.devices.state : null;
                     if (state == null || !target.equals(ui.devices.target) || !revision.equals(state.revision)
                             || at >= state.queue.size() || state.queue.get(at).id != track.id) {
                         ui.toast("队列已更新，请重新选择歌曲");
                         return;
                     }
-                    if (choice == 0 && at > 0) remoteQueueCommand("move", at, at - 1);
-                    else if (choice == 1 && at + 1 < state.queue.size()) remoteQueueCommand("move", at, at + 1);
-                    else if (choice == 2) {
+                    if (choice == 1 && at > 0) remoteQueueCommand("move", at, at - 1);
+                    else if (choice == 2 && at + 1 < state.queue.size()) remoteQueueCommand("move", at, at + 1);
+                    else if (choice == 3) {
                         if (at == state.index) ui.toast("正在播放的歌曲不能移除");
                         else remoteQueueCommand("remove", at, 0);
                     }
@@ -1105,14 +1117,39 @@ final class RemoteScreens {
     }
 
     void editQueue(int at, TidalClient.Track track) {
-        ActionSheet.show(ui, track.title, new String[]{"移到上一位", "移到下一位", "移除"}, choice -> {
+        String commentLabel = PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论";
+        ActionSheet.show(ui, track.title, new String[]{commentLabel, "移到上一位", "移到下一位", "移除"}, choice -> {
+                    if (choice == 0) {
+                        NeteaseCommentsDialog.open(ui, track);
+                        return;
+                    }
                     if (remoteMode() || ui.playback == null || at >= ui.playback.queue.size()
                             || ui.playback.queue.get(at) != track) return;
-                    if (choice == 0) ui.playback.move(at, at - 1);
-                    else if (choice == 1) ui.playback.move(at, at + 1);
+                    if (choice == 1) ui.playback.move(at, at - 1);
+                    else if (choice == 2) ui.playback.move(at, at + 1);
                     else if (at == ui.playback.index) ui.toast("正在播放的歌曲不能移除");
                     else ui.playback.remove(at);
                     ui.render();
                 });
+    }
+
+    void remoteNowPlayingMenu() {
+        RemoteDevices.State state = ui.devices == null ? null : ui.devices.state;
+        RemoteDevices.Track current = state == null ? null : state.current();
+        if (current == null) {
+            showDevicePicker();
+            return;
+        }
+        String commentLabel = PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论";
+        ActionSheet.show(ui, current.title, new String[]{commentLabel, "播放信息", "切换播放设备"}, choice -> {
+            if (choice == 0) {
+                NeteaseCommentsDialog.open(ui, NeteaseCommentMatcher.Target.fromRemotePlaying(
+                        current, state.durationMs));
+            } else if (choice == 1) {
+                ui.nowPlaying.showRemoteDetails();
+            } else {
+                showDevicePicker();
+            }
+        });
     }
 }

@@ -6,6 +6,7 @@
         <p>统一单点登录（SSO）下的全部在线设备，可一键远程控制播放、跨端接力续播，并直接下载最新版 Android 安装包。</p>
       </div>
       <n-space>
+        <n-button tag="a" href="/" type="primary" size="small">🎧 打开听音室（本浏览器 / 遥控设备）</n-button>
         <n-button secondary size="small" :loading="loading" @click="loadAll">刷新在线设备</n-button>
       </n-space>
     </div>

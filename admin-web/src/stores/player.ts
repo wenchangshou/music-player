@@ -7,6 +7,9 @@ export interface PlayerTrack {
   title: string;
   artist?: string;
   album?: string;
+  genre?: string;
+  country?: string;
+  year?: string;
   cover?: string;
   duration?: number;
   kind?: string;

@@ -21,6 +21,7 @@ ENDPOINTS = {
     "song/url/v1": ({"id", "level"}, set()),
     "lyric": ({"id"}, set()),
     "comment/music": ({"id"}, {"offset", "limit", "before"}),
+    "comment/floor": ({"id", "parentCommentId"}, {"limit", "time"}),
     "song/red/count": ({"id"}, set()),
     "recommend/songs": (set(), set()),
     "recommend/resource": (set(), set()),
@@ -31,6 +32,29 @@ ENDPOINTS = {
     "login/qr/start": (set(), set()),
     "login/qr/poll": (set(), set()),
 }
+
+
+def _public_comment(comment):
+    """Keep the comment and the replies it quotes. Drop user ids and other account fields."""
+    user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
+    quoted = []
+    for reply in comment.get("beReplied") or []:
+        if not isinstance(reply, dict):
+            continue
+        reply_user = reply.get("user") if isinstance(reply.get("user"), dict) else {}
+        quoted.append({
+            "content": reply.get("content"),
+            "user": {"nickname": reply_user.get("nickname")},
+        })
+    return {
+        "commentId": comment.get("commentId"),
+        "content": comment.get("content"),
+        "likedCount": comment.get("likedCount"),
+        "time": comment.get("time"),
+        "user": {"nickname": user.get("nickname")},
+        "parentCommentId": comment.get("parentCommentId") or 0,
+        "beReplied": quoted,
+    }
 
 
 class GatewayError(Exception):
@@ -94,7 +118,7 @@ class NeteaseGateway:
             if not required <= values.keys() <= (required | optional) or any(len(v) != 1 for v in values.values()):
                 raise ValueError()
             params = {key: items[0] for key, items in values.items()}
-            for key in ("id", "uid"):
+            for key in ("id", "uid", "parentCommentId"):
                 if key in params and (not re.fullmatch(r"[1-9][0-9]{0,15}", params[key])
                                       or int(params[key]) >= 2**52):
                     raise ValueError()
@@ -112,11 +136,15 @@ class NeteaseGateway:
                     raise ValueError()
             if "before" in params and not re.fullmatch(r"[1-9][0-9]{0,12}", params["before"]):
                 raise ValueError()
+            if "time" in params and not re.fullmatch(r"-1|[1-9][0-9]{0,15}", params["time"]):
+                raise ValueError()
             return params
         except ValueError as error:
             raise GatewayError(400, "网易云请求参数无效") from error
 
     def request(self, endpoint, params, upstream_headers):
+        if endpoint == "comment/floor":
+            params = {**params, "type": "0"}
         url = f"{self.base}/{endpoint}?{urlencode(params)}"
         request = Request(url, headers={"Accept": "application/json", **upstream_headers})
         try:
@@ -138,6 +166,7 @@ class NeteaseGateway:
                 "song/url/v1": ("data",),
                 "lyric": ("lrc", "tlyric"),
                 "comment/music": ("comments", "hotComments", "more", "total"),
+                "comment/floor": ("comments", "more", "total", "time"),
                 "song/red/count": ("data",),
                 "recommend/songs": ("data",),
                 "recommend/resource": ("recommend",),
@@ -154,16 +183,17 @@ class NeteaseGateway:
             if endpoint == "comment/music":
                 for key in ("comments", "hotComments"):
                     if isinstance(data.get(key), list):
-                        data[key] = [
-                            {
-                                "commentId": comment.get("commentId"),
-                                "content": comment.get("content"),
-                                "likedCount": comment.get("likedCount"),
-                                "time": comment.get("time"),
-                                "user": {"nickname": (comment.get("user") or {}).get("nickname")},
-                            }
-                            for comment in data[key] if isinstance(comment, dict)
-                        ]
+                        data[key] = [_public_comment(comment) for comment in data[key] if isinstance(comment, dict)]
+            if endpoint == "comment/floor":
+                floor = data.get("data") if isinstance(data.get("data"), dict) else {}
+                comments = floor.get("comments") if isinstance(floor.get("comments"), list) else []
+                data = {
+                    "code": data.get("code", 200),
+                    "comments": [_public_comment(comment) for comment in comments if isinstance(comment, dict)],
+                    "more": bool(floor.get("hasMore")),
+                    "total": floor.get("totalCount") or 0,
+                    "time": floor.get("time") or 0,
+                }
             code = data.get("code", 200)
             return {"code": code, **{key: data[key] for key in keys if key in data and code in (200, 803)}}
         except HTTPError as error:

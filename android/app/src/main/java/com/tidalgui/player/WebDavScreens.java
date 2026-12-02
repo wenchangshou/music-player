@@ -354,6 +354,8 @@ final class WebDavScreens {
         actions.add(() -> { if (ui.playback != null) { ui.playback.enqueue(track, true); ui.toast("已加入下一首"); } });
         choices.add("追加到队列");
         actions.add(() -> { if (ui.playback != null) { ui.playback.enqueue(track, false); ui.toast("已加入队列"); } });
+        choices.add(PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论");
+        actions.add(() -> NeteaseCommentsDialog.open(ui, track));
         choices.add("下载/匹配歌词");
         actions.add(() -> ui.trackExtras.downloadLyricsDialog(track));
 

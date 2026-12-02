@@ -6,8 +6,21 @@
   // --- State & Session ---
   const hashVal = location.hash.slice(1);
   let sharedCode = /^[0-9]{6}$/.test(hashVal) ? hashVal : "";
-  const central = document.documentElement.dataset.central === "1";
-  let webPlayerMode = document.documentElement.dataset.webPlayer === "1";
+  // The unified page (/remote) plays either in this browser or on a device of the account.
+  // Which one is chosen in the "播放到" switcher and kept here; switching reloads the page.
+  const unifiedPage = document.documentElement.dataset.unified === "1";
+  const OUTPUT_KEY = "listening_room_output";
+  const savedOutput = (() => {
+    try { return localStorage.getItem(OUTPUT_KEY) || ""; } catch { return ""; }
+  })();
+  const central = unifiedPage
+    ? Boolean(savedOutput) && savedOutput !== "browser"
+    : document.documentElement.dataset.central === "1";
+  let webPlayerMode = unifiedPage ? !central : document.documentElement.dataset.webPlayer === "1";
+  if (unifiedPage) {
+    if (central) document.documentElement.dataset.central = "1";
+    else document.documentElement.dataset.webPlayer = "1";
+  }
   let key = (!webPlayerMode && !sharedCode && !hashVal.startsWith("/") && hashVal.length > 10) ? hashVal : "";
   const sessionKey = "tidal-lan-pair";
   const webAuthStorageKey = "listening_room_web_auth";
@@ -63,13 +76,14 @@
 
   function readLanPair() {
     try {
-      if (webPlayerMode) return localStorage.getItem(webAuthStorageKey) || "";
+      // Both outputs of the unified page share one account session.
+      if (webPlayerMode || unifiedPage) return localStorage.getItem(webAuthStorageKey) || "";
       return localStorage.getItem(sessionKey) || sessionStorage.getItem(sessionKey) || "";
     } catch { return ""; }
   }
   function saveLanPair(val) {
     try {
-      if (webPlayerMode) {
+      if (webPlayerMode || unifiedPage) {
         if (val) localStorage.setItem(webAuthStorageKey, val);
         else localStorage.removeItem(webAuthStorageKey);
         return;
@@ -182,6 +196,10 @@
   });
 
   $("btnDevices").addEventListener("click", () => {
+    if (unifiedPage && key) {
+      openOutputSwitcher();
+      return;
+    }
     if (webPlayerMode) {
       if (!key && typeof webRequireLogin === "function") {
         webRequireLogin();
@@ -326,7 +344,7 @@
   // 只请求一次并持久化缓存；后续直接从缓存读取，仅当设备上报的 revision / filesRevision
   // 不一致或本端执行了写操作时精准失效对应分组，消除云端重复 /api/receipt 长轮询。
   // =========================================================================
-  const CACHE_DB_NAME = "tidal_remote_cache_v3";
+  const CACHE_DB_NAME = "tidal_remote_cache_v4";
   const CACHE_STORE = "entries";
   const CACHE_REVS_KEY = "tidal_remote_revs_v1";
   const ONLINE_TTL_MS = 30 * 60 * 1000;
@@ -564,7 +582,7 @@
       const action = fields.action || "";
       if (LOCAL_READ_LIBRARY_ACTIONS.has(action)) {
         if (!filesRev) return null;
-        const libPrefix = action === "classical" ? "classical-v18|" : (fields.category === 1 ? "album-v4|" : "");
+        const libPrefix = action === "classical" ? "classical-v18|" : (fields.category === 1 ? "album-v6|" : "");
         return { ns, group: "files", rev: filesRev, ttl: 0, key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}` };
       }
       if (action === "listening-guide" && !fields.generate && !fields.job) {
@@ -646,7 +664,49 @@
     return res;
   }
 
+  // ─── Cloud library while remote-controlling a device ─────────────────────
+  // Songs of the cloud library live on this server: read them here instead of asking the device,
+  // which would only fetch them from the same server and send them back through the relay.
+  const CLOUD_READ_LIBRARY_ACTIONS = new Set(["local", "classical", "lyrics", "album-notes"]);
+  const LIBRARY_SCOPE_KEY = "listening_room_library_scope";
+  let libraryScope = (() => {
+    try { return localStorage.getItem(LIBRARY_SCOPE_KEY) === "cloud" ? "cloud" : "device"; } catch { return "device"; }
+  })();
+
+  function cloudScopeActive() {
+    return unifiedPage && central && libraryScope === "cloud";
+  }
+
+  function setLibraryScope(scope) {
+    libraryScope = scope === "cloud" ? "cloud" : "device";
+    try { localStorage.setItem(LIBRARY_SCOPE_KEY, libraryScope); } catch {}
+  }
+
+  /** Marks songs read from the server so playing them on the device streams them from the cloud. */
+  function tagCloudTracks(node) {
+    if (Array.isArray(node)) {
+      node.forEach(tagCloudTracks);
+    } else if (node && typeof node === "object") {
+      if (node.id !== undefined && node.title !== undefined) node.fromCloud = true;
+      Object.values(node).forEach(v => { if (v && typeof v === "object") tagCloudTracks(v); });
+    }
+    return node;
+  }
+
+  /** A read of the server's own library (the cloud library), regardless of the chosen output. */
+  async function callCloud(op, fields = {}) {
+    const res = await fetchJson("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op, ...fields })
+    });
+    return tagCloudTracks(res && res.result !== undefined && res.ok !== undefined ? res.result : res);
+  }
+
   async function call(op, fields = {}) {
+    if (op === "library" && cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) {
+      return callCloud(op, fields);
+    }
     let spec = classifyRemoteCache(op, fields);
     if (!spec && !lastState && typeof waitInitialState === "function"
         && (op === "queue" || op === "downloads" || op === "files" || op === "file-directory" || op === "library")) {
@@ -2021,7 +2081,10 @@
     }
 
     try {
-      const res = await call("library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
+      // A cloud library song playing on a device: its lyrics are on this server already.
+      const res = central && track.cloudId && !guideMode
+        ? await callCloud("library", { action: "lyrics", id: track.cloudId })
+        : await call("library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
       if (revision !== lyricsRequest) return;
       guideAvailable = guideMode && res.canGenerate === true;
       const lrcText = res.subtitles || res.lyrics || "";
@@ -2898,7 +2961,8 @@
     try {
       const items = tracks.map(t => ({
         id: t.id,
-        kind: t.kind,
+        // Cloud library songs are found in the device's synced cloud catalogue, not its files.
+        kind: central && t.fromCloud ? "cloud" : t.kind,
         source: t.source,
         title: t.title,
         artist: t.artist,
@@ -3166,6 +3230,7 @@
   }
 
   async function loadLibrary(append = false) {
+    if (typeof syncLibraryScopeToggle === "function") syncLibraryScopeToggle();
     const rev = ++libraryRevision;
     const nextViewKey = libraryTab === "local"
       ? `local:${localSubCat}:${lyricsMissingOnly ? 1 : 0}:${localFilterSignature()}`
@@ -3472,10 +3537,11 @@
   // look up by id, carry their title, artist and cover.
   function songRequest(track, mode) {
     const request = { action: "song", id: track.id, mode };
-    if (track.kind === "netease" || track.kind === "qobuz" || (webPlayerMode && track.id > 0)) {
+    const fromCloud = central && track.fromCloud;
+    if (fromCloud || track.kind === "netease" || track.kind === "qobuz" || (webPlayerMode && track.id > 0)) {
       request.track = {
         id: track.id,
-        kind: track.kind,
+        kind: fromCloud ? "cloud" : track.kind,
         source: track.source,
         title: track.title,
         artist: track.artist,
@@ -11683,6 +11749,7 @@ ${lines.join("\n")}
     cloudDeviceName = d.name;
     cloudDeviceMirror = d.mirror || null;
     cloudSaveDevice(d.id);
+    if (unifiedPage) saveOutputTarget(d.id);
     lastState = null;
     resetQueueStore();
     clearInterval(cloudRefreshTimer);
@@ -11732,7 +11799,12 @@ ${lines.join("\n")}
     else if (online.length === 1) chooseCloudDevice(online[0]);
     else {
       $("status").textContent = "请选择要遥控的终端";
-      openCloudDevices();
+      if (unifiedPage) {
+        cloudLock(false);
+        openOutputSwitcher();
+      } else {
+        openCloudDevices();
+      }
     }
   }
 
@@ -14183,21 +14255,21 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
       toast("已退出网易云账号");
     });
 
-    // 5. Central Cloud Relay (music.5ifly.art)
+    // 5. Central Cloud Relay (stream.5ifly.art)
     const doCentralConnect = async () => {
       const btn = $("btnStmCentralConnect");
       if (btn) btn.disabled = true;
       try {
         const res = await call("central-relay", {
           action: "login",
-          origin: $("stmCentralOrigin")?.value.trim() || "https://music.5ifly.art",
+          origin: $("stmCentralOrigin")?.value.trim() || "https://stream.5ifly.art",
           deviceName: $("stmCentralDeviceName")?.value.trim() || "家庭无损音乐服务器",
           username: $("stmCentralUser")?.value.trim() || "",
           password: $("stmCentralPass")?.value || "",
         });
         if ($("stmCentralPass")) $("stmCentralPass").value = "";
         renderCentralRelayUI(res);
-        toast("已接入 music.5ifly.art 云中枢！正在自动同步曲库镜像…", "i-check");
+        toast("已接入 stream.5ifly.art 云中枢！正在自动同步曲库镜像…", "i-check");
         setTimeout(refreshCentralRelayUI, 1800);
       } catch (err) {
         toast(`接入云中枢失败：${err.message}`, "i-trash");
@@ -14216,7 +14288,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
       try {
         const res = await call("central-relay", { action: "disconnect" });
         renderCentralRelayUI(res);
-        toast("已从 music.5ifly.art 云中枢断开");
+        toast("已从 stream.5ifly.art 云中枢断开");
       } catch (err) {
         toast(`断开失败：${err.message}`, "i-trash");
       }
@@ -14254,6 +14326,195 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
         toast("复制失败，请先点击复制 URL");
       }
     });
+  }
+
+  // =========================================================================
+  // 统一页面（/remote）的「播放到」切换：本浏览器，或账号下任意一台终端（M7 / 手机）。
+  // 两种播放端共用一个登录；切换后重新载入页面，进入对应模式。
+  // =========================================================================
+
+  function saveOutputTarget(target) {
+    try { localStorage.setItem(OUTPUT_KEY, target || "browser"); } catch {}
+  }
+
+  function currentOutputLabel() {
+    if (!central) return "本浏览器";
+    return cloudDeviceName || "终端";
+  }
+
+  function refreshOutputBadge() {
+    const badge = $("outputBadge");
+    if (badge) badge.textContent = "播放到 · " + currentOutputLabel();
+  }
+
+  function switchOutputTo(target, name) {
+    const next = target || "browser";
+    const now = central ? (device || savedOutput) : "browser";
+    closeOutputSwitcher();
+    if (next === now) return;
+    saveOutputTarget(next);
+    if (next !== "browser") {
+      try { localStorage.setItem("tidal-central-device", next); } catch {}
+    }
+    toast(`正在切换到「${name || (next === "browser" ? "本浏览器" : "终端")}」…`, "i-devices");
+    setTimeout(() => location.reload(), 250);
+  }
+
+  function closeOutputSwitcher() {
+    $("outputSwitcher")?.remove();
+  }
+
+  async function openOutputSwitcher() {
+    closeOutputSwitcher();
+    const overlay = document.createElement("div");
+    overlay.id = "outputSwitcher";
+    overlay.className = "output-overlay";
+    overlay.innerHTML = `<div class="output-sheet" role="dialog" aria-label="选择播放端">
+      <div class="output-head"><strong>播放到</strong><button type="button" class="output-close" title="关闭">✕</button></div>
+      <p class="output-lead">选择在哪里出声。曲库、搜索、古典音乐馆和 AI 在两种播放端下都一样可用。</p>
+      <div class="output-list" id="outputList"></div>
+      <div class="output-foot"><button type="button" id="outputLogout">退出登录</button></div>
+    </div>`;
+    overlay.addEventListener("click", e => { if (e.target === overlay) closeOutputSwitcher(); });
+    overlay.querySelector(".output-close").addEventListener("click", closeOutputSwitcher);
+    overlay.querySelector("#outputLogout").addEventListener("click", async () => {
+      try { await fetchJson("/account/logout", { method: "POST" }, 8000); } catch {}
+      key = "";
+      saveLanPair("");
+      saveOutputTarget("browser");
+      location.reload();
+    });
+    document.body.append(overlay);
+
+    const list = $("outputList");
+    const nowTarget = central ? device : "browser";
+    const addRow = (id, name, meta, online, current) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "output-row" + (current ? " current" : "") + (online ? "" : " offline");
+      row.innerHTML = `<span class="dot"></span><span class="info"><span class="name"></span><span class="meta"></span></span><span class="pick"></span>`;
+      row.querySelector(".name").textContent = name;
+      row.querySelector(".meta").textContent = meta;
+      row.querySelector(".pick").textContent = current ? "当前" : "切换";
+      row.addEventListener("click", () => switchOutputTo(id, name));
+      list.append(row);
+    };
+    addRow("browser", "本浏览器", "在这台电脑 / 手机的浏览器里无损播放", true, nowTarget === "browser");
+
+    const loading = document.createElement("p");
+    loading.className = "output-lead";
+    loading.textContent = "正在读取终端…";
+    list.append(loading);
+    try {
+      const res = await fetchJson("/api/devices", {}, 10000);
+      loading.remove();
+      const devices = (res.devices || []).filter(d => d.platform !== "web")
+        .sort((a, b) => (b.online - a.online) || String(a.name).localeCompare(String(b.name)));
+      if (!devices.length) {
+        loading.textContent = "这个账号下还没有终端。在 M7 或手机的 App 里登录同一个账号后会出现在这里。";
+        list.append(loading);
+      }
+      for (const d of devices) {
+        const np = d.nowPlaying && d.nowPlaying.title
+          ? `${d.nowPlaying.playing ? "正在播放" : "已暂停"}：${d.nowPlaying.title}`
+          : "";
+        const state = d.online ? "在线" : "离线";
+        const meta = [d.platform === "android" ? "Android 播放器" : "桌面端", state, np].filter(Boolean).join(" · ");
+        addRow(d.id, d.name, meta, d.online, d.id === nowTarget);
+      }
+    } catch (err) {
+      loading.textContent = err.message || "读取终端失败";
+    }
+  }
+
+  function mountOutputSwitcher() {
+    if (!unifiedPage) return;
+    const style = document.createElement("style");
+    style.textContent = `
+.output-badge { display: block; font-size: 11px; font-weight: 650; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.output-overlay { position: fixed; inset: 0; z-index: 9000; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; padding: 16px; }
+.output-sheet { width: min(460px, 100%); max-height: calc(100dvh - 32px); overflow-y: auto; background: var(--surface-raised, var(--surface)); color: var(--ink);
+  border: 1px solid var(--border); border-radius: var(--radius-lg, 16px); padding: 18px; box-shadow: 0 24px 60px rgba(0,0,0,.35); }
+.output-head { display: flex; align-items: center; justify-content: space-between; font-size: 17px; }
+.output-close { border: 0; background: transparent; color: var(--muted); font-size: 16px; cursor: pointer; padding: 4px 8px; }
+.output-lead { margin: 6px 0 12px; font-size: 12.5px; color: var(--muted); }
+.output-list { display: flex; flex-direction: column; gap: 8px; }
+.output-row { display: grid; grid-template-columns: 10px 1fr auto; align-items: center; gap: 12px; width: 100%; text-align: left;
+  padding: 12px 14px; border-radius: var(--radius-md, 10px); border: 1px solid var(--border); background: var(--surface);
+  color: var(--ink); font: inherit; cursor: pointer; }
+.output-row:hover { border-color: var(--border-focus, var(--accent)); }
+.output-row.current { border-color: var(--accent); background: var(--accent-tint, transparent); }
+.output-row .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--success, #3c9); }
+.output-row.offline .dot { background: var(--dim, #888); }
+.output-row .info { display: flex; flex-direction: column; min-width: 0; }
+.output-row .name { font-weight: 650; }
+.output-row .meta { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.output-row .pick { font-size: 12px; font-weight: 650; color: var(--accent); }
+.output-foot { display: flex; justify-content: flex-end; margin-top: 14px; }
+.output-foot button { font: inherit; font-size: 12.5px; padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border);
+  background: transparent; color: var(--muted); cursor: pointer; }
+`;
+    document.head.append(style);
+    const wrap = document.querySelector("#btnDevices .device-status-wrap");
+    if (wrap && !$("outputBadge")) {
+      const badge = document.createElement("span");
+      badge.id = "outputBadge";
+      badge.className = "output-badge";
+      wrap.prepend(badge);
+    }
+    $("btnDevices").title = "切换播放端（本浏览器 / M7 / 手机）";
+    refreshOutputBadge();
+    setInterval(refreshOutputBadge, 2000);
+  }
+
+  // 遥控终端时，「本地音乐」和「古典音乐馆」可以看终端本机的文件，也可以直接看云端曲库。
+  function syncLibraryScopeToggle() {
+    const actions = $("libraryHeaderActions");
+    if (!actions) return;
+    let box = $("libraryScopeToggle");
+    const show = unifiedPage && central && (libraryTab === "local" || libraryTab === "classical");
+    if (!show) {
+      if (box) box.hidden = true;
+      return;
+    }
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "libraryScopeToggle";
+      box.className = "scope-toggle";
+      box.setAttribute("role", "tablist");
+      for (const [scope, label] of [["device", ""], ["cloud", "云端曲库"]]) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.dataset.scope = scope;
+        btn.textContent = label;
+        btn.addEventListener("click", () => {
+          if (libraryScope === scope) return;
+          setLibraryScope(scope);
+          detailStack = [];
+          currentDetail = null;
+          currentCollection = null;
+          currentGroup = null;
+          if (typeof classicalWebState === "object") {
+            classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "" };
+          }
+          loadLibrary();
+        });
+        box.append(btn);
+      }
+      const style = document.createElement("style");
+      style.textContent = `
+.scope-toggle { display: inline-flex; gap: 2px; padding: 3px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); }
+.scope-toggle button { font: inherit; font-size: 12.5px; padding: 5px 12px; border-radius: 999px; border: 0; background: transparent; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.scope-toggle button[aria-selected="true"] { background: var(--accent); color: var(--on-accent, #fff); font-weight: 650; }
+`;
+      document.head.append(style);
+      actions.prepend(box);
+    }
+    box.hidden = false;
+    for (const btn of box.querySelectorAll("button")) {
+      if (btn.dataset.scope === "device") btn.textContent = `${cloudDeviceName || "终端"} 本机`;
+      btn.setAttribute("aria-selected", String(btn.dataset.scope === libraryScope));
+    }
   }
 
   // --- Theme ---
@@ -14377,6 +14638,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
     if (typeof syncStageViewportLayout === "function") syncStageViewportLayout();
     startProgressTicker();
     mountAiChat();
+    mountOutputSwitcher();
     if (central) {
       mountCloud();
       cloudStart();

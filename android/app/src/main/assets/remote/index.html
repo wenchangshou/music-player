@@ -5540,24 +5540,24 @@ body.cloud-locked #btnMobileAdminConsole { display: none !important; }
           本流媒体服务器拥有完全独立的本地账号库（不依赖云中枢）。访问页面必须先登录；<strong>每一个浏览器窗口均为完全独立的播放端</strong>，各自拥有独立的播放队列、进度与音量，互不串播。
         </div>
       </div>
-      <!-- 0. CENTRAL CLOUD RELAY (music.5ifly.art) -->
+      <!-- 0. CENTRAL CLOUD RELAY (stream.5ifly.art) -->
       <div class="stm-sec" id="stmCentralSec">
         <div class="stm-sec-head">
-          <div class="stm-sec-title">☁️ 多端云控中枢接入 (music.5ifly.art)</div>
+          <div class="stm-sec-title">☁️ 多端云控中枢接入 (stream.5ifly.art)</div>
           <span id="stmCentralBadge" class="stm-badge">未接入</span>
         </div>
         <div class="stm-row">
-          <input id="stmCentralOrigin" type="text" value="https://music.5ifly.art" placeholder="https://music.5ifly.art" style="flex:1; min-width:170px;" autocomplete="off">
+          <input id="stmCentralOrigin" type="text" value="https://stream.5ifly.art" placeholder="https://stream.5ifly.art" style="flex:1; min-width:170px;" autocomplete="off">
           <input id="stmCentralDeviceName" type="text" value="流媒体无损服务器" placeholder="设备显示名称" style="flex:1; min-width:150px;" maxlength="64" autocomplete="off">
         </div>
         <div class="stm-row">
-          <input id="stmCentralUser" type="text" value="wcs" placeholder="music.5ifly.art 账号用户名" style="flex:1; min-width:140px;" autocomplete="username">
-          <input id="stmCentralPass" type="password" placeholder="输入 wcs 在 music.5ifly.art 的密码" style="flex:1; min-width:160px;" autocomplete="current-password">
+          <input id="stmCentralUser" type="text" value="wcs" placeholder="stream.5ifly.art 账号用户名" style="flex:1; min-width:140px;" autocomplete="username">
+          <input id="stmCentralPass" type="password" placeholder="输入 wcs 在 stream.5ifly.art 的密码" style="flex:1; min-width:160px;" autocomplete="current-password">
           <button type="button" id="btnStmCentralConnect" class="primary" style="padding:6px 14px; font-size:12.5px;">登录并上线</button>
           <button type="button" id="btnStmCentralDisconnect" class="ghost danger" style="padding:6px 11px; font-size:12px;" hidden>断开</button>
         </div>
         <div style="font-size:11.5px; color:var(--muted); line-height:1.5;">
-          输入你在 <code>music.5ifly.art</code> 的密码后点击「登录并上线」，本流媒体服务器就会立即出现在 <code>music.5ifly.art</code> 顶部设备列表中（与 Shanling M7 并列）：自动同步全量曲库，支持在云端远程搜 Qobuz/TIDAL/网易云并下载到 <code>/115/音乐下载</code>。
+          输入你在 <code>stream.5ifly.art</code> 的密码后点击「登录并上线」，本流媒体服务器就会立即出现在 <code>stream.5ifly.art</code> 顶部设备列表中（与 Shanling M7 并列）：自动同步全量曲库，支持在云端远程搜 Qobuz/TIDAL/网易云并下载到 <code>/115/音乐下载</code>。
         </div>
       </div>
 
@@ -5777,6 +5777,6 @@ body.cloud-locked #btnMobileAdminConsole { display: none !important; }
   <div id="filePreviewContent" style="margin-top:16px;max-height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65"></div>
 </dialog>
 
-<script src="/app.js?v=20261129008" defer></script>
+<script src="/app.js?v=20261129010" defer></script>
 </body>
 </html>

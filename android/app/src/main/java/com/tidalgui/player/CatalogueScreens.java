@@ -312,18 +312,20 @@ final class CatalogueScreens {
             info.addView(sub);
         }
         Button download = null;
-        if (item.kind == TidalClient.Collection.Kind.ALBUM) {
-            Button album = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadAlbum(item)), "download", ACCENT);
-            ui.downloadScreens.mark(() -> {
-                int saved = ui.downloaded == null ? 0 : ui.downloaded.album(item);
-                album.setText(saved > 0 ? "已下载 " + saved + " 首 · 继续下载" : "下载专辑");
-            });
-            download = album;
-        } else if (item.kind == TidalClient.Collection.Kind.PLAYLIST && item.isNetease()) {
-            download = ui.withIcon(ui.secondary("下载歌单", () -> ui.downloadScreens.downloadPlaylist(item)), "download", ACCENT);
-        } else if (artist) {
-            download = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadArtistAlbums(item, artistAlbums(item))),
-                    "download", ACCENT);
+        if (MediaServerClient.canDownload(ui)) {
+            if (item.kind == TidalClient.Collection.Kind.ALBUM) {
+                Button album = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadAlbum(item)), "download", ACCENT);
+                ui.downloadScreens.mark(() -> {
+                    int saved = ui.downloaded == null ? 0 : ui.downloaded.album(item);
+                    album.setText(saved > 0 ? "已下载 " + saved + " 首 · 继续下载" : "下载专辑");
+                });
+                download = album;
+            } else if (item.kind == TidalClient.Collection.Kind.PLAYLIST && item.isNetease()) {
+                download = ui.withIcon(ui.secondary("下载歌单", () -> ui.downloadScreens.downloadPlaylist(item)), "download", ACCENT);
+            } else if (artist) {
+                download = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadArtistAlbums(item, artistAlbums(item))),
+                        "download", ACCENT);
+            }
         }
         if (download != null) {
             LinearLayout.LayoutParams chip = new LinearLayout.LayoutParams(-2, ui.dp(36));
@@ -616,6 +618,25 @@ final class CatalogueScreens {
         sLp.rightMargin = ui.dp(5);
         metaRow.addView(sView, sLp);
 
+        String genreText = LocalLibrary.trackGenre(track);
+        if (!genreText.isEmpty()) {
+            TextView gView = ui.text(genreText, 8, GOLD, true);
+            gView.setPadding(ui.dp(4), ui.dp(1), ui.dp(4), ui.dp(1));
+            gView.setBackground(ui.shape(ListeningRoomColors.SELECTED_SURFACE, 3));
+            LinearLayout.LayoutParams gLp = new LinearLayout.LayoutParams(-2, -2);
+            gLp.rightMargin = ui.dp(4);
+            metaRow.addView(gView, gLp);
+        }
+        String countryText = (track.isLocal() || track.isWebdav()) ? LocalLibrary.trackCountry(track) : "";
+        if (!countryText.isEmpty() && !"欧美/国际".equals(countryText)) {
+            TextView cView = ui.text(countryText, 8, MUTED, false);
+            cView.setPadding(ui.dp(3), ui.dp(1), ui.dp(3), ui.dp(1));
+            cView.setBackground(ui.shape(ListeningRoomColors.CHIP_BG, 3));
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-2, -2);
+            cLp.rightMargin = ui.dp(4);
+            metaRow.addView(cView, cLp);
+        }
+
         String byline = track.artist;
         if (!track.album.isEmpty()) byline += (byline.isEmpty() ? "" : " · ") + track.album;
         if (byline.isEmpty()) byline = sourceName;
@@ -727,11 +748,16 @@ final class CatalogueScreens {
             choices.add(liked ? "取消收藏" : "收藏歌曲");
             actions.add(() -> ui.changeFavorite(track, !liked));
         }
+        choices.add(PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论");
+        actions.add(() -> ui.downloadScreens.showNeteaseComments(track));
         choices.add("分享歌曲");
         actions.add(() -> ui.share(track));
+        boolean allowDl = MediaServerClient.canDownload(ui);
         if (track.isQobuz()) {
-            choices.add("下载歌曲");
-            actions.add(() -> ui.downloadScreens.chooseQobuzDownload(null, java.util.Collections.singletonList(track)));
+            if (allowDl) {
+                choices.add("下载歌曲");
+                actions.add(() -> ui.downloadScreens.chooseQobuzDownload(null, java.util.Collections.singletonList(track)));
+            }
             String album = track.payload.optString("qobuz_album");
             if (!album.isEmpty()) {
                 choices.add("查看专辑");
@@ -745,13 +771,15 @@ final class CatalogueScreens {
                 });
             }
         } else if (track.isNetease()) {
-            choices.add("查看评论");
-            actions.add(() -> ui.downloadScreens.showNeteaseComments(track));
-            choices.add(ui.downloadScreens.downloadLabel(track));
-            actions.add(() -> ui.downloadScreens.downloadNetease(track));
+            if (allowDl) {
+                choices.add(ui.downloadScreens.downloadLabel(track));
+                actions.add(() -> ui.downloadScreens.downloadNetease(track));
+            }
         } else {
-            choices.add(ui.downloadScreens.downloadLabel(track));
-            actions.add(() -> ui.downloadScreens.downloadTidal(track));
+            if (allowDl) {
+                choices.add(ui.downloadScreens.downloadLabel(track));
+                actions.add(() -> ui.downloadScreens.downloadTidal(track));
+            }
             if (track.artistId > 0 && !track.artist.isEmpty()) {
                 choices.add("查看艺人");
                 actions.add(() -> {

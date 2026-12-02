@@ -528,6 +528,13 @@ final class NeteaseClient {
         return get("comment/music?id=" + nativeId(trackId) + "&limit=20&offset=" + offset + cursor);
     }
 
+    JSONObject commentFloor(long trackId, long parentCommentId, long time, int limit) throws Exception {
+        String cursor = time > 0 ? "&time=" + time : "";
+        int size = Math.min(20, Math.max(1, limit));
+        return get("comment/floor?id=" + nativeId(trackId) + "&parentCommentId=" + parentCommentId
+                + "&limit=" + size + cursor);
+    }
+
     long likes(long trackId) throws Exception {
         JSONObject data = get("song/red/count?id=" + nativeId(trackId)).optJSONObject("data");
         return data == null ? -1 : data.optLong("count", -1);

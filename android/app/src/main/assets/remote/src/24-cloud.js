@@ -152,6 +152,7 @@
     cloudDeviceName = d.name;
     cloudDeviceMirror = d.mirror || null;
     cloudSaveDevice(d.id);
+    if (unifiedPage) saveOutputTarget(d.id);
     lastState = null;
     resetQueueStore();
     clearInterval(cloudRefreshTimer);
@@ -201,7 +202,12 @@
     else if (online.length === 1) chooseCloudDevice(online[0]);
     else {
       $("status").textContent = "请选择要遥控的终端";
-      openCloudDevices();
+      if (unifiedPage) {
+        cloudLock(false);
+        openOutputSwitcher();
+      } else {
+        openCloudDevices();
+      }
     }
   }
 

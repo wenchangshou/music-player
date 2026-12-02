@@ -148,3 +148,4 @@ export async function callAdmin<T = Record<string, unknown>>(
     body: JSON.stringify({ action, ...extra }),
   });
 }
+

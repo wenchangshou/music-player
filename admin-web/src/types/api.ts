@@ -20,6 +20,7 @@ export interface LoginResponse {
   key: string;
   role: string;
   isAdmin: boolean;
+  permissions?: UserPermissions;
   webPlayer?: boolean;
 }
 

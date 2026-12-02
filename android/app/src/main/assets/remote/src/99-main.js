@@ -119,6 +119,7 @@
     if (typeof syncStageViewportLayout === "function") syncStageViewportLayout();
     startProgressTicker();
     mountAiChat();
+    mountOutputSwitcher();
     if (central) {
       mountCloud();
       cloudStart();

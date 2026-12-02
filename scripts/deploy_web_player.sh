@@ -15,7 +15,7 @@ ASSETS_DEST="$DEST/assets"
 STAGE="/tmp/listening-room-web-stage-$STAMP"
 
 echo "== 1. 本地构建 Vue 3 管理后台与 Web Remote =="
-(cd "$ROOT/admin-web" && pnpm run build)
+(cd "$ROOT/admin-web" && ./node_modules/.bin/vue-tsc --noEmit && ./node_modules/.bin/vite build)
 (cd "$ROOT/android/app/src/main/assets/remote" && node build.js)
 
 if grep -rnE 'apiKey[[:space:]]*:[[:space:]]*"[^"]+"|sk-[A-Za-z0-9]{16,}' \

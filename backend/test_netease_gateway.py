@@ -33,8 +33,14 @@ class MockUpstream(BaseHTTPRequestHandler):
             result = {"playlist": [{"id": 77, "subscribed": True}] if authenticated else [], "more": False}
         elif url.path == "/api/comment/music":
             comment = {"commentId": 123, "likedCount": 4, "content": "试听留言", "time": 1700000000000,
-                       "user": {"nickname": "听众", "userId": 999}}
+                       "user": {"nickname": "听众", "userId": 999},
+                       "beReplied": [{"content": "原话", "user": {"nickname": "楼主", "userId": 7}}]}
             result = {"comments": [comment], "hotComments": [comment], "more": True, "total": 50}
+        elif url.path == "/api/comment/floor":
+            reply = {"commentId": 9, "content": "跟帖", "likedCount": 1, "time": 1700000001000,
+                     "parentCommentId": 123, "user": {"nickname": "回复者", "userId": 8},
+                     "beReplied": [{"content": "试听留言", "user": {"nickname": "听众", "userId": 999}}]}
+            result = {"data": {"comments": [reply], "hasMore": False, "totalCount": 1, "time": 1700000001000}}
         elif url.path == "/api/song/red/count":
             result = {"data": {"count": 120}}
         elif url.path == "/api/login/qr/start":
@@ -97,6 +103,15 @@ class GatewayTest(unittest.TestCase):
                 self.assertTrue(page["more"])
                 self.assertEqual(page["comments"][0]["likedCount"], 4)
                 self.assertEqual(page["hotComments"][0]["user"], {"nickname": "听众"})
+                self.assertEqual(page["comments"][0]["beReplied"], [{"content": "原话", "user": {"nickname": "楼主"}}])
+                self.assertEqual(page["comments"][0]["parentCommentId"], 0)
+            with urlopen(base + "/netease/comment/floor?id=42&parentCommentId=123&limit=20", timeout=3) as response:
+                floor = json.load(response)
+                self.assertEqual(floor["total"], 1)
+                self.assertFalse(floor["more"])
+                self.assertEqual(floor["comments"][0]["content"], "跟帖")
+                self.assertEqual(floor["comments"][0]["parentCommentId"], 123)
+                self.assertNotIn("userId", json.dumps(floor))
             with urlopen(base + "/netease/song/red/count?id=42", timeout=3) as response:
                 self.assertEqual(json.load(response)["data"]["count"], 120)
             category = urlencode({"cat": "摇滚", "limit": 30, "offset": 30})

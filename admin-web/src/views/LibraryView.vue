@@ -151,6 +151,9 @@
             <n-button size="small" type="primary" :disabled="enrichStatus.running" @click="startBatchEnrich('lyrics')">
               批量补齐缺歌词 (LRCLIB · ≤100首)
             </n-button>
+            <n-button size="small" type="warning" secondary :disabled="enrichStatus.running" @click="startBatchEnrich('metadata')">
+              批量补全流派与国家 (规则+AI · ≤1500首)
+            </n-button>
             <n-button size="small" type="info" secondary :disabled="enrichStatus.running" @click="startBatchEnrich('classical')">
               批量补齐古典作曲家/作品标签 (≤200首)
             </n-button>
@@ -559,9 +562,9 @@ function startEnrichPoll() {
   }, 2000);
 }
 
-async function startBatchEnrich(mode: "lyrics" | "classical" | "all") {
+async function startBatchEnrich(mode: "lyrics" | "classical" | "metadata" | "all") {
   try {
-    const limit = mode === "classical" ? 200 : mode === "all" ? 120 : 100;
+    const limit = mode === "metadata" ? 1500 : mode === "classical" ? 200 : mode === "all" ? 120 : 100;
     const st = await callAdmin<EnrichStatus>("library-batch-enrich", { mode, limit });
     enrichStatus.value = st;
     startEnrichPoll();

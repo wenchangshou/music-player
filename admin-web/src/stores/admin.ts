@@ -9,9 +9,15 @@ import {
   saveStoredToken,
   setUnauthorizedHandler,
 } from "../api/client";
-import type { AdminOverview, ScanStatus } from "../types/api";
+import type { AdminOverview, ScanStatus, UserPermissions } from "../types/api";
 
 const THEME_KEY = "listening_room_admin_theme";
+const DEFAULT_PERMS: UserPermissions = {
+  allowDownload: false,
+  allowTidal: false,
+  allowQobuz: false,
+  allowNetease: false,
+};
 
 export const useAdminStore = defineStore("admin", () => {
   const initialized = ref(false);
@@ -19,6 +25,7 @@ export const useAdminStore = defineStore("admin", () => {
   const isAdmin = ref(false);
   const needsSetup = ref(false);
   const username = ref("");
+  const permissions = ref<UserPermissions>({ ...DEFAULT_PERMS });
   const authMessage = ref("");
   const loadingOverview = ref(false);
   const overview = ref<AdminOverview | null>(null);
@@ -90,6 +97,11 @@ export const useAdminStore = defineStore("admin", () => {
       authenticated.value = boot.authenticated;
       username.value = boot.username || "";
       isAdmin.value = Boolean(boot.isAdmin);
+      permissions.value = boot.permissions
+        ? { ...DEFAULT_PERMS, ...boot.permissions }
+        : boot.isAdmin
+          ? { allowDownload: true, allowTidal: true, allowQobuz: true, allowNetease: true }
+          : { ...DEFAULT_PERMS };
       if (boot.authenticated && boot.isAdmin) {
         await refreshOverview();
       }
@@ -107,6 +119,11 @@ export const useAdminStore = defineStore("admin", () => {
     username.value = res.username;
     authenticated.value = true;
     isAdmin.value = Boolean(res.isAdmin);
+    permissions.value = res.permissions
+      ? { ...DEFAULT_PERMS, ...res.permissions }
+      : res.isAdmin
+        ? { allowDownload: true, allowTidal: true, allowQobuz: true, allowNetease: true }
+        : { ...DEFAULT_PERMS };
     needsSetup.value = false;
     if (res.isAdmin) {
       await refreshOverview();
@@ -120,6 +137,7 @@ export const useAdminStore = defineStore("admin", () => {
     authenticated.value = false;
     isAdmin.value = false;
     username.value = "";
+    permissions.value = { ...DEFAULT_PERMS };
     overview.value = null;
   }
 
@@ -146,6 +164,7 @@ export const useAdminStore = defineStore("admin", () => {
     isAdmin,
     needsSetup,
     username,
+    permissions,
     authMessage,
     loadingOverview,
     overview,

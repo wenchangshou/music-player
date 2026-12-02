@@ -65,7 +65,8 @@
     try {
       const items = tracks.map(t => ({
         id: t.id,
-        kind: t.kind,
+        // Cloud library songs are found in the device's synced cloud catalogue, not its files.
+        kind: central && t.fromCloud ? "cloud" : t.kind,
         source: t.source,
         title: t.title,
         artist: t.artist,
@@ -333,6 +334,7 @@
   }
 
   async function loadLibrary(append = false) {
+    if (typeof syncLibraryScopeToggle === "function") syncLibraryScopeToggle();
     const rev = ++libraryRevision;
     const nextViewKey = libraryTab === "local"
       ? `local:${localSubCat}:${lyricsMissingOnly ? 1 : 0}:${localFilterSignature()}`
@@ -639,10 +641,11 @@
   // look up by id, carry their title, artist and cover.
   function songRequest(track, mode) {
     const request = { action: "song", id: track.id, mode };
-    if (track.kind === "netease" || track.kind === "qobuz" || (webPlayerMode && track.id > 0)) {
+    const fromCloud = central && track.fromCloud;
+    if (fromCloud || track.kind === "netease" || track.kind === "qobuz" || (webPlayerMode && track.id > 0)) {
       request.track = {
         id: track.id,
-        kind: track.kind,
+        kind: fromCloud ? "cloud" : track.kind,
         source: track.source,
         title: track.title,
         artist: track.artist,

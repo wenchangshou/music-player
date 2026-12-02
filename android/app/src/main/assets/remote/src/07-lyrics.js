@@ -319,7 +319,10 @@
     }
 
     try {
-      const res = await call("library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
+      // A cloud library song playing on a device: its lyrics are on this server already.
+      const res = central && track.cloudId && !guideMode
+        ? await callCloud("library", { action: "lyrics", id: track.cloudId })
+        : await call("library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
       if (revision !== lyricsRequest) return;
       guideAvailable = guideMode && res.canGenerate === true;
       const lrcText = res.subtitles || res.lyrics || "";

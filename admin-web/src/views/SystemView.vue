@@ -56,7 +56,7 @@
       </n-card>
 
       <!-- Central Relay -->
-      <n-card title="☁️ 多端云控中枢接入 (music.5ifly.art)" size="small">
+      <n-card title="☁️ 多端云控中枢接入 (stream.5ifly.art)" size="small">
         <template #header-extra>
           <n-tag :type="central?.connected ? 'success' : 'default'" size="small" round :bordered="false">
             {{
@@ -71,7 +71,7 @@
         <n-form label-placement="top" size="small">
           <n-grid :cols="2" :x-gap="12">
             <n-form-item-gi label="中枢地址">
-              <n-input v-model:value="crForm.origin" placeholder="https://music.5ifly.art" />
+              <n-input v-model:value="crForm.origin" placeholder="https://stream.5ifly.art" />
             </n-form-item-gi>
             <n-form-item-gi label="设备显示名称">
               <n-input v-model:value="crForm.deviceName" placeholder="5ifly 云端流媒体" />
@@ -226,7 +226,7 @@ const savingAi = ref(false);
 const aiTestMsg = ref<{ ok: boolean; text: string } | null>(null);
 
 const crForm = reactive({
-  origin: "https://music.5ifly.art",
+  origin: "https://stream.5ifly.art",
   deviceName: "5ifly 云端流媒体",
   username: "",
   password: "",
@@ -345,7 +345,7 @@ async function connectCentral() {
   try {
     const r = await callControl<CentralRelayStatus>("central-relay", {
       action: "login",
-      origin: crForm.origin.trim() || "https://music.5ifly.art",
+      origin: crForm.origin.trim() || "https://stream.5ifly.art",
       deviceName: crForm.deviceName.trim() || "5ifly 云端流媒体",
       username: crForm.username.trim(),
       password: crForm.password,

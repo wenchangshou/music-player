@@ -50,6 +50,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_ASSETS = Path(os.environ.get("TIDAL_REMOTE_ASSETS", ROOT.parent / "android/app/src/main/assets/remote"))
 ADMIN_ASSETS = ROOT / "admin_ui"
 MIRROR_ART_RE = re.compile(r"^/artwork/m/([A-Za-z0-9_-]{16,40})\.jpg$")
+RELAY_ART_RE = re.compile(r"^/artwork/r/([A-Za-z0-9_-]{24})\.jpg$")
 TRACK_ART_RE = re.compile(r"^/api/artwork/(-?\d+)$")
 STREAM_RE = re.compile(r"^/api/stream/(-?\d+)$")
 LYRICS_RAW_RE = re.compile(r"^/api/lyrics/(-?\d+)\.lrc$")
@@ -267,32 +268,122 @@ class AudioStreamCache:
             self._jobs[key] = job
 
         def _producer():
-            resp = None
+            range_chunk_bytes = 8 * 1024 * 1024
+            use_range = True
+            force_close_conn = False
+            consecutive_errs = 0
+            total_retries = 0
+            downloaded = 0
+            total_size = 0
             try:
-                resp = session.get(url, stream=True, timeout=(12, 45))
-                if resp.status_code not in (200, 206):
-                    raise IOError(f"流媒体上游返回 HTTP {resp.status_code}")
-                clen = int(resp.headers.get("Content-Length") or 0)
-                with job.cond:
-                    if clen > 0:
-                        job.total_size = clen
-                    job.headers_ready = True
-                    job.cond.notify_all()
-
                 with open(part_path, "wb") as wf:
-                    for chunk in resp.iter_content(chunk_size=131072):
-                        if not chunk:
-                            continue
-                        wf.write(chunk)
-                        wf.flush()
-                        with job.cond:
-                            job.written += len(chunk)
-                            job.cond.notify_all()
+                    while True:
+                        hdrs: dict[str, str] = {"Accept-Encoding": "identity"}
+                        if "qobuz" in (url or "").lower():
+                            hdrs["Referer"] = "https://play.qobuz.com/"
+                        if force_close_conn:
+                            hdrs["Connection"] = "close"
+                        if use_range:
+                            end_byte = (
+                                min(total_size - 1, downloaded + range_chunk_bytes - 1)
+                                if total_size > 0
+                                else (downloaded + range_chunk_bytes - 1)
+                            )
+                            hdrs["Range"] = f"bytes={downloaded}-{end_byte}"
+                        elif downloaded > 0:
+                            hdrs["Range"] = f"bytes={downloaded}-"
 
-                if job.written > 0 and (job.total_size == 0 or job.written >= job.total_size):
+                        resp = None
+                        chunk_bytes = 0
+                        try:
+                            resp = session.get(url, headers=hdrs, stream=True, timeout=(12, 45))
+                            if resp.status_code == 416:
+                                if total_size > 0 and downloaded >= total_size:
+                                    break
+                                downloaded = 0
+                                total_size = 0
+                                wf.seek(0)
+                                wf.truncate(0)
+                                use_range = False
+                                force_close_conn = True
+                                continue
+                            if resp.status_code not in (200, 206):
+                                raise IOError(f"流媒体上游返回 HTTP {resp.status_code}")
+
+                            if resp.status_code == 206:
+                                cr = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", (resp.headers.get("Content-Range") or "").strip(), re.I)
+                                if cr:
+                                    cr_start = int(cr.group(1))
+                                    cr_total = int(cr.group(3)) if cr.group(3).isdigit() else 0
+                                    if cr_total > 0:
+                                        total_size = cr_total
+                                    if cr_start != downloaded:
+                                        downloaded = cr_start
+                                        wf.seek(downloaded)
+                                        wf.truncate(downloaded)
+                            else:
+                                if downloaded > 0:
+                                    downloaded = 0
+                                    wf.seek(0)
+                                    wf.truncate(0)
+                                clen = int(resp.headers.get("Content-Length") or 0)
+                                if clen > 0:
+                                    total_size = clen
+
+                            with job.cond:
+                                if total_size > 0:
+                                    job.total_size = total_size
+                                job.headers_ready = True
+                                job.cond.notify_all()
+
+                            for chunk in resp.iter_content(chunk_size=131072):
+                                if not chunk:
+                                    continue
+                                wf.write(chunk)
+                                wf.flush()
+                                chunk_bytes += len(chunk)
+                                downloaded += len(chunk)
+                                with job.cond:
+                                    job.written = downloaded
+                                    job.cond.notify_all()
+
+                            if resp.status_code == 200:
+                                if total_size > 0 and downloaded < total_size:
+                                    raise IOError(f"流媒体连接提前断开：{downloaded}/{total_size}")
+                                break
+                            if chunk_bytes > 0:
+                                consecutive_errs = 0
+                                force_close_conn = False
+                            if total_size > 0 and downloaded >= total_size:
+                                break
+                            if chunk_bytes == 0:
+                                if total_size > 0 and downloaded < total_size:
+                                    raise IOError(f"流媒体分片为空：{downloaded}/{total_size}")
+                                break
+                        except Exception as inner_err:
+                            wf.flush()
+                            msg_low = str(inner_err).lower()
+                            if "http 401" in msg_low or "http 403" in msg_low or "http 404" in msg_low or "http 429" in msg_low:
+                                raise
+                            consecutive_errs += 1
+                            total_retries += 1
+                            if consecutive_errs > 5 or total_retries > 12:
+                                raise
+                            force_close_conn = True
+                            use_range = True
+                            time.sleep(min(3.0, 0.6 * consecutive_errs))
+                        finally:
+                            if resp is not None:
+                                try:
+                                    resp.close()
+                                except Exception:
+                                    pass
+
+                if downloaded > 0 and (total_size == 0 or downloaded >= total_size):
                     os.replace(part_path, final_path)
                     with job.cond:
-                        job.total_size = job.written
+                        job.written = downloaded
+                        job.total_size = downloaded
                         job.completed = True
                         job.cond.notify_all()
                     self.prune_lru_async()
@@ -305,11 +396,6 @@ class AudioStreamCache:
                     job.cond.notify_all()
                 part_path.unlink(missing_ok=True)
             finally:
-                if resp is not None:
-                    try:
-                        resp.close()
-                    except Exception:
-                        pass
                 with self.lock:
                     self._jobs.pop(key, None)
                 with job.cond:
@@ -898,6 +984,7 @@ class WebPlayerEngine:
             self.admin_logs,
             delete_tracks_fn=self._admin_delete_tracks,
             error_cls=APIError,
+            execute_ai_fn=lambda payload: self._execute_ai_completion(payload),
         )
         self.archive = LocalArchiveManager(self.store, self.admin_logs, error_cls=APIError)
         self.lyrics_ai = LyricsAiTranslator(
@@ -3646,6 +3733,19 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, "text/html; charset=utf-8", html, cache="no-cache")
             return
 
+        if path in ("/", "/index.html", "/remote", "/remote/"):
+            # The unified listening page: one UI that plays in this browser or on any device of the
+            # account (picked in its "播放到" switcher). The Vue app stays at /admin and /app.
+            html = (self.engine.assets_dir / "index.html").read_bytes()
+            html = html.replace(b"<html ", b'<html data-unified="1" ', 1)
+            if b'data-unified="1"' not in html:
+                html = html.replace(b"<html>", b'<html data-unified="1">', 1)
+            if self.engine.auth.verify_headers(self.headers) is None:
+                html = html.replace(b"<body>", b'<body class="cloud-locked">', 1)
+                html = html.replace(b'id="adminPanel" hidden', b'id="adminPanel"', 1)
+            self._send_bytes(200, "text/html; charset=utf-8", html, cache="no-cache")
+            return
+
         if path in ("/app", "/app/"):
             dist_html = self.engine.admin_assets_dir / "dist" / "index.html"
             if dist_html.is_file():
@@ -3655,28 +3755,6 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
                     html = html.replace(b"<body>", b'<body class="cloud-locked">', 1)
                 self._send_bytes(200, "text/html; charset=utf-8", html, cache="no-cache")
                 return
-
-        if path in ("/", "/index.html"):
-            dist_html = self.engine.admin_assets_dir / "dist" / "index.html"
-            if dist_html.is_file():
-                html = dist_html.read_bytes()
-                html = html.replace(b"<html ", b'<html data-web-player="1" ', 1)
-                if b'data-web-player="1"' not in html:
-                    html = html.replace(b"<html>", b'<html data-web-player="1">', 1)
-                if self.engine.auth.verify_headers(self.headers) is None:
-                    html = html.replace(b"<body>", b'<body class="cloud-locked">', 1)
-                self._send_bytes(200, "text/html; charset=utf-8", html, cache="no-cache")
-                return
-            html = (self.engine.assets_dir / "index.html").read_bytes()
-            # Stamp data-web-player="1" onto <html> so browser audio engine activates immediately
-            html = html.replace(b"<html ", b'<html data-web-player="1" ', 1)
-            if b'data-web-player="1"' not in html:
-                html = html.replace(b"<html>", b'<html data-web-player="1">', 1)
-            if self.engine.auth.verify_headers(self.headers) is None:
-                html = html.replace(b"<body>", b'<body class="cloud-locked">', 1)
-                html = html.replace(b'id="adminPanel" hidden', b'id="adminPanel"', 1)
-            self._send_bytes(200, "text/html; charset=utf-8", html, cache="no-cache")
-            return
 
         if path == "/app.js":
             js = (self.engine.assets_dir / "app.js").read_bytes()
@@ -3896,9 +3974,21 @@ class WebPlayerRequestHandler(BaseHTTPRequestHandler):
                 self._send_bytes(404, "text/plain", b"no cover", cache="public, max-age=120")
                 return
 
+            m_rart = RELAY_ART_RE.match(path)
+            if m_rart:
+                jpeg = self.engine.relay_hub.artwork_bytes(m_rart.group(1))
+                if jpeg:
+                    self._send_bytes(200, "image/jpeg", jpeg, cache="private, max-age=86400, immutable")
+                else:
+                    self._send_bytes(404, "text/plain", b"no cover", cache="no-store")
+                return
+
             m_art = MIRROR_ART_RE.match(path)
             if m_art:
                 jpeg = self.engine.store.fetch_artwork_by_token(m_art.group(1))
+                if not jpeg:
+                    # Albums of a device's mirrored library (the cloud remote's local library view).
+                    jpeg = self.engine.relay_hub.fetch_mirror_artwork(m_art.group(1))
                 if jpeg:
                     self._send_bytes(200, "image/jpeg", jpeg, cache="public, max-age=604800, immutable")
                 else:

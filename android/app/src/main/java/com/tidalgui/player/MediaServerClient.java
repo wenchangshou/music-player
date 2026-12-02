@@ -63,6 +63,12 @@ final class MediaServerClient {
     private static final String KEY_USERNAME = "username";
     private static final String KEY_TOKEN = "token";
     private static final String KEY_CLIENT_ID = "client_id";
+    private static final String KEY_IS_ADMIN = "is_admin";
+    private static final String KEY_PERMS_LOADED = "perms_loaded";
+    private static final String KEY_ALLOW_DOWNLOAD = "allow_download";
+    private static final String KEY_ALLOW_TIDAL = "allow_tidal";
+    private static final String KEY_ALLOW_QOBUZ = "allow_qobuz";
+    private static final String KEY_ALLOW_NETEASE = "allow_netease";
     private static final String KEY_MIGRATED_STREAM_V2 = "migrated_stream_5ifly_v1";
     private static final MediaType JSON_TYPE = MediaType.get("application/json; charset=utf-8");
 
@@ -138,6 +144,73 @@ final class MediaServerClient {
 
     static boolean isLoggedIn(Context context) {
         return !token(context).isEmpty();
+    }
+
+    static boolean isAdmin(Context context) {
+        if (context == null) return true;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return prefs.getBoolean(KEY_IS_ADMIN, true);
+    }
+
+    static boolean canDownload(Context context) {
+        if (context == null) return true;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_ACTIVE, false) || !isLoggedIn(context)) return true;
+        if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
+        if (prefs.getBoolean(KEY_IS_ADMIN, false)) return true;
+        return prefs.getBoolean(KEY_ALLOW_DOWNLOAD, false);
+    }
+
+    static boolean isSourceAllowed(Context context, SearchSource source) {
+        if (source == null || source == SearchSource.LOCAL || context == null) return true;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_ACTIVE, false) || !isLoggedIn(context)) return true;
+        if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
+        if (prefs.getBoolean(KEY_IS_ADMIN, false)) return true;
+        if (source == SearchSource.TIDAL) return prefs.getBoolean(KEY_ALLOW_TIDAL, false);
+        if (source == SearchSource.QOBUZ) return prefs.getBoolean(KEY_ALLOW_QOBUZ, false);
+        if (source == SearchSource.NETEASE) return prefs.getBoolean(KEY_ALLOW_NETEASE, false);
+        return true;
+    }
+
+    private static void savePermissionsFromJson(SharedPreferences.Editor ed, JSONObject obj) {
+        if (obj == null) return;
+        boolean admin = obj.optBoolean("isAdmin", "admin".equalsIgnoreCase(obj.optString("role", "")));
+        JSONObject perms = obj.optJSONObject("permissions");
+        ed.putBoolean(KEY_IS_ADMIN, admin);
+        ed.putBoolean(KEY_PERMS_LOADED, true);
+        if (perms != null) {
+            ed.putBoolean(KEY_ALLOW_DOWNLOAD, perms.optBoolean("allowDownload", admin));
+            ed.putBoolean(KEY_ALLOW_TIDAL, perms.optBoolean("allowTidal", admin));
+            ed.putBoolean(KEY_ALLOW_QOBUZ, perms.optBoolean("allowQobuz", admin));
+            ed.putBoolean(KEY_ALLOW_NETEASE, perms.optBoolean("allowNetease", admin));
+        } else {
+            ed.putBoolean(KEY_ALLOW_DOWNLOAD, admin);
+            ed.putBoolean(KEY_ALLOW_TIDAL, admin);
+            ed.putBoolean(KEY_ALLOW_QOBUZ, admin);
+            ed.putBoolean(KEY_ALLOW_NETEASE, admin);
+        }
+    }
+
+    static void refreshPermissions(Context context) {
+        if (context == null || !isLoggedIn(context)) return;
+        String base = origin(context);
+        String tok = token(context);
+        Request req = new Request.Builder()
+                .url(base + "/account/bootstrap")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + tok)
+                .header("X-Client-ID", clientId(context))
+                .build();
+        try (Response resp = HTTP.newCall(req).execute()) {
+            if (!resp.isSuccessful() || resp.body() == null) return;
+            JSONObject obj = new JSONObject(resp.body().string());
+            if (obj.optBoolean("authenticated", false)) {
+                SharedPreferences.Editor ed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
+                savePermissionsFromJson(ed, obj);
+                ed.apply();
+            }
+        } catch (Exception ignored) {}
     }
 
     static boolean isMediaServerUrl(Context context, String rawUrl) {
@@ -441,14 +514,15 @@ final class MediaServerClient {
             if (u.getHost() != null) activeCustomHost = u.getHost().toLowerCase(Locale.ROOT);
             cachedOrigin = cleanOrigin;
             cachedToken = key;
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            SharedPreferences.Editor loginEd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     .edit()
                     .putString(KEY_ORIGIN, cleanOrigin)
                     .putString(KEY_USERNAME, acctName)
                     .putString(KEY_TOKEN, key)
                     .putBoolean(KEY_MIGRATED_STREAM_V2, true)
-                    .remove(KEY_SYNCED_REV)
-                    .apply();
+                    .remove(KEY_SYNCED_REV);
+            savePermissionsFromJson(loginEd, obj);
+            loginEd.apply();
         }
     }
 
@@ -460,6 +534,12 @@ final class MediaServerClient {
                 .edit()
                 .remove(KEY_TOKEN)
                 .remove(KEY_SYNCED_REV)
+                .remove(KEY_PERMS_LOADED)
+                .remove(KEY_IS_ADMIN)
+                .remove(KEY_ALLOW_DOWNLOAD)
+                .remove(KEY_ALLOW_TIDAL)
+                .remove(KEY_ALLOW_QOBUZ)
+                .remove(KEY_ALLOW_NETEASE)
                 .apply();
         if (!oldTok.isEmpty()) {
             new Thread(() -> {
@@ -595,6 +675,7 @@ final class MediaServerClient {
     }
 
     static int performSync(Context context, LocalLibrary target, boolean forceFull) throws Exception {
+        refreshPermissions(context);
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String base = origin(context);
         String tok = token(context);
@@ -662,6 +743,7 @@ final class MediaServerClient {
 
                 if (item.has("album_artist")) payload.put("album_artist", item.optString("album_artist"));
                 if (item.has("genre")) payload.put("genre", item.optString("genre"));
+                if (item.has("country")) payload.put("country", item.optString("country"));
                 if (item.has("year")) payload.put("year", item.optString("year"));
                 if (item.has("track_number")) payload.put("track_number", item.optString("track_number"));
                 if (item.has("disc_number")) payload.put("disc_number", item.optString("disc_number"));

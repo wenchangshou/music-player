@@ -5,9 +5,14 @@
 html, body, #app {
   margin: 0;
   padding: 0;
-  min-height: 100vh;
+  height: 100%;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(160, 165, 180, 0.28) transparent;
 }
 
 .page-header {

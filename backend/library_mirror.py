@@ -1334,7 +1334,7 @@ def _extract_performers(track, composer_key):
 def name_key(value):
     if not value:
         return ""
-    folded = unicodedata.normalize("NFKC", str(value)).strip()
+    folded = album_labels.to_simplified(unicodedata.normalize("NFKC", str(value)).strip())
     return _SPACES.sub(" ", folded).lower()
 
 
@@ -1363,7 +1363,7 @@ def _group_for(track, category):
         album_raw = (track.get("album") or "").strip()
         if album_raw:
             detail = album_artist or (track.get("artist") or "").strip()
-            return ((album_raw + "\u0000").lower(), album_raw, detail)
+            return (name_key(album_raw) + "\u0000", album_raw, detail)
         label = "未知专辑"
         detail = album_artist or (track.get("artist") or "").strip()
         return ((label + "\u0000" + detail).lower(), label, detail)
@@ -1693,8 +1693,11 @@ def _to_remote_track(track, art_secret=""):
     out = {
         "id": track["id"],
         "title": track["title"],
-        "artist": album_labels.display_credit(track["artist"]),
-        "album": album_labels.display_album(track["album"], track.get("albumArtist") or track.get("artist") or ""),
+        "artist": album_labels.display_credit(album_labels.to_simplified(track["artist"])),
+        "album": album_labels.display_album(
+            album_labels.to_simplified(track["album"]),
+            album_labels.to_simplified(track.get("albumArtist") or track.get("artist") or ""),
+        ),
         "source": "本地音乐",
         "kind": "local",
         "cover": cover,
@@ -1713,7 +1716,7 @@ def _to_remote_track(track, art_secret=""):
     if track.get("country"):
         out["country"] = track["country"]
     if track["albumArtist"]:
-        out["albumArtist"] = album_labels.display_credit(track["albumArtist"])
+        out["albumArtist"] = album_labels.display_credit(album_labels.to_simplified(track["albumArtist"]))
     if track.get("audioFormat"):
         out["audioFormat"] = track["audioFormat"]
     if track.get("audioBadge"):
@@ -1817,6 +1820,7 @@ class LibraryMirror:
         self.conn.commit()
         # In-memory cache: device_id -> {"rev", "art_secret", "tracks", "by_id", "search", "playlists", "playlist_names"}
         self._cache = {}
+        self._known_art_tokens = {}
 
     def close(self):
         with self.lock:
@@ -1837,6 +1841,14 @@ class LibraryMirror:
 
     def summary(self, device_id):
         with self.lock:
+            cached = self._cache.get(device_id)
+            if cached is not None:
+                return {
+                    "tracks": len(cached["tracks"]),
+                    "albums": cached["album_count"],
+                    "revision": cached["rev"],
+                    "updatedAt": cached.get("updated_at", int(time.time())),
+                }
             row = self.conn.execute(
                 "SELECT revision, updated_at FROM mirror_devices WHERE device_id = ?", (device_id,)
             ).fetchone()
@@ -1854,6 +1866,7 @@ class LibraryMirror:
     def delete_device(self, device_id):
         with self.lock:
             self._cache.pop(device_id, None)
+            self._known_art_tokens.pop(device_id, None)
             tokens = [
                 row[0] for row in self.conn.execute(
                     "SELECT token FROM mirror_artworks WHERE device_id = ?", (device_id,)
@@ -1934,7 +1947,7 @@ class LibraryMirror:
                 )
             self.conn.commit()
 
-    def sync(self, device_id, revision, raw_tracks, raw_playlists=None):
+    def sync(self, device_id, revision, raw_tracks, raw_playlists=None, *, persist_tracks: bool = True):
         rev = str(revision or "").strip()
         if not rev or len(rev) > 128:
             raise ValueError("无效曲库版本号")
@@ -1952,64 +1965,117 @@ class LibraryMirror:
             for name, ids in list(raw_playlists.items())[:MAX_PLAYLISTS]:
                 if isinstance(name, str) and name.strip() and isinstance(ids, list):
                     playlists[name[:64]] = [tid for tid in ids if type(tid) is int and tid in seen_ids]
-        playlists_json = json.dumps(playlists, ensure_ascii=False, separators=(",", ":"))
         now = int(time.time())
+
+        # Resolve art_secret quickly under lock without holding lock during CPU-heavy indexing
         with self.lock:
-            existing = self.conn.execute(
-                "SELECT art_secret FROM mirror_devices WHERE device_id = ?", (device_id,)
-            ).fetchone()
-            art_secret = existing[0] if (existing and existing[0]) else secrets.token_urlsafe(18)
-            album_samples = {}
-            for t in tracks:
-                tok = _album_artwork_token(art_secret, t)
-                if tok not in album_samples:
-                    album_samples[tok] = t["id"]
-            with self.conn:
-                self.conn.execute("DELETE FROM mirror_tracks WHERE device_id = ?", (device_id,))
-                self.conn.executemany(
-                    """INSERT INTO mirror_tracks
-                       (device_id, ord, id, title, artist, album, album_artist, genre, year,
-                        duration, track_number, disc_number, lossless, lyrics,
-                        audio_format, audio_badge, audio_summary, bit_depth, sample_rate, bitrate, classical,
-                        composer, work, part, conductor, ensemble, disc_subtitle, country)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
+            cached_prev = self._cache.get(device_id)
+            if cached_prev and cached_prev.get("art_secret"):
+                art_secret = cached_prev["art_secret"]
+                dev_exists = True
+            else:
+                existing = self.conn.execute(
+                    "SELECT art_secret FROM mirror_devices WHERE device_id = ?", (device_id,)
+                ).fetchone()
+                dev_exists = existing is not None
+                art_secret = existing[0] if (existing and existing[0]) else secrets.token_urlsafe(18)
+
+        # Compute artwork tokens + full in-memory search/album/facet cache OUTSIDE self.lock!
+        album_samples = {}
+        for t in tracks:
+            tok = _album_artwork_token(art_secret, t)
+            if tok not in album_samples:
+                album_samples[tok] = t["id"]
+        new_entry = self._build_cache_entry(rev, art_secret, tracks, playlists, updated_at=now)
+
+        if persist_tracks:
+            playlists_json = json.dumps(playlists, ensure_ascii=False, separators=(",", ":"))
+            with self.lock:
+                with self.conn:
+                    self.conn.execute("DELETE FROM mirror_tracks WHERE device_id = ?", (device_id,))
+                    self.conn.executemany(
+                        """INSERT INTO mirror_tracks
+                           (device_id, ord, id, title, artist, album, album_artist, genre, year,
+                            duration, track_number, disc_number, lossless, lyrics,
+                            audio_format, audio_badge, audio_summary, bit_depth, sample_rate, bitrate, classical,
+                            composer, work, part, conductor, ensemble, disc_subtitle, country)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
-                            device_id, ord_i, t["id"], t["title"], t["artist"], t["album"],
-                            t["albumArtist"], t["genre"], t["year"], t["duration"],
-                            t["trackNumber"], t["discNumber"], 1 if t["lossless"] else 0, t["lyrics"],
-                            t["audioFormat"], t["audioBadge"], t["audioSummary"],
-                            t["bitDepth"], t["sampleRate"], t["bitrate"], t.get("classical", -1),
-                            t.get("composer", ""), t.get("work", ""), t.get("part", ""),
-                            t.get("conductor", ""), t.get("ensemble", ""), t.get("discSubtitle", ""),
-                            t.get("countryExplicit", ""),
-                        )
-                        for ord_i, t in enumerate(tracks)
-                    ),
-                )
-                self.conn.executemany(
-                    """INSERT INTO mirror_artworks (token, device_id, sample_track_id, status, updated_at)
-                       VALUES (?, ?, ?, 0, ?)
-                       ON CONFLICT(token) DO UPDATE SET
-                         sample_track_id=excluded.sample_track_id,
-                         status=CASE WHEN mirror_artworks.status = -1 THEN 0 ELSE mirror_artworks.status END""",
-                    ((tok, device_id, sample_id, now) for tok, sample_id in album_samples.items()),
-                )
-                self.conn.execute(
-                    """INSERT INTO mirror_devices (device_id, revision, updated_at, playlists_json, art_secret)
-                       VALUES (?, ?, ?, ?, ?)
-                       ON CONFLICT(device_id) DO UPDATE SET
-                         revision=excluded.revision,
-                         updated_at=excluded.updated_at,
-                         playlists_json=excluded.playlists_json,
-                         art_secret=excluded.art_secret""",
-                    (device_id, rev, now, playlists_json, art_secret),
-                )
-            self._cache[device_id] = self._build_cache_entry(rev, art_secret, tracks, playlists)
+                            (
+                                device_id, ord_i, t["id"], t["title"], t["artist"], t["album"],
+                                t["albumArtist"], t["genre"], t["year"], t["duration"],
+                                t["trackNumber"], t["discNumber"], 1 if t["lossless"] else 0, t["lyrics"],
+                                t["audioFormat"], t["audioBadge"], t["audioSummary"],
+                                t["bitDepth"], t["sampleRate"], t["bitrate"], t.get("classical", -1),
+                                t.get("composer", ""), t.get("work", ""), t.get("part", ""),
+                                t.get("conductor", ""), t.get("ensemble", ""), t.get("discSubtitle", ""),
+                                t.get("countryExplicit", ""),
+                            )
+                            for ord_i, t in enumerate(tracks)
+                        ),
+                    )
+                    self.conn.executemany(
+                        """INSERT INTO mirror_artworks (token, device_id, sample_track_id, status, updated_at)
+                           VALUES (?, ?, ?, 0, ?)
+                           ON CONFLICT(token) DO UPDATE SET
+                             sample_track_id=excluded.sample_track_id,
+                             status=CASE WHEN mirror_artworks.status = -1 THEN 0 ELSE mirror_artworks.status END""",
+                        ((tok, device_id, sample_id, now) for tok, sample_id in album_samples.items()),
+                    )
+                    self.conn.execute(
+                        """INSERT INTO mirror_devices (device_id, revision, updated_at, playlists_json, art_secret)
+                           VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(device_id) DO UPDATE SET
+                             revision=excluded.revision,
+                             updated_at=excluded.updated_at,
+                             playlists_json=excluded.playlists_json,
+                             art_secret=excluded.art_secret""",
+                        (device_id, rev, now, playlists_json, art_secret),
+                    )
+                self._known_art_tokens[device_id] = set(album_samples.keys())
+                self._cache[device_id] = new_entry
+        else:
+            # Fast in-memory mirror mode (used by NetworkLibraryStore where web_player.sqlite3 is already canonical):
+            # Avoid rewriting 10k+ track rows to disk on every track ingest / favorite toggle; only persist new artwork tokens.
+            with self.lock:
+                known = self._known_art_tokens.get(device_id)
+                if known is None:
+                    known = {
+                        row[0]
+                        for row in self.conn.execute(
+                            "SELECT token FROM mirror_artworks WHERE device_id = ?", (device_id,)
+                        ).fetchall()
+                    }
+                    self._known_art_tokens[device_id] = known
+                new_art = [
+                    (tok, device_id, sample_id, now)
+                    for tok, sample_id in album_samples.items()
+                    if tok not in known
+                ]
+                if not dev_exists or new_art:
+                    with self.conn:
+                        if new_art:
+                            self.conn.executemany(
+                                """INSERT INTO mirror_artworks (token, device_id, sample_track_id, status, updated_at)
+                                   VALUES (?, ?, ?, 0, ?)
+                                   ON CONFLICT(token) DO UPDATE SET
+                                     sample_track_id=excluded.sample_track_id,
+                                     status=CASE WHEN mirror_artworks.status = -1 THEN 0 ELSE mirror_artworks.status END""",
+                                new_art,
+                            )
+                        if not dev_exists:
+                            self.conn.execute(
+                                """INSERT OR IGNORE INTO mirror_devices (device_id, revision, updated_at, playlists_json, art_secret)
+                                   VALUES (?, ?, ?, '{}', ?)""",
+                                (device_id, rev, now, art_secret),
+                            )
+                    for tok, *_ in new_art:
+                        known.add(tok)
+                self._cache[device_id] = new_entry
         return {"ok": True, "revision": rev, "count": len(tracks)}
 
     @staticmethod
-    def _build_cache_entry(rev, art_secret, tracks, playlists):
+    def _build_cache_entry(rev, art_secret, tracks, playlists, updated_at=None):
         by_id = {t["id"]: t for t in tracks}
         search = [
             (
@@ -2023,6 +2089,7 @@ class LibraryMirror:
         return {
             "rev": rev,
             "art_secret": art_secret,
+            "updated_at": int(updated_at or time.time()),
             "tracks": tracks,
             "by_id": by_id,
             "album_count": len({_group_for(track, 1)[0] for track in tracks}),
@@ -2031,6 +2098,20 @@ class LibraryMirror:
             "playlists": playlists,
             "playlist_names": list(playlists.keys()),
         }
+
+    def album_cover_urls(self, device_id, track_ids):
+        """Map the device's own track ids to their album's mirror cover (/artwork/m/<token>.jpg),
+        which the relay can serve to viewers. Unknown ids are left out."""
+        entry = self._load(device_id)
+        if not entry or not entry.get("art_secret"):
+            return {}
+        by_id, secret = entry["by_id"], entry["art_secret"]
+        out = {}
+        for tid in track_ids:
+            track = by_id.get(tid)
+            if track is not None:
+                out[tid] = f"/artwork/m/{_album_artwork_token(secret, track)}.jpg"
+        return out
 
     def _load(self, device_id):
         with self.lock:
@@ -2199,10 +2280,10 @@ class LibraryMirror:
                 def _shelf_key(group):
                     _key, label, detail, members = group
                     if category == 1:
-                        raw_artist = _album_display_artist(members, fallback=detail)
-                        shown = album_labels.display_album(label, raw_artist)
+                        raw_artist = album_labels.to_simplified(_album_display_artist(members, fallback=detail))
+                        shown = album_labels.display_album(album_labels.to_simplified(label), raw_artist)
                         return (shown.lower(), album_labels.display_credit(raw_artist).lower())
-                    return (album_labels.display_credit(label).lower(), detail.lower())
+                    return (album_labels.display_credit(album_labels.to_simplified(label)).lower(), detail.lower())
 
                 sorted_groups = sorted(grouped.values(), key=_shelf_key)
                 start = min(offset, len(sorted_groups))
@@ -2211,12 +2292,12 @@ class LibraryMirror:
                 result_groups = []
                 for key, label, detail, members in sorted_groups[start:end]:
                     if category == 1:
-                        raw_artist = _album_display_artist(members, fallback=detail)
+                        raw_artist = album_labels.to_simplified(_album_display_artist(members, fallback=detail))
                         eff_detail = album_labels.display_credit(raw_artist)
-                        label = album_labels.display_album(label, raw_artist)
+                        label = album_labels.display_album(album_labels.to_simplified(label), raw_artist)
                     else:
                         eff_detail = detail
-                        label = album_labels.display_credit(label)
+                        label = album_labels.display_credit(album_labels.to_simplified(label))
                     item = {"id": key, "title": label, "detail": eff_detail, "count": len(members)}
                     if members:
                         first = members[0]

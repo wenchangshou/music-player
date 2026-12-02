@@ -189,8 +189,8 @@ final class NowPlayingScreen {
             sleepButton = ui.glyph("sleep", MUTED, 18, "睡眠定时", this::chooseSleep);
             top.addView(sleepButton, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         } else sleepButton = null;
-        top.addView(ui.glyph(remote ? "devices" : "more", INK, 20, remote ? "切换播放设备" : "歌曲选项", () -> {
-            if (remote) ui.remoteScreens.showDevicePicker();
+        top.addView(ui.glyph("more", INK, 20, "歌曲选项", () -> {
+            if (remote) ui.remoteScreens.remoteNowPlayingMenu();
             else if (ui.playback != null && ui.playback.current() != null) ui.catalogueScreens.trackMenu(ui.playback.current(), false);
         }), new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         ui.root.addView(top);

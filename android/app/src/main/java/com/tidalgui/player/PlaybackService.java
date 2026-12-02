@@ -1968,6 +1968,13 @@ public final class PlaybackService extends MediaSessionService {
                 .put("lyrics", track.isLocal() ? (track.payload.optString("lrc_uri").isEmpty()
                         ? (track.payload.optBoolean("lyrics_missing") ? "missing" : "none") : "saved") : "");
         if (trackNumber > 0) res.put("trackNumber", trackNumber);
+        // A song of the cloud library: viewers can read its lyrics and details from the server
+        // directly, and send it back by this id to be played from the cloud.
+        if (track.isWebdav() && MediaServerClient.isMediaServerStreamUrl(null, track.webdavUrl)) {
+            res.put("cloudId", track.id).put("source", "云端曲库");
+            String lrc = track.payload.optString("lrc_url");
+            if (!lrc.isEmpty()) res.put("lyrics", "saved");
+        }
         if (track.needsTidal()) {
             String quality = TidalClient.Collection.catalogueQuality(track.payload);
             if (!quality.isEmpty()) res.put("qualityLabel", quality);

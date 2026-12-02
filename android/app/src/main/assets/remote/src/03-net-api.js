@@ -67,7 +67,7 @@
   // 只请求一次并持久化缓存；后续直接从缓存读取，仅当设备上报的 revision / filesRevision
   // 不一致或本端执行了写操作时精准失效对应分组，消除云端重复 /api/receipt 长轮询。
   // =========================================================================
-  const CACHE_DB_NAME = "tidal_remote_cache_v3";
+  const CACHE_DB_NAME = "tidal_remote_cache_v4";
   const CACHE_STORE = "entries";
   const CACHE_REVS_KEY = "tidal_remote_revs_v1";
   const ONLINE_TTL_MS = 30 * 60 * 1000;
@@ -305,7 +305,7 @@
       const action = fields.action || "";
       if (LOCAL_READ_LIBRARY_ACTIONS.has(action)) {
         if (!filesRev) return null;
-        const libPrefix = action === "classical" ? "classical-v18|" : (fields.category === 1 ? "album-v4|" : "");
+        const libPrefix = action === "classical" ? "classical-v18|" : (fields.category === 1 ? "album-v6|" : "");
         return { ns, group: "files", rev: filesRev, ttl: 0, key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}` };
       }
       if (action === "listening-guide" && !fields.generate && !fields.job) {
@@ -387,7 +387,49 @@
     return res;
   }
 
+  // ─── Cloud library while remote-controlling a device ─────────────────────
+  // Songs of the cloud library live on this server: read them here instead of asking the device,
+  // which would only fetch them from the same server and send them back through the relay.
+  const CLOUD_READ_LIBRARY_ACTIONS = new Set(["local", "classical", "lyrics", "album-notes"]);
+  const LIBRARY_SCOPE_KEY = "listening_room_library_scope";
+  let libraryScope = (() => {
+    try { return localStorage.getItem(LIBRARY_SCOPE_KEY) === "cloud" ? "cloud" : "device"; } catch { return "device"; }
+  })();
+
+  function cloudScopeActive() {
+    return unifiedPage && central && libraryScope === "cloud";
+  }
+
+  function setLibraryScope(scope) {
+    libraryScope = scope === "cloud" ? "cloud" : "device";
+    try { localStorage.setItem(LIBRARY_SCOPE_KEY, libraryScope); } catch {}
+  }
+
+  /** Marks songs read from the server so playing them on the device streams them from the cloud. */
+  function tagCloudTracks(node) {
+    if (Array.isArray(node)) {
+      node.forEach(tagCloudTracks);
+    } else if (node && typeof node === "object") {
+      if (node.id !== undefined && node.title !== undefined) node.fromCloud = true;
+      Object.values(node).forEach(v => { if (v && typeof v === "object") tagCloudTracks(v); });
+    }
+    return node;
+  }
+
+  /** A read of the server's own library (the cloud library), regardless of the chosen output. */
+  async function callCloud(op, fields = {}) {
+    const res = await fetchJson("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op, ...fields })
+    });
+    return tagCloudTracks(res && res.result !== undefined && res.ok !== undefined ? res.result : res);
+  }
+
   async function call(op, fields = {}) {
+    if (op === "library" && cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) {
+      return callCloud(op, fields);
+    }
     let spec = classifyRemoteCache(op, fields);
     if (!spec && !lastState && typeof waitInitialState === "function"
         && (op === "queue" || op === "downloads" || op === "files" || op === "file-directory" || op === "library")) {

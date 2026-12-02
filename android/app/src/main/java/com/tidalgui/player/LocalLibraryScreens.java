@@ -46,6 +46,200 @@ final class LocalLibraryScreens {
     static final java.util.regex.Pattern YEAR_KEY = java.util.regex.Pattern.compile("(19|20)\\d{2}");
     private static final ThreadLocal<Object> NAME_LATIN = new ThreadLocal<>();
 
+    String filterGenre = "";
+    String filterCountry = "";
+    String filterArtist = "";
+    String filterDecade = "";
+
+    boolean hasFacetFilters() {
+        return !filterGenre.isEmpty() || !filterCountry.isEmpty()
+                || !filterArtist.isEmpty() || !filterDecade.isEmpty();
+    }
+
+    private boolean matchesFacetFilters(TidalClient.Track t) {
+        if (!filterGenre.isEmpty()) {
+            String g = LocalLibrary.trackGenre(t);
+            if ("__empty__".equals(filterGenre)) {
+                if (!g.isEmpty()) return false;
+            } else if (!g.equalsIgnoreCase(filterGenre)) {
+                return false;
+            }
+        }
+        if (!filterCountry.isEmpty()) {
+            if (!LocalLibrary.trackCountry(t).equalsIgnoreCase(filterCountry)) return false;
+        }
+        if (!filterArtist.isEmpty()) {
+            String target = filterArtist.toLowerCase(Locale.ROOT);
+            String a1 = t.artist == null ? "" : t.artist.toLowerCase(Locale.ROOT);
+            String a2 = t.payload == null ? "" : t.payload.optString("album_artist", "").toLowerCase(Locale.ROOT);
+            if (!a1.contains(target) && !a2.contains(target)) return false;
+        }
+        if (!filterDecade.isEmpty()) {
+            if (!LocalLibrary.trackDecade(t).equals(filterDecade)) return false;
+        }
+        return true;
+    }
+
+    private void addFacetFilterStrip(LocalLibrary library) {
+        HorizontalScrollView scroll = new HorizontalScrollView(ui);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout strip = ui.row();
+        strip.setGravity(Gravity.CENTER_VERTICAL);
+        strip.setPadding(0, ui.dp(2), 0, ui.dp(8));
+
+        strip.addView(facetChip("流派", filterGenre.isEmpty() ? "全部" : ("__empty__".equals(filterGenre) ? "未分类" : filterGenre),
+                !filterGenre.isEmpty(), () -> openFacetPicker(library, "genre", "筛选流派", filterGenre)));
+        strip.addView(facetChip("地区", filterCountry.isEmpty() ? "全部" : filterCountry,
+                !filterCountry.isEmpty(), () -> openFacetPicker(library, "country", "筛选国家/地区", filterCountry)));
+        strip.addView(facetChip("歌手", filterArtist.isEmpty() ? "全部" : filterArtist,
+                !filterArtist.isEmpty(), () -> openFacetPicker(library, "artist", "搜索或选择歌手", filterArtist)));
+        strip.addView(facetChip("年代", filterDecade.isEmpty() ? "全部" : filterDecade,
+                !filterDecade.isEmpty(), () -> openFacetPicker(library, "decade", "筛选年代", filterDecade)));
+        if (hasFacetFilters()) {
+            Button clr = ui.action("清除", "清除全部筛选", () -> {
+                filterGenre = "";
+                filterCountry = "";
+                filterArtist = "";
+                filterDecade = "";
+                ui.render();
+            });
+            clr.setTextSize(11.5f);
+            clr.setTextColor(ACCENT);
+            strip.addView(clr);
+        }
+        scroll.addView(strip);
+        ui.content.addView(scroll);
+    }
+
+    private Button facetChip(String prefix, String value, boolean active, Runnable onTap) {
+        Button btn = new Button(ui);
+        btn.setAllCaps(false);
+        btn.setSingleLine(true);
+        btn.setText(prefix + " · " + value + " ▾");
+        btn.setTextSize(11.5f);
+        btn.setTextColor(active ? BG : INK);
+        btn.setMinHeight(0);
+        btn.setMinimumHeight(ui.dp(30));
+        btn.setMinWidth(0);
+        btn.setPadding(ui.dp(10), 0, ui.dp(10), 0);
+        btn.setBackground(active ? ui.shape(ACCENT, 15) : ui.shapeWithStroke(SURFACE, RAISED, 1, 15));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, ui.dp(30));
+        lp.rightMargin = ui.dp(6);
+        btn.setLayoutParams(lp);
+        btn.setOnClickListener(v -> onTap.run());
+        return btn;
+    }
+
+    private void openFacetPicker(LocalLibrary library, String field, String title, String currentVal) {
+        List<TidalClient.Track> all = library.searchPopular("");
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, String> labels = new HashMap<>();
+        int emptyCount = 0;
+        for (TidalClient.Track t : all) {
+            if ("genre".equals(field)) {
+                String g = LocalLibrary.trackGenre(t);
+                if (g.isEmpty()) { emptyCount++; continue; }
+                String k = g.toLowerCase(Locale.ROOT);
+                counts.put(k, counts.getOrDefault(k, 0) + 1);
+                if (!labels.containsKey(k)) labels.put(k, g);
+            } else if ("country".equals(field)) {
+                String c = LocalLibrary.trackCountry(t);
+                if (c.isEmpty()) continue;
+                String k = c.toLowerCase(Locale.ROOT);
+                counts.put(k, counts.getOrDefault(k, 0) + 1);
+                if (!labels.containsKey(k)) labels.put(k, c);
+            } else if ("artist".equals(field)) {
+                String raw = t.payload.optString("album_artist", "").trim();
+                if (raw.isEmpty()) raw = t.artist == null ? "" : t.artist.trim();
+                for (String a : LocalLibrary.splitArtists(raw)) {
+                    String k = a.toLowerCase(Locale.ROOT);
+                    if (k.isEmpty()) continue;
+                    counts.put(k, counts.getOrDefault(k, 0) + 1);
+                    if (!labels.containsKey(k)) labels.put(k, a);
+                }
+            } else if ("decade".equals(field)) {
+                String d = LocalLibrary.trackDecade(t);
+                if (d.isEmpty()) continue;
+                counts.put(d, counts.getOrDefault(d, 0) + 1);
+                labels.put(d, d);
+            }
+        }
+        List<Map.Entry<String, Integer>> ranked = new ArrayList<>(counts.entrySet());
+        if ("decade".equals(field)) {
+            ranked.sort((a, b) -> b.getKey().compareTo(a.getKey()));
+        } else {
+            ranked.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+        }
+
+        List<String[]> options = new ArrayList<>();
+        options.add(new String[]{"", "全部"});
+        for (Map.Entry<String, Integer> e : ranked) {
+            String val = labels.get(e.getKey());
+            options.add(new String[]{val, val + " (" + e.getValue() + ")"});
+        }
+        if ("genre".equals(field) && emptyCount > 0) {
+            options.add(new String[]{"__empty__", "未分类流派 (" + emptyCount + ")"});
+        }
+
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(4));
+        EditText search = new EditText(ui);
+        search.setHint("输入关键词搜索" + title.replace("筛选", "") + "…");
+        search.setSingleLine(true);
+        search.setTextColor(INK);
+        search.setHintTextColor(MUTED);
+        box.addView(search);
+
+        android.widget.ListView listView = new android.widget.ListView(ui);
+        List<String[]> visible = new ArrayList<>(options);
+        List<String> visibleLabels = new ArrayList<>();
+        for (String[] o : visible) visibleLabels.add(o[1]);
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(
+                ui, android.R.layout.simple_list_item_1, visibleLabels);
+        listView.setAdapter(adapter);
+        box.addView(listView, new LinearLayout.LayoutParams(-1, ui.dp(340)));
+
+        AlertDialog dialog = new AlertDialog.Builder(ui)
+                .setTitle(title)
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .create();
+
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(android.text.Editable s) {
+                String q = s == null ? "" : s.toString().trim().toLowerCase(Locale.ROOT);
+                visible.clear();
+                visibleLabels.clear();
+                for (String[] o : options) {
+                    if (q.isEmpty() || o[0].toLowerCase(Locale.ROOT).contains(q)
+                            || o[1].toLowerCase(Locale.ROOT).contains(q)) {
+                        visible.add(o);
+                        visibleLabels.add(o[1]);
+                    }
+                }
+                if (!q.isEmpty() && visible.isEmpty()) {
+                    visible.add(new String[]{s.toString().trim(), "按「" + s.toString().trim() + "」筛选"});
+                    visibleLabels.add("按「" + s.toString().trim() + "」筛选");
+                }
+                adapter.notifyDataSetChanged();
+            }
+        });
+
+        listView.setOnItemClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= visible.size()) return;
+            String chosen = visible.get(position)[0];
+            if ("genre".equals(field)) filterGenre = chosen;
+            else if ("country".equals(field)) filterCountry = chosen;
+            else if ("artist".equals(field)) filterArtist = chosen;
+            else if ("decade".equals(field)) filterDecade = chosen;
+            dialog.dismiss();
+            ui.render();
+        });
+        dialog.show();
+    }
+
     static int displayIndexForTab(int tab) {
         return Math.max(0, Math.min(MainActivity.LIBRARY_TABS.length - 1, tab));
     }
@@ -157,17 +351,54 @@ final class LocalLibraryScreens {
                         ui.secondary("一键切到云端", () -> MediaServerClient.switchMode(ui, true))));
             }
         } else if (ui.localTab == 0) {
+            addFacetFilterStrip(library);
             int order = ui.localSort;
-            prepareTab(library, Arrays.asList("popular-songs", order), meta, () -> {
+            String fKey = filterGenre + "|" + filterCountry + "|" + filterArtist + "|" + filterDecade;
+            prepareTab(library, Arrays.asList("popular-songs", order, fKey), meta, () -> {
                 List<TidalClient.Track> tracks = library.searchPopular("");
+                if (hasFacetFilters()) {
+                    tracks.removeIf(t -> !matchesFacetFilters(t));
+                }
                 sortLocal(tracks, order);
-                return ignored -> ui.catalogueScreens.showTracks(tracks, false);
+                return ignored -> {
+                    if (hasFacetFilters()) {
+                        ui.content.addView(ui.text("筛选结果：" + tracks.size() + " 首歌曲", 12, GOLD, false));
+                    }
+                    ui.catalogueScreens.showTracks(tracks, false);
+                };
             });
         } else {
             int category = ui.localTab;
-            prepareTab(library, Arrays.asList("popular-groups", category), meta, () -> {
-                IndexedGroups groups = new IndexedGroups(library.cachedPopularGroups(category), category);
-                return toolbar -> showGroups(toolbar, groups, category);
+            if (category == 1) addFacetFilterStrip(library);
+            String fKey = category == 1 ? (filterGenre + "|" + filterCountry + "|" + filterArtist + "|" + filterDecade) : "";
+            prepareTab(library, Arrays.asList("popular-groups", category, fKey), meta, () -> {
+                List<LocalGroup> rawGroups;
+                if (category == 1 && hasFacetFilters()) {
+                    List<TidalClient.Track> filtered = library.searchPopular("");
+                    filtered.removeIf(t -> !matchesFacetFilters(t));
+                    Map<String, LocalGroup> byAlb = new LinkedHashMap<>();
+                    for (TidalClient.Track t : filtered) {
+                        LocalGroup cand = LocalLibrary.groupFor(t, 1);
+                        LocalGroup g = byAlb.get(cand.key);
+                        if (g == null) {
+                            g = cand;
+                            byAlb.put(g.key, g);
+                        }
+                        g.members.add(t);
+                    }
+                    rawGroups = new ArrayList<>(byAlb.values());
+                    java.text.Collator collator = java.text.Collator.getInstance();
+                    rawGroups.sort((a, b) -> collator.compare(a.label, b.label));
+                } else {
+                    rawGroups = library.cachedPopularGroups(category);
+                }
+                IndexedGroups groups = new IndexedGroups(rawGroups, category);
+                return toolbar -> {
+                    if (category == 1 && hasFacetFilters()) {
+                        ui.content.addView(ui.text("筛选结果：" + groups.groups.size() + " 张专辑", 12, GOLD, false));
+                    }
+                    showGroups(toolbar, groups, category);
+                };
             });
         }
     }
@@ -532,7 +763,11 @@ final class LocalLibraryScreens {
     AlbumViews.Item albumItem(LocalGroup group) {
         TidalClient.Track sample = group.members.isEmpty() ? null : group.members.get(0);
         String detail = albumArtist(group);
+        String genre = LocalLibrary.dominantField(group.members, "genre");
+        String country = LocalLibrary.dominantField(group.members, "country");
         String year = albumYear(group);
+        if (!genre.isEmpty()) detail += (detail.isEmpty() ? "" : " · ") + genre;
+        if (!country.isEmpty() && !"欧美/国际".equals(country)) detail += (detail.isEmpty() ? "" : " · ") + country;
         if (!year.isEmpty()) detail += (detail.isEmpty() ? "" : " · ") + year;
         return new AlbumViews.Item(group.label, detail,
                 sample == null ? null : image -> ui.artwork.load(image, sample, 240),
@@ -545,6 +780,30 @@ final class LocalLibraryScreens {
     }
 
     static String albumArtist(LocalGroup group) {
+        if (group.members != null && group.members.size() > 1) {
+            Map<String, Integer> counts = new LinkedHashMap<>();
+            Map<String, String> labels = new HashMap<>();
+            int total = 0;
+            for (TidalClient.Track m : group.members) {
+                String raw = m.payload.optString("album_artist", "").trim();
+                if (raw.isEmpty() && m.artist != null) raw = m.artist.trim();
+                if (raw.isEmpty()) continue;
+                String k = raw.toLowerCase(Locale.ROOT);
+                counts.put(k, counts.getOrDefault(k, 0) + 1);
+                if (!labels.containsKey(k)) labels.put(k, raw);
+                total++;
+            }
+            if (counts.size() > 1) {
+                List<Map.Entry<String, Integer>> ranked = new ArrayList<>(counts.entrySet());
+                ranked.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+                Map.Entry<String, Integer> top = ranked.get(0);
+                if (top.getValue() * 2 >= total) return labels.get(top.getKey());
+                if (ranked.size() <= 3) {
+                    return labels.get(ranked.get(0).getKey()) + " / " + labels.get(ranked.get(1).getKey());
+                }
+                return labels.get(top.getKey()) + " 等 " + ranked.size() + " 位艺人";
+            }
+        }
         String artist = group.detail;
         if (artist.isEmpty() && !group.members.isEmpty()) artist = group.members.get(0).artist;
         return artist == null ? "" : artist;

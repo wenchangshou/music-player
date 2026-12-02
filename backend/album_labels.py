@@ -4,16 +4,62 @@ Keys stay the original tag text. These names are only substituted in query
 results, so files, embedded tags, and download matching are unchanged.
 """
 
+import ctypes
 import re
 import unicodedata
 
 _SPACES = re.compile(r"\s+")
 
 
+def to_simplified(value):
+    """Fold traditional Chinese into simplified so both scripts share one name."""
+    text = str(value or "")
+    if not text or not re.search(r"[\u4e00-\u9fff]", text):
+        return text
+    try:
+        converted = _opencc_t2s(text)
+    except Exception:
+        return text
+    return converted or text
+
+
+def _opencc_t2s(text):
+    lib, handle = _opencc_state
+    if lib is None:
+        return text
+    raw = text.encode("utf-8")
+    ptr = lib.opencc_convert_utf8(handle, raw, len(raw))
+    if not ptr:
+        return text
+    try:
+        return ctypes.cast(ptr, ctypes.c_char_p).value.decode("utf-8")
+    finally:
+        lib.opencc_convert_utf8_free(ptr)
+
+
+def _load_opencc():
+    lib = ctypes.CDLL("libopencc.so.1.1")
+    lib.opencc_open.restype = ctypes.c_void_p
+    lib.opencc_open.argtypes = [ctypes.c_char_p]
+    lib.opencc_convert_utf8.restype = ctypes.c_void_p
+    lib.opencc_convert_utf8.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.opencc_convert_utf8_free.argtypes = [ctypes.c_void_p]
+    handle = lib.opencc_open(b"/usr/share/opencc/t2s.json")
+    if not handle:
+        raise OSError("opencc t2s")
+    return lib, handle
+
+
+try:
+    _opencc_state = _load_opencc()
+except Exception:
+    _opencc_state = (None, None)
+
+
 def _key(value):
     if not value:
         return ""
-    folded = unicodedata.normalize("NFKC", str(value)).strip()
+    folded = to_simplified(unicodedata.normalize("NFKC", str(value)).strip())
     return _SPACES.sub(" ", folded).lower()
 
 # Romanized credits that already have a usual Chinese name in this library.
@@ -548,8 +594,21 @@ def display_album(album, artist=""):
     album_key = _key(title)
     exact = _ALBUMS.get((artist_key, album_key)) or _BY_TITLE.get(album_key)
     if exact:
-        return exact
-    return _gloss_album(title)
+        return _with_original(exact, title)
+    return _with_original(_gloss_album(title), title)
+
+
+def _with_original(zh, original):
+    """Show Chinese first, then the stored title, when the two differ."""
+    zh = (zh or "").strip()
+    original = (original or "").strip()
+    if not zh:
+        return original
+    if not original or zh == original or original in zh:
+        return zh
+    if re.search(r"[\u4e00-\u9fff]", original) and not re.search(r"[A-Za-z]", original):
+        return original
+    return f"{zh}-{original}"
 
 
 _BY_TITLE = {
