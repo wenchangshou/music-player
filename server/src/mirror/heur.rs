@@ -1,0 +1,1637 @@
+//! Classical-music identity heuristics for mirrored libraries (from `library_mirror.py`):
+//! composer/performer detection, work/movement parsing, movement clustering, edition tokens,
+//! regional facets and artist splitting. Every function mirrors its Python original so the
+//! shelves render identically after the switch to Rust.
+
+use super::MTrack;
+use crate::labels;
+use crate::text::{self, ascii_fold, clen, cslice_from, grp, grp_name, name_key, re_match, rx};
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+// ------------------------------------------------------------------------------------------
+// Tables
+// ------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Tables {
+    composers: Vec<(String, String, Vec<String>)>,
+    performer_labels: Vec<(Vec<String>, String)>,
+    confirmed_releases: Vec<(String, i64, i64, i64, String, String)>,
+    release_cast: Vec<(String, Vec<(String, String)>)>,
+    work_cast: Vec<(String, String, Vec<(String, String)>)>,
+}
+
+static TABLES: LazyLock<Tables> =
+    LazyLock::new(|| serde_json::from_str(include_str!("../../data/mirror_tables.json")).expect("mirror tables"));
+
+pub type Pair = (String, String);
+
+pub fn composers() -> &'static [(String, String, Vec<String>)] {
+    &TABLES.composers
+}
+
+static COMPOSER_FOLDED: LazyLock<Vec<(String, String, Vec<String>)>> = LazyLock::new(|| {
+    TABLES.composers.iter().map(|(k, l, a)| (k.clone(), l.clone(), a.iter().map(|x| ascii_fold(x)).collect())).collect()
+});
+
+static PERFORMER_BY_FOLD: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    let mut m = HashMap::new();
+    for (aliases, label) in TABLES.performer_labels.iter() {
+        for a in aliases {
+            m.entry(performer_fold(a)).or_insert_with(|| label.clone());
+        }
+    }
+    m
+});
+
+// ------------------------------------------------------------------------------------------
+// Regexes
+// ------------------------------------------------------------------------------------------
+
+macro_rules! re {
+    ($name:ident, $pat:expr) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| rx($pat));
+    };
+}
+
+re!(ARTIST_SEP, r"(?i)\s*(?:~|;|；|、|\s/\s|\s+(?:feat\.?|ft\.|featuring)\s+)\s*");
+re!(CJK, r"[\x{4e00}-\x{9fff}\x{3040}-\x{30ff}\x{ac00}-\x{d7af}]");
+re!(CJK_COMMA, r"\s*[,，]\s*");
+re!(SPACES, r"\s+");
+re!(CLASSICAL_GENRE, r"(?i)古典|歌剧|室内乐|协奏曲|交响|奏鸣曲|巴洛克|classical|baroque|opera|symphon|concerto|chamber|orchestral");
+re!(CLASSICAL_CAT, r"(?i)\b(Op\.?\s?\d|BWV\s?\d|KV?\.?\s?\d{2,3}|Hob\.|RV\s?\d|HWV\s?\d|WoO\s?\d)");
+re!(CLASSICAL_CHOIR, r"(?i)Choir|Chorus|Chor\b|Singverein|合唱团");
+re!(
+    CLASSICAL_ENSEMBLE,
+    r"(?i)Orchestr|Philharmoni|Symphon|Sinfoni|Quartet|Quartett|Ensemble|Choir|Consort|Staatskapelle|交响乐团|爱乐|室内乐团|四重奏|合唱团|管弦乐团"
+);
+re!(POP_ROCK_FOLK, r"(?i)pop|rock|hip-hop|jazz|folk");
+re!(POP_ROCK, r"(?i)pop|rock|hip-hop|jazz");
+re!(WORK_COLON, r"^(.+?)\s*[:：]\s*(.+)$");
+re!(
+    WORK_ROMAN,
+    r"(?i)^(.+?)\s*[-–—]\s*((?:[IVX]+\.|No\.\s*\d+|Mov\.|Allegro|Adagio|Andante|Presto|Largo|Lento|Scherzo|Finale|Moderato|Vivace|Menuetto|Minuet|Rondo|Grave|Maestoso).*)$"
+);
+re!(
+    CONDUCTOR_HINT,
+    r"(?i)Karajan|Abbado|Bernstein|Solti|Böhm|Bohm|Furtwängler|Toscanini|Klemperer|Haitink|Rattle|Barenboim|Dudamel|Muti|Boulez|Chailly|Jansons|Nelsons|Thielemann|Gergiev|Ozawa|Mehta|Maazel|Szell|Reiner|Walter|Beecham|Barbirolli|Gardiner|Harnoncourt|Pinnock|Hogwood|Savall|Herreweghe|Suzuki|Koopman|卡拉扬|阿巴多|伯恩斯坦|索尔蒂|富特文格勒|克伦佩勒|拉特尔|巴伦博伊姆|小泽征尔"
+);
+re!(PERF_DASHES, r"[\x{2010}\x{2011}\x{2012}\x{2013}\x{2014}\x{2212}]");
+re!(COMMA_SPLIT, r"\s*,\s*");
+re!(
+    MOVEMENT_HEAD,
+    r"(?i)^(?:([IVXLCDM]{1,6})\s*[.、]\s*|第\s*([一二三四五六七八九十]{1,3}|\d{1,2})\s*乐章\s*|(?:No\.?|Mov(?:ement)?\.?)\s*(\d{1,2})\s*[.、:：\-–—]?\s*|(\d{1,2})\s*[.、]\s*)(.*)$"
+);
+re!(
+    TEMPO_START,
+    r"(?i)^(?:allegro|adagio|andante|andantino|largo|larghetto|presto|prestissimo|moderato|vivace|grave|lento|menuetto|minuet|scherzo|rondo|finale|overture|prelude|prélude|allemande|courante|corrente|sarabande|gigue|giga|gavotte|gavottes|aria|fugue|fuga|chaconne|passacaglia|pastorale|capriccio|maestoso|adagietto|menuet|menuets|minuets|bourree|bourrée|bourée|bouree|praeludium)\b"
+);
+re!(
+    WORK_FORM,
+    r"(?i)\b(symphony|concerto|sonata|quartet|quintet|suite|partita|mass|requiem|opera|oratorio|cantata|op\.?\s*\d|bwv|hwv|\brv\b|k\.?\s*\d+)\b|交响|协奏|奏鸣|组曲|弥撒|安魂|歌剧"
+);
+re!(GENERIC_DISC, r"(?i)^(cd|disc|disk)\s*\d+$|^第?\s*\d+\s*碟$");
+re!(
+    CATALOGUE_CODE,
+    r"(?i)\b(Op(?:us|\.)?\s*\d+[a-z]?(?:\s*,?\s*No\.?\s*\d+)?|BWV\s*\d+[a-z]?|KV?\.?\s*\d+[a-z]?|RV\s*\d+[a-z]?|HWV\s*\d+[a-z]?|WWV\s*\d+[a-z]?|WoO\s*\d+[a-z]?|H\.\s*\d+|S\.\s*\d{2,4}|D\.\s*\d{2,4}|[LM]\.\s*\d+|JB\s*\d+|TrV\s*\d+)\b"
+);
+re!(NO_BEFORE, r"(?i)\bno\.?\s*(\d+)\b");
+re!(LARGE_FORM, r"(?i)symphon|concerto|交响|协奏");
+re!(ACT, r"(?i)(?:,|\s|/)\s*(?:act|tableau)\s+(?:[ivx]+|\d+)\b");
+re!(PIECE_SIDE, r"(?i)^(?:no\.?\s*\d+|nocturne|etude|étude|waltz|mazurka|impromptu|polonaise|ballade|prelude|prélude)\b");
+re!(MASS_SECTION, r"(?i)\b(kyrie|gloria|credo|sanctus|benedictus|agnus|osanna|introitus|dona nobis)\b");
+re!(VARIATION_LABEL, r"(?i)^(aria\b|variation\b|variatio\b)");
+re!(VERSION_MARK, r"(?i)\((?:(?:19|20)\d{2}\s+(?:version|recording)|recorded\s+(?:19|20)\d{2})\)");
+re!(DASHED_ROMAN, r"-{2,}\s*([lLiIvVxX]{1,6})\s*[.、]\s*");
+re!(ROMAN_SUFFIX, r"^(?P<stem>.+?)\s+(?P<roman>I{1,3}|IV|VI{0,3}|IX|XI{0,3}|X)$");
+re!(NUMBERED_SECTION, r"(?i)^(spring|summer|autumn|winter|fall)\s+\d+$");
+re!(
+    COLLECTION_ALBUM,
+    r"(?i)[;&]|\s+(?:&|and|und|et)\s+|\b(?:symphonies|concertos|sonatas|quartets|preludes|nocturnes|etudes|études|retrospective|gala|recital)\b"
+);
+re!(MASS_ALBUM, r"(?i)mass|missa|requiem|弥撒|安魂");
+re!(CATALOGUE_SPAN, r"(?i)\b(?:op|bwv|kv?|rv|hwv|woo|h|s|d)\.?\s*\d+[a-z]?\s*[-–—]\s*\d+");
+re!(VARIATION_WORD, r"(?i)variation|variatio");
+re!(LEADING_COMPOSER, r"^(.{2,36}?)\s*[:：]\s+(.+)$");
+re!(LEADING_CREDIT, r"^(.{2,32}?)\s*[:：]\s+(.+)$");
+re!(LOWER_WORDS3, r"[a-z]{3,}");
+re!(ALBUM_FORMS, r"(?i)\b(symphony|symphonie|concerto|sonata|quartet|quintet|mass|missa|requiem)\b");
+re!(ALPHA5, r"[A-Za-z]{5,}");
+re!(LEAD_SEPS, r"^[\s:：\-–—/]+");
+re!(IN_WORD, r"(?i)^in\b");
+re!(INTERIOR_DANCE, r"\b(allemande|courante|corrente|sarabande|gigue|giga|menuet|minuet|bourr?ee|gavotte)\b");
+re!(OPENING_MOVEMENT, r"^(prelude|preludio|praeludium|ouverture|overture|intrada|sinfonia|toccata)\b");
+re!(ALBUM_CREDIT, r"^(.{2,40}?)\s*[:：]\s+\S");
+re!(CLEAN_ALBUM, r"^(.{2,40}?)\s*[:：]\s+(.+)$");
+re!(PARENS, r"\([^)]*\)");
+re!(NON_KEY_CHARS, r"[^a-z0-9\x{4e00}-\x{9fff}]+");
+re!(WS_DOT, r"[\s.]");
+re!(PRELUDE_FORM, r"\b(?:prelude|preludio|praeludium)\b");
+re!(FUGUE_FORM, r"\b(?:fugue|fuga)\b");
+re!(PRELUDE_START, r"^(?:prelude|preludio|praeludium)\b");
+re!(FUGUE_START, r"^(?:fugue|fuga)\b");
+re!(VARIATION_NUM, r"\b(?:variation|variatio)\s*(\d+)\b");
+re!(VARIATION_OPEN, r"^(?:aria|theme|variatio(?:n)?\s*1)\b");
+re!(COMPOSER_REST, r"^[\s:：,.\-–—]");
+re!(HIRAGANA, r"[\x{3040}-\x{30ff}]");
+re!(HANGUL, r"[\x{ac00}-\x{d7af}]");
+re!(CYRILLIC, r"[\x{0400}-\x{04ff}]");
+re!(CJK_HAN, r"[\x{4e00}-\x{9fff}]");
+re!(NORDIC_CHAR, r"[øæþðåØÆÞÐÅ]");
+re!(LATIN_CHAR, r"[A-Za-z]");
+re!(YEAR_4, r"(19\d{2}|20\d{2})");
+
+static REGION_GENRE_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    vec![
+        (rx(r"(?i)华语|国语|粤语|闽南语|台语|民乐|古风|戏曲|中国|台湾|香港|内地|港台|mandopop|cantopop|c-pop|chinese"), "华语/中国"),
+        (rx(r"(?i)日本|日系|日语|动漫|二次元|j-?pop|j-?rock|anime|japanese|city\s*pop"), "日本"),
+        (rx(r"(?i)韩国|韩语|韩剧|k-?pop|k-?indie|korean"), "韩国"),
+        (rx(r"(?i)泰国|泰语|thai(?:land)?"), "泰国"),
+        (rx(r"(?i)印度|indian|bollywood"), "印度"),
+        (rx(r"(?i)北欧|冰岛|瑞典|挪威|丹麦|芬兰|nordic|iceland|swed|norw|danish|finnish"), "北欧"),
+        (rx(r"(?i)英伦|英国|britpop|british"), "英国"),
+        (rx(r"(?i)美国|美式|americana"), "美国"),
+        (rx(r"(?i)法国|法语|chanson|french"), "法国"),
+        (rx(r"(?i)德国|德语|krautrock|german"), "德国"),
+        (rx(r"(?i)意大利|italian"), "意大利"),
+        (rx(r"(?i)西班牙|拉丁|flamenco|spanish|latin|bossa\s*nova|brazil"), "拉丁/西语"),
+        (rx(r"(?i)俄罗斯|俄语|russian"), "俄罗斯"),
+    ]
+});
+static REGION_CREDIT_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    vec![
+        (rx(r"(?i)冰岛|iceland|sigur\s*r[oó]s|bj[oö]rk|[oó]lafur\s*arnalds|m[uú]m\b"), "北欧"),
+        (rx(r"(?i)瑞典|挪威|丹麦|芬兰|r[oö]yksopp|opeth|kent\b|katatonia|wardruna|aurora\b|ef\b|pg\.lost"), "北欧"),
+        (rx(r"(?i)日本|tokyo|kyoto|osaka|japan|toe\b|mono\b|envy\b|lite\b|mouse on the keys|world'?s end girlfriend|久石让|坂本龙一|椎名林檎|宇多田光|米津玄师|中岛美雪|玉置浩二|松任谷由实"), "日本"),
+        (rx(r"(?i)韩国|seoul|korea|hyukoh|bts\b|blackpink|iu\b"), "韩国"),
+        (rx(r"[\x{3040}-\x{30ff}]"), "日本"),
+        (rx(r"[\x{ac00}-\x{d7af}]"), "韩国"),
+        (rx(r"[\x{0400}-\x{04ff}]"), "俄语/东欧"),
+    ]
+});
+
+const ROMANS: [&str; 20] = [
+    "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "xiii", "xiv", "xv", "xvi", "xvii", "xviii", "xix", "xx",
+];
+const CN_DIGITS: &str = "一二三四五六七八九十";
+
+// ------------------------------------------------------------------------------------------
+// Performers & composers
+// ------------------------------------------------------------------------------------------
+
+fn performer_fold(text: &str) -> String {
+    let t = PERF_DASHES.replace_all(text, "-");
+    let t = t.replace(['\'', '’', 'ʼ'], "");
+    ascii_fold(&t)
+}
+
+fn lookup_performer(text: &str) -> Option<String> {
+    let folded = performer_fold(text);
+    if folded.is_empty() {
+        return None;
+    }
+    PERFORMER_BY_FOLD.get(&folded).cloned()
+}
+
+/// Chinese name with the original credit kept after it.
+pub fn display_performer(name: &str) -> String {
+    let text = name.trim();
+    if text.is_empty() || CJK.is_match(text) {
+        return text.to_string();
+    }
+    if let Some(found) = lookup_performer(text) {
+        return if found == text { text.to_string() } else { format!("{found} · {text}") };
+    }
+    if text.contains(',') {
+        let parts: Vec<&str> = COMMA_SPLIT.split(text).map(str::trim).filter(|p| !p.is_empty()).collect();
+        let shown: Vec<String> = parts.iter().map(|p| display_performer(p)).collect();
+        if shown.iter().zip(parts.iter()).any(|(a, b)| a != b) {
+            return shown.join("、");
+        }
+    }
+    text.to_string()
+}
+
+pub fn match_classical_composer(text: &str) -> Option<Pair> {
+    if text.is_empty() {
+        return None;
+    }
+    let low = text.to_lowercase();
+    for (key, label, aliases) in TABLES.composers.iter() {
+        if aliases.iter().any(|a| low.contains(a.as_str())) {
+            return Some((key.clone(), label.clone()));
+        }
+    }
+    None
+}
+
+pub fn is_classical(t: &MTrack) -> bool {
+    if t.classical == 1 {
+        return true;
+    }
+    if t.classical == 0 {
+        return false;
+    }
+    let genre = &t.genre;
+    if !genre.is_empty() && CLASSICAL_GENRE.is_match(genre) {
+        return true;
+    }
+    let hay = format!("{} {}", t.title, t.album);
+    let people = format!("{} {}", t.artist, t.album_artist);
+    if CLASSICAL_CAT.is_match(&hay) {
+        return true;
+    }
+    if match_classical_composer(&format!("{people} {hay}")).is_some() && !POP_ROCK_FOLK.is_match(genre) {
+        return true;
+    }
+    if CLASSICAL_ENSEMBLE.is_match(&people) && !POP_ROCK.is_match(genre) {
+        return true;
+    }
+    false
+}
+
+// ------------------------------------------------------------------------------------------
+// Work / movement parsing
+// ------------------------------------------------------------------------------------------
+
+pub type Head = (i64, String);
+
+/// Return (index, body) when the whole title is a movement label. Index 0 is an unnumbered tempo.
+pub fn movement_head(title: &str) -> Option<Head> {
+    let text = title.trim();
+    if text.is_empty() || clen(text) > 96 || CATALOGUE_CODE.is_match(text) {
+        return None;
+    }
+    if let Some(m) = re_match(&MOVEMENT_HEAD, text) {
+        let body = grp(&m, 5).trim().to_string();
+        if WORK_FORM.is_match(&body) {
+            return None;
+        }
+        if !grp(&m, 1).is_empty() {
+            let low = grp(&m, 1).to_lowercase();
+            return ROMANS.iter().position(|r| *r == low).map(|i| (i as i64 + 1, body));
+        }
+        if !grp(&m, 2).is_empty() {
+            let token = grp(&m, 2);
+            let index = if token.chars().all(|c| c.is_ascii_digit()) {
+                token.parse().unwrap_or(0)
+            } else {
+                CN_DIGITS.chars().position(|c| token == c.to_string()).map(|i| i as i64 + 1).unwrap_or(0)
+            };
+            return if index != 0 { Some((index, body)) } else { None };
+        }
+        if !grp(&m, 3).is_empty() {
+            if IN_WORD.is_match(&body) || !TEMPO_START.is_match(&body) {
+                return None;
+            }
+            return Some((grp(&m, 3).parse().unwrap_or(0), body));
+        }
+        if !grp(&m, 4).is_empty() && TEMPO_START.is_match(&body) {
+            return Some((grp(&m, 4).parse().unwrap_or(0), body));
+        }
+        return None;
+    }
+    if TEMPO_START.is_match(text) && !WORK_FORM.is_match(text) {
+        return Some((0, text.to_string()));
+    }
+    None
+}
+
+fn movement_body(title: &str) -> String {
+    match movement_head(title) {
+        Some((_, body)) if !body.is_empty() => name_key(&body),
+        _ => name_key(title),
+    }
+}
+
+fn strip_leading_composer(title: &str) -> String {
+    let text = title.trim();
+    if let Some(m) = re_match(&LEADING_COMPOSER, text) {
+        if match_classical_composer(grp(&m, 1)).is_some() && movement_head(grp(&m, 1)).is_none() {
+            return grp(&m, 2).trim().to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// "Op. 64--l." is "Op. 64: I." when a lower-case L was substituted for I.
+fn normalize_dashed_roman(title: &str) -> String {
+    DASHED_ROMAN
+        .replace_all(title, |c: &regex::Captures| {
+            let token = c[1].to_lowercase().replace('l', "i");
+            format!(": {}. ", token.to_uppercase())
+        })
+        .into_owned()
+}
+
+/// A leading "Surname:" is the credit, not the work. "Gloria :" is a section and stays.
+fn strip_leading_credit(title: &str, names: &str) -> String {
+    let text = strip_leading_composer(title);
+    if text != title.trim() {
+        return strip_leading_credit(&text, names);
+    }
+    let Some(m) = re_match(&LEADING_CREDIT, &text) else { return text };
+    let left = grp(&m, 1).trim();
+    let right = grp(&m, 2).trim();
+    if CATALOGUE_CODE.is_match(left) || WORK_FORM.is_match(left) || movement_head(left).is_some() {
+        return text.clone();
+    }
+    let folded_left = ascii_fold(left);
+    let words: Vec<&str> = LOWER_WORDS3.find_iter(&folded_left).map(|m| m.as_str()).collect();
+    let credits = ascii_fold(names);
+    if !words.is_empty()
+        && words.len() <= 3
+        && words.iter().all(|w| rx(&format!(r"\b{}\b", text::escape(w))).is_match(&credits))
+    {
+        return right.to_string();
+    }
+    text.clone()
+}
+
+/// True when the album title names one symphony, mass or catalogued work, not a collection.
+fn album_names_one_work(album: &str) -> bool {
+    let cleaned = clean_album_title(album);
+    if cleaned.is_empty() || CATALOGUE_SPAN.is_match(&cleaned) || COLLECTION_ALBUM.is_match(&cleaned) {
+        return false;
+    }
+    if let Some((_, rest)) = cleaned.split_once(',') {
+        if match_classical_composer(rest).is_some() {
+            return false;
+        }
+    }
+    let codes = CATALOGUE_CODE.find_iter(&cleaned).count();
+    if codes > 1 {
+        return false;
+    }
+    if codes == 1 {
+        return true;
+    }
+    ALBUM_FORMS.find_iter(&cleaned).count() == 1
+}
+
+fn without_act(work: &str) -> String {
+    let replaced = ACT.replace_all(work, "");
+    let cleaned = text::strip_chars(replaced.trim(), " ,:-–—");
+    if cleaned.is_empty() {
+        work.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn shares_album_words(work: &str, album: &str) -> bool {
+    let ww: HashSet<String> = ALPHA5.find_iter(work).map(|m| m.as_str().to_lowercase()).collect();
+    let aw: HashSet<String> = ALPHA5.find_iter(album).map(|m| m.as_str().to_lowercase()).collect();
+    if ww.intersection(&aw).next().is_some() {
+        return true;
+    }
+    let stems: HashSet<String> = aw.iter().filter(|w| w.ends_with('s')).map(|w| w[..w.len() - 1].to_string()).collect();
+    ww.intersection(&stems).next().is_some()
+}
+
+/// A section, variation or mass movement joins the one work named by the album.
+fn belongs_with_album_work(work: &str, album: &str) -> bool {
+    if shares_album_words(work, album) {
+        return true;
+    }
+    if VARIATION_LABEL.is_match(work) {
+        return true;
+    }
+    MASS_ALBUM.is_match(album) && MASS_SECTION.is_match(work)
+}
+
+/// A catalogue range is a collection, so it must not identify one work. Returns the code text
+/// and its code-point span (positions refer to the span-stripped text, as in Python).
+fn catalogue_in(text: &str) -> Option<(String, usize, usize)> {
+    let stripped = CATALOGUE_SPAN.replace_all(text, " ");
+    let c = CATALOGUE_CODE.captures(&stripped)?;
+    let m0 = c.get(0)?;
+    let start = stripped[..m0.start()].chars().count();
+    let end = stripped[..m0.end()].chars().count();
+    Some((c[1].to_string(), start, end))
+}
+
+/// A section title such as 'Requiem (Introitus)' joins the single work named by the album.
+fn adopt_album_catalogue(work: &str, movement: &str, album: &str) -> (String, String) {
+    if catalogue_in(work).is_some() || CATALOGUE_SPAN.is_match(album) {
+        return (without_act(work), movement.to_string());
+    }
+    let codes: Vec<regex::Captures> = CATALOGUE_CODE.captures_iter(album).collect();
+    if codes.len() != 1 || !belongs_with_album_work(work, album) {
+        return (without_act(work), movement.to_string());
+    }
+    let mut cleaned = clean_album_title(album);
+    if !CATALOGUE_CODE.is_match(&cleaned) {
+        cleaned = format!("{}, {}", work, &codes[0][1]);
+    }
+    let section = if !movement.is_empty() && movement != cleaned { movement.to_string() } else { work.to_string() };
+    (without_act(&cleaned), section)
+}
+
+pub fn parse_work_movement(title: &str, album: &str, work_tag: &str, part_tag: &str, names: &str) -> (String, String) {
+    let tagged = work_tag.trim();
+    if !tagged.is_empty() && movement_head(tagged).is_none() {
+        let mut movement = part_tag.trim().to_string();
+        if movement.is_empty() {
+            let stripped = title;
+            if stripped.to_lowercase().starts_with(&tagged.to_lowercase()) && clen(stripped) > clen(tagged) {
+                movement = LEAD_SEPS.replace(cslice_from(stripped, clen(tagged)), "").trim().to_string();
+            } else if !stripped.is_empty() && stripped.to_lowercase() != tagged.to_lowercase() {
+                movement = stripped.to_string();
+            }
+        }
+        let mv = if movement.is_empty() { title.to_string() } else { movement };
+        return adopt_album_catalogue(tagged, &mv, album);
+    }
+    let raw = normalize_dashed_roman(title.trim());
+    let t = strip_leading_credit(&raw, names);
+    // "II. Adagio - Presto" is one movement. The dash is inside the tempo, not a work separator.
+    if movement_head(&t).is_some() {
+        return (t.clone(), t);
+    }
+    if let Some(m) = re_match(&WORK_COLON, &t) {
+        if clen(grp(&m, 1).trim()) >= 3 {
+            let left = grp(&m, 1).trim().to_string();
+            let right = grp(&m, 2).trim().to_string();
+            // "Nocturnes, Op. 27: No. 1" is one piece. "Book 1: Prelude … BWV 846" is that prelude.
+            if PIECE_SIDE.is_match(&right) && !CATALOGUE_CODE.is_match(&right) {
+                let head = movement_head(&right);
+                let piece = match &head {
+                    None => true,
+                    Some((_, body)) => !body.is_empty() && IN_WORD.is_match(body),
+                };
+                if piece {
+                    return adopt_album_catalogue(&t, &t, album);
+                }
+            }
+            if CATALOGUE_CODE.is_match(&right) && !CATALOGUE_CODE.is_match(&left) {
+                return parse_work_movement(&right, album, "", "", names);
+            }
+            // "Gloria : Quoniam…" is a section of the mass named by the album.
+            return adopt_album_catalogue(&left, &right, album);
+        }
+    }
+    if let Some(m) = re_match(&WORK_ROMAN, &t) {
+        if clen(grp(&m, 1).trim()) >= 3 {
+            return (grp(&m, 1).trim().to_string(), grp(&m, 2).trim().to_string());
+        }
+    }
+    let work = if !t.is_empty() {
+        t.clone()
+    } else if !album.is_empty() {
+        album.to_string()
+    } else {
+        "未知作品".to_string()
+    };
+    adopt_album_catalogue(&work, &t, album)
+}
+
+/// A new dance cycle starts when an opening movement returns after later dances.
+fn opens_new_cycle(body: &str, current: &[&Prep]) -> bool {
+    if current.is_empty() {
+        return false;
+    }
+    let folded = ascii_fold(body);
+    if ["fugue", "fuga", "赋格"].iter().any(|w| folded.contains(w)) {
+        return false;
+    }
+    if !OPENING_MOVEMENT.is_match(&folded) {
+        return false;
+    }
+    current
+        .iter()
+        .any(|item| INTERIOR_DANCE.is_match(&ascii_fold(item.head.as_ref().map(|h| h.1.as_str()).unwrap_or(""))))
+}
+
+/// 'Brahms : The Four Symphonies' names Brahms. A name merely inside the title does not.
+fn album_composer_credit(album: &str) -> Option<Pair> {
+    let m = re_match(&ALBUM_CREDIT, album.trim())?;
+    let named = composers_named(grp(&m, 1));
+    if named.len() == 1 {
+        Some(named[0].clone())
+    } else {
+        None
+    }
+}
+
+pub fn clean_album_title(album: &str) -> String {
+    let mut text = album.trim().to_string();
+    if let Some(m) = re_match(&CLEAN_ALBUM, &text) {
+        if match_classical_composer(grp(&m, 1)).is_some() {
+            text = grp(&m, 2).trim().to_string();
+        }
+    }
+    let folded = ascii_fold(&text);
+    for (_, _, tokens) in COMPOSER_FOLDED.iter() {
+        if tokens.contains(&folded) {
+            return String::new();
+        }
+    }
+    text
+}
+
+fn season_name(titles: &[&str]) -> Option<&'static str> {
+    if titles.len() < 3 {
+        return None;
+    }
+    let (first, second, third) = (movement_body(titles[0]), movement_body(titles[1]), movement_body(titles[2]));
+    if first == "allegro" && second.starts_with("largo") && third.contains("pastorale") {
+        return Some("春 · La Primavera, RV 269");
+    }
+    if first.contains("non molto") && second.starts_with("adagio") && third.contains("presto") {
+        return Some("夏 · L'estate, RV 315");
+    }
+    if first == "allegro" && second.contains("adagio molto") && third == "allegro" {
+        return Some("秋 · L'autunno, RV 293");
+    }
+    if first.contains("non molto") && second.starts_with("largo") && third == "allegro" {
+        return Some("冬 · L'inverno, RV 297");
+    }
+    None
+}
+
+fn capriccio_name(titles: &[&str]) -> Option<&'static str> {
+    titles.iter().any(|t| movement_body(t).contains("capriccio")).then_some("随想协奏曲")
+}
+
+pub fn work_key(composer_key: &str, title: &str, album: &str, ordinal: usize, disambiguate: bool) -> String {
+    let comp = if composer_key.is_empty() { "unknown" } else { composer_key };
+    let probe = if comp == "unknown" { "work" } else { comp };
+    let clean = title.trim();
+    let mut key = match catalogue_in(clean) {
+        Some((code_txt, start, end)) if probe != "unknown" => {
+            let mut code = WS_DOT.replace_all(&code_txt.to_lowercase(), "").replace(',', "#");
+            let digit_at = |s: &str, i: usize| s.chars().nth(i).map(|c| c.is_ascii_digit()).unwrap_or(false);
+            if code.starts_with("kv") && clen(&code) > 2 && digit_at(&code, 2) {
+                code = format!("k{}", &code[2..]);
+            }
+            if code.starts_with("opus") && clen(&code) > 4 && digit_at(&code, 4) {
+                code = format!("op{}", &code[4..]);
+            }
+            let mut sub = String::new();
+            if !code.contains("no") && !LARGE_FORM.is_match(clean) {
+                let before = text::cslice_to(clean, start);
+                let after = cslice_from(clean, end);
+                let number = NO_BEFORE.captures(before).or_else(|| NO_BEFORE.captures(after));
+                if let Some(n) = number {
+                    sub = format!("#no{}", &n[1]);
+                }
+            }
+            format!("{probe}::cat:{code}{sub}")
+        }
+        _ => {
+            let norm = name_key(&PARENS.replace_all(clean, " "));
+            let norm = NON_KEY_CHARS.replace_all(&norm, " ");
+            let mut norm = SPACES.replace_all(&norm, " ").trim().to_string();
+            if norm.is_empty() {
+                norm = crate::util::sha1_hex(clean.as_bytes())[..10].to_string();
+            }
+            format!("{probe}::title:{norm}")
+        }
+    };
+    if disambiguate {
+        key = format!("{key}\0{}#{ordinal}", name_key(album));
+    }
+    if comp == "unknown" {
+        if let Some(sep) = key.find("::") {
+            key = format!("unknown{}", &key[sep..]);
+        }
+    }
+    key
+}
+
+// ------------------------------------------------------------------------------------------
+// Identity resolution
+// ------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Prep {
+    pub index: usize,
+    pub work: String,
+    pub movement: String,
+    pub head: Option<Head>,
+    pub only: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub work: String,
+    pub movement: String,
+    pub key: String,
+    pub composer: Option<Pair>,
+    pub performers: Option<Vec<(String, String)>>,
+}
+
+pub type Hints = HashMap<i64, Pair>;
+
+fn disc_or_1(t: &MTrack) -> i64 {
+    if t.disc_number != 0 {
+        t.disc_number
+    } else {
+        1
+    }
+}
+
+fn track_or_big(t: &MTrack) -> i64 {
+    if t.track_number != 0 {
+        t.track_number
+    } else {
+        1_000_000_000
+    }
+}
+
+fn album_artist_key(t: &MTrack) -> String {
+    format!("{}\0{}", name_key(&t.album), name_key(&t.album_artist))
+}
+
+/// The recital 'Firedove' also contains a piece called Firedove. The prelude pair is not that piece.
+fn album_title_is_also_a_piece(tracks: &[&MTrack], prepared: &[Prep], sample: &MTrack) -> bool {
+    let album = name_key(&clean_album_title(&sample.album));
+    if album.is_empty() {
+        return false;
+    }
+    let sa = name_key(&sample.album);
+    let saa = name_key(&sample.album_artist);
+    prepared.iter().any(|item| {
+        let t = tracks[item.index];
+        name_key(&t.album) == sa && name_key(&t.album_artist) == saa && name_key(&t.title) == album
+    })
+}
+
+/// A track exported without a composer tag keeps the composer of the same work beside it.
+fn fill_missing_composer(tracks: &[&MTrack], prepared: &[Prep], hints: &mut Hints) {
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (pi, item) in prepared.iter().enumerate() {
+        let k = (name_key(&tracks[item.index].album), name_key(&item.work));
+        if !groups.contains_key(&k) {
+            order.push(k.clone());
+        }
+        groups.entry(k).or_default().push(pi);
+    }
+    for k in order {
+        let items = &groups[&k];
+        let known: Vec<String> = items
+            .iter()
+            .filter_map(|pi| composers_named(&tracks[prepared[*pi].index].composer).first().map(|p| p.0.clone()))
+            .collect();
+        let uniq: HashSet<&String> = known.iter().collect();
+        if uniq.len() != 1 {
+            continue;
+        }
+        let hint_key = &known[0];
+        let Some(hint) = TABLES.composers.iter().find(|c| &c.0 == hint_key) else { continue };
+        for pi in items {
+            let t = tracks[prepared[*pi].index];
+            if composers_named(&t.composer).is_empty() {
+                hints.insert(t.id, (hint.0.clone(), hint.1.clone()));
+            }
+        }
+    }
+}
+
+/// Cues on an album that names exactly one work belong to that work.
+fn claim_single_work_albums(tracks: &[&MTrack], prepared: &mut [Prep]) {
+    for item in prepared.iter_mut() {
+        let t = tracks[item.index];
+        if !album_names_one_work(&t.album) || catalogue_in(&item.work).is_some() {
+            continue;
+        }
+        let cleaned = clean_album_title(&t.album);
+        if cleaned.is_empty() {
+            continue;
+        }
+        item.work = without_act(&cleaned);
+        if !t.title.is_empty() {
+            item.movement = t.title.clone();
+        }
+        item.only = false;
+        item.head = None;
+    }
+}
+
+/// "Street Song I/II/III", and "Spring 1 … Winter 3", are one work's sections.
+fn join_shared_sections(tracks: &[&MTrack], prepared: &mut [Prep]) {
+    let mut roman_order = Vec::new();
+    let mut roman_groups: HashMap<(String, String, String), Vec<usize>> = HashMap::new();
+    let mut numbered_order = Vec::new();
+    let mut numbered: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (pi, item) in prepared.iter().enumerate() {
+        let t = tracks[item.index];
+        let album = name_key(&t.album);
+        let artist = name_key(&t.album_artist);
+        let work = item.work.trim();
+        if let Some(m) = ROMAN_SUFFIX.captures(work) {
+            if catalogue_in(work).is_none() && movement_head(work).is_none() {
+                let k = (album.clone(), artist.clone(), name_key(grp_name(&m, "stem")));
+                if !roman_groups.contains_key(&k) {
+                    roman_order.push(k.clone());
+                }
+                roman_groups.entry(k).or_default().push(pi);
+            }
+        }
+        if NUMBERED_SECTION.is_match(work) {
+            let k = (album, artist);
+            if !numbered.contains_key(&k) {
+                numbered_order.push(k.clone());
+            }
+            numbered.entry(k).or_default().push(pi);
+        }
+    }
+    for k in roman_order {
+        let mut items = roman_groups[&k].clone();
+        if items.len() < 2 {
+            continue;
+        }
+        items.sort_by_key(|pi| {
+            let t = tracks[prepared[*pi].index];
+            (disc_or_1(t), track_or_big(t))
+        });
+        let discs: HashSet<i64> = items.iter().map(|pi| disc_or_1(tracks[prepared[*pi].index])).collect();
+        let numbers: Vec<i64> = items.iter().map(|pi| tracks[prepared[*pi].index].track_number).collect();
+        let contiguous = discs.len() == 1 && numbers.iter().enumerate().all(|(i, n)| *n == numbers[0] + i as i64);
+        if !contiguous {
+            continue;
+        }
+        let first_work = prepared[items[0]].work.trim().to_string();
+        let stem = ROMAN_SUFFIX.captures(&first_work).map(|m| grp_name(&m, "stem").trim().to_string()).unwrap_or_default();
+        for pi in items {
+            let title = tracks[prepared[pi].index].title.clone();
+            let item = &mut prepared[pi];
+            item.work = stem.clone();
+            if !title.is_empty() {
+                item.movement = title;
+            }
+            item.only = false;
+            item.head = None;
+        }
+    }
+    for k in numbered_order {
+        let items = numbered[&k].clone();
+        if items.len() < 4 {
+            continue;
+        }
+        let cleaned = clean_album_title(&tracks[prepared[items[0]].index].album);
+        if cleaned.is_empty() {
+            continue;
+        }
+        for pi in items {
+            let title = tracks[prepared[pi].index].title.clone();
+            let item = &mut prepared[pi];
+            item.work = cleaned.clone();
+            if !title.is_empty() {
+                item.movement = title;
+            }
+            item.only = false;
+            item.head = None;
+        }
+    }
+}
+
+fn form_flags(text: &str) -> (bool, bool) {
+    let folded = ascii_fold(text);
+    (PRELUDE_FORM.is_match(&folded), FUGUE_FORM.is_match(&folded) || text.contains("赋格"))
+}
+
+fn is_prelude_fugue_pair(body: &str, other: &str) -> bool {
+    let (lp, lf) = form_flags(body);
+    let (rp, rf) = form_flags(other);
+    (lp && !lf && rf) || (lf && !lp && rp)
+}
+
+/// A bare Prelude inherits the BWV of the Fugue beside it, and the reverse.
+fn inherit_catalogue_partner(tracks: &[&MTrack], prepared: &mut [Prep]) {
+    let mut order = Vec::new();
+    let mut by_album: HashMap<String, Vec<usize>> = HashMap::new();
+    for (pi, item) in prepared.iter().enumerate() {
+        let k = album_artist_key(tracks[item.index]);
+        if !by_album.contains_key(&k) {
+            order.push(k.clone());
+        }
+        by_album.entry(k).or_default().push(pi);
+    }
+    for k in order {
+        let mut items = by_album[&k].clone();
+        items.sort_by_key(|pi| {
+            let it = &prepared[*pi];
+            let t = tracks[it.index];
+            (disc_or_1(t), track_or_big(t), it.index)
+        });
+        for idx in 0..items.len() {
+            let pi = items[idx];
+            {
+                let item = &prepared[pi];
+                if !item.only || !matches!(item.head, Some((0, _))) {
+                    continue;
+                }
+            }
+            let mut neighbors = Vec::new();
+            if idx + 1 < items.len() {
+                neighbors.push(items[idx + 1]);
+            }
+            if idx > 0 {
+                neighbors.push(items[idx - 1]);
+            }
+            for ni in neighbors {
+                let (n_only, n_work) = (prepared[ni].only, prepared[ni].work.clone());
+                if n_only || catalogue_in(&n_work).is_none() {
+                    continue;
+                }
+                let body_raw = prepared[pi].head.as_ref().map(|h| h.1.clone()).unwrap_or_default();
+                if !is_prelude_fugue_pair(&body_raw, &n_work) {
+                    continue;
+                }
+                let mut work = n_work.clone();
+                let body = ascii_fold(&body_raw);
+                if PRELUDE_START.is_match(&body) && FUGUE_START.is_match(&ascii_fold(&work)) {
+                    work = format!("Prelude and {work}");
+                    prepared[ni].work = work.clone();
+                }
+                let title = tracks[prepared[pi].index].title.clone();
+                let item = &mut prepared[pi];
+                item.work = work;
+                if !title.is_empty() {
+                    item.movement = title;
+                }
+                item.only = false;
+                item.head = None;
+                break;
+            }
+        }
+    }
+}
+
+/// Give every track a work title. Movement-only titles are regrouped by album order.
+pub fn resolve_classical_identities(tracks: &[&MTrack], hints: &mut Hints) -> HashMap<i64, Resolved> {
+    let mut prepared: Vec<Prep> = Vec::with_capacity(tracks.len());
+    for (index, t) in tracks.iter().enumerate() {
+        let title = t.title.trim().to_string();
+        let mut work_tag = t.work.trim().to_string();
+        if movement_head(&work_tag).is_some() && clen(&work_tag) < 48 {
+            work_tag.clear();
+        }
+        let names = format!("{} {} {}", t.composer, t.artist, t.album_artist);
+        let (work, movement) = parse_work_movement(&title, &t.album, &work_tag, &t.part, &names);
+        let head = if work_tag.is_empty() && work == title { movement_head(&title) } else { None };
+        prepared.push(Prep {
+            index,
+            only: head.is_some(),
+            head,
+            movement: if movement.is_empty() { title.clone() } else { movement },
+            work,
+        });
+    }
+    inherit_catalogue_partner(tracks, &mut prepared);
+    claim_single_work_albums(tracks, &mut prepared);
+    join_shared_sections(tracks, &mut prepared);
+    fill_missing_composer(tracks, &prepared, hints);
+
+    let mut disc_order = Vec::new();
+    let mut by_disc: HashMap<String, Vec<usize>> = HashMap::new();
+    for (pi, item) in prepared.iter().enumerate() {
+        if !item.only {
+            continue;
+        }
+        let k = album_artist_key(tracks[item.index]);
+        if !by_disc.contains_key(&k) {
+            disc_order.push(k.clone());
+        }
+        by_disc.entry(k).or_default().push(pi);
+    }
+    let mut album_order = Vec::new();
+    let mut by_album: HashMap<String, Vec<Vec<usize>>> = HashMap::new();
+    for k in disc_order {
+        let mut items = by_disc[&k].clone();
+        items.sort_by_key(|pi| {
+            let it = &prepared[*pi];
+            let t = tracks[it.index];
+            (disc_or_1(t), track_or_big(t), it.index)
+        });
+        let mut clusters: Vec<Vec<usize>> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+        let mut last = 0;
+        for pi in items {
+            let (index, body) = prepared[pi].head.clone().unwrap_or((0, String::new()));
+            let numbered_restart = index > 0 && last > 0 && index <= last;
+            let cur_refs: Vec<&Prep> = current.iter().map(|c| &prepared[*c]).collect();
+            if !current.is_empty() && (numbered_restart || opens_new_cycle(&body, &cur_refs)) {
+                clusters.push(std::mem::take(&mut current));
+                last = 0;
+            }
+            current.push(pi);
+            if index > 0 {
+                last = index;
+            }
+        }
+        if !current.is_empty() {
+            clusters.push(current);
+        }
+        if clusters.is_empty() {
+            continue;
+        }
+        let ak = album_artist_key(tracks[prepared[clusters[0][0]].index]);
+        if !by_album.contains_key(&ak) {
+            album_order.push(ak.clone());
+        }
+        by_album.entry(ak).or_default().extend(clusters);
+    }
+
+    let mut resolved: HashMap<i64, Resolved> = HashMap::new();
+    for item in prepared.iter() {
+        if item.only {
+            continue;
+        }
+        let t = tracks[item.index];
+        let (ck, _) = extract_composer(t, hints);
+        resolved.insert(
+            t.id,
+            Resolved {
+                work: item.work.clone(),
+                movement: item.movement.clone(),
+                key: work_key(&ck, &item.work, "", 0, false),
+                composer: None,
+                performers: None,
+            },
+        );
+    }
+
+    for ak in album_order {
+        let mut clusters = by_album.remove(&ak).unwrap_or_default();
+        clusters.sort_by_key(|c| {
+            let it = &prepared[c[0]];
+            let t = tracks[it.index];
+            (disc_or_1(t), track_or_big(t), it.index)
+        });
+        let total = clusters.len();
+        for (i, cluster) in clusters.iter().enumerate() {
+            let ordinal = i + 1;
+            let titles: Vec<&str> = cluster.iter().map(|pi| tracks[prepared[*pi].index].title.as_str()).collect();
+            let first = tracks[prepared[cluster[0]].index];
+            let subtitle = first.disc_subtitle.trim();
+            let generic_sub =
+                subtitle.is_empty() || GENERIC_DISC.is_match(subtitle) || subtitle.to_lowercase() == first.album.trim().to_lowercase();
+            let season = season_name(&titles);
+            let album = clean_album_title(&first.album);
+            let mut disambiguate = false;
+            let title: String = if let Some(s) = season {
+                s.to_string()
+            } else if !generic_sub {
+                subtitle.to_string()
+            } else if total == 1
+                && !album.is_empty()
+                && !COLLECTION_ALBUM.is_match(&album)
+                && !album_title_is_also_a_piece(tracks, &prepared, first)
+            {
+                album.clone()
+            } else if let Some(c) = capriccio_name(&titles) {
+                disambiguate = true;
+                c.to_string()
+            } else if !album.is_empty() {
+                disambiguate = true;
+                format!("{album} · 第{ordinal}部")
+            } else {
+                disambiguate = true;
+                format!("第{ordinal}部")
+            };
+            let composer: Option<Pair> = season.map(|_| ("vivaldi".to_string(), "维瓦尔第 · Antonio Vivaldi".to_string()));
+            let comp_key = match &composer {
+                Some(c) => c.0.clone(),
+                None => extract_composer(first, hints).0,
+            };
+            let key = work_key(&comp_key, &title, &first.album, ordinal, disambiguate);
+            for pi in cluster {
+                let it = &prepared[*pi];
+                let t = tracks[it.index];
+                resolved.insert(
+                    t.id,
+                    Resolved {
+                        work: title.clone(),
+                        movement: if t.title.is_empty() { it.movement.clone() } else { t.title.clone() },
+                        key: key.clone(),
+                        composer: composer.clone(),
+                        performers: None,
+                    },
+                );
+            }
+        }
+    }
+    apply_confirmed_releases(tracks, &mut resolved);
+    resolved
+}
+
+fn composer_pair(key: &str) -> Pair {
+    for (k, l, _) in TABLES.composers.iter() {
+        if k == key {
+            return (k.clone(), l.clone());
+        }
+    }
+    (key.to_string(), key.to_string())
+}
+
+fn apply_confirmed_releases(tracks: &[&MTrack], resolved: &mut HashMap<i64, Resolved>) {
+    let mut table: HashMap<String, Vec<&(String, i64, i64, i64, String, String)>> = HashMap::new();
+    for r in TABLES.confirmed_releases.iter() {
+        table.entry(name_key(&r.0)).or_default().push(r);
+    }
+    for t in tracks {
+        let Some(ranges) = table.get(&name_key(&t.album)) else { continue };
+        let disc = if t.disc_number != 0 { t.disc_number } else { 1 };
+        let number = t.track_number;
+        for (_, spec_disc, start, end, composer, work) in ranges.iter().map(|r| (&r.0, r.1, r.2, r.3, &r.4, &r.5)) {
+            if disc == spec_disc && start <= number && number <= end {
+                let (ck, cl) = composer_pair(composer);
+                let album_nk = name_key(&t.album);
+                let mut cast: Vec<(String, String)> = Vec::new();
+                for (album, people) in TABLES.release_cast.iter() {
+                    if name_key(album) == album_nk {
+                        cast.extend(people.iter().cloned());
+                    }
+                }
+                for (album, titled, people) in TABLES.work_cast.iter() {
+                    if titled == work && name_key(album) == album_nk {
+                        cast.extend(people.iter().cloned());
+                    }
+                }
+                resolved.insert(
+                    t.id,
+                    Resolved {
+                        work: work.clone(),
+                        movement: t.title.clone(),
+                        key: work_key(&ck, work, "", 0, false),
+                        composer: Some((ck, cl)),
+                        performers: Some(cast),
+                    },
+                );
+                break;
+            }
+        }
+    }
+}
+
+pub type Credit = (String, String, String);
+
+/// Release credits lead. A name already on the release is not repeated from the file.
+pub fn merge_performers(tagged: Vec<Credit>, confirmed: Option<&Vec<(String, String)>>) -> Vec<Credit> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (name, role) in confirmed.into_iter().flatten() {
+        let key = name_key(name);
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.insert(key.clone());
+        out.push((key, name.clone(), role.clone()));
+    }
+    for item in tagged {
+        if seen.contains(&item.0) {
+            continue;
+        }
+        seen.insert(item.0.clone());
+        out.push(item);
+    }
+    out
+}
+
+pub fn performer_line(credits: &[Credit]) -> String {
+    let names: Vec<String> = credits.iter().map(|(_, n, _)| display_performer(n)).collect();
+    if names.len() > 8 {
+        return format!("{} 等", names[..8].join(" · "));
+    }
+    names.join(" · ")
+}
+
+fn version_label(title: &str) -> String {
+    match VERSION_MARK.find(title) {
+        Some(m) => SPACES.replace_all(&m.as_str().to_lowercase(), " ").into_owned(),
+        None => String::new(),
+    }
+}
+
+/// A variation set that starts again inside one album is another performance.
+fn variation_cycles(group: &[&MTrack]) -> Vec<usize> {
+    let album = &group[0].album;
+    let sample = group.iter().take(12).map(|t| t.title.as_str()).collect::<Vec<_>>().join(" ");
+    if !VARIATION_WORD.is_match(album) && !VARIATION_WORD.is_match(&sample) {
+        return vec![1; group.len()];
+    }
+    let mut cycles = Vec::with_capacity(group.len());
+    let mut cycle = 1;
+    let mut seen_interior = false;
+    for t in group {
+        let title = ascii_fold(&t.title);
+        let number = VARIATION_NUM.captures(&title).and_then(|c| c[1].parse::<i64>().ok());
+        let interior = title.contains("da capo") || number.map(|n| n > 1).unwrap_or(false);
+        let opening = !title.contains("da capo") && VARIATION_OPEN.is_match(&title);
+        if opening && seen_interior {
+            cycle += 1;
+            seen_interior = false;
+        }
+        cycles.push(cycle);
+        if interior {
+            seen_interior = true;
+        }
+    }
+    cycles
+}
+
+/// A second complete performance in one album stays separate from the first.
+pub fn performance_tokens(tracks: &[&MTrack]) -> HashMap<i64, String> {
+    let mut order = Vec::new();
+    let mut groups: HashMap<String, Vec<&MTrack>> = HashMap::new();
+    for t in tracks {
+        let k = name_key(&t.album);
+        if !groups.contains_key(&k) {
+            order.push(k.clone());
+        }
+        groups.entry(k).or_default().push(t);
+    }
+    let mut tokens = HashMap::new();
+    for k in order {
+        let mut group = groups.remove(&k).unwrap_or_default();
+        group.sort_by_key(|t| (disc_or_1(t), track_or_big(t), t.id));
+        let cycles = variation_cycles(&group);
+        let mut labels: Vec<String> = group.iter().map(|t| version_label(&t.title)).collect();
+        let mut positions: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (i, t) in group.iter().enumerate() {
+            positions.entry((disc_or_1(t), t.track_number)).or_default().push(i);
+        }
+        for idxs in positions.values() {
+            if idxs.len() < 2 {
+                continue;
+            }
+            if idxs.iter().any(|i| !labels[*i].is_empty()) && idxs.iter().any(|i| labels[*i].is_empty()) {
+                for i in idxs {
+                    if labels[*i].is_empty() {
+                        labels[*i] = "plain".into();
+                    }
+                }
+            }
+        }
+        let uniq: BTreeSet<usize> = cycles.iter().cloned().collect();
+        for cycle in uniq {
+            let idxs: Vec<usize> = cycles.iter().enumerate().filter(|(_, c)| **c == cycle).map(|(i, _)| i).collect();
+            let same_disc = |a: usize, b: usize| disc_or_1(group[a]) == disc_or_1(group[b]);
+            if idxs.len() >= 2 {
+                for pos in (0..idxs.len() - 1).rev() {
+                    let (cur, nxt) = (idxs[pos], idxs[pos + 1]);
+                    if same_disc(cur, nxt) && labels[cur].is_empty() && !labels[nxt].is_empty() {
+                        labels[cur] = labels[nxt].clone();
+                    }
+                }
+            }
+            for pos in 1..idxs.len() {
+                let (cur, prev) = (idxs[pos], idxs[pos - 1]);
+                if same_disc(cur, prev) && labels[cur].is_empty() && !labels[prev].is_empty() {
+                    labels[cur] = labels[prev].clone();
+                }
+            }
+        }
+        let repeated = cycles.iter().max().map(|m| *m > 1).unwrap_or(false);
+        for ((t, label), cycle) in group.iter().zip(labels.iter()).zip(cycles.iter()) {
+            let mut token = label.clone();
+            if repeated {
+                token = if !label.is_empty() { format!("{label}\0cycle{cycle}") } else { format!("cycle{cycle}") };
+            }
+            if !token.is_empty() {
+                tokens.insert(t.id, token);
+            }
+        }
+    }
+    tokens
+}
+
+/// A composer credit leads the title. A surname inside the sentence does not.
+fn composer_credit_in_text(text: &str) -> Option<Pair> {
+    let raw = text.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let folded = ascii_fold(raw);
+    let mut best: Option<(usize, &String, &String)> = None;
+    for (key, label, tokens) in COMPOSER_FOLDED.iter() {
+        for token in tokens {
+            let tl = clen(token);
+            if token.is_empty() || best.map(|b| tl <= b.0).unwrap_or(false) {
+                continue;
+            }
+            if folded == *token {
+                best = Some((tl, key, label));
+                continue;
+            }
+            if !folded.starts_with(token.as_str()) {
+                continue;
+            }
+            let rest = &folded[token.len()..];
+            let first = rest.chars().next();
+            if rest.is_empty() || first.map(|c| c.is_alphabetic()).unwrap_or(false) || !COMPOSER_REST.is_match(rest) {
+                continue;
+            }
+            best = Some((tl, key, label));
+        }
+    }
+    best.map(|b| (b.1.clone(), b.2.clone()))
+}
+
+pub fn composers_named(text: &str) -> Vec<Pair> {
+    let mut found: Vec<Pair> = Vec::new();
+    let low = text.to_lowercase();
+    if low.is_empty() {
+        return found;
+    }
+    for (key, label, aliases) in TABLES.composers.iter() {
+        if aliases.iter().any(|a| low.contains(a.as_str())) && !found.iter().any(|f| &f.0 == key) {
+            found.push((key.clone(), label.clone()));
+        }
+    }
+    found
+}
+
+/// The composer written on the track beats a different name merely mentioned by the album.
+pub fn extract_composer(t: &MTrack, hints: &Hints) -> Pair {
+    let tagged = t.composer.trim();
+    let mut titled = None;
+    for field in [&t.title, &t.work] {
+        titled = composer_credit_in_text(field);
+        if titled.is_some() {
+            break;
+        }
+    }
+    let album_named = composers_named(&t.album);
+    let album_hit = if album_named.len() == 1 && !COLLECTION_ALBUM.is_match(&t.album) { Some(album_named[0].clone()) } else { None };
+    if let Some(hint) = hints.get(&t.id) {
+        if tagged.is_empty() && titled.is_none() {
+            return hint.clone();
+        }
+    }
+    if !tagged.is_empty() {
+        let named = composers_named(tagged);
+        if named.len() > 1 && titled.is_none() {
+            let joined = named.iter().map(|(_, l)| l.split(" · ").next().unwrap_or("").to_string()).collect::<Vec<_>>().join("、");
+            return (named[0].0.clone(), joined);
+        }
+        if let Some(first) = named.first() {
+            if let Some(tt) = &titled {
+                if tt.0 != first.0 {
+                    return tt.clone();
+                }
+            }
+            return first.clone();
+        }
+        if let Some(tt) = titled {
+            return tt;
+        }
+        if let Some(a) = album_hit {
+            return a;
+        }
+        let head = split_artists(tagged);
+        let name = head.first().cloned().unwrap_or_else(|| tagged.to_string());
+        let k = name_key(&name);
+        return (if k.is_empty() { "unknown".into() } else { k }, name);
+    }
+    if let Some(tt) = titled {
+        return tt;
+    }
+    let artist_named = composers_named(&t.album_artist);
+    if let Some(a) = &album_hit {
+        if artist_named.len() == 1 && artist_named[0].0 != a.0 {
+            return artist_named[0].clone();
+        }
+        return a.clone();
+    }
+    for field in [&t.album_artist, &t.artist] {
+        if let Some(n) = composers_named(field).into_iter().next() {
+            return n;
+        }
+    }
+    if let Some(credit) = album_composer_credit(&t.album) {
+        if artist_named.len() == 1 && artist_named[0].0 != credit.0 {
+            return artist_named[0].clone();
+        }
+        return credit;
+    }
+    let raw_src = if !t.album_artist.is_empty() {
+        &t.album_artist
+    } else if !t.artist.is_empty() {
+        &t.artist
+    } else {
+        "未知作曲家"
+    };
+    let raw = raw_src.trim();
+    let parts = split_artists(raw);
+    let name = parts.first().cloned().unwrap_or_else(|| "未知作曲家".into());
+    let k = name_key(&name);
+    (if k.is_empty() { "unknown".into() } else { k }, name)
+}
+
+pub fn extract_performers(t: &MTrack, composer_key: &str) -> Vec<Credit> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for credit in [&t.artist, &t.album_artist, &t.conductor, &t.ensemble] {
+        for name in split_artists(credit) {
+            if let Some(hit) = match_classical_composer(&name) {
+                if hit.0 == composer_key {
+                    continue;
+                }
+            }
+            let k = name_key(&name);
+            if k.is_empty() || seen.contains(&k) {
+                continue;
+            }
+            seen.insert(k.clone());
+            let role = if CLASSICAL_CHOIR.is_match(&name) {
+                "合唱团"
+            } else if CLASSICAL_ENSEMBLE.is_match(&name) {
+                "乐团"
+            } else if CONDUCTOR_HINT.is_match(&name) {
+                "指挥"
+            } else {
+                "演奏家"
+            };
+            out.push((k, name, role.to_string()));
+        }
+    }
+    out
+}
+
+pub fn split_artists(credit: &str) -> Vec<String> {
+    let c = credit.trim();
+    if c.is_empty() {
+        return vec![];
+    }
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for part in ARTIST_SEP.split(c) {
+        let pieces: Vec<&str> = if CJK.is_match(part) { CJK_COMMA.split(part).collect() } else { vec![part] };
+        for piece in pieces {
+            let cleaned = SPACES.replace_all(piece.trim(), " ").into_owned();
+            if !cleaned.is_empty() {
+                let k = name_key(&cleaned);
+                if seen.insert(k) {
+                    names.push(cleaned);
+                }
+            }
+        }
+    }
+    names
+}
+
+// ------------------------------------------------------------------------------------------
+// Shelf grouping & facets
+// ------------------------------------------------------------------------------------------
+
+pub type Group = (String, String, String);
+
+pub fn group_for(t: &MTrack, category: i64) -> Group {
+    if category == 3 || category == 4 {
+        return groups_for(t, category).remove(0);
+    }
+    let album_artist = t.album_artist.trim();
+    let detail_of = || if !album_artist.is_empty() { album_artist.to_string() } else { t.artist.trim().to_string() };
+    if category == 1 {
+        let album_raw = t.album.trim();
+        if !album_raw.is_empty() {
+            return (format!("{}\0", name_key(album_raw)), album_raw.to_string(), detail_of());
+        }
+        let label = "未知专辑";
+        let detail = detail_of();
+        return (format!("{label}\0{detail}").to_lowercase(), label.to_string(), detail);
+    }
+    let label = if category == 5 {
+        if t.genre.is_empty() { "未知流派".to_string() } else { t.genre.clone() }
+    } else if t.year.is_empty() {
+        "未知年份".to_string()
+    } else {
+        t.year.clone()
+    };
+    (format!("{label}\0").to_lowercase(), label, String::new())
+}
+
+pub fn groups_for(t: &MTrack, category: i64) -> Vec<Group> {
+    if category != 3 && category != 4 {
+        return vec![group_for(t, category)];
+    }
+    let credit = if category == 3 { &t.artist } else { &t.album_artist };
+    let mut names = split_artists(credit);
+    if names.is_empty() {
+        names = vec![if category == 3 { "未知艺人".into() } else { "未知专辑艺人".into() }];
+    }
+    names.into_iter().map(|n| (format!("{}\0", name_key(&n)), n, String::new())).collect()
+}
+
+pub fn in_group(t: &MTrack, group_key: &str, category: i64) -> bool {
+    groups_for(t, category).iter().any(|g| g.0 == group_key)
+}
+
+pub fn album_display_artist(members: &[&MTrack], fallback: &str) -> String {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
+    for m in members {
+        let raw = if !m.album_artist.is_empty() { m.album_artist.trim() } else { m.artist.trim() };
+        if raw.is_empty() {
+            continue;
+        }
+        let k = raw.to_lowercase();
+        *counts.entry(k.clone()).or_insert(0) += 1;
+        labels.entry(k).or_insert_with(|| raw.to_string());
+    }
+    if counts.is_empty() {
+        return fallback.to_string();
+    }
+    let mut ranked: Vec<(&String, &usize)> = counts.iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    if ranked.len() == 1 {
+        return labels[ranked[0].0].clone();
+    }
+    let total: usize = counts.values().sum();
+    let (top_k, top_n) = ranked[0];
+    if top_n * 2 >= total {
+        return labels[top_k].clone();
+    }
+    for va in ["various artists", "群星", "合辑"] {
+        if counts.contains_key(va) {
+            return labels[va].clone();
+        }
+    }
+    if ranked.len() <= 3 {
+        return ranked.iter().take(2).map(|(k, _)| labels[*k].clone()).collect::<Vec<_>>().join(" / ");
+    }
+    format!("{} 等 {} 位艺人", labels[top_k], ranked.len())
+}
+
+/// Return explicit country/region if set, otherwise infer a clean region bucket.
+pub fn infer_region(t: &MTrack) -> String {
+    let explicit = text::cslice_to(t.country_explicit.trim(), 64).trim().to_string();
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    let genre = t.genre.trim();
+    if !genre.is_empty() {
+        for (re, label) in REGION_GENRE_RULES.iter() {
+            if re.is_match(genre) {
+                return label.to_string();
+            }
+        }
+    }
+    let artist_part = format!("{} {}", t.album_artist, t.artist).trim().to_string();
+    let album_part = t.album.trim();
+    let title_part = t.title.trim();
+    let credit_text = format!("{artist_part} {album_part}").trim().to_string();
+    for (re, label) in REGION_CREDIT_RULES.iter() {
+        if re.is_match(&credit_text) {
+            return label.to_string();
+        }
+    }
+    if HIRAGANA.is_match(title_part) {
+        return "日本".into();
+    }
+    if HANGUL.is_match(title_part) {
+        return "韩国".into();
+    }
+    if CYRILLIC.is_match(title_part) {
+        return "俄语/东欧".into();
+    }
+    if NORDIC_CHAR.is_match(&credit_text) {
+        return "北欧".into();
+    }
+    if CJK_HAN.is_match(&artist_part) || CJK_HAN.is_match(album_part) || CJK_HAN.is_match(title_part) {
+        return "华语/中国".into();
+    }
+    if LATIN_CHAR.is_match(&artist_part) || LATIN_CHAR.is_match(album_part) || LATIN_CHAR.is_match(title_part) {
+        return "欧美/国际".into();
+    }
+    String::new()
+}
+
+pub fn album_dominant_field(members: &[&MTrack], field: fn(&MTrack) -> &str) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
+    for m in members {
+        let v = field(m).trim();
+        if v.is_empty() {
+            continue;
+        }
+        let k = v.to_lowercase();
+        if !counts.contains_key(&k) {
+            order.push(k.clone());
+        }
+        *counts.entry(k.clone()).or_insert(0) += 1;
+        labels.entry(k).or_insert_with(|| v.to_string());
+    }
+    // max() keeps the first maximal element in insertion order.
+    let mut best: Option<(&String, (usize, i64))> = None;
+    for k in order.iter() {
+        let score = (counts[k], -(clen(k) as i64));
+        if best.map(|b| score > b.1).unwrap_or(true) {
+            best = Some((k, score));
+        }
+    }
+    best.map(|b| labels[b.0].clone()).unwrap_or_default()
+}
+
+pub fn decade_of_year(year: &str) -> String {
+    let Some(m) = YEAR_4.captures(year) else { return String::new() };
+    let yr: i64 = m[1].parse().unwrap_or(0);
+    if yr < 1970 {
+        return "1960s及以前".into();
+    }
+    format!("{}s", (yr / 10) * 10)
+}
+
+/// Precompute genre/country/artist/decade facet counts across standard (non-classical) tracks.
+pub fn build_local_facets(tracks: &[std::sync::Arc<MTrack>]) -> Value {
+    struct Counter {
+        order: Vec<String>,
+        counts: HashMap<String, usize>,
+        albums: HashMap<String, HashSet<String>>,
+        labels: HashMap<String, String>,
+    }
+    impl Counter {
+        fn new() -> Self {
+            Self { order: vec![], counts: HashMap::new(), albums: HashMap::new(), labels: HashMap::new() }
+        }
+        fn add(&mut self, k: String, label: &str, album: &str) {
+            if !self.counts.contains_key(&k) {
+                self.order.push(k.clone());
+            }
+            *self.counts.entry(k.clone()).or_insert(0) += 1;
+            self.albums.entry(k.clone()).or_default().insert(album.to_string());
+            self.labels.entry(k).or_insert_with(|| label.to_string());
+        }
+    }
+    let mut genres = Counter::new();
+    let mut countries = Counter::new();
+    let mut empty_genre = 0usize;
+    let mut artist_order: Vec<String> = Vec::new();
+    let mut artist_tracks: HashMap<String, usize> = HashMap::new();
+    let mut artist_meta: HashMap<String, (String, String)> = HashMap::new();
+    let mut decades: HashMap<String, usize> = HashMap::new();
+    for t in tracks {
+        if is_classical(t) {
+            continue;
+        }
+        let alb_key = group_for(t, 1).0;
+        let g = t.genre.trim();
+        if !g.is_empty() {
+            genres.add(g.to_lowercase(), g, &alb_key);
+        } else {
+            empty_genre += 1;
+        }
+        let c = t.country.trim();
+        if !c.is_empty() {
+            countries.add(c.to_lowercase(), c, &alb_key);
+        }
+        let credit = if !t.album_artist.is_empty() { t.album_artist.trim() } else { t.artist.trim() };
+        let mut seen = HashSet::new();
+        for name in split_artists(credit) {
+            let nk = name_key(&name);
+            if nk.is_empty() || !seen.insert(nk.clone()) {
+                continue;
+            }
+            if !artist_tracks.contains_key(&nk) {
+                artist_order.push(nk.clone());
+            }
+            *artist_tracks.entry(nk.clone()).or_insert(0) += 1;
+            artist_meta.entry(nk).or_insert_with(|| (name.clone(), labels::display_credit(&name)));
+        }
+        let dec = decade_of_year(&t.year);
+        if !dec.is_empty() {
+            *decades.entry(dec).or_insert(0) += 1;
+        }
+    }
+    let ranked = |c: &Counter, limit: usize| -> Vec<Value> {
+        let mut keys: Vec<&String> = c.order.iter().collect();
+        keys.sort_by(|a, b| c.counts[*b].cmp(&c.counts[*a]).then_with(|| c.labels[*a].to_lowercase().cmp(&c.labels[*b].to_lowercase())));
+        keys.into_iter()
+            .take(limit)
+            .map(|k| json!({"value": c.labels[k], "label": c.labels[k], "count": c.counts[k], "albums": c.albums.get(k).map(|s| s.len()).unwrap_or(0)}))
+            .collect()
+    };
+    let mut genres_out = ranked(&genres, 200);
+    if empty_genre > 0 {
+        genres_out.push(json!({"value": "__empty__", "label": "未分类流派", "count": empty_genre, "albums": 0}));
+    }
+    let countries_out = ranked(&countries, 60);
+    let mut akeys: Vec<&String> = artist_order.iter().collect();
+    akeys.sort_by(|a, b| {
+        artist_tracks[*b].cmp(&artist_tracks[*a]).then_with(|| artist_meta[*a].1.to_lowercase().cmp(&artist_meta[*b].1.to_lowercase()))
+    });
+    let artists_out: Vec<Value> = akeys
+        .into_iter()
+        .take(1000)
+        .map(|k| {
+            let (v, l) = &artist_meta[k];
+            json!({"value": v, "label": l, "search": format!("{v} {l}").to_lowercase(), "count": artist_tracks[k]})
+        })
+        .collect();
+    let decades_out: Vec<Value> = ["2020s", "2010s", "2000s", "1990s", "1980s", "1970s", "1960s及以前"]
+        .iter()
+        .filter(|d| decades.get(**d).copied().unwrap_or(0) > 0)
+        .map(|d| json!({"value": d, "label": d, "count": decades[*d]}))
+        .collect();
+    json!({"genres": genres_out, "countries": countries_out, "artists": artists_out, "decades": decades_out})
+}

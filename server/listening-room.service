@@ -1,0 +1,27 @@
+[Unit]
+Description=听音室 unified backend (Rust): web player, relay hub, NetEase, downloads, AI
+After=network-online.target openlist.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/listening-room-web
+EnvironmentFile=-/opt/listening-room-web/data/webplayer.env
+# Relay config: only the TIDAL device-login client settings are used (tidal_device / tidal_hires / ai).
+LoadCredential=relay.json:/etc/tidal-relay/config.json
+ExecStart=/opt/listening-room-web/bin/listening-room \
+  --host 127.0.0.1 --port 8880 \
+  --data-dir /opt/listening-room-web/data \
+  --assets /opt/listening-room-web/assets \
+  --admin-assets /opt/listening-room-web/backend/admin_ui \
+  --origin https://stream.5ifly.art \
+  --releases-dir /opt/listening-room-web/data/releases
+Restart=always
+RestartSec=3
+MemoryMax=700M
+Environment=RUST_LOG=warn
+
+[Install]
+WantedBy=multi-user.target

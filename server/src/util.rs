@@ -1,0 +1,361 @@
+//! Shared helpers: errors, time, randomness and Python-compatible JSON coercions.
+//!
+//! The Python backend leaned heavily on `str(x or "")`, `int(x or 0)` and truthiness checks on
+//! loosely-typed JSON. These helpers reproduce those semantics so request handling stays
+//! wire-compatible with existing clients (Android app, web remote, Vue admin).
+
+use base64::Engine;
+use rand::RngCore;
+use serde_json::{Map, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// An error that maps directly onto an HTTP status + `{"error": msg}` body.
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
+    }
+    pub fn bad(message: impl Into<String>) -> Self {
+        Self::new(400, message)
+    }
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(404, message)
+    }
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(500, message)
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl From<rusqlite::Error> for ApiError {
+    fn from(e: rusqlite::Error) -> Self {
+        ApiError::internal(e.to_string())
+    }
+}
+
+impl From<std::io::Error> for ApiError {
+    fn from(e: std::io::Error) -> Self {
+        ApiError::internal(e.to_string())
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        match e.downcast::<ApiError>() {
+            Ok(api) => api,
+            Err(other) => ApiError::internal(other.to_string()),
+        }
+    }
+}
+
+impl From<reqwest::Error> for ApiError {
+    fn from(e: reqwest::Error) -> Self {
+        ApiError::new(502, e.to_string())
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+/// Shorthand for `Err(ApiError::new(status, msg))`.
+pub fn fail<T>(status: u16, msg: impl Into<String>) -> ApiResult<T> {
+    Err(ApiError::new(status, msg))
+}
+
+pub fn now_f64() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+pub fn now_secs() -> i64 {
+    now_f64() as i64
+}
+
+pub fn now_ms() -> i64 {
+    (now_f64() * 1000.0) as i64
+}
+
+/// `secrets.token_bytes(n)`
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    rand::thread_rng().fill_bytes(&mut buf);
+    buf
+}
+
+/// `secrets.token_urlsafe(n)` — URL-safe base64 without padding of `n` random bytes.
+pub fn token_urlsafe(n: usize) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(random_bytes(n))
+}
+
+/// `secrets.token_hex(n)`
+pub fn token_hex(n: usize) -> String {
+    hex::encode(random_bytes(n))
+}
+
+pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(data.as_ref()))
+}
+
+pub fn sha1_hex(data: impl AsRef<[u8]>) -> String {
+    use sha1::Digest;
+    hex::encode(sha1::Sha1::digest(data.as_ref()))
+}
+
+pub fn md5_hex(data: impl AsRef<[u8]>) -> String {
+    use md5::Digest;
+    hex::encode(md5::Md5::digest(data.as_ref()))
+}
+
+/// Constant-time string comparison (`secrets.compare_digest`).
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Python-like JSON coercions
+// ---------------------------------------------------------------------------------------------
+
+/// Python truthiness of a JSON value.
+pub fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// Python `str(value)` for JSON scalars (with `None` → "" since callers use `or ""`).
+pub fn py_str(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(u) = n.as_u64() {
+                u.to_string()
+            } else {
+                let f = n.as_f64().unwrap_or(0.0);
+                if f.fract() == 0.0 && f.abs() < 1e16 {
+                    format!("{:.1}", f)
+                } else {
+                    f.to_string()
+                }
+            }
+        }
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// `str(obj.get(key) or "")`
+pub fn s(obj: &Value, key: &str) -> String {
+    match obj.get(key) {
+        Some(v) if truthy(v) => py_str(v),
+        _ => String::new(),
+    }
+}
+
+/// `str(obj.get(key) or "").strip()`
+pub fn st(obj: &Value, key: &str) -> String {
+    s(obj, key).trim().to_string()
+}
+
+/// Python `int(value)` with a default when conversion is impossible.
+pub fn py_int(v: &Value, default: i64) -> i64 {
+    match v {
+        Value::Null => default,
+        Value::Bool(b) => *b as i64,
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)).unwrap_or(default),
+        Value::String(s) => {
+            let t = s.trim();
+            t.parse::<i64>().ok().unwrap_or(default)
+        }
+        _ => default,
+    }
+}
+
+/// Python `float(value)` with a default.
+pub fn py_float(v: &Value, default: f64) -> f64 {
+    match v {
+        Value::Null => default,
+        Value::Bool(b) => *b as i64 as f64,
+        Value::Number(n) => n.as_f64().unwrap_or(default),
+        Value::String(s) => s.trim().parse::<f64>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// `int(obj.get(key) or default)` falling back to `default` on bad values.
+pub fn i(obj: &Value, key: &str, default: i64) -> i64 {
+    match obj.get(key) {
+        Some(v) if truthy(v) => py_int(v, default),
+        _ => default,
+    }
+}
+
+pub fn f(obj: &Value, key: &str, default: f64) -> f64 {
+    match obj.get(key) {
+        Some(v) if truthy(v) => py_float(v, default),
+        _ => default,
+    }
+}
+
+/// `bool(obj.get(key))`
+pub fn b(obj: &Value, key: &str) -> bool {
+    obj.get(key).map(truthy).unwrap_or(false)
+}
+
+/// `obj.get(key, default_bool)` treated as bool (key absent → default).
+pub fn b_or(obj: &Value, key: &str, default: bool) -> bool {
+    match obj.get(key) {
+        None => default,
+        Some(v) => truthy(v),
+    }
+}
+
+pub fn clamp_i(v: i64, lo: i64, hi: i64) -> i64 {
+    v.max(lo).min(hi)
+}
+
+/// An empty JSON object.
+pub fn obj() -> Value {
+    Value::Object(Map::new())
+}
+
+/// Borrow `v` as an object map, or an empty static map.
+pub fn as_map(v: &Value) -> &Map<String, Value> {
+    static EMPTY: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    v.as_object().unwrap_or_else(|| EMPTY.get_or_init(Map::new))
+}
+
+pub fn as_arr(v: Option<&Value>) -> &[Value] {
+    match v {
+        Some(Value::Array(a)) => a.as_slice(),
+        _ => &[],
+    }
+}
+
+/// Truncate to at most `n` chars (Python slicing semantics on code points).
+pub fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+pub fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Atomically write a file: write to a sibling temp file then rename.
+pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}tmp{}",
+        path.extension().and_then(|e| e.to_str()).map(|e| format!("{e}.")).unwrap_or_default(),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Gzip-compress bytes at level 5 (matches the Python servers).
+pub fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(5));
+    let _ = enc.write_all(data);
+    enc.finish().unwrap_or_default()
+}
+
+pub fn gunzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(data).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Serialize compactly with non-ASCII preserved (`json.dumps(..., ensure_ascii=False, separators=(",", ":"))`).
+pub fn to_json(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "{}".into())
+}
+
+/// Parse JSON text, falling back to `default` on error.
+pub fn parse_json_or(text: &str, default: Value) -> Value {
+    serde_json::from_str(text).unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn coercions_follow_python() {
+        let o = json!({"a": 0, "b": "x", "c": null, "d": 3.0, "e": "12", "f": true});
+        assert_eq!(s(&o, "a"), "");
+        assert_eq!(s(&o, "b"), "x");
+        assert_eq!(s(&o, "c"), "");
+        assert_eq!(s(&o, "d"), "3.0");
+        assert_eq!(i(&o, "e", 0), 12);
+        assert_eq!(i(&o, "missing", 7), 7);
+        assert!(b(&o, "f"));
+        assert!(!b(&o, "a"));
+    }
+
+    #[test]
+    fn token_shapes() {
+        assert_eq!(token_urlsafe(32).len(), 43);
+        assert_eq!(token_hex(16).len(), 32);
+    }
+}
+
+/// Python `round(x)` (round half to even) as an integer.
+pub fn py_round(x: f64) -> i64 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let t = x.trunc();
+    if (x - t).abs() == 0.5 {
+        (2.0 * (x / 2.0).round()) as i64
+    } else {
+        x.round() as i64
+    }
+}
+
+/// Python `round(x, n)` for n >= 0 (correctly rounded, half to even on the exact value).
+pub fn py_round_n(x: f64, n: usize) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    format!("{:.*}", n, x).parse().unwrap_or(x)
+}
+
+/// A JSON number that prints like Python's float repr for rounded values.
+pub fn jf(x: f64) -> serde_json::Value {
+    serde_json::Number::from_f64(x).map(serde_json::Value::Number).unwrap_or(serde_json::Value::Null)
+}
+
+/// Python `s or default` for strings.
+pub fn or(s: String, default: &str) -> String {
+    if s.is_empty() {
+        default.to_string()
+    } else {
+        s
+    }
+}

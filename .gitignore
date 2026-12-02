@@ -36,3 +36,4 @@ player-account.json
 *.pem
 *.key
 *.log
+/server/target
