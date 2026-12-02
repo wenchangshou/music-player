@@ -17,12 +17,13 @@ echo "== 1. 测试并构建 =="
 echo "== 2. 上传二进制与 systemd 单元 =="
 ssh "$HOST" "sudo mkdir -p $DEST/bin && if [ -f $DEST/bin/listening-room ]; then sudo cp -a $DEST/bin/listening-room $DEST/bin/listening-room.bak-$STAMP; fi"
 scp -q "$ROOT/server/target/release/listening-room" "$HOST:/tmp/listening-room-$STAMP"
+ssh "$HOST" "/tmp/listening-room-$STAMP --help >/dev/null" || { echo "!! 二进制文件无法在目标机运行"; exit 1; }
 scp -q "$ROOT/server/listening-room.service" "$HOST:/tmp/listening-room-$STAMP.service"
 ssh "$HOST" "sudo install -m 0755 /tmp/listening-room-$STAMP $DEST/bin/listening-room && sudo install -m 0644 /tmp/listening-room-$STAMP.service /etc/systemd/system/listening-room.service && rm -f /tmp/listening-room-$STAMP*"
 
 rollback() {
   echo "!! 验证失败，回滚到 Python 服务"
-  ssh "$HOST" "sudo systemctl stop listening-room; sudo systemctl disable listening-room; sudo systemctl enable --now listening-room-web; sudo systemctl start tidal-netease 2>/dev/null; sudo journalctl -u listening-room -n 30 --no-pager"
+  ssh "$HOST" "sudo systemctl stop listening-room; sudo systemctl disable listening-room; sudo systemctl enable --now listening-room-web; sudo journalctl -u listening-room -n 30 --no-pager"
   exit 1
 }
 
@@ -35,6 +36,4 @@ boot=$(curl -fsS -m 15 "$ORIGIN/account/bootstrap") || rollback
 [[ "$(curl -s -m 15 -o /dev/null -w '%{http_code}' "$ORIGIN/admin/api/overview")" == 401 ]] || rollback
 [[ "$(curl -fsS -m 15 "$ORIGIN/health")" == '{"ok":true}' ]] || rollback
 [[ "$(curl -s -m 15 -o /dev/null -w '%{http_code}' "$ORIGIN/")" == 200 ]] || rollback
-echo "== 5. 停用 Node 网易云边车（已并入 Rust） =="
-ssh "$HOST" "if systemctl list-unit-files tidal-netease.service >/dev/null 2>&1; then sudo systemctl disable --now tidal-netease; fi" || true
 echo "✅ Rust 后端已上线：$ORIGIN （旧二进制备份后缀 bak-$STAMP）"

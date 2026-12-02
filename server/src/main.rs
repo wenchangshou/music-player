@@ -32,6 +32,13 @@ struct Args {
     /// Relay configuration JSON (origin, netease_api_url, ai, tidal_device, tidal_hires, tidal_browser, releases).
     #[arg(long, env = "TIDAL_RELAY_CONFIG")]
     config: Option<PathBuf>,
+    /// Public origin (TIDAL browser-login callbacks). Overrides `origin` in the config file.
+    #[arg(long, env = "WEB_PLAYER_ORIGIN")]
+    origin: Option<String>,
+    /// Android release directory (latest.json + APKs). Overrides `releases` in the config file;
+    /// defaults to <data-dir>/releases.
+    #[arg(long, env = "WEB_PLAYER_RELEASES_DIR")]
+    releases_dir: Option<String>,
     /// Audio read-ahead cache size limit in bytes.
     #[arg(long, default_value_t = 2_684_354_560, env = "WEB_PLAYER_CACHE_BYTES")]
     cache_bytes: u64,
@@ -92,12 +99,13 @@ fn main() -> anyhow::Result<()> {
     if !util::s(&cfg, "netease_api_url").is_empty() {
         println!("[listening-room] netease_api_url is ignored: NetEase now runs in-process (the Node sidecar can be stopped).");
     }
-    let origin = util::or(util::s(&cfg, "origin"), &format!("http://127.0.0.1:{}", args.port));
+    let origin = args.origin.clone().unwrap_or_else(|| util::or(util::s(&cfg, "origin"), &format!("http://127.0.0.1:{}", args.port)));
+    let releases_dir = args.releases_dir.clone().unwrap_or_else(|| util::s(&cfg, "releases"));
     let eng = Engine::new(EngineConfig {
         data_dir: args.data_dir.clone(),
         assets_dir: args.assets.clone(),
         admin_assets_dir: args.admin_assets.clone(),
-        releases_dir: util::s(&cfg, "releases"),
+        releases_dir,
         cache_max_bytes: args.cache_bytes,
         ai_managed: cfg.get("ai").cloned().unwrap_or(json!({})),
     })?;
