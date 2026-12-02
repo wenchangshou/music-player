@@ -28,7 +28,7 @@ rollback() {
 }
 
 echo "== 3. 切换服务 =="
-ssh "$HOST" "sudo systemctl daemon-reload && sudo systemctl stop listening-room-web && sudo systemctl disable listening-room-web && sudo systemctl enable --now listening-room && sleep 2 && sudo systemctl is-active listening-room" || rollback
+ssh "$HOST" "sudo systemctl daemon-reload && sudo systemctl stop listening-room-web && sudo systemctl disable listening-room-web && sudo systemctl enable listening-room && sudo systemctl restart listening-room && sleep 2 && sudo systemctl is-active listening-room" || rollback
 
 echo "== 4. 验证 ($ORIGIN) =="
 boot=$(curl -fsS -m 15 "$ORIGIN/account/bootstrap") || rollback
