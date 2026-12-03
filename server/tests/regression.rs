@@ -176,8 +176,8 @@ fn health_auth_and_metrics_access_control() {
     assert_eq!(rep.status, 200);
 
     // 7. OTA latest.json must always include APK `size` (required by Android AppUpdate.download)
-    let rel_dir = tmp.0.join("releases");
-    std::fs::create_dir_all(&rel_dir).unwrap();
+    let rel_dir = &st.eng.relay.releases;
+    std::fs::create_dir_all(rel_dir).unwrap();
     let fake_apk = b"PK-fake-apk-payload";
     let digest = listening_room_server::util::sha256_hex(fake_apk);
     std::fs::write(rel_dir.join(format!("tidal-153-{}.apk", &digest[..16])), fake_apk).unwrap();
