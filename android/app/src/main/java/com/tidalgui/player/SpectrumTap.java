@@ -26,6 +26,8 @@ final class SpectrumTap implements TeeAudioProcessor.AudioBufferSink {
 
     private volatile boolean listening;
     private volatile long lastPcmMs;
+    private volatile float vuLeft;
+    private volatile float vuRight;
     private int sampleRate = 44100;
     private int channels = 2;
     private int encoding = C.ENCODING_PCM_16BIT;
@@ -44,6 +46,8 @@ final class SpectrumTap implements TeeAudioProcessor.AudioBufferSink {
     void setListening(boolean on) {
         listening = on;
         if (!on) {
+            vuLeft = 0f;
+            vuRight = 0f;
             synchronized (bands) {
                 Arrays.fill(bands, 0);
             }
@@ -61,6 +65,13 @@ final class SpectrumTap implements TeeAudioProcessor.AudioBufferSink {
         }
     }
 
+    /** Copies real-time stereo L/R RMS VU levels in [0, 1] into {@code outLR[0..1]}. */
+    void copyVuInto(float[] outLR) {
+        if (outLR == null || outLR.length < 2) return;
+        outLR[0] = vuLeft;
+        outLR[1] = vuRight;
+    }
+
     @Override public void flush(int sampleRateHz, int channelCount, int encoding) {
         this.sampleRate = sampleRateHz > 0 ? sampleRateHz : 44100;
         channels = channelCount > 0 ? channelCount : 1;
@@ -74,9 +85,23 @@ final class SpectrumTap implements TeeAudioProcessor.AudioBufferSink {
 
     @Override public void handleBuffer(ByteBuffer buffer) {
         if (!listening || bytesPerFrame <= 0) return;
+        double leftSq = 0.0;
+        double rightSq = 0.0;
+        int frames = 0;
         while (buffer.remaining() >= bytesPerFrame) {
             float mono = 0;
-            for (int channel = 0; channel < channels; channel++) mono += readSample(buffer);
+            float l = 0f;
+            float r = 0f;
+            for (int channel = 0; channel < channels; channel++) {
+                float s = readSample(buffer);
+                mono += s;
+                if (channel == 0) l = s;
+                if (channel == 1) r = s;
+            }
+            if (channels == 1) r = l;
+            leftSq += l * l;
+            rightSq += r * r;
+            frames++;
             window[cursor] = mono / channels;
             cursor = (cursor + 1) % FFT;
             if (++since >= hop) {
@@ -84,7 +109,21 @@ final class SpectrumTap implements TeeAudioProcessor.AudioBufferSink {
                 analyze();
             }
         }
+        if (frames > 0) {
+            float lRms = (float) Math.sqrt(leftSq / frames);
+            float rRms = (float) Math.sqrt(rightSq / frames);
+            vuLeft = rmsToVu(lRms);
+            vuRight = rmsToVu(rRms);
+        }
         lastPcmMs = android.os.SystemClock.uptimeMillis();
+    }
+
+    private static float rmsToVu(float rms) {
+        if (rms <= 1e-5f) return 0f;
+        // Map -36 dBFS .. -2 dBFS cleanly onto [0, 1] for musical analog VU needle swing.
+        double db = 20.0 * Math.log10(rms);
+        double norm = (db + 36.0) / 34.0;
+        return (float) Math.max(0.0, Math.min(1.0, norm));
     }
 
     private void analyze() {

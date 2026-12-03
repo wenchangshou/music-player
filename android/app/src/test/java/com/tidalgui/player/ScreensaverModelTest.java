@@ -1,5 +1,7 @@
 package com.tidalgui.player;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.junit.Test;
 import java.util.List;
 import static org.junit.Assert.assertEquals;
@@ -98,10 +100,13 @@ public class ScreensaverModelTest {
         int idx1 = ScreensaverModel.activeLineIndex(lines, idx0, 10_600);
         assertEquals("让我再看你一遍", ScreensaverModel.activeLyricText(lines, idx1));
         assertEquals("Let me look at you once more", ScreensaverModel.activeLyricTranslation(lines, idx1));
+        assertEquals("从南到北", ScreensaverModel.nextLyricText(lines, idx1));
 
         int idx2 = ScreensaverModel.activeLineIndex(lines, idx1, 16_000);
         assertEquals("从南到北", ScreensaverModel.activeLyricText(lines, idx2));
         assertEquals("", ScreensaverModel.activeLyricTranslation(lines, idx2));
+        // Skips empty interlude line at 20.00 to preview the next real sung line.
+        assertEquals("像是被五环路蒙住的双眼", ScreensaverModel.nextLyricText(lines, idx2));
 
         int jitter = ScreensaverModel.activeLineIndex(lines, idx2, 15_550);
         assertEquals(idx2, jitter);
@@ -136,5 +141,124 @@ public class ScreensaverModelTest {
             assertTrue(Math.abs(shift[0]) <= 5);
             assertTrue(Math.abs(shift[1]) <= 5);
         }
+    }
+
+    @Test public void extractsLuminousAmbientPaletteForDarkGlass() {
+        // Deep royal blue cover should still yield a luminous, readable accent on dark glass.
+        int[] deepBlue = new int[]{0xff0c1e6e, 0xff102685, 0xff0d1f73};
+        ScreensaverModel.AmbientPalette bluePalette = ScreensaverModel.extractAmbientPalette(deepBlue);
+        int r = (bluePalette.luminousAccent >>> 16) & 0xff;
+        int g = (bluePalette.luminousAccent >>> 8) & 0xff;
+        int b = bluePalette.luminousAccent & 0xff;
+        int luma = (r * 299 + g * 587 + b * 114) / 1000;
+        assertTrue("Expected luminous accent on dark glass, luma=" + luma, luma >= 158);
+        assertTrue("Expected blue hue preserved", b > r && b > g);
+
+        // Monochrome cover falls back cleanly to champagne gold.
+        int[] monochrome = new int[]{0xff202020, 0xff808080, 0xffe0e0e0};
+        ScreensaverModel.AmbientPalette monoPalette = ScreensaverModel.extractAmbientPalette(monochrome);
+        assertEquals(ScreensaverModel.DEFAULT_AMBIENT_ACCENT, monoPalette.luminousAccent);
+    }
+
+    @Test public void scrubPositionClampsCleanlyAcrossTrackBounds() {
+        assertEquals(0.0, ScreensaverModel.scrubFraction(50f, 100f, 200f), 0.0001);
+        assertEquals(0.5, ScreensaverModel.scrubFraction(200f, 100f, 200f), 0.0001);
+        assertEquals(1.0, ScreensaverModel.scrubFraction(360f, 100f, 200f), 0.0001);
+        assertEquals(0.0, ScreensaverModel.scrubFraction(200f, 100f, 0f), 0.0001);
+
+        assertEquals(0L, ScreensaverModel.scrubTargetMs(80f, 100f, 200f, 240_000L));
+        assertEquals(120_000L, ScreensaverModel.scrubTargetMs(200f, 100f, 200f, 240_000L));
+        assertEquals(240_000L, ScreensaverModel.scrubTargetMs(350f, 100f, 200f, 240_000L));
+        assertEquals(0L, ScreensaverModel.scrubTargetMs(200f, 100f, 200f, 0L));
+    }
+
+    @Test public void resolvesHorizontalSwipeAcrossThreePages() {
+        // Left swipe advances 0 -> 1 -> 2, clamped at last page
+        assertEquals(1, ScreensaverModel.resolveHorizontalSwipe(0, 3, -180f, -100f, 150, 1200));
+        assertEquals(2, ScreensaverModel.resolveHorizontalSwipe(1, 3, -60f, -1500f, 150, 1200));
+        assertEquals(2, ScreensaverModel.resolveHorizontalSwipe(2, 3, -240f, -1600f, 150, 1200));
+        // Right swipe goes 2 -> 1 -> 0, clamped at first page
+        assertEquals(1, ScreensaverModel.resolveHorizontalSwipe(2, 3, 180f, 100f, 150, 1200));
+        assertEquals(0, ScreensaverModel.resolveHorizontalSwipe(1, 3, 60f, 1500f, 150, 1200));
+        assertEquals(0, ScreensaverModel.resolveHorizontalSwipe(0, 3, 240f, 1600f, 150, 1200));
+        // Short slow drag stays on current page
+        assertEquals(1, ScreensaverModel.resolveHorizontalSwipe(1, 3, -40f, -200f, 150, 1200));
+    }
+
+    @Test public void parsesNeteaseCommentsHotFirstWithDeduplication() throws Exception {
+        JSONObject hot1 = new JSONObject()
+                .put("commentId", 101L)
+                .put("content", "好听到循环一整晚")
+                .put("likedCount", 12500L)
+                .put("time", 1700000000000L)
+                .put("user", new JSONObject().put("nickname", "夜航船"));
+        JSONObject dupLatest = new JSONObject()
+                .put("commentId", 101L)
+                .put("content", "好听到循环一整晚")
+                .put("likedCount", 12500L)
+                .put("user", new JSONObject().put("nickname", "夜航船"));
+        JSONObject reply = new JSONObject()
+                .put("commentId", 102L)
+                .put("parentCommentId", 101L)
+                .put("content", "楼中楼回复应被过滤");
+        JSONObject latest1 = new JSONObject()
+                .put("commentId", 103L)
+                .put("content", "前奏一响就起鸡皮疙瘩")
+                .put("likedCount", 42L)
+                .put("user", new JSONObject().put("nickname", "听雨人"));
+        JSONObject page = new JSONObject()
+                .put("hotComments", new JSONArray().put(hot1))
+                .put("comments", new JSONArray().put(dupLatest).put(reply).put(latest1));
+
+        List<ScreensaverModel.CommentItem> items = ScreensaverModel.parseNeteaseComments(page, 10);
+        assertEquals(2, items.size());
+        assertTrue(items.get(0).hot);
+        assertEquals("夜航船", items.get(0).author);
+        assertEquals("1.3万", ScreensaverModel.compactLikeCount(items.get(0).likes));
+        assertFalse(items.get(1).hot);
+        assertEquals("42", ScreensaverModel.compactLikeCount(items.get(1).likes));
+    }
+
+    @Test public void computesBoundedQueueWindowCenteredAroundCurrent() {
+        int[] full = ScreensaverModel.queueWindow(36, 5, 160);
+        assertEquals(0, full[0]);
+        assertEquals(36, full[1]);
+
+        int[] mid = ScreensaverModel.queueWindow(500, 200, 120);
+        assertEquals(160, mid[0]);
+        assertEquals(280, mid[1]);
+
+        int[] tail = ScreensaverModel.queueWindow(500, 490, 120);
+        assertEquals(380, tail[0]);
+        assertEquals(500, tail[1]);
+    }
+
+    @Test public void mapsVuLevelsAndVisualModesCleanly() {
+        assertEquals(4, ScreensaverModel.PAGE_COUNT);
+        assertEquals(4, ScreensaverModel.VISUAL_COUNT);
+        assertEquals(ScreensaverModel.VISUAL_VU, ScreensaverModel.normalizeVisualMode(-1));
+        assertEquals(ScreensaverModel.VISUAL_VINYL, ScreensaverModel.normalizeVisualMode(ScreensaverModel.VISUAL_VINYL));
+        assertEquals(ScreensaverModel.VISUAL_CLOCK, ScreensaverModel.normalizeVisualMode(ScreensaverModel.VISUAL_CLOCK));
+        assertEquals(ScreensaverModel.VISUAL_VU, ScreensaverModel.normalizeVisualMode(99));
+
+        assertEquals(-44f, ScreensaverModel.vuNeedleAngle(-0.2f, -44f, 44f), 0.001f);
+        assertEquals(0f, ScreensaverModel.vuNeedleAngle(0.5f, -44f, 44f), 0.001f);
+        assertEquals(44f, ScreensaverModel.vuNeedleAngle(1.5f, -44f, 44f), 0.001f);
+        assertEquals(-44f, ScreensaverModel.vuNeedleAngle(Float.NaN, -44f, 44f), 0.001f);
+    }
+
+    @Test public void computesBrightnessPresetsCorrectly() {
+        assertEquals(ScreensaverModel.BRIGHTNESS_AUTO, ScreensaverModel.normalizeBrightnessMode(-1));
+        assertEquals(ScreensaverModel.BRIGHTNESS_NIGHT, ScreensaverModel.normalizeBrightnessMode(2));
+        assertEquals("夜间极暗", ScreensaverModel.brightnessLabel(ScreensaverModel.BRIGHTNESS_NIGHT));
+
+        float autoB = ScreensaverModel.brightnessForMode(ScreensaverModel.BRIGHTNESS_AUTO, 180);
+        float softB = ScreensaverModel.brightnessForMode(ScreensaverModel.BRIGHTNESS_SOFT, 180);
+        float nightB = ScreensaverModel.brightnessForMode(ScreensaverModel.BRIGHTNESS_NIGHT, 180);
+        float sysB = ScreensaverModel.brightnessForMode(ScreensaverModel.BRIGHTNESS_SYSTEM, 180);
+
+        assertTrue(softB > autoB);
+        assertEquals(0.04f, nightB, 0.0001f);
+        assertEquals(-1f, sysB, 0.0001f);
     }
 }

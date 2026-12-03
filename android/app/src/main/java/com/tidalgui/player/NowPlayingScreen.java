@@ -167,6 +167,8 @@ final class NowPlayingScreen {
         top.setPadding(ui.dp(12), ui.dp(2), ui.dp(12), ui.dp(2));
         top.addView(ui.glyph("down", INK, 20, "收起播放器", () -> showPlaybackMode(false)),
                 new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        top.addView(ui.glyph("screensaver", MUTED, 19, "进入播放屏保", () -> ui.screensaver.enter()),
+                new LinearLayout.LayoutParams(ui.dp(44), ui.dp(48)));
 
         LinearLayout headerCol = ui.column();
         headerCol.setGravity(Gravity.CENTER_HORIZONTAL);

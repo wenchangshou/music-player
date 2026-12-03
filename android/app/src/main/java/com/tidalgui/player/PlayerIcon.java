@@ -111,6 +111,10 @@ final class PlayerIcon extends Drawable {
                 canvas.drawRoundRect(new RectF(8,8,11,20),1,1,fill);
                 canvas.drawRoundRect(new RectF(12.8f,4,15.8f,20),1,1,fill);
                 canvas.drawRoundRect(new RectF(17.6f,10,20.6f,20),1,1,fill); break;
+            case "screensaver":
+                canvas.drawRoundRect(new RectF(3.5f,4.5f,20.5f,19.5f),2.5f,2.5f,paint);
+                canvas.drawCircle(12,12,3.2f,paint);
+                canvas.drawCircle(12,12,0.9f,fill); break;
             default: break;
         }
         canvas.restore();

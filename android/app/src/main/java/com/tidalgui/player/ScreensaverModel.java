@@ -2,9 +2,14 @@ package com.tidalgui.player;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 /**
  * Pure state, timing, brightness, palette extraction, blur and LRC sync rules for {@link Screensaver}.
@@ -16,10 +21,37 @@ final class ScreensaverModel {
     static final int[] OPTION_SECONDS = {0, 30, 60, 180, 300, 600};
     static final String[] OPTION_LABELS = {"关闭", "30 秒", "1 分钟", "3 分钟", "5 分钟", "10 分钟"};
 
+    static final int PAGE_COVER = 0;
+    static final int PAGE_LYRICS = 1;
+    static final int PAGE_COMMENTS = 2;
+    static final int PAGE_VISUAL = 3;
+    static final int PAGE_COUNT = 4;
+    static final String[] PAGE_LABELS = {"封面", "歌词", "热评", "仪表"};
+
+    static final String VISUAL_PREF_KEY = "screensaver_visual_mode";
+    static final int VISUAL_VU = 0;
+    static final int VISUAL_VINYL = 1;
+    static final int VISUAL_SPECTRUM = 2;
+    static final int VISUAL_CLOCK = 3;
+    static final int VISUAL_COUNT = 4;
+    static final String[] VISUAL_LABELS = {"VU", "黑胶", "频谱", "时钟"};
+
+    static final String BRIGHTNESS_PREF_KEY = "screensaver_brightness_mode";
+    static final int BRIGHTNESS_AUTO = 0;
+    static final int BRIGHTNESS_SOFT = 1;
+    static final int BRIGHTNESS_NIGHT = 2;
+    static final int BRIGHTNESS_SYSTEM = 3;
+    static final int BRIGHTNESS_COUNT = 4;
+    static final String[] BRIGHTNESS_LABELS = {"自动护眼", "桌面柔和", "夜间极暗", "跟随系统"};
+
     /** Warm museum cotton-paper base color ("The Frame" matte gallery paper). */
     static final int PAPER_BG = 0xfff4f1ea;
     /** Default Braun/editorial bronze-terracotta accent for pure black-and-white covers. */
     static final int DEFAULT_POSTER_ACCENT = 0xffb56924;
+    /** Deep obsidian cinema canvas for the ambient listening-room screensaver. */
+    static final int CANVAS_BG = 0xff090c10;
+    /** Default luminous champagne-gold accent on dark glass for monochrome covers. */
+    static final int DEFAULT_AMBIENT_ACCENT = 0xffe4b86a;
 
     /** Matches standard LRC timestamps as well as NetEase suffixes such as "[00:12.34-1]". */
     private static final Pattern TIME = Pattern.compile("\\[(\\d{1,4}):(\\d{2})(?:[.:](\\d{1,3}))?[^\\]\\[]{0,6}]");
@@ -70,6 +102,32 @@ final class ScreensaverModel {
         }
     }
 
+    /** Deep atmospheric dark-cinema palette extracted from an album cover. */
+    static final class AmbientPalette {
+        /** Luminous pigment accent guaranteed legible on dark frosted glass. */
+        final int luminousAccent;
+        /** Soft translucent tint of {@link #luminousAccent} for pills and subtle badges. */
+        final int pillBg;
+        /** Soft radial halo tint behind the floating album cover. */
+        final int glowHalo;
+        /** Deep tinted top scrim stop (opaque RGB; caller applies desired alpha). */
+        final int scrimTop;
+        /** Deep tinted middle scrim stop. */
+        final int scrimMid;
+        /** Rich obsidian bottom scrim stop for high-contrast controls and typography. */
+        final int scrimBottom;
+
+        AmbientPalette(int luminousAccent, int pillBg, int glowHalo,
+                int scrimTop, int scrimMid, int scrimBottom) {
+            this.luminousAccent = luminousAccent;
+            this.pillBg = pillBg;
+            this.glowHalo = glowHalo;
+            this.scrimTop = scrimTop;
+            this.scrimMid = scrimMid;
+            this.scrimBottom = scrimBottom;
+        }
+    }
+
     private ScreensaverModel() {}
 
     static int normalizeSeconds(int seconds) {
@@ -108,10 +166,162 @@ final class ScreensaverModel {
         return idleMs >= timeoutSeconds * 1000L;
     }
 
+    static final class CommentItem {
+        final long id;
+        final String author;
+        final String content;
+        final long likes;
+        final long timeMs;
+        final boolean hot;
+
+        CommentItem(long id, String author, String content, long likes, long timeMs, boolean hot) {
+            this.id = id;
+            this.author = author == null || author.trim().isEmpty() ? "网易云用户" : author.trim();
+            this.content = content == null ? "" : content.trim();
+            this.likes = Math.max(0L, likes);
+            this.timeMs = Math.max(0L, timeMs);
+            this.hot = hot;
+        }
+    }
+
     static boolean shouldDismissOnSwipeUp(float deltaY, float velocityY, int minSwipePx, int minFlingVelocityPx) {
         if (deltaY >= 0f) return false;
         if (-deltaY >= minSwipePx) return true;
         return -deltaY >= minSwipePx * 0.35f && -velocityY >= minFlingVelocityPx;
+    }
+
+    /** Resolves a horizontal swipe gesture into the target screensaver page index. */
+    static int resolveHorizontalSwipe(int currentPage, int pageCount, float deltaX, float velocityX,
+            int minSwipePx, int minFlingVelocityPx) {
+        if (pageCount <= 1) return 0;
+        int clamped = Math.max(0, Math.min(pageCount - 1, currentPage));
+        boolean next = -deltaX >= minSwipePx
+                || (-deltaX >= minSwipePx * 0.32f && -velocityX >= minFlingVelocityPx);
+        if (next && clamped + 1 < pageCount) return clamped + 1;
+        boolean prev = deltaX >= minSwipePx
+                || (deltaX >= minSwipePx * 0.32f && velocityX >= minFlingVelocityPx);
+        if (prev && clamped > 0) return clamped - 1;
+        return clamped;
+    }
+
+    /** Maps a normalized VU level in [0, 1] smoothly onto an analog meter needle sweep angle. */
+    static float vuNeedleAngle(float level, float minAngleDeg, float maxAngleDeg) {
+        float clamped = Float.isNaN(level) ? 0f : Math.max(0f, Math.min(1f, level));
+        return minAngleDeg + (maxAngleDeg - minAngleDeg) * clamped;
+    }
+
+    static int normalizeVisualMode(int mode) {
+        return mode >= 0 && mode < VISUAL_COUNT ? mode : VISUAL_VU;
+    }
+
+    static int normalizeBrightnessMode(int mode) {
+        return mode >= 0 && mode < BRIGHTNESS_COUNT ? mode : BRIGHTNESS_AUTO;
+    }
+
+    static String brightnessLabel(int mode) {
+        return BRIGHTNESS_LABELS[normalizeBrightnessMode(mode)];
+    }
+
+    /**
+     * Computes window screenBrightness for the selected screensaver brightness preset.
+     * Returns {@code -1f} ({@code BRIGHTNESS_OVERRIDE_NONE}) when following system brightness.
+     */
+    static float brightnessForMode(int mode, int systemBrightnessRaw) {
+        switch (normalizeBrightnessMode(mode)) {
+            case BRIGHTNESS_SOFT: {
+                float base = dimmedBrightness(systemBrightnessRaw);
+                return Math.max(0.24f, Math.min(0.72f, base * 1.45f));
+            }
+            case BRIGHTNESS_NIGHT:
+                return 0.04f;
+            case BRIGHTNESS_SYSTEM:
+                return -1f;
+            default:
+                return dimmedBrightness(systemBrightnessRaw);
+        }
+    }
+
+    /** Formats NetEase comment like counts compactly (e.g. 1.2万, 986). */
+    static String compactLikeCount(long count) {
+        if (count >= 100_000_000L) {
+            return String.format(Locale.ROOT, "%.1f亿", count / 100_000_000.0);
+        }
+        if (count >= 10_000L) {
+            return String.format(Locale.ROOT, "%.1f万", count / 10_000.0);
+        }
+        return Long.toString(Math.max(0L, count));
+    }
+
+    /**
+     * Computes a bounded [start, end) slice of a playback queue centered around {@code currentIndex}
+     * so opening the screensaver queue sheet stays instant even on multi-thousand-track queues.
+     */
+    static int[] queueWindow(int total, int currentIndex, int maxItems) {
+        if (total <= 0 || maxItems <= 0) return new int[]{0, 0};
+        if (total <= maxItems) return new int[]{0, total};
+        int safeCurrent = Math.max(0, Math.min(total - 1, currentIndex));
+        int start = Math.max(0, safeCurrent - maxItems / 3);
+        int end = start + maxItems;
+        if (end > total) {
+            end = total;
+            start = Math.max(0, end - maxItems);
+        }
+        return new int[]{start, end};
+    }
+
+    /** Parses NetEase hot comments first, then fills with latest comments, deduplicated by commentId. */
+    static List<CommentItem> parseNeteaseComments(JSONObject page, int limit) {
+        if (page == null || limit <= 0) return Collections.emptyList();
+        List<CommentItem> result = new ArrayList<>();
+        Set<Long> seen = new HashSet<>();
+        appendComments(result, seen, page.optJSONArray("hotComments"), true, limit);
+        if (result.size() < limit) {
+            appendComments(result, seen, page.optJSONArray("comments"), false, limit);
+        }
+        return result;
+    }
+
+    /** Parses a single NetEase comment array (either hotComments or comments) with deduplication. */
+    static List<CommentItem> parseCommentArray(JSONArray entries, boolean hot, int limit, Set<Long> seen) {
+        if (entries == null || limit <= 0) return Collections.emptyList();
+        List<CommentItem> result = new ArrayList<>();
+        Set<Long> dedup = seen != null ? seen : new HashSet<>();
+        appendComments(result, dedup, entries, hot, limit);
+        return result;
+    }
+
+    private static void appendComments(List<CommentItem> out, Set<Long> seen,
+            JSONArray entries, boolean hot, int limit) {
+        if (entries == null) return;
+        for (int i = 0; i < entries.length() && out.size() < limit; i++) {
+            JSONObject entry = entries.optJSONObject(i);
+            if (entry == null) continue;
+            if (entry.optLong("parentCommentId") != 0L) continue;
+            long id = entry.optLong("commentId");
+            if (id > 0L && !seen.add(id)) continue;
+            String content = entry.isNull("content") ? "" : entry.optString("content").trim();
+            if (content.isEmpty()) continue;
+            JSONObject user = entry.optJSONObject("user");
+            String nickname = user == null || user.isNull("nickname") ? "网易云用户" : user.optString("nickname");
+            long likes = entry.optLong("likedCount", 0L);
+            long timeMs = entry.optLong("time", 0L);
+            out.add(new CommentItem(id, nickname, content, likes, timeMs, hot));
+        }
+    }
+
+    /** Maps a horizontal touch X coordinate along a progress bar into a clamped [0, 1] fraction. */
+    static double scrubFraction(float touchX, float trackLeft, float trackWidth) {
+        if (trackWidth <= 0f) return 0.0;
+        double ratio = (touchX - trackLeft) / (double) trackWidth;
+        if (Double.isNaN(ratio) || ratio <= 0.0) return 0.0;
+        if (ratio >= 1.0) return 1.0;
+        return ratio;
+    }
+
+    /** Maps a horizontal touch X coordinate along a progress bar into a clamped seek position in ms. */
+    static long scrubTargetMs(float touchX, float trackLeft, float trackWidth, long durationMs) {
+        if (durationMs <= 0L) return 0L;
+        return Math.round(scrubFraction(touchX, trackLeft, trackWidth) * durationMs);
     }
 
     /**
@@ -140,37 +350,45 @@ final class ScreensaverModel {
     }
 
     /**
+     * Extracts the weighted saturated focal RGB from album cover pixels, or -1 if monochrome/empty.
+     * Strongly favors saturated focal colors over desaturated background greys.
+     */
+    private static int dominantFocalRgb(int[] pixels) {
+        if (pixels == null || pixels.length == 0) return -1;
+        double rW = 0, gW = 0, bW = 0, wSum = 0;
+        for (int px : pixels) {
+            int r = (px >>> 16) & 0xff;
+            int g = (px >>> 8) & 0xff;
+            int b = px & 0xff;
+            int max = Math.max(r, Math.max(g, b));
+            int min = Math.min(r, Math.min(g, b));
+            if (max < 32) continue;
+            float sat = (max - min) / (float) max;
+            float val = max / 255f;
+            if (sat < 0.16f) continue;
+            double w = Math.pow(sat, 2.4) * (0.35 + 0.65 * val);
+            rW += r * w;
+            gW += g * w;
+            bW += b * w;
+            wSum += w;
+        }
+        if (wSum <= 0.20) return -1;
+        int rawR = (int) Math.round(rW / wSum);
+        int rawG = (int) Math.round(gW / wSum);
+        int rawB = (int) Math.round(bW / wSum);
+        return (rawR << 16) | (rawG << 8) | rawB;
+    }
+
+    /**
      * Extracts a vivid yet editorial pigment accent and soft paper wash from cover pixels.
      * Even a tiny splash of color (such as a red poppy on a monochrome sleeve) is captured cleanly
      * and clamped for crisp contrast against warm gallery paper.
      */
     static PosterPalette extractPosterPalette(int[] pixels) {
         int baseAccent = DEFAULT_POSTER_ACCENT;
-        if (pixels != null && pixels.length > 0) {
-            double rW = 0, gW = 0, bW = 0, wSum = 0;
-            for (int px : pixels) {
-                int r = (px >>> 16) & 0xff;
-                int g = (px >>> 8) & 0xff;
-                int b = px & 0xff;
-                int max = Math.max(r, Math.max(g, b));
-                int min = Math.min(r, Math.min(g, b));
-                if (max < 32) continue;
-                float sat = (max - min) / (float) max;
-                float val = max / 255f;
-                if (sat < 0.16f) continue;
-                // Strongly favor saturated focal colors over desaturated background greys.
-                double w = Math.pow(sat, 2.4) * (0.35 + 0.65 * val);
-                rW += r * w;
-                gW += g * w;
-                bW += b * w;
-                wSum += w;
-            }
-            if (wSum > 0.20) {
-                int rawR = (int) Math.round(rW / wSum);
-                int rawG = (int) Math.round(gW / wSum);
-                int rawB = (int) Math.round(bW / wSum);
-                baseAccent = clampPigmentForLightPaper(rawR, rawG, rawB);
-            }
+        int focal = dominantFocalRgb(pixels);
+        if (focal >= 0) {
+            baseAccent = clampPigmentForLightPaper((focal >>> 16) & 0xff, (focal >>> 8) & 0xff, focal & 0xff);
         }
         int ar = (baseAccent >>> 16) & 0xff;
         int ag = (baseAccent >>> 8) & 0xff;
@@ -186,6 +404,48 @@ final class ScreensaverModel {
         int wb = Math.min(255, (pb * 84 + Math.min(255, ab + 45) * 16) / 100);
         int topWash = 0xff000000 | (wr << 16) | (wg << 8) | wb;
         return new PosterPalette(baseAccent, softBg, topWash);
+    }
+
+    /**
+     * Extracts a lush dark-cinema ambient palette (luminous accent, cover halo, and deep tinted
+     * velvet scrim stops) from album cover pixels so every album transforms the listening room mood
+     * while guaranteeing crisp legibility on dark glass.
+     */
+    static AmbientPalette extractAmbientPalette(int[] pixels) {
+        int focal = dominantFocalRgb(pixels);
+        if (focal < 0) {
+            int accent = DEFAULT_AMBIENT_ACCENT;
+            int pill = (0x24 << 24) | (accent & 0x00ffffff);
+            int halo = (0x42 << 24) | (accent & 0x00ffffff);
+            return new AmbientPalette(accent, pill, halo, 0xff141820, 0xff0d1016, 0xff080a0e);
+        }
+        float[] hsv = rgbToHsv((focal >>> 16) & 0xff, (focal >>> 8) & 0xff, focal & 0xff);
+        float hue = hsv[0];
+        float sat = hsv[1];
+
+        int accent = clampLuminousAccentForDarkGlass(hue, sat, hsv[2]);
+        int pill = (0x24 << 24) | (accent & 0x00ffffff);
+        int haloRgb = hsvToRgb(hue, Math.max(0.45f, Math.min(0.82f, sat)), 0.72f);
+        int halo = (0x54 << 24) | (haloRgb & 0x00ffffff);
+
+        int scrimTop = hsvToRgb(hue, Math.min(0.55f, sat * 0.65f), 0.14f);
+        int scrimMid = hsvToRgb(hue, Math.min(0.45f, sat * 0.55f), 0.09f);
+        int scrimBottom = hsvToRgb(hue, Math.min(0.35f, sat * 0.45f), 0.055f);
+        return new AmbientPalette(accent, pill, halo, scrimTop, scrimMid, scrimBottom);
+    }
+
+    /** Ensures extracted accent glows warmly and cleanly against deep dark ambient glass. */
+    private static int clampLuminousAccentForDarkGlass(float hue, float sat, float val) {
+        float s = Math.max(0.38f, Math.min(0.72f, sat * 0.95f));
+        float v = Math.max(0.84f, Math.min(0.96f, Math.max(val, 0.86f)));
+        int rgb = hsvToRgb(hue, s, v);
+        // Deep blue/violet/crimson hues have lower perceived luma even at high V; lift gently.
+        for (int step = 0; step < 6 && perceivedLuma(rgb) < 162; step++) {
+            v = Math.min(0.98f, v + 0.04f);
+            s *= 0.86f;
+            rgb = hsvToRgb(hue, s, v);
+        }
+        return rgb;
     }
 
     /** Ensures extracted RGB has rich saturation and dark-enough luminance for crisp ink legibility. */
@@ -325,6 +585,19 @@ final class ScreensaverModel {
     static String activeLyricTranslation(List<TimedLine> lines, int activeIndex) {
         if (lines == null || activeIndex < 0 || activeIndex >= lines.size()) return "";
         return lines.get(activeIndex).translation;
+    }
+
+    /** Returns the next non-empty sung lyric line after {@code activeIndex}, for subtle preview. */
+    static String nextLyricText(List<TimedLine> lines, int activeIndex) {
+        if (lines == null || lines.isEmpty()) return "";
+        int start = Math.max(0, activeIndex + 1);
+        for (int i = start; i < lines.size(); i++) {
+            String candidate = lines.get(i).text;
+            if (candidate != null && !candidate.isEmpty()) {
+                return candidate;
+            }
+        }
+        return "";
     }
 
     static void blurArgb(int[] pixels, int width, int height, int radius) {

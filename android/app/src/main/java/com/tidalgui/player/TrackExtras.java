@@ -249,6 +249,7 @@ final class TrackExtras {
                     if (ui.isDestroyed()) return;
                     ui.toast(isCloud ? "歌词已保存到云端曲库" : "歌词已保存为同名 LRC 文件");
                     dropLyrics(track);
+                    ui.screensaver.onLyricsReady();
                     if (ui.playback != null && ui.playback.current() != null && ui.playback.current().id == track.id) {
                         if (ui.lyricsMode) showLyrics();
                     }
