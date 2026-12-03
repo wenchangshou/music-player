@@ -670,7 +670,15 @@
   // ─── Cloud library while remote-controlling a device ─────────────────────
   // Songs of the cloud library live on this server: read them here instead of asking the device,
   // which would only fetch them from the same server and send them back through the relay.
-  const CLOUD_READ_LIBRARY_ACTIONS = new Set(["local", "classical", "lyrics", "album-notes"]);
+  const CLOUD_READ_LIBRARY_ACTIONS = new Set([
+    "local", "classical", "lyrics", "album-notes",
+    "classical-insights", "classical-bookmarks", "classical-prefer",
+    "classical-compare-ai", "classical-radio", "local-bookmarks"
+  ]);
+  const SERVER_ONLY_LIBRARY_ACTIONS = new Set([
+    "classical-insights", "classical-bookmarks", "classical-prefer",
+    "classical-compare-ai", "classical-radio", "local-bookmarks"
+  ]);
   const LIBRARY_SCOPE_KEY = "listening_room_library_scope";
   let libraryScope = (() => {
     try { return localStorage.getItem(LIBRARY_SCOPE_KEY) === "cloud" ? "cloud" : "device"; } catch { return "device"; }
@@ -707,7 +715,10 @@
   }
 
   async function call(op, fields = {}) {
-    if (op === "library" && cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) {
+    if (op === "library" && (
+      (cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) ||
+      (unifiedPage && SERVER_ONLY_LIBRARY_ACTIONS.has(fields.action))
+    )) {
       return callCloud(op, fields);
     }
     let spec = classifyRemoteCache(op, fields);
@@ -2936,8 +2947,10 @@
       }
       // Already on the last work in queue -> Classical Radio picks & starts the next complete work
       try {
-        const res = await call("library", { action: "classical-radio", play: true });
-        if (res?.state) renderPlayback(res.state);
+        const playOnServer = webPlayerMode || !central;
+        const res = await call("library", { action: "classical-radio", play: playOnServer });
+        if (playOnServer && res?.state) renderPlayback(res.state);
+        else if (Array.isArray(res?.tracks) && res.tracks.length) await playTracks(res.tracks, false, 0);
         toast(`📻 古典电台续播：${[res.composer?.split(" · ")[0], res.workTitle].filter(Boolean).join(" · ")}`, "i-sparkles");
       } catch (err) {
         toast(`古典电台续播失败：${err.message}`, "i-trash");
@@ -6345,8 +6358,10 @@
     radioBtn.title = "基于当前聆听脉络，挑选一部完整的关联古典作品入队播放";
     radioBtn.onclick = async () => {
       try {
-        const rr = await call("library", { action: "classical-radio", play: true });
-        if (rr?.state) renderPlayback(rr.state);
+        const playOnServer = webPlayerMode || !central;
+        const rr = await call("library", { action: "classical-radio", play: playOnServer });
+        if (playOnServer && rr?.state) renderPlayback(rr.state);
+        else if (Array.isArray(rr?.tracks) && rr.tracks.length) await playTracks(rr.tracks, false, 0);
         toast(`📻 古典电台：${[rr.composer?.split(" · ")[0], rr.workTitle].filter(Boolean).join(" · ")}`, "i-sparkles");
       } catch (err) {
         toast(`古典电台启动失败：${err.message}`, "i-trash");
