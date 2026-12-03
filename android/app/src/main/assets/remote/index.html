@@ -2713,6 +2713,36 @@ body.right-drawer-open .right-drawer {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+.ai-compare-card {
+  margin-bottom: 18px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: color-mix(in srgb, var(--accent-tint) 42%, var(--surface, transparent));
+}
+.ai-compare-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ai-compare-title {
+  font-size: 13.5px;
+  font-weight: 720;
+  color: var(--accent);
+}
+.ai-compare-body {
+  margin-top: 10px;
+  font-size: 13.5px;
+  line-height: 1.72;
+  color: var(--ink);
+  white-space: pre-wrap;
+}
+.ai-compare-body strong {
+  color: var(--ink);
+  font-weight: 720;
+}
 .comp-era-pill {
   display: inline-flex;
   align-items: center;
@@ -5159,6 +5189,7 @@ body.cloud-locked #btnMobileAdminConsole { display: none !important; }
 
         <!-- Multi-Dimensional Faceted Filter Bar (Local Albums & Songs) -->
         <div id="localFacetBar" class="local-facet-bar" hidden>
+          <div id="localBookmarkStrip" class="bookmark-strip" hidden></div>
           <div class="facet-select-row" id="facetComboRow">
             <div class="facet-combo" data-facet-field="genre">
               <button type="button" class="facet-combo-trigger" id="btnFacetGenre" aria-expanded="false">
@@ -5208,6 +5239,8 @@ body.cloud-locked #btnMobileAdminConsole { display: none !important; }
               </div>
             </div>
 
+            <button type="button" id="btnFacetHiRes" class="ed-link-pill" style="height:32px; padding:0 12px;" aria-pressed="false" title="仅显示 Hi-Res (24-bit / 88.2kHz+) 或 DSD 高解析录音">Hi-Res / DSD</button>
+            <button type="button" id="btnSaveLocalBookmark" class="ghost facet-reset-btn" style="color:var(--accent);" hidden>☆ 存为书签</button>
             <button type="button" id="btnResetLibFilters" class="ghost facet-reset-btn" hidden>清除筛选</button>
           </div>
           <div id="libGenreChips" class="facet-chips-row" role="group" aria-label="快捷流派筛选"></div>
@@ -6635,6 +6668,6 @@ body.cloud-locked #btnMobileAdminConsole { display: none !important; }
   </div>
 </div>
 
-<script src="/app.js?v=2026120202" defer></script>
+<script src="/app.js?v=2026120203" defer></script>
 </body>
 </html>

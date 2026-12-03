@@ -1318,14 +1318,129 @@ impl Engine {
         let store = &self.store;
         match action.as_str() {
             "local" => {
-                let res = store.mirror.query_local(DEVICE_ID, body).unwrap_or_else(|| json!({"tracks": [], "groups": [], "total": 0, "next": -1, "playlists": []}));
+                let mut res = store.mirror.query_local(DEVICE_ID, body).unwrap_or_else(|| json!({"tracks": [], "groups": [], "total": 0, "next": -1, "playlists": []}));
                 if util::b(body, "group") {
                     let ids: Vec<i64> = util::as_arr(res.get("tracks")).iter().take(20).map(tid_of).collect();
                     if !ids.is_empty() {
                         store.trigger_enrich_tracks(&ids);
                     }
+                } else if util::i(body, "offset", 0) == 0 {
+                    let uname = util::or(username.trim().to_lowercase(), "default");
+                    let bm_raw = store.get_kv(&format!("local_bookmarks_v1:{uname}"), "[]");
+                    res["localBookmarks"] = util::parse_json_or(&bm_raw, json!([]));
                 }
                 return Ok(res);
+            }
+            "local-bookmarks" => {
+                let uname = util::or(username.trim().to_lowercase(), "default");
+                let kv_key = format!("local_bookmarks_v1:{uname}");
+                let raw = store.get_kv(&kv_key, "[]");
+                let mut list: Vec<Value> = match util::parse_json_or(&raw, json!([])) {
+                    Value::Array(a) => a,
+                    _ => vec![],
+                };
+                match util::or(util::st(body, "op"), "list").as_str() {
+                    "save" => {
+                        let name = util::clip(&util::st(body, "name"), 64);
+                        if name.is_empty() {
+                            return util::fail(400, "请输入书签名称");
+                        }
+                        let id = format!("lbm_{}", util::now_ms());
+                        let entry = json!({
+                            "id": id,
+                            "name": name,
+                            "sub": util::or(util::st(body, "sub"), "albums"),
+                            "genre": util::st(body, "genre"),
+                            "country": util::st(body, "country"),
+                            "artist": util::st(body, "artist"),
+                            "decade": util::st(body, "decade"),
+                            "hiRes": util::b(body, "hiRes"),
+                            "createdAt": util::now_secs(),
+                        });
+                        list.retain(|x| util::st(x, "name") != name);
+                        list.insert(0, entry);
+                        list.truncate(24);
+                        store.set_kv(&kv_key, &util::to_json(&Value::Array(list.clone())));
+                        return Ok(json!({"ok": true, "bookmarks": list}));
+                    }
+                    "delete" => {
+                        let id = util::st(body, "id");
+                        list.retain(|x| util::st(x, "id") != id);
+                        store.set_kv(&kv_key, &util::to_json(&Value::Array(list.clone())));
+                        return Ok(json!({"ok": true, "bookmarks": list}));
+                    }
+                    _ => return Ok(json!({"ok": true, "bookmarks": list})),
+                }
+            }
+            "classical-compare-ai" => {
+                if let Some(job) = body.get("job").filter(|v| !v.is_null()) {
+                    let jid = util::py_str(job);
+                    if !jid.is_empty() {
+                        return self.ai.job(&jid).ok_or_else(|| ApiError::not_found("AI 对比任务不存在"));
+                    }
+                }
+                let wk = util::st(body, "workKey");
+                if wk.is_empty() {
+                    return util::fail(400, "缺少 workKey");
+                }
+                let force = util::b(body, "force");
+                let work = store.mirror.query_classical(DEVICE_ID, &json!({"workKey": wk})).unwrap_or_else(|| json!({}));
+                let perfs = util::as_arr(work.get("performances"));
+                if perfs.is_empty() {
+                    return util::fail(404, "未找到该作品的录音版本");
+                }
+                let cache_key = format!("classical_compare_ai_v1:{}:{}", wk, perfs.len());
+                if !force {
+                    let cached = store.get_kv(&cache_key, "");
+                    if !cached.trim().is_empty() {
+                        return Ok(json!({"ok": true, "cached": true, "content": cached}));
+                    }
+                }
+                let work_title = util::s(&work, "title");
+                let comp = util::s(&work, "composer");
+                let era = util::s(&work, "era");
+                let mut lines = Vec::new();
+                for (i, p) in perfs.iter().take(10).enumerate() {
+                    let dur = util::i(p, "duration", 0);
+                    let dur_str = if dur > 0 { format!("{}:{:02}", dur / 60, dur % 60) } else { "未知时长".into() };
+                    lines.push(format!(
+                        "版本 {}：演绎者={} | 专辑={} | 年份={} | 厂牌={} | 音质={} | 总时长={}",
+                        i + 1,
+                        util::or(util::s(p, "performerLine"), "未知"),
+                        util::or(util::s(p, "album"), "未知"),
+                        util::or(util::s(p, "year"), "未知"),
+                        util::or(util::s(p, "label"), "未知"),
+                        util::or(util::s(p, "audioBadge"), "无损"),
+                        dur_str,
+                    ));
+                }
+                let prompt = format!(
+                    "你是一位资深古典音乐唱片评论家（类似《留声机》杂志与企鹅唱片指南风格）。请基于以下听众个人馆藏中的真实录音版本，撰写一份精炼、专业、富有洞察力的横向对比导赏（使用简体中文，约 350–550 字，分段落小标题呈现）：\n\n\
+                    作曲家：{comp}（{era}）\n作品：{work_title}\n馆藏录音列表：\n{}\n\n\
+                    请包含三个部分：\n1. **各版本风格与速度对比**（结合指挥/独奏/乐团特色、总时长差异分析演绎张力）\n2. **录音年代与厂牌声场特点**（如老版模拟温暖感 vs 现代高解析空间感）\n3. **首听与对比聆听建议**（明确给出「推荐先听哪一版」以及对比时最值得留意的乐段细节）\n\
+                    不要编造列表中不存在的录音版本。",
+                    lines.join("\n")
+                );
+                let ai_body = json!({
+                    "messages": [
+                        {"role": "system", "content": "你是权威古典音乐唱片评论家，擅长用凝练优美的中文对不同历史与现代录音版本进行横向导赏。"},
+                        {"role": "user", "content": prompt}
+                    ],
+                    "max_tokens": 1100,
+                    "temperature": 0.65,
+                });
+                let st_clone = store.clone();
+                let ck_clone = cache_key.clone();
+                let jid = self.ai.spawn_job(
+                    ai_body,
+                    Some(Box::new(move |res: &mut Value| {
+                        let txt = util::s(res, "content");
+                        if !txt.trim().is_empty() {
+                            st_clone.set_kv(&ck_clone, txt.trim());
+                        }
+                    })),
+                );
+                return Ok(json!({"ok": true, "job": jid}));
             }
             "autodj" => {
                 let enabled = util::b_or(body, "enabled", true);

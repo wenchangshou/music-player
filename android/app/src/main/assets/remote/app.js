@@ -361,7 +361,7 @@
   ]);
   const MUTATING_LIBRARY_ACTIONS = new Set([
     "create", "delete", "playlist-add", "playlist-remove",
-    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-bookmarks"
+    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-bookmarks", "local-bookmarks"
   ]);
 
   const remoteCacheMem = new Map();
@@ -582,7 +582,7 @@
       const action = fields.action || "";
       if (LOCAL_READ_LIBRARY_ACTIONS.has(action)) {
         if (!filesRev) return null;
-        const libPrefix = action === "classical" ? "classical-v22|" : (fields.category === 1 ? "album-v6|" : "");
+        const libPrefix = action === "classical" ? "classical-v23|" : (fields.category === 1 ? "album-v7|" : "");
         return { ns, group: "files", rev: filesRev, ttl: 0, key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}` };
       }
       if (action === "listening-guide" && !fields.generate && !fields.job) {
@@ -625,7 +625,7 @@
       const action = fields.action || "";
       if (MUTATING_LIBRARY_ACTIONS.has(action) || (action === "listening-guide" && fields.generate)) {
         invalidateRemoteCacheGroup("files");
-        if (action === "classical-prefer" || action === "classical-bookmarks") {
+        if (action === "classical-prefer" || action === "classical-bookmarks" || action === "local-bookmarks") {
           remoteCacheMem.clear();
         }
       }
@@ -3271,8 +3271,9 @@
   }
 
   let lastRenderedLibraryKey = "";
-  let localFilters = { genre: "", country: "", artist: "", decade: "" };
+  let localFilters = { genre: "", country: "", artist: "", decade: "", hiRes: false };
   let localFacetsCache = null;
+  let localBookmarksCache = [];
   let openFacetField = "";
 
   const FACET_META = {
@@ -3283,11 +3284,11 @@
   };
 
   function hasActiveLocalFilters() {
-    return Boolean(localFilters.genre || localFilters.country || localFilters.artist || localFilters.decade);
+    return Boolean(localFilters.genre || localFilters.country || localFilters.artist || localFilters.decade || localFilters.hiRes);
   }
 
   function localFilterSignature() {
-    return `${localFilters.genre}|${localFilters.country}|${localFilters.artist}|${localFilters.decade}`;
+    return `${localFilters.genre}|${localFilters.country}|${localFilters.artist}|${localFilters.decade}|${localFilters.hiRes ? 1 : 0}`;
   }
 
   function facetDisplayValue(field, val) {
@@ -3417,8 +3418,20 @@
       if (labelEl) labelEl.textContent = `${FACET_META[field].prefix}：${facetDisplayValue(field, val)}`;
       if (clearEl) clearEl.hidden = !val;
     }
+    const hiResBtn = $("btnFacetHiRes");
+    if (hiResBtn) {
+      const hrCnt = Number(localFacetsCache?.hiResCount || 0);
+      hiResBtn.hidden = hrCnt === 0 && !localFilters.hiRes;
+      hiResBtn.classList.toggle("active", Boolean(localFilters.hiRes));
+      hiResBtn.setAttribute("aria-pressed", String(Boolean(localFilters.hiRes)));
+      hiResBtn.textContent = hrCnt > 0 ? `Hi-Res / DSD (${hrCnt})` : "Hi-Res / DSD";
+    }
+    const saveBmBtn = $("btnSaveLocalBookmark");
+    if (saveBmBtn) saveBmBtn.hidden = !hasActiveLocalFilters();
     const resetBtn = $("btnResetLibFilters");
     if (resetBtn) resetBtn.hidden = !hasActiveLocalFilters();
+
+    renderLocalBookmarkStrip();
 
     const chips = $("libGenreChips");
     if (chips) {
@@ -3426,6 +3439,61 @@
         btn.setAttribute("aria-pressed", String((btn.dataset.genreValue || "") === localFilters.genre));
       });
     }
+  }
+
+  function renderLocalBookmarkStrip() {
+    const strip = $("localBookmarkStrip");
+    if (!strip) return;
+    if (!Array.isArray(localBookmarksCache) || !localBookmarksCache.length) {
+      strip.hidden = true;
+      strip.replaceChildren();
+      return;
+    }
+    strip.hidden = false;
+    strip.replaceChildren();
+    const lbl = document.createElement("span");
+    lbl.className = "bookmark-strip-label";
+    lbl.textContent = "书签";
+    strip.appendChild(lbl);
+    localBookmarksCache.forEach(bm => {
+      const pill = document.createElement("div");
+      pill.className = "bookmark-pill";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = `★ ${bm.name}`;
+      nameSpan.onclick = () => {
+        localFilters = {
+          genre: bm.genre || "",
+          country: bm.country || "",
+          artist: bm.artist || "",
+          decade: bm.decade || "",
+          hiRes: Boolean(bm.hiRes)
+        };
+        if (bm.sub && (bm.sub === "albums" || bm.sub === "songs") && localSubCat !== bm.sub) {
+          localSubCat = bm.sub;
+          localSubnavButtons.forEach(b => b.setAttribute("aria-current", String(b.dataset.localCat === bm.sub)));
+        }
+        closeAllFacetPopovers();
+        syncLocalFacetBar();
+        loadLibrary();
+      };
+      const delSpan = document.createElement("span");
+      delSpan.className = "bookmark-pill-del";
+      delSpan.textContent = "✕";
+      delSpan.title = "删除书签";
+      delSpan.onclick = async e => {
+        e.stopPropagation();
+        try {
+          const r = await call("library", { action: "local-bookmarks", op: "delete", id: bm.id });
+          localBookmarksCache = r.bookmarks || [];
+          renderLocalBookmarkStrip();
+          toast(`已删除书签：${bm.name}`);
+        } catch (err) {
+          toast(err.message, "i-trash");
+        }
+      };
+      pill.append(nameSpan, delSpan);
+      strip.appendChild(pill);
+    });
   }
 
   function populateLocalFacets(facets) {
@@ -3592,12 +3660,15 @@
           if (localFilters.country) req.country = localFilters.country;
           if (localFilters.artist) req.artist = localFilters.artist;
           if (localFilters.decade) req.decade = localFilters.decade;
+          if (localFilters.hiRes) req.hiRes = true;
           const res = await call("library", req);
           if (rev !== libraryRevision) return;
-
+          if (Array.isArray(res.localBookmarks)) localBookmarksCache = res.localBookmarks;
           if (res.facets) {
             populateLocalFacets(res.facets);
             syncLocalFacetBar();
+          } else {
+            renderLocalBookmarkStrip();
           }
 
           if (res.playlists) {
@@ -3630,11 +3701,15 @@
           if (localFilters.country) req.country = localFilters.country;
           if (localFilters.artist) req.artist = localFilters.artist;
           if (localFilters.decade) req.decade = localFilters.decade;
+          if (localFilters.hiRes) req.hiRes = true;
           const res = await call("library", req);
           if (rev !== libraryRevision) return;
+          if (Array.isArray(res.localBookmarks)) localBookmarksCache = res.localBookmarks;
           if (res.facets) {
             populateLocalFacets(res.facets);
             syncLocalFacetBar();
+          } else {
+            renderLocalBookmarkStrip();
           }
           if (res.total !== undefined) {
             $("libraryCountText").textContent = hasActiveLocalFilters() ? `筛选结果 ${res.total} 张专辑` : `共 ${res.total} 张专辑`;
@@ -4665,11 +4740,42 @@
       const albumCountry = album.country || tracks.find(t => t.country)?.country || "";
       const metaParts = [];
       if (album.year) metaParts.push(`${album.year}年`);
-      if (albumGenre) metaParts.push(albumGenre);
-      if (albumCountry) metaParts.push(albumCountry);
       metaParts.push(`${tracks.length} 首歌曲`);
       if (durStr) metaParts.push(durStr);
-      $("albumHeroMeta").textContent = metaParts.join(" · ");
+      const heroMeta = $("albumHeroMeta");
+      heroMeta.replaceChildren();
+      heroMeta.appendChild(document.createTextNode(metaParts.join(" · ")));
+      if (isLocal && (albumGenre || albumCountry || album.year)) {
+        const links = document.createElement("div");
+        links.className = "album-credit-links";
+        if (albumGenre) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "ed-link-pill";
+          b.innerHTML = `<span>${escapeHtml(albumGenre)}</span><span class="pill-sub">流派</span>`;
+          b.onclick = () => { localFilters = { genre: albumGenre, country: "", artist: "", decade: "", hiRes: false }; applyLocalQuickFilter("genre", ""); localFilters.genre = albumGenre; syncLocalFacetBar(); loadLibrary(); };
+          links.appendChild(b);
+        }
+        if (albumCountry) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "ed-link-pill";
+          b.innerHTML = `<span>${escapeHtml(albumCountry)}</span><span class="pill-sub">地区</span>`;
+          b.onclick = () => { localFilters = { genre: "", country: albumCountry, artist: "", decade: "", hiRes: false }; applyLocalQuickFilter("country", ""); localFilters.country = albumCountry; syncLocalFacetBar(); loadLibrary(); };
+          links.appendChild(b);
+        }
+        const yrNum = parseInt(String(album.year || "").slice(0, 4), 10);
+        if (Number.isFinite(yrNum) && yrNum >= 1900 && yrNum <= 2030) {
+          const dec = yrNum < 1970 ? "1960s及以前" : `${Math.floor(yrNum / 10) * 10}s`;
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "ed-link-pill";
+          b.innerHTML = `<span>${escapeHtml(dec)}</span><span class="pill-sub">年代</span>`;
+          b.onclick = () => { localFilters = { genre: "", country: "", artist: "", decade: dec, hiRes: false }; applyLocalQuickFilter("decade", ""); localFilters.decade = dec; syncLocalFacetBar(); loadLibrary(); };
+          links.appendChild(b);
+        }
+        heroMeta.appendChild(links);
+      }
 
       renderAlbumTracks(tracks, $("detailTrackList"));
       if (typeof renderAlbumDetailCurator === "function") {
@@ -5196,9 +5302,50 @@
     }
   });
 
+  if ($("btnFacetHiRes")) {
+    $("btnFacetHiRes").addEventListener("click", () => {
+      localFilters.hiRes = !localFilters.hiRes;
+      syncLocalFacetBar();
+      loadLibrary();
+    });
+  }
+
+  if ($("btnSaveLocalBookmark")) {
+    $("btnSaveLocalBookmark").addEventListener("click", async () => {
+      const parts = [
+        localFilters.genre,
+        localFilters.country,
+        localFilters.artist,
+        localFilters.decade,
+        localFilters.hiRes ? "Hi-Res" : ""
+      ].filter(Boolean);
+      const suggested = parts.join(" · ") || "我的曲库筛选";
+      const name = window.prompt("保存当前标准库 Focus 筛选为书签：", suggested);
+      if (!name || !name.trim()) return;
+      try {
+        const r = await call("library", {
+          action: "local-bookmarks",
+          op: "save",
+          name: name.trim(),
+          sub: localSubCat,
+          genre: localFilters.genre || "",
+          country: localFilters.country || "",
+          artist: localFilters.artist || "",
+          decade: localFilters.decade || "",
+          hiRes: Boolean(localFilters.hiRes)
+        });
+        localBookmarksCache = r.bookmarks || [];
+        renderLocalBookmarkStrip();
+        toast(`已保存标准库书签：${name.trim()}`, "i-star");
+      } catch (err) {
+        toast(err.message || "保存书签失败", "i-trash");
+      }
+    });
+  }
+
   if ($("btnResetLibFilters")) {
     $("btnResetLibFilters").addEventListener("click", () => {
-      localFilters = { genre: "", country: "", artist: "", decade: "" };
+      localFilters = { genre: "", country: "", artist: "", decade: "", hiRes: false };
       closeAllFacetPopovers();
       syncLocalFacetBar();
       loadLibrary();
@@ -5496,6 +5643,75 @@
       wStats.textContent = statLine.join(" · ");
       workHead.append(wEyebrow, wTitle, wStats);
       container.appendChild(workHead);
+
+      // Route H: AI Multi-Version Comparison Review (when >= 2 recordings in collection)
+      if (perfs.length >= 2) {
+        const aiCard = document.createElement("section");
+        aiCard.className = "ai-compare-card";
+        const aiHead = document.createElement("div");
+        aiHead.className = "ai-compare-head";
+        const aiTitle = document.createElement("div");
+        aiTitle.className = "ai-compare-title";
+        aiTitle.textContent = `✨ AI 馆藏版本横向对比点评（${perfs.length} 版）`;
+        const aiBtns = document.createElement("div");
+        aiBtns.style.cssText = "display:flex; gap:8px; align-items:center;";
+        const aiRunBtn = document.createElement("button");
+        aiRunBtn.type = "button";
+        aiRunBtn.className = "subtle";
+        aiRunBtn.textContent = "生成版本对比";
+        const aiRegenBtn = document.createElement("button");
+        aiRegenBtn.type = "button";
+        aiRegenBtn.className = "ghost";
+        aiRegenBtn.style.fontSize = "12px";
+        aiRegenBtn.textContent = "重新生成";
+        aiRegenBtn.hidden = true;
+        aiBtns.append(aiRunBtn, aiRegenBtn);
+        aiHead.append(aiTitle, aiBtns);
+        const aiBody = document.createElement("div");
+        aiBody.className = "ai-compare-body";
+        aiBody.hidden = true;
+        aiCard.append(aiHead, aiBody);
+
+        const formatAiCompare = txt => {
+          const safe = escapeHtml(String(txt || "").trim());
+          return safe
+            .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+            .replace(/^###\s*(.+)$/gm, "<strong>$1</strong>");
+        };
+
+        const runAiCompare = async (force = false) => {
+          aiRunBtn.disabled = true;
+          aiRegenBtn.disabled = true;
+          aiBody.hidden = false;
+          aiBody.textContent = "正在分析馆藏各录音版本的指挥、乐团、厂牌与演奏时长差异…";
+          try {
+            let r = await call("library", { action: "classical-compare-ai", workKey: work.key, force });
+            if (rev !== libraryRevision) return;
+            if (r.job) {
+              for (let tries = 0; tries < 75; tries++) {
+                await new Promise(ok => setTimeout(ok, 900));
+                if (rev !== libraryRevision) return;
+                r = await call("library", { action: "classical-compare-ai", job: r.job });
+                if (r.done || r.content || r.error) break;
+              }
+            }
+            if (r.error) throw new Error(r.error);
+            const text = r.content || r.reply || "";
+            if (!text) throw new Error("AI 返回内容为空");
+            aiBody.innerHTML = formatAiCompare(text);
+            aiRunBtn.hidden = true;
+            aiRegenBtn.hidden = false;
+          } catch (err) {
+            aiBody.textContent = `生成失败：${err.message}`;
+          } finally {
+            aiRunBtn.disabled = false;
+            aiRegenBtn.disabled = false;
+          }
+        };
+        aiRunBtn.onclick = () => runAiCompare(false);
+        aiRegenBtn.onclick = () => runAiCompare(true);
+        container.appendChild(aiCard);
+      }
 
       perfs.forEach((perf, idx) => {
         const card = document.createElement("section");
