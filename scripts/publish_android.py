@@ -47,6 +47,7 @@ def main():
     digest = sha.hexdigest()
     manifest = {
         "versionCode": version, "versionName": package.group(2), "sha256": digest,
+        "size": args.apk.stat().st_size,
         "signers": signatures, "notes": args.notes,
     }
 

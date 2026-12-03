@@ -585,8 +585,18 @@ impl RelayHub {
 
     pub fn latest_release_manifest(&self) -> Option<Value> {
         let text = std::fs::read_to_string(self.releases.join("latest.json")).ok()?;
-        let data: Value = serde_json::from_str(&text).ok()?;
+        let mut data: Value = serde_json::from_str(&text).ok()?;
         if data.is_object() && util::b(&data, "versionCode") && util::b(&data, "sha256") {
+            if util::i(&data, "size", 0) <= 0 {
+                let ver = util::s(&data, "versionCode");
+                let digest = util::s(&data, "sha256").trim().to_lowercase();
+                if ver.chars().all(|c| c.is_ascii_digit()) && SHA256_RE.is_match(&digest) {
+                    let cand = self.releases.join(format!("tidal-{ver}-{}.apk", &digest[..16]));
+                    if let Ok(m) = std::fs::metadata(&cand) {
+                        data["size"] = json!(m.len());
+                    }
+                }
+            }
             Some(data)
         } else {
             None

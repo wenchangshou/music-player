@@ -174,6 +174,21 @@ fn health_auth_and_metrics_access_control() {
     st.eng.auth.set_user_permissions("listener", &json!({"allowCloudLibrary": true})).unwrap();
     let rep = route(&st, req(Method::GET, "/api/mobile-library", &[], &[("authorization", &utok)], b"", "127.0.0.1"));
     assert_eq!(rep.status, 200);
+
+    // 7. OTA latest.json must always include APK `size` (required by Android AppUpdate.download)
+    let rel_dir = tmp.0.join("releases");
+    std::fs::create_dir_all(&rel_dir).unwrap();
+    let fake_apk = b"PK-fake-apk-payload";
+    let digest = listening_room_server::util::sha256_hex(fake_apk);
+    std::fs::write(rel_dir.join(format!("tidal-153-{}.apk", &digest[..16])), fake_apk).unwrap();
+    std::fs::write(
+        rel_dir.join("latest.json"),
+        serde_json::to_vec(&json!({"versionCode": 153, "versionName": "0.7.43", "sha256": digest})).unwrap(),
+    )
+    .unwrap();
+    let (ocode, obody) = reply_json(route(&st, req(Method::GET, "/updates/android/latest.json", &[], &[], b"", "203.0.113.5")));
+    assert_eq!(ocode, 200);
+    assert_eq!(obody["size"].as_u64(), Some(fake_apk.len() as u64));
 }
 
 #[test]
