@@ -853,14 +853,24 @@
       li.querySelector(".track-duration").textContent = formatTime(track.duration);
     }
 
-    // TIDAL songs by id; 网易云 songs with their details, since the phone cannot look them up by id.
-    const canDownload = !track.isLocal && track.id > 0 && track.kind !== "local"
+    // Online tracks enqueue to server/phone downloader; local/cloud-library tracks download original file directly.
+    const canDownloadOnline = !track.isLocal && track.id > 0 && track.kind !== "local"
       && track.kind !== "webdav" && track.kind !== "smb";
-    if (canDownload) {
+    const canDownloadLocal = isStreamingServerMode()
+      && (track.isLocal || track.kind === "local")
+      && Number(track.id) < 0
+      && (!webPlayerMode || webAuthIsAdmin || webAuthPerms.allowDownload);
+    if (canDownloadOnline || canDownloadLocal) {
       const btnDl = li.querySelector(".btn-dl-track");
       btnDl.hidden = false;
-      btnDl.title = webPlayerMode ? "下载无损音源至存储目录" : "下载到手机";
+      btnDl.title = canDownloadLocal
+        ? "下载原盘音频到本机"
+        : (webPlayerMode ? "下载无损音源至存储目录" : "下载到手机");
       btnDl.addEventListener("click", () => {
+        if (canDownloadLocal) {
+          downloadLocalTrackFile(track);
+          return;
+        }
         toast("正在发送下载请求…");
         const request = track.kind === "netease" ? { netease: [track], quality: "BEST" }
           : track.kind === "qobuz" ? { source: "qobuz", ids: [track.id], quality: "BEST" }
@@ -1265,6 +1275,69 @@
       : `${list.join("/")}区`;
     const tooltip = "可用地区：" + list.map(c => REGION_LABELS[c] ? `${REGION_LABELS[c]} (${c})` : c).join(" · ");
     return { label, tooltip, list };
+  }
+
+  function localTrackFilename(track, contentType) {
+    const clean = s => String(s || "").replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
+    const base = [clean(track?.artist), clean(track?.title)].filter(Boolean).join(" - ") || `track_${Math.abs(Number(track?.id || 0))}`;
+    const ct = String(contentType || "").toLowerCase();
+    const fmt = String(track?.audioFormat || "").toLowerCase();
+    const ext = ct.includes("flac") || fmt.includes("flac") ? ".flac"
+      : ct.includes("mp4") || ct.includes("m4a") || ct.includes("aac") ? ".m4a"
+      : ct.includes("mpeg") || ct.includes("mp3") ? ".mp3"
+      : ct.includes("wav") ? ".wav"
+      : ct.includes("ogg") ? ".ogg"
+      : ct.includes("dsf") || fmt.includes("dsd") ? ".dsf"
+      : ".flac";
+    return base.toLowerCase().endsWith(ext) ? base : base + ext;
+  }
+
+  async function downloadLocalTrackFile(track) {
+    const tid = Number(track?.id || 0);
+    if (!tid) return;
+    const url = `/api/stream/${tid}?raw=1&download=1`;
+    toast(`正在准备下载「${track.title || "曲目"}」…`);
+    try {
+      const headRes = await fetch(url, { method: "HEAD", credentials: "same-origin" });
+      if (headRes.ok) {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = localTrackFilename(track, headRes.headers.get("content-type"));
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        toast(`已开始下载「${track.title || "曲目"}」`, "i-music");
+        return;
+      }
+      if (headRes.status === 403) {
+        toast("当前账号未获下载授权，请联系管理员开启", "i-trash");
+        return;
+      }
+      if (headRes.status === 401 && key) {
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${key}` } });
+        if (res.status === 403) {
+          toast("当前账号未获下载授权，请联系管理员开启", "i-trash");
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = localTrackFilename(track, res.headers.get("content-type") || blob.type);
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        toast(`已下载「${track.title || "曲目"}」`, "i-music");
+        return;
+      }
+      throw new Error(`HTTP ${headRes.status}`);
+    } catch (err) {
+      toast(`下载失败：${err.message || err}`, "i-trash");
+    }
   }
 
   function searchSourceBadge(name) {

@@ -1104,6 +1104,20 @@ pub fn upstream_quality_for_tier(plat: &str, q_tier: i64) -> &'static str {
 }
 
 /// `/api/stream/<id>` for the server's own (negative id) library tracks.
+fn with_download_disposition(rep: Reply, file_name: &str, ctx: &StreamCtx) -> Reply {
+    if ctx.q("download") != "1" && ctx.q("dl") != "1" {
+        return rep;
+    }
+    if rep.status >= 400 {
+        return rep;
+    }
+    let clean = file_name.trim().replace(['\r', '\n', '"', '\\', '/'], "_");
+    let fname = if clean.is_empty() { "track.flac".to_string() } else { clean };
+    let ascii: String = fname.chars().map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '_' }).collect();
+    let encoded: String = url::form_urlencoded::byte_serialize(fname.as_bytes()).collect::<String>().replace('+', "%20");
+    rep.header("Content-Disposition", format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"))
+}
+
 pub fn handle_local_stream(store: &Arc<Store>, cache: &Arc<AudioCache>, tid: i64, default_q: i64, ctx: &StreamCtx) -> Reply {
     let Some(rec) = store.get_track_record(tid) else { return Reply::error(404, "曲目不存在") };
     let ext = probe::ext_of(&rec.file_name);
@@ -1149,10 +1163,12 @@ pub fn handle_local_stream(store: &Arc<Store>, cache: &Arc<AudioCache>, tid: i64
         }
     }
     let ctype = probe::mime_by_ext(&ext).unwrap_or("application/octet-stream");
-    if rec.source_kind == "local" {
-        return serve_upstream_direct(store, drv, &rec, ctype, ctx);
-    }
-    serve_cached_or_tail_raw(store, cache, drv, tid, &rec, ctype, ctx)
+    let rep = if rec.source_kind == "local" {
+        serve_upstream_direct(store, drv, &rec, ctype, ctx)
+    } else {
+        serve_cached_or_tail_raw(store, cache, drv, tid, &rec, ctype, ctx)
+    };
+    with_download_disposition(rep, &rec.file_name, ctx)
 }
 
 pub fn quality_param(ctx: &StreamCtx, default_q: i64) -> i64 {

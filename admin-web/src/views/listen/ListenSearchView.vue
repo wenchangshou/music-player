@@ -65,9 +65,19 @@
                 {{ tr.duration ? ` · ${fmtTrackTime(tr.duration)}` : "" }}
               </div>
             </div>
-            <n-button size="tiny" type="primary" secondary @click.stop="player.playTracks(albumDetailTracks, i, false)">
-              ▶ 播放
-            </n-button>
+            <n-space :size="6">
+              <n-button size="tiny" type="primary" secondary @click.stop="player.playTracks(albumDetailTracks, i, false)">
+                ▶ 播放
+              </n-button>
+              <n-button
+                v-if="canDownload && Number(tr.id) < 0"
+                size="tiny"
+                secondary
+                @click.stop="downloadLocalTrack(tr)"
+              >
+                ⬇ 下载
+              </n-button>
+            </n-space>
           </div>
         </div>
       </div>
@@ -116,6 +126,14 @@
               ▶ 播放
             </n-button>
             <n-button
+              v-if="platform === 'local' && kind === 'TRACK' && canDownload && Number(item.id) < 0"
+              size="tiny"
+              secondary
+              @click="downloadLocalTrack(item)"
+            >
+              ⬇ 下载原盘
+            </n-button>
+            <n-button
               v-if="platform !== 'local' && canDownload"
               size="tiny"
               secondary
@@ -133,7 +151,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { NButton, NCard, NInput, NRadioButton, NRadioGroup, NSelect, NSpace, NSpin, NTag, useMessage } from "naive-ui";
-import { callControl } from "../../api/client";
+import { callControl, readStoredToken } from "../../api/client";
 import { useAdminStore } from "../../stores/admin";
 import { usePlayerStore, type PlayerTrack } from "../../stores/player";
 import { fmtTrackTime } from "../../utils/format";
@@ -292,6 +310,64 @@ async function playItem(item: SearchHit) {
     cover: item.cover,
   };
   await player.playTracks([tr], 0, false);
+}
+
+async function downloadLocalTrack(item: { id: number | string; title?: string; name?: string; artist?: string }) {
+  const tid = Number(item.id);
+  if (!tid || tid >= 0) return;
+  const title = item.title || item.name || `track_${Math.abs(tid)}`;
+  const safeBase = [item.artist, title]
+    .filter(Boolean)
+    .join(" - ")
+    .replace(/[\\/:*?"<>|\r\n]+/g, "_")
+    .trim();
+  const url = `/api/stream/${tid}?raw=1&download=1`;
+  const inferExt = (ct: string | null) => {
+    const c = (ct || "").toLowerCase();
+    if (c.includes("mp4") || c.includes("m4a") || c.includes("aac")) return ".m4a";
+    if (c.includes("mpeg") || c.includes("mp3")) return ".mp3";
+    if (c.includes("wav")) return ".wav";
+    if (c.includes("ogg")) return ".ogg";
+    return ".flac";
+  };
+  try {
+    const head = await fetch(url, { method: "HEAD", credentials: "same-origin" });
+    if (head.ok) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${safeBase}${inferExt(head.headers.get("content-type"))}`;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      message.success(`已开始下载：${title}`);
+      return;
+    }
+    if (head.status === 403) {
+      message.error("当前账号未获下载授权，请联系管理员开启");
+      return;
+    }
+    const tok = readStoredToken();
+    if (head.status === 401 && tok) {
+      const res = await fetch(url, { headers: { Authorization: `Bearer ${tok}` } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = `${safeBase}${inferExt(res.headers.get("content-type") || blob.type)}`;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      message.success(`已下载：${title}`);
+      return;
+    }
+    throw new Error(`HTTP ${head.status}`);
+  } catch (err) {
+    message.error(err instanceof Error ? `下载失败：${err.message}` : "下载失败");
+  }
 }
 
 async function downloadItem(item: SearchHit) {
