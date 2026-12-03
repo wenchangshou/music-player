@@ -719,6 +719,14 @@
     const titleWrap = li.querySelector(".track-title-wrap");
     if (track.searchSourceName) titleWrap.prepend(searchSourceBadge(track.searchSourceName));
     li.querySelector(".track-title").textContent = track.title || "未知曲目";
+    const regInfo = formatRegionInfo(track);
+    if (regInfo) {
+      const rb = document.createElement("span");
+      rb.className = "badge-tag";
+      rb.textContent = regInfo.label;
+      rb.title = regInfo.tooltip;
+      titleWrap.appendChild(rb);
+    }
 
     const spec = (depth, rate) => depth > 0 && rate > 0 ? `${depth} bit / ${rate / 1000} kHz` : "";
     const tidal = track.kind === "tidal";
@@ -1237,6 +1245,28 @@
     container.appendChild(frag);
   }
 
+  const REGION_LABELS = {
+    US: "美区", JP: "日区", GB: "英区", UK: "英区", FR: "法区", DE: "德区",
+    AU: "澳区", CA: "加区", NZ: "新西兰区", NL: "荷区", BE: "比区", CH: "瑞区",
+    IT: "意区", ES: "西区", SE: "瑞典区", NO: "挪威区", DK: "丹麦区", FI: "芬兰区",
+    AT: "奥区", IE: "爱尔兰区", BR: "巴西区", MX: "墨区", AR: "阿区", CL: "智利区",
+    CO: "哥区", HK: "港区", TW: "台区", SG: "新坡区", KR: "韩区"
+  };
+
+  function formatRegionInfo(item) {
+    if (!item) return null;
+    const raw = Array.isArray(item.regions) && item.regions.length
+      ? item.regions
+      : (item.region ? [item.region] : []);
+    const list = [...new Set(raw.map(r => String(r || "").trim().toUpperCase()).filter(Boolean))];
+    if (!list.length) return null;
+    const label = list.length === 1
+      ? (REGION_LABELS[list[0]] ? `${REGION_LABELS[list[0]]} ${list[0]}` : `${list[0]}区`)
+      : `${list.join("/")}区`;
+    const tooltip = "可用地区：" + list.map(c => REGION_LABELS[c] ? `${REGION_LABELS[c]} (${c})` : c).join(" · ");
+    return { label, tooltip, list };
+  }
+
   function searchSourceBadge(name) {
     const badge = document.createElement("span");
     badge.className = "search-result-source";
@@ -1275,16 +1305,24 @@
       const kindName = isArtist ? "艺人" : kind === "PLAYLIST" ? "歌单" : "专辑";
       card.querySelector(".card-subtitle").textContent =
         (item.sourceName && !item.searchSourceName ? item.sourceName + " · " : "") + (item.subtitle || kindName);
-      if (!isArtist && (item.genre || item.country)) {
+      const regInfo = formatRegionInfo(item);
+      if ((!isArtist && (item.genre || item.country)) || regInfo) {
         const tagsWrap = document.createElement("div");
         tagsWrap.className = "card-tags";
-        if (item.genre) {
+        if (regInfo) {
+          const rTag = document.createElement("span");
+          rTag.className = "card-tag region";
+          rTag.textContent = regInfo.label;
+          rTag.title = regInfo.tooltip;
+          tagsWrap.appendChild(rTag);
+        }
+        if (!isArtist && item.genre) {
           const g = document.createElement("span");
           g.className = "card-tag genre";
           g.textContent = item.genre;
           tagsWrap.appendChild(g);
         }
-        if (item.country) {
+        if (!isArtist && item.country) {
           const c = document.createElement("span");
           c.className = "card-tag region";
           c.textContent = item.country;

@@ -842,11 +842,20 @@ impl StreamingHub {
     }
 
     pub fn tidal_search_tracks(&self, query: &str, offset: i64) -> ApiResult<Vec<Value>> {
+        let country = normalize_region(&util::s(&self.load_session("tidal_session"), "country_code"));
+        let region = if country.is_empty() { "US".to_string() } else { country };
         let r = self.tidal_api("GET", "search", &[("types", "TRACKS".into()), ("query", query.into()), ("limit", "50".into()), ("offset", offset.to_string())], None)?;
-        Ok(map_tracks(util::as_arr(r.get("tracks").and_then(|t| t.get("items"))), |x| format_tidal_track(x, None)))
+        let mut tracks = map_tracks(util::as_arr(r.get("tracks").and_then(|t| t.get("items"))), |x| format_tidal_track(x, None));
+        for tr in &mut tracks {
+            tr["region"] = json!(region);
+            tr["regions"] = json!([region]);
+        }
+        Ok(tracks)
     }
 
     pub fn tidal_collections(&self, kind: &str, query: &str, offset: i64) -> ApiResult<Vec<Value>> {
+        let country = normalize_region(&util::s(&self.load_session("tidal_session"), "country_code"));
+        let region = if country.is_empty() { "US".to_string() } else { country };
         let k = if kind.is_empty() { "ALBUM".to_string() } else { kind.to_uppercase() };
         let items = if !query.trim().is_empty() {
             let (st, key) = match k.as_str() {
@@ -865,7 +874,15 @@ impl StreamingHub {
             let r = self.tidal_api("GET", &format!("users/{{user}}/favorites/{sub}"), &[("limit", "50".into()), ("offset", offset.to_string())], None)?;
             util::as_arr(r.get("items")).to_vec()
         };
-        Ok(items.iter().filter_map(|x| format_tidal_collection(x, &k)).collect())
+        Ok(items
+            .iter()
+            .filter_map(|x| {
+                let mut col = format_tidal_collection(x, &k)?;
+                col["region"] = json!(region);
+                col["regions"] = json!([region]);
+                Some(col)
+            })
+            .collect())
     }
 
     pub fn tidal_collection_tracks(&self, kind: &str, cid: &str, offset: i64) -> ApiResult<Vec<Value>> {

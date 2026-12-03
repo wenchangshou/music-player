@@ -80,6 +80,12 @@
           <div style="min-width: 0; flex: 1">
             <div style="font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
               <span>{{ item.title || item.name }}</span>
+              <n-tag v-if="formatRegionBadge(item)" size="tiny" type="info" :bordered="false">
+                {{ formatRegionBadge(item) }}
+              </n-tag>
+              <n-tag v-if="item.qualityLabel" size="tiny" type="success" :bordered="false">
+                {{ item.qualityLabel }}
+              </n-tag>
               <n-tag v-if="item.genre" size="tiny" type="warning" :bordered="false">{{ item.genre }}</n-tag>
               <n-tag v-if="item.country" size="tiny" :bordered="false">{{ item.country }}</n-tag>
             </div>
@@ -141,6 +147,9 @@ interface SearchHit {
   album?: string;
   genre?: string;
   country?: string;
+  region?: string;
+  regions?: string[];
+  qualityLabel?: string;
   year?: string;
   count?: number;
   tracks?: number;
@@ -156,6 +165,26 @@ const canDownload = computed(() => adminStore.isAdmin || Boolean(adminStore.perm
 const canTidal = computed(() => adminStore.isAdmin || Boolean(adminStore.permissions.allowTidal));
 const canQobuz = computed(() => adminStore.isAdmin || Boolean(adminStore.permissions.allowQobuz));
 const canNetease = computed(() => adminStore.isAdmin || Boolean(adminStore.permissions.allowNetease));
+
+const REGION_NAMES: Record<string, string> = {
+  US: "美区", JP: "日区", GB: "英区", UK: "英区", FR: "法区", DE: "德区",
+  AU: "澳区", CA: "加区", NZ: "新西兰区", NL: "荷区", BE: "比区", CH: "瑞区",
+  IT: "意区", ES: "西区", SE: "瑞典区", NO: "挪威区", DK: "丹麦区", FI: "芬兰区",
+  AT: "奥区", IE: "爱尔兰区", BR: "巴西区", MX: "墨区", AR: "阿区", CL: "智利区",
+  CO: "哥区", HK: "港区", TW: "台区", SG: "新坡区", KR: "韩区",
+};
+
+function formatRegionBadge(item: SearchHit): string {
+  const list = Array.isArray(item.regions) && item.regions.length
+    ? item.regions.map((r) => String(r || "").trim().toUpperCase()).filter(Boolean)
+    : item.region ? [String(item.region).trim().toUpperCase()] : [];
+  if (!list.length) return "";
+  if (list.length === 1) {
+    const code = list[0];
+    return REGION_NAMES[code] ? `${REGION_NAMES[code]} ${code}` : `${code}区`;
+  }
+  return `${list.join("/")}区`;
+}
 
 const platform = ref<"local" | "qobuz" | "tidal" | "netease">("local");
 const kind = ref<"TRACK" | "ALBUM">("TRACK");
