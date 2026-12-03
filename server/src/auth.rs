@@ -134,8 +134,7 @@ impl Auth {
 
     pub fn default_permissions(is_admin: bool) -> Map<String, Value> {
         let mut m = Map::new();
-        m.insert("allowDownload".into(), Value::Bool(false));
-        for k in ["allowTidal", "allowQobuz", "allowNetease", "allowCloudLibrary"] {
+        for k in ["allowDownload", "allowTidal", "allowQobuz", "allowNetease", "allowCloudLibrary"] {
             m.insert(k.into(), Value::Bool(is_admin));
         }
         m

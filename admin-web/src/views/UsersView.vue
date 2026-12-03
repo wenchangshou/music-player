@@ -4,7 +4,7 @@
       <div>
         <h2>用户与权限管理</h2>
         <p>
-          支持按账号细化权限：独立控制云端媒体访问授权（APK/手机端免配置、自动继承云端授权）、是否允许前台下载，以及可见网络流媒体源（TIDAL / Qobuz / 网易云），修改后实时生效。
+          支持按账号细化权限：独立控制云端媒体访问授权、下载云端资源授权（手机/APK 免配置、自动继承），以及可见网络流媒体源（TIDAL / Qobuz / 网易云），修改后实时生效。
         </p>
       </div>
       <n-button secondary :loading="loading" @click="loadUsers">刷新</n-button>
@@ -37,7 +37,7 @@
         <div class="perm-preset-bar">
           <span style="font-size: 12.5px; opacity: 0.72">初始前台权限：</span>
           <n-checkbox v-model:checked="newPerms.allowCloudLibrary">云端媒体</n-checkbox>
-          <n-checkbox v-model:checked="newPerms.allowDownload">允许前台下载</n-checkbox>
+          <n-checkbox v-model:checked="newPerms.allowDownload">下载云端资源</n-checkbox>
           <n-divider vertical />
           <span style="font-size: 12.5px; opacity: 0.72">可见网络源：</span>
           <n-checkbox v-model:checked="newPerms.allowTidal">TIDAL</n-checkbox>
@@ -125,7 +125,7 @@ const newPerms = reactive<UserPermissions>({
 
 function onNewRoleChange(role: "user" | "admin") {
   if (role === "admin") {
-    newPerms.allowDownload = false;
+    newPerms.allowDownload = true;
     newPerms.allowTidal = true;
     newPerms.allowQobuz = true;
     newPerms.allowNetease = true;
@@ -194,15 +194,16 @@ const userColumns: DataTableColumns<UserDetailed> = [
       }),
   },
   {
-    title: "允许前台下载",
+    title: "下载云端资源",
     key: "allowDownload",
     width: 118,
     render: (row) =>
       h(NSwitch, {
-        value: Boolean(row.permissions?.allowDownload),
+        value: row.role === "admin" || Boolean(row.permissions?.allowDownload),
+        disabled: row.role === "admin",
         size: "small",
         "onUpdate:value": (val: boolean) =>
-          updatePerm(row.username, { allowDownload: val }, val ? "已允许前台下载" : "已关闭前台下载"),
+          updatePerm(row.username, { allowDownload: val }, val ? "已授权下载云端资源" : "已关闭下载云端资源"),
       }),
   },
   {

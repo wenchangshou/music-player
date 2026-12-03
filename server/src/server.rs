@@ -717,6 +717,10 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         if tid < 0 && !s.is_admin && !s.perm("allowCloudLibrary") {
             return r.json(403, &json!({"error": "当前账号未获云端媒体授权，请联系管理员在云端开启"}));
         }
+        let is_download = r.q("download") == "1" || r.q("dl") == "1";
+        if is_download && !s.is_admin && !s.perm("allowDownload") {
+            return r.json(403, &json!({"error": "当前账号未获下载授权，请联系管理员在云端开启"}));
+        }
         if tid > 0 && !s.is_admin {
             let plat = classify_online_track_id(tid).0;
             let pk = Engine::platform_perm_key(plat);
@@ -724,12 +728,16 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
                 return r.json(403, &json!({"error": format!("当前账号未获授权播放 {} 网络源", plat.to_uppercase())}));
             }
         }
+        let mut query = r.query.clone();
+        if is_download {
+            query.insert("raw".into(), "1".into());
+        }
         let ctx = StreamCtx {
             range: r.headers.get("range").and_then(|v| v.to_str().ok()).map(String::from),
             head,
             user_agent: r.h("user-agent").to_string(),
             https: r.h("x-forwarded-proto").eq_ignore_ascii_case("https"),
-            query: r.query.clone(),
+            query,
         };
         let q = eng.session_quality(&skey);
         return if tid > 0 {

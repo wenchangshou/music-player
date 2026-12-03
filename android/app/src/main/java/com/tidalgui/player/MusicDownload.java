@@ -416,6 +416,111 @@ final class MusicDownload {
         }
     }
 
+    /** Save an already-opened cloud media stream directly to the user's download directory. */
+    static Uri saveRawStream(Context context, String rawArtist, String rawAlbum, String rawName,
+                             String extension, InputStream input) throws IOException {
+        String artist = component(rawArtist == null ? "" : rawArtist, "云端曲库");
+        String album = component(rawAlbum == null ? "" : rawAlbum, "单曲");
+        String fileName = component(rawName == null ? "" : rawName, "未知歌曲") + "." + extension;
+        String[] path = new String[]{artist, album, fileName};
+        String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+        if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
+        Uri directory = directory(context);
+        ContentResolver resolver = context.getContentResolver();
+        if (directory != null) {
+            Uri root = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory));
+            Uri parent = folder(resolver, directory, folder(resolver, directory, root, path[0]), path[1]);
+            Uri existing = child(resolver, directory, parent, fileName, false);
+            if (existing != null) return existing;
+            Uri document = DocumentsContract.createDocument(resolver, parent, mime, fileName);
+            if (document == null) throw new IOException("无法创建 " + fileName);
+            boolean ok = false;
+            try (OutputStream out = resolver.openOutputStream(document, "w")) {
+                if (out == null) throw new IOException("无法写入 " + fileName);
+                byte[] buf = new byte[65536];
+                int n;
+                long total = 0;
+                while ((n = input.read(buf)) >= 0) {
+                    if (n > 0) { out.write(buf, 0, n); total += n; }
+                }
+                if (total < 1024) throw new IOException("下载文件过小");
+                ok = true;
+                return document;
+            } finally {
+                if (!ok) try { DocumentsContract.deleteDocument(resolver, document); } catch (Exception ignored) {}
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            if (exists(context, null, path, fileName)) return null;
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
+            values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/" + path[0] + "/" + path[1]);
+            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
+            Uri target = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (target == null) throw new IOException("无法在下载目录创建文件");
+            boolean ok = false;
+            try (OutputStream out = resolver.openOutputStream(target, "w")) {
+                if (out == null) throw new IOException("无法写入下载目录");
+                byte[] buf = new byte[65536];
+                int n;
+                long total = 0;
+                while ((n = input.read(buf)) >= 0) {
+                    if (n > 0) { out.write(buf, 0, n); total += n; }
+                }
+                if (total < 1024) throw new IOException("下载文件过小");
+                android.content.ContentValues done = new android.content.ContentValues();
+                done.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0);
+                resolver.update(target, done, null, null);
+                ok = true;
+                return target;
+            } finally {
+                if (!ok) try { resolver.delete(target, null, null); } catch (Exception ignored) {}
+            }
+        }
+        File base = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        if (base == null) throw new IOException("无法访问下载目录");
+        File parent = new File(base, path[0] + "/" + path[1]);
+        if (!parent.isDirectory() && !parent.mkdirs() && !parent.isDirectory()) throw new IOException("无法创建下载目录");
+        File outFile = new File(parent, fileName);
+        if (outFile.isFile() && outFile.length() > 1024) return Uri.fromFile(outFile);
+        File tmp = new File(parent, fileName + ".tmp");
+        try (OutputStream out = new java.io.FileOutputStream(tmp)) {
+            byte[] buf = new byte[65536];
+            int n;
+            long total = 0;
+            while ((n = input.read(buf)) >= 0) {
+                if (n > 0) { out.write(buf, 0, n); total += n; }
+            }
+            if (total < 1024) throw new IOException("下载文件过小");
+        } catch (IOException err) {
+            tmp.delete();
+            throw err;
+        }
+        if (!tmp.renameTo(outFile)) {
+            tmp.delete();
+            throw new IOException("保存文件失败");
+        }
+        return Uri.fromFile(outFile);
+    }
+
+    /** Save companion text/lyrics next to a downloaded cloud track. Never throws. */
+    static void saveRawCompanion(Context context, String rawArtist, String rawAlbum, String rawName,
+                                 String ext, byte[] data) {
+        if (data == null || data.length == 0) return;
+        try {
+            String artist = component(rawArtist == null ? "" : rawArtist, "云端曲库");
+            String album = component(rawAlbum == null ? "" : rawAlbum, "单曲");
+            String fileName = component(rawName == null ? "" : rawName, "未知歌曲") + "." + ext;
+            String[] path = new String[]{artist, album, fileName};
+            Uri dir = directory(context);
+            if (!exists(context, dir, path, fileName)) {
+                write(context, dir, path, fileName, "application/octet-stream", data);
+            }
+        } catch (Exception ignored) {}
+    }
+
     @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     private static Uri saveDash(Context context, Uri directory, byte[] manifest, String[] path,
                                 Progress progress, AudioTags tags) throws IOException {

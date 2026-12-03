@@ -80,6 +80,8 @@ final class MediaServerClient {
     private static volatile String syncStatusMessage = "";
     private static volatile String lastSyncError = "";
     private static volatile String autoSyncedOrigin = "";
+    private static volatile long lastPermsRefreshMs = 0L;
+    private static volatile long lastBgSyncMs = 0L;
 
     private static final OkHttpClient HTTP = new OkHttpClient.Builder()
             .proxy(java.net.Proxy.NO_PROXY)
@@ -281,11 +283,99 @@ final class MediaServerClient {
 
     static void refreshPermissionsAsync(Context context, Runnable onDone) {
         if (context == null) return;
+        lastPermsRefreshMs = System.currentTimeMillis();
         final Context appCtx = context.getApplicationContext();
         new Thread(() -> {
             refreshPermissions(appCtx);
             if (onDone != null) onDone.run();
         }, "cloud-media-perms").start();
+    }
+
+    /**
+     * Silent background maintenance: periodically refreshes cloud permissions and incrementally
+     * syncs the cloud library + favorites/playlists without showing manual sync/auth buttons.
+     */
+    @UnstableApi
+    static void backgroundRefreshIfStale(MainActivity ui) {
+        if (ui == null || PureLocal.on(ui) || !isLoggedIn(ui)) return;
+        long now = System.currentTimeMillis();
+        if (now - lastPermsRefreshMs >= 5 * 60_000L) {
+            boolean beforeCloud = isCloudAuthorized(ui);
+            boolean beforeDl = canDownload(ui);
+            refreshPermissionsAsync(ui, () -> {
+                boolean afterCloud = isCloudAuthorized(ui);
+                boolean afterDl = canDownload(ui);
+                if (afterCloud != beforeCloud || afterDl != beforeDl) {
+                    ui.runOnUiThread(() -> {
+                        if (!ui.isDestroyed()) ui.render();
+                    });
+                }
+            });
+        }
+        if (isActive(ui) && ui.playback != null && ui.playback.mediaServerLibrary != null
+                && !isSyncing() && (now - lastBgSyncMs >= 10 * 60_000L || ui.playback.mediaServerLibrary.size() == 0)) {
+            lastBgSyncMs = now;
+            final Context appCtx = ui.getApplicationContext();
+            final LocalLibrary target = ui.playback.mediaServerLibrary;
+            if (!syncing.compareAndSet(false, true)) return;
+            ui.worker.submit(() -> {
+                try {
+                    int n = performSync(appCtx, target, false);
+                    target.popularSize();
+                    target.cachedPopularGroups(1);
+                    if (ui.classicalScreens != null) ui.classicalScreens.catalogue(target);
+                    lastSyncError = "";
+                    if (n > 0) {
+                        ui.runOnUiThread(() -> {
+                            if (!ui.isDestroyed()) ui.render();
+                        });
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    syncing.set(false);
+                    syncStatusMessage = "";
+                }
+            });
+        }
+    }
+
+    /** Silently pushes current cloud playback position to the server for cross-device handoff. */
+    @UnstableApi
+    static void pushHandoffQuietly(PlaybackService service) {
+        if (service == null || !isActive(service) || !isLoggedIn(service)) return;
+        TidalClient.Track cur = service.current();
+        if (cur == null || !cur.isWebdav() || !isMediaServerStreamUrl(service, cur.webdavUrl)) return;
+        long posMs = Math.max(0L, service.playbackPosition());
+        List<TidalClient.Track> q = new ArrayList<>(service.queue);
+        int idx = service.index;
+        int start = Math.max(0, idx - 15);
+        int end = Math.min(q.size(), start + 80);
+        JSONArray qIds = new JSONArray();
+        int relIdx = 0;
+        for (int i = start; i < end; i++) {
+            if (i == idx) relIdx = qIds.length();
+            qIds.put(q.get(i).id);
+        }
+        String model = Build.MODEL != null ? Build.MODEL.trim() : "Android";
+        Context appCtx = service.getApplicationContext();
+        int finalRelIdx = relIdx;
+        new Thread(() -> {
+            try {
+                JSONObject body = new JSONObject()
+                        .put("op", "handoff")
+                        .put("action", "push")
+                        .put("trackId", cur.id)
+                        .put("title", cur.title)
+                        .put("artist", cur.artist)
+                        .put("album", cur.album)
+                        .put("queueIds", qIds)
+                        .put("index", finalRelIdx)
+                        .put("positionMs", posMs)
+                        .put("playing", false)
+                        .put("deviceName", "Android · " + model);
+                postControl(appCtx, body);
+            } catch (Exception ignored) {}
+        }, "cloud-handoff-bg").start();
     }
 
     static boolean isMediaServerUrl(Context context, String rawUrl) {
@@ -452,7 +542,15 @@ final class MediaServerClient {
      *   zero auth header and browser UA so all audio bytes + seeks bypass the VPS completely.
      */
     static ResolvedStream resolvePlaybackStream(Context context, String rawUrl) throws IOException {
+        return resolvePlaybackStream(context, rawUrl, false);
+    }
+
+    static ResolvedStream resolvePlaybackStream(Context context, String rawUrl, boolean forDownload) throws IOException {
         String streamUrl = resolveStreamUrl(context, rawUrl);
+        if (forDownload) {
+            if (!streamUrl.contains("raw=1")) streamUrl += (streamUrl.contains("?") ? "&raw=1" : "?raw=1");
+            if (!streamUrl.contains("download=1")) streamUrl += "&download=1";
+        }
         String auth = authHeaderForUrl(context, streamUrl);
         String ua = browserUserAgent();
         Request.Builder rb = new Request.Builder()
@@ -467,12 +565,16 @@ final class MediaServerClient {
         try (Response resp = HTTP_NO_REDIRECT.newCall(rb.build()).execute()) {
             int code = resp.code();
             if (code == 401) {
-                throw new AuthRequiredException("播放器账号登录已失效，请在「设置 › 设备与连接」重新登录");
+                throw new AuthRequiredException("播放器账号登录已失效，请在「设置」重新登录");
             }
             if (code == 403) {
-                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                        .putBoolean(KEY_PERMS_LOADED, true)
-                        .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
+                SharedPreferences.Editor ed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_PERMS_LOADED, true);
+                if (forDownload) {
+                    ed.putBoolean(KEY_ALLOW_DOWNLOAD, false).apply();
+                    throw new IOException("当前账号未获下载授权，请联系管理员在云端开启");
+                }
+                ed.putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
                         .putBoolean(KEY_ACTIVE, false)
                         .apply();
                 throw new IOException("当前账号未获云端媒体授权，请联系管理员在云端开启");
@@ -897,13 +999,9 @@ final class MediaServerClient {
             bg.setStroke(ui.dp(1), RAISED);
         }
         btn.setBackground(bg);
-        btn.setContentDescription(cloud ? "当前为云端曲库，点击一键切回本机，长按查看云端授权状态"
-                : "当前为本机曲库，点击一键切换云端曲库，长按查看云端授权状态");
+        btn.setContentDescription(cloud ? "当前为云端曲库，点击一键切回本机"
+                : "当前为本机曲库，点击一键切换云端曲库");
         btn.setOnClickListener(v -> switchMode(ui, !cloud));
-        btn.setOnLongClickListener(v -> {
-            showSettingsDialog(ui);
-            return true;
-        });
         return btn;
     }
 
@@ -941,24 +1039,14 @@ final class MediaServerClient {
             color = GOLD;
         }
         TextView hostText = ui.single(label, 12, color, false);
-        hostText.setOnClickListener(v -> showSettingsDialog(ui));
         strip.addView(hostText, new LinearLayout.LayoutParams(0, -2, 1));
 
         Button qBtn = ui.action(qualityShortLabel(streamQuality(ui)), "切换云端传输音质档位", () -> showQualityDialog(ui));
         qBtn.setTextSize(12);
         Button eqBtn = ui.action(AudioPeq.shortLabel(ui), "10 段参数均衡器 (PEQ)", () -> AudioPeq.showDialog(ui));
         eqBtn.setTextSize(12);
-        Button hoBtn = ui.action("接力", "跨端接力、双向同步、离线缓存与听音统计", () -> showHandoffDialog(ui));
-        hoBtn.setTextSize(12);
-        Button syncBtn = ui.action("同步", "立即同步云端曲库", () -> syncWithUi(ui, true));
-        syncBtn.setTextSize(12);
-        Button cfgBtn = ui.action("授权", "查看云端媒体授权状态", () -> showSettingsDialog(ui));
-        cfgBtn.setTextSize(12);
         strip.addView(qBtn);
         strip.addView(eqBtn);
-        strip.addView(hoBtn);
-        strip.addView(syncBtn);
-        strip.addView(cfgBtn);
         wrap.addView(strip);
 
         // Auto-sync at most once per origin when signed in and cache is empty

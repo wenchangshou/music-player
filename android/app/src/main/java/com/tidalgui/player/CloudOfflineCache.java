@@ -308,12 +308,16 @@ final class CloudOfflineCache {
 
     static void cacheTracksAsync(MainActivity ui, List<TidalClient.Track> tracks, String label) {
         if (ui == null || tracks == null || tracks.isEmpty()) return;
+        if (!MediaServerClient.canDownload(ui)) {
+            ui.toast("当前账号未获下载授权，请联系管理员在云端开启");
+            return;
+        }
         if (wifiOnly(ui) && !isOnWifi(ui)) {
             ui.toast("当前处于移动网络且开启了「仅 Wi-Fi 缓存」，可在离线缓存管理中关闭限制");
             return;
         }
         if (!BUSY.compareAndSet(false, true)) {
-            ui.toast("已有离线缓存任务正在进行中，请稍候…");
+            ui.toast("已有云端下载/缓存任务正在进行中，请稍候…");
             return;
         }
         Context appCtx = ui.getApplicationContext();
@@ -342,7 +346,7 @@ final class CloudOfflineCache {
                         });
                     }
                     try {
-                        MediaServerClient.ResolvedStream resolved = MediaServerClient.resolvePlaybackStream(appCtx, t.webdavUrl);
+                        MediaServerClient.ResolvedStream resolved = MediaServerClient.resolvePlaybackStream(appCtx, t.webdavUrl, true);
                         Request.Builder rb = new Request.Builder()
                                 .url(resolved.url)
                                 .header("User-Agent", resolved.userAgent);
@@ -401,6 +405,98 @@ final class CloudOfflineCache {
                     String msg = fFail > 0
                             ? "离线缓存完成：成功 " + fOk + " 首，失败 " + fFail + " 首（已缓存 " + sizeStr + "）"
                             : "「" + label + "」离线缓存完成（共 " + st.cachedCount + " 首 · " + sizeStr + "）";
+                    ui.toast(msg);
+                    ui.render();
+                });
+            }
+        });
+    }
+
+    /**
+     * Download authorized cloud library resources (original lossless audio + companion .lrc)
+     * directly to the phone's download directory. Requires cloud-granted {@code allowDownload}.
+     */
+    static void downloadTracksToLocalAsync(MainActivity ui, List<TidalClient.Track> tracks, String label) {
+        if (ui == null || tracks == null || tracks.isEmpty()) return;
+        if (!MediaServerClient.canDownload(ui)) {
+            ui.toast("当前账号未获下载授权，请联系管理员在云端开启");
+            return;
+        }
+        if (!BUSY.compareAndSet(false, true)) {
+            ui.toast("已有云端下载任务正在进行中，请稍候…");
+            return;
+        }
+        Context appCtx = ui.getApplicationContext();
+        ui.toast("开始下载云端资源「" + label + "」（共 " + tracks.size() + " 首）");
+        WORKER.submit(() -> {
+            int ok = 0;
+            int failed = 0;
+            String firstErr = "";
+            try {
+                for (int i = 0; i < tracks.size(); i++) {
+                    TidalClient.Track t = tracks.get(i);
+                    if (t == null || !t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl)) {
+                        continue;
+                    }
+                    final int step = i + 1;
+                    final int total = tracks.size();
+                    if (step == 1 || step % 3 == 0 || step == total) {
+                        ui.runOnUiThread(() -> {
+                            if (!ui.isDestroyed()) ui.toast("下载云端资源 " + step + "/" + total + " · " + t.title);
+                        });
+                    }
+                    try {
+                        MediaServerClient.ResolvedStream resolved = MediaServerClient.resolvePlaybackStream(appCtx, t.webdavUrl, true);
+                        Request.Builder rb = new Request.Builder()
+                                .url(resolved.url)
+                                .header("User-Agent", resolved.userAgent);
+                        if (resolved.authHeader != null && !resolved.authHeader.isEmpty()) {
+                            rb.header("Authorization", resolved.authHeader);
+                        }
+                        String artist = t.payload.optString("album_artist", t.artist);
+                        if (artist.isEmpty()) artist = t.artist;
+                        String album = t.album.isEmpty() ? "云端单曲" : t.album;
+                        int trackNum = t.payload.optInt("track_number", 0);
+                        String prefix = trackNum > 0 ? String.format(Locale.ROOT, "%02d. ", trackNum) : "";
+                        String stem = prefix + (t.title == null ? "未知歌曲" : t.title);
+                        String ext = audioExtension(t);
+                        try (Response resp = HTTP.newCall(rb.build()).execute()) {
+                            if (!resp.isSuccessful() || resp.body() == null) {
+                                throw new IOException("HTTP " + resp.code());
+                            }
+                            try (InputStream in = resp.body().byteStream()) {
+                                MusicDownload.saveRawStream(appCtx, artist, album, stem, ext, in);
+                            }
+                        }
+                        try {
+                            org.json.JSONObject lrcObj = WebDavClient.lyrics(appCtx, t);
+                            String lrcText = lrcObj == null ? "" : lrcObj.optString("subtitles", lrcObj.optString("lyrics", "")).trim();
+                            if (!lrcText.isEmpty()) {
+                                MusicDownload.saveRawCompanion(appCtx, artist, album, stem, "lrc",
+                                        lrcText.getBytes(StandardCharsets.UTF_8));
+                            }
+                        } catch (Exception ignored) {}
+                        ok++;
+                    } catch (Exception err) {
+                        failed++;
+                        if (firstErr.isEmpty() && err.getMessage() != null) firstErr = err.getMessage();
+                        if (firstErr.contains("未获下载授权")) break;
+                    }
+                }
+            } finally {
+                BUSY.set(false);
+                final int fOk = ok, fFail = failed;
+                final String fErr = firstErr;
+                ui.runOnUiThread(() -> {
+                    if (ui.isDestroyed()) return;
+                    String msg;
+                    if (fOk == 0 && !fErr.isEmpty()) {
+                        msg = "下载失败：" + fErr;
+                    } else if (fFail > 0) {
+                        msg = "云端下载完成：成功 " + fOk + " 首，失败 " + fFail + " 首";
+                    } else {
+                        msg = "已下载到本机下载目录（共 " + fOk + " 首）";
+                    }
                     ui.toast(msg);
                     ui.render();
                 });

@@ -286,26 +286,22 @@ final class LocalLibraryScreens {
         }
         if (cloudMode) {
             CloudOfflineCache.Stats oc = CloudOfflineCache.totalCacheStats(ui);
-            Button offBtn = ui.action(oc.cachedCount > 0 ? "已离线(" + oc.cachedCount + ")" : "离线缓存",
-                    "查看与播放已离线缓存的云端专辑",
-                    () -> MediaServerClient.showOfflineCacheManager(ui));
-            offBtn.setTextSize(12);
-            meta.addView(offBtn);
+            if (MediaServerClient.canDownload(ui) || oc.cachedCount > 0) {
+                Button offBtn = ui.action(oc.cachedCount > 0 ? "已离线(" + oc.cachedCount + ")" : "离线缓存",
+                        "查看与播放已离线缓存的云端专辑",
+                        () -> MediaServerClient.showOfflineCacheManager(ui));
+                offBtn.setTextSize(12);
+                meta.addView(offBtn);
+            }
         }
         ui.content.addView(meta);
         if (!cloudMode && ui.localBusy) ui.content.addView(ui.text(ui.localScanProgress.isEmpty() ? "正在扫描音乐…" : ui.localScanProgress, 12, ACCENT, false));
         // The scan summary is shown once as a toast, not kept on the page.
 
         if (ui.localTab == 2) {
-            if (cloudMode) {
-                ui.content.addView(ui.toolbar(
-                        ui.withIcon(ui.secondary("新建歌单", () -> newLocalPlaylist(null)), "plus", ACCENT),
-                        ui.secondary("跨端同步歌单", () -> MediaServerClient.syncProfileWithUi(ui)),
-                        ui.secondary("导入 M3U", ui.importExport::pickPlaylistSource)));
-            } else {
-                ui.content.addView(ui.toolbar(ui.withIcon(ui.secondary("新建歌单", () -> newLocalPlaylist(null)), "plus", ACCENT),
-                        ui.secondary("导入 M3U", ui.importExport::pickPlaylistSource)));
-            }
+            ui.content.addView(ui.toolbar(
+                    ui.withIcon(ui.secondary("新建歌单", () -> newLocalPlaylist(null)), "plus", ACCENT),
+                    ui.secondary("导入 M3U", ui.importExport::pickPlaylistSource)));
             ui.libraryScreens.smartSection();
             prepareTab(library, Collections.singletonList("playlists"), meta, () -> {
                 Map<String, Integer> playlists = library.playlistSizes();
@@ -337,10 +333,11 @@ final class LocalLibraryScreens {
         } else if (totalTracks == 0) {
             if (cloudMode) {
                 LinearLayout empty = ui.panel(MediaServerClient.isSyncing() ? "正在加载云端曲库…" : "云端曲库暂无曲目",
-                        "已由 " + MediaServerClient.hostLabel(ui) + " 云端授权，零空间占用畅听全库 FLAC 母带。");
-                empty.addView(ui.toolbar(
-                        ui.withIcon(ui.primary("立即同步", () -> MediaServerClient.syncWithUi(ui, true)), "refresh", BG),
-                        ui.secondary("云端授权", () -> MediaServerClient.showSettingsDialog(ui))));
+                        "正在后台自动同步云端无损曲库。");
+                if (!MediaServerClient.isSyncing()) {
+                    empty.addView(ui.toolbar(
+                            ui.withIcon(ui.primary("刷新", () -> MediaServerClient.syncWithUi(ui, true)), "refresh", BG)));
+                }
             } else if (MediaServerClient.isCloudAuthorized(ui)) {
                 LinearLayout empty = ui.panel("添加本地音乐", "导入本机歌曲，或点击右上角「📱 本机」一键切到云端曲库串流播放。");
                 empty.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder), "folder", BG),
@@ -956,34 +953,33 @@ final class LocalLibraryScreens {
                 ui.catalogueScreens.playList(tracks, 0, true);
             }
         }), "shuffle", ACCENT);
-        if (sample.isWebdav() && MediaServerClient.isMediaServerStreamUrl(ui, sample.webdavUrl)) {
+        if (sample.isWebdav() && MediaServerClient.isMediaServerStreamUrl(ui, sample.webdavUrl)
+                && MediaServerClient.canDownload(ui)) {
             CloudOfflineCache.Stats cacheStats = CloudOfflineCache.albumCacheStats(ui, tracks);
-            String cacheLabel;
-            if (cacheStats.cachedCount >= cacheStats.totalCount && cacheStats.totalCount > 0) {
-                cacheLabel = "✓ 已离线 (" + android.text.format.Formatter.formatShortFileSize(ui, cacheStats.bytes) + ")";
-            } else if (cacheStats.cachedCount > 0) {
-                cacheLabel = "续缓离线 (" + cacheStats.cachedCount + "/" + cacheStats.totalCount + ")";
-            } else {
-                cacheLabel = "离线缓存";
-            }
-            Button cacheBtn = ui.withIcon(ui.secondary(cacheLabel, () -> {
-                if (cacheStats.cachedCount >= cacheStats.totalCount && cacheStats.totalCount > 0) {
-                    new AlertDialog.Builder(ui)
-                            .setTitle("云端专辑离线缓存")
-                            .setMessage("「" + resolvedAlbum + "」已离线缓存 " + cacheStats.cachedCount + " 首（"
-                                    + android.text.format.Formatter.formatShortFileSize(ui, cacheStats.bytes) + "），无网时自动本地无损播放。")
-                            .setPositiveButton("清除本专辑缓存", (d, w) -> {
-                                int n = CloudOfflineCache.removeTracks(ui, tracks);
-                                ui.toast("已清除 " + n + " 首离线缓存");
-                                ui.render();
-                            })
-                            .setNegativeButton("保留", null)
-                            .show();
-                } else {
-                    CloudOfflineCache.cacheTracksAsync(ui, tracks, resolvedAlbum);
-                }
+            boolean allCached = cacheStats.cachedCount >= cacheStats.totalCount && cacheStats.totalCount > 0;
+            String dlLabel = allCached ? "下载 · 已离线" : "下载专辑";
+            Button dlBtn = ui.withIcon(ui.secondary(dlLabel, () -> {
+                String[] opts = new String[]{
+                        "下载到本机下载目录（原盘无损）",
+                        allCached
+                                ? "清除应用内离线缓存 (" + android.text.format.Formatter.formatShortFileSize(ui, cacheStats.bytes) + ")"
+                                : (cacheStats.cachedCount > 0
+                                        ? "续缓应用内离线缓存 (" + cacheStats.cachedCount + "/" + cacheStats.totalCount + ")"
+                                        : "离线缓存到应用内（无网可播）")
+                };
+                ActionSheet.show(ui, "下载云端专辑 · " + resolvedAlbum, opts, which -> {
+                    if (which == 0) {
+                        CloudOfflineCache.downloadTracksToLocalAsync(ui, tracks, resolvedAlbum);
+                    } else if (allCached) {
+                        int n = CloudOfflineCache.removeTracks(ui, tracks);
+                        ui.toast("已清除 " + n + " 首离线缓存");
+                        ui.render();
+                    } else {
+                        CloudOfflineCache.cacheTracksAsync(ui, tracks, resolvedAlbum);
+                    }
+                });
             }), "download", GOLD);
-            ui.content.addView(ui.toolbar(all, random, cacheBtn));
+            ui.content.addView(ui.toolbar(all, random, dlBtn));
         } else {
             ui.content.addView(ui.toolbar(all, random));
         }

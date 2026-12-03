@@ -140,7 +140,20 @@ final class SettingsScreens {
         }));
     }
 
+    void accountPanel() {
+        android.content.SharedPreferences saved = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
+        String username = saved.getString("player_account", "");
+        if (username.isEmpty()) {
+            LinearLayout box = ui.panel("账号", "登录账号后，系统将自动同步云端授权与多端状态。");
+            box.addView(ui.toolbar(ui.withIcon(ui.primary("登录账号", this::playerAccountLogin), "user", BG)));
+        } else {
+            LinearLayout box = ui.panel("账号", "当前已登录 · " + username);
+            box.addView(ui.toolbar(ui.secondary("退出登录", this::playerAccountLogout)));
+        }
+    }
+
     void settings() {
+        accountPanel();
         pureLocalPanel();
         themePanel();
         LinearLayout lan = ui.panel("局域网遥控", lanStatus());
@@ -211,7 +224,7 @@ final class SettingsScreens {
         android.content.SharedPreferences saved = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
         String username = saved.getString("player_account", "");
         LinearLayout account = ui.panel("播放器账号", username.isEmpty()
-                ? "登录后可查看和遥控同一账号的设备；获云端授权后自动启用云端媒体，无需在手机端单独配置。" : username);
+                ? "登录后可查看和遥控同一账号的设备。" : username);
         if (username.isEmpty()) {
             account.addView(ui.menuRow("登录播放器账号", "登录播放器账号", this::playerAccountLogin));
         } else {
@@ -220,9 +233,6 @@ final class SettingsScreens {
                     14, MUTED, false);
             ui.relayStatus.setPadding(0, 0, 0, ui.dp(8));
             account.addView(ui.relayStatus);
-            boolean cloudOk = MediaServerClient.isCloudAuthorized(ui);
-            account.addView(ui.menuRow(cloudOk ? "云端媒体 · 已由云端授权" : "云端媒体 · 未获云端授权",
-                    "查看或刷新云端媒体授权状态", () -> MediaServerClient.showSettingsDialog(ui)));
             account.addView(ui.menuRow("我的设备", "查看并遥控同一账号的所有设备", () -> ui.open(Page.DEVICES)));
             if (!PlayerAccount.ORIGIN.isEmpty()) {
                 account.addView(ui.menuRow("网页遥控", "在浏览器打开多端遥控",
@@ -290,9 +300,7 @@ final class SettingsScreens {
                             ui.playback.connectPlayerAccount(account);
                             password.setText("");
                             dialog.dismiss();
-                            if (MediaServerClient.isCloudAuthorized(ui)) {
-                                ui.toast("已登录，云端媒体已自动授权");
-                            }
+                            ui.toast("已登录：" + name);
                             ui.render();
                         } catch (Exception problem) {
                             submit.setEnabled(true);

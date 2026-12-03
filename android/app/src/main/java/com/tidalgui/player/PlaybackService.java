@@ -1694,6 +1694,7 @@ public final class PlaybackService extends MediaSessionService {
         if (position == resumePosition) return;
         resumePosition = position;
         settings.edit().putLong("position", position).apply();
+        MediaServerClient.pushHandoffQuietly(this);
     }
 
     long playbackPosition() {

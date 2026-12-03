@@ -65,43 +65,59 @@ final class TrackExtras {
         if (ui.playback == null) return;
         String playlist = ui.page == Page.LOCAL ? ui.localPlaylist : null;
         String remove = playlist == null ? "从音乐库移除" : "从歌单移除";
-        // Pure local mode: no online lyrics search; the item reads as unavailable rather than vanishing,
-        // so the positions of the others stay the same.
-        String[] options = {"下一首播放", "追加到队列", "加入本地歌单",
-                PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论",
-                PureLocal.on(ui) ? "下载/匹配歌词（纯本地模式下不可用）" : "下载/匹配歌词", remove};
-        ActionSheet.show(ui, track.title, options, choice -> {
-                    if (ui.playback == null) return;
-                    if (choice == 0) ui.playback.enqueue(track, true);
-                    else if (choice == 1) ui.playback.enqueue(track, false);
-                    else if (choice == 2) {
-                        LocalLibrary activeLib = ui.activeLibrary();
-                        List<String> names = activeLib.playlists();
-                        names.add("新建歌单…");
-                        ActionSheet.list(ui, "加入歌单", names.toArray(new String[0]), index -> {
-                                    if (ui.playback == null) return;
-                                    if (index == names.size() - 1) ui.localScreens.newLocalPlaylist(track);
-                                    else {
-                                        ui.activeLibrary().add(names.get(index), track);
-                                        ui.playback.libraryChanged();
-                                        ui.toast("已加入歌单");
-                                    }
-                                });
-                    } else if (choice == 3) {
-                        NeteaseCommentsDialog.open(ui, track);
-                        return;
-                    } else if (choice == 4) {
-                        if (PureLocal.on(ui)) ui.toast("纯本地模式下不联网查找歌词");
-                        else downloadLyricsDialog(track);
-                    } else {
-                        ui.activeLibrary().remove(playlist, track.id);
-                        if (playlist == null) ui.playback.fileDeleted(track.id);
-                        else ui.playback.libraryChanged();
-                        ui.toast("已从列表移除，文件仍保留");
-                        return;
-                    }
-                    if (choice < 2) ui.toast(ui.remoteScreens.remoteMode() ? "已加入本机队列，本地歌曲只能在本机播放" : "已加入播放队列");
-                });
+        boolean canCloudDownload = track.isWebdav()
+                && MediaServerClient.isMediaServerStreamUrl(ui, track.webdavUrl)
+                && MediaServerClient.canDownload(ui);
+        List<String> opts = new ArrayList<>();
+        List<Runnable> acts = new ArrayList<>();
+        opts.add("下一首播放");
+        acts.add(() -> {
+            ui.playback.enqueue(track, true);
+            ui.toast(ui.remoteScreens.remoteMode() ? "已加入本机队列，本地歌曲只能在本机播放" : "已加入播放队列");
+        });
+        opts.add("追加到队列");
+        acts.add(() -> {
+            ui.playback.enqueue(track, false);
+            ui.toast(ui.remoteScreens.remoteMode() ? "已加入本机队列，本地歌曲只能在本机播放" : "已加入播放队列");
+        });
+        opts.add("加入本地歌单");
+        acts.add(() -> {
+            LocalLibrary activeLib = ui.activeLibrary();
+            List<String> names = activeLib.playlists();
+            names.add("新建歌单…");
+            ActionSheet.list(ui, "加入歌单", names.toArray(new String[0]), index -> {
+                if (ui.playback == null) return;
+                if (index == names.size() - 1) ui.localScreens.newLocalPlaylist(track);
+                else {
+                    ui.activeLibrary().add(names.get(index), track);
+                    ui.playback.libraryChanged();
+                    ui.toast("已加入歌单");
+                }
+            });
+        });
+        if (canCloudDownload) {
+            opts.add("下载到本机");
+            acts.add(() -> CloudOfflineCache.downloadTracksToLocalAsync(
+                    ui, java.util.Collections.singletonList(track), track.title));
+        }
+        opts.add(PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论");
+        acts.add(() -> NeteaseCommentsDialog.open(ui, track));
+        opts.add(PureLocal.on(ui) ? "下载/匹配歌词（纯本地模式下不可用）" : "下载/匹配歌词");
+        acts.add(() -> {
+            if (PureLocal.on(ui)) ui.toast("纯本地模式下不联网查找歌词");
+            else downloadLyricsDialog(track);
+        });
+        opts.add(remove);
+        acts.add(() -> {
+            ui.activeLibrary().remove(playlist, track.id);
+            if (playlist == null) ui.playback.fileDeleted(track.id);
+            else ui.playback.libraryChanged();
+            ui.toast("已从列表移除，文件仍保留");
+        });
+        ActionSheet.show(ui, track.title, opts.toArray(new String[0]), choice -> {
+            if (ui.playback == null || choice < 0 || choice >= acts.size()) return;
+            acts.get(choice).run();
+        });
     }
 
     void downloadLyricsDialog(TidalClient.Track track) {

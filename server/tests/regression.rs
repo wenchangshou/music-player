@@ -170,10 +170,17 @@ fn health_auth_and_metrics_access_control() {
     let rep = route(&st, req(Method::GET, "/api/stream/-1", &[], &[("authorization", &utok)], b"", "127.0.0.1"));
     assert_eq!(rep.status, 403);
 
-    // Grant allowCloudLibrary in cloud -> user immediately gets access
+    // Grant allowCloudLibrary in cloud -> user can browse/stream, but download=1 still needs allowDownload
     st.eng.auth.set_user_permissions("listener", &json!({"allowCloudLibrary": true})).unwrap();
     let rep = route(&st, req(Method::GET, "/api/mobile-library", &[], &[("authorization", &utok)], b"", "127.0.0.1"));
     assert_eq!(rep.status, 200);
+    let rep = route(&st, req(Method::GET, "/api/stream/-1", &[("download", "1")], &[("authorization", &utok)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 403);
+
+    // Grant allowDownload in cloud -> download=1 passes auth (404 because track -1 doesn't exist in temp DB)
+    st.eng.auth.set_user_permissions("listener", &json!({"allowDownload": true})).unwrap();
+    let rep = route(&st, req(Method::GET, "/api/stream/-1", &[("download", "1")], &[("authorization", &utok)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 404);
 
     // 7. OTA latest.json must always include APK `size` (required by Android AppUpdate.download)
     let rel_dir = &st.eng.relay.releases;

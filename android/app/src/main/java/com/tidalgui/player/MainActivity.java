@@ -374,6 +374,7 @@ public final class MainActivity extends UiKit {
         started = true;
         screensaver.onStart();
         remoteScreens.syncDevices();
+        MediaServerClient.backgroundRefreshIfStale(this);
         if (devices != null) devices.resume();
         handler.post(tick);
         if (page == Page.PLAYER && spectrumMode && !screensaver.isShowing()) nowPlaying.spectrum.start();

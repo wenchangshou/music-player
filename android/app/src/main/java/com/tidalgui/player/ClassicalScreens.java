@@ -124,10 +124,11 @@ final class ClassicalScreens {
         if (cat.classicalTracks.isEmpty()) {
             if (cloudMode) {
                 LinearLayout empty = ui.panel(MediaServerClient.isSyncing() ? "正在同步云端古典音乐馆…" : "云端古典音乐馆暂无曲目",
-                        "已由 " + MediaServerClient.hostLabel(ui) + " 云端授权，按作曲家、作品、指挥与多录音版本畅听。");
-                empty.addView(ui.toolbar(
-                        ui.withIcon(ui.primary("立即同步", () -> MediaServerClient.syncWithUi(ui, true)), "refresh", BG),
-                        ui.secondary("云端授权", () -> MediaServerClient.showSettingsDialog(ui))));
+                        "正在后台自动同步云端古典曲库。");
+                if (!MediaServerClient.isSyncing()) {
+                    empty.addView(ui.toolbar(
+                            ui.withIcon(ui.primary("刷新", () -> MediaServerClient.syncWithUi(ui, true)), "refresh", BG)));
+                }
             } else if (MediaServerClient.isCloudAuthorized(ui)) {
                 LinearLayout empty = ui.panel("古典音乐馆暂无曲目",
                         "导入本机古典目录，或点击右上角「📱 本机」一键切到云端古典音乐馆。");
