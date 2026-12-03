@@ -272,7 +272,11 @@ impl Entry {
             })
             .collect();
         let album_count = tracks.iter().map(|t| group_for(t, 1).0).collect::<HashSet<_>>().len();
-        let facets = build_local_facets(&tracks);
+        let mut facets = build_local_facets(&tracks);
+        if let Value::Object(ref mut m) = facets {
+            let hires_tracks = tracks.iter().filter(|t| !is_classical(t) && is_hi_res(t)).count();
+            m.insert("hiResCount".into(), json!(hires_tracks));
+        }
         Entry {
             rev: rev.to_string(),
             art_secret: art_secret.to_string(),
@@ -1293,6 +1297,7 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
         let d = if d.is_empty() { util::s(command, "year") } else { d };
         util::clip(d.trim(), 32)
     };
+    let hi_res_filter = util::b(command, "hiRes");
     let include_facets = util::b(command, "includeFacets");
     let category = int_or(command.get("category"), 0);
     let group_key = util::s(command, "group");
@@ -1396,6 +1401,9 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
         } else {
             tracks.retain(|t| t.year.contains(&decade_filter));
         }
+    }
+    if hi_res_filter {
+        tracks.retain(|t| is_hi_res(t));
     }
 
     if category == 1 || (3..=6).contains(&category) {

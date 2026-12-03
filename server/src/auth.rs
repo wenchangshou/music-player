@@ -77,6 +77,7 @@ impl LoginError {
 
 pub struct Auth {
     db: Mutex<Connection>,
+    readers: util::SqliteReadPool,
     attempts: Mutex<VecDeque<(Instant, String, String)>>,
     slots: AtomicUsize,
     setup_lock: Mutex<()>,
@@ -92,6 +93,7 @@ impl Drop for SlotGuard<'_> {
 impl Auth {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let db = Connection::open(path)?;
+        util::tune_sqlite_writer(&db, 2000);
         db.execute_batch(
             "PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS users (
@@ -122,12 +124,19 @@ impl Auth {
         if total > 0 && admins == 0 {
             db.execute("UPDATE users SET role='admin'", [])?;
         }
+        let readers = util::SqliteReadPool::open(path, 4, 1000)?;
         Ok(Self {
             db: Mutex::new(db),
+            readers,
             attempts: Mutex::new(VecDeque::new()),
             slots: AtomicUsize::new(0),
             setup_lock: Mutex::new(()),
         })
+    }
+
+    pub fn checkpoint_wal(&self) -> (i64, i64, i64) {
+        let db = self.db.lock();
+        util::checkpoint_sqlite_wal(&db)
     }
 
     // ------------------------------------------------------------------ permissions & roles
@@ -167,7 +176,7 @@ impl Auth {
         if uname.is_empty() {
             return Self::default_permissions(false);
         }
-        let db = self.db.lock();
+        let db = self.readers.get();
         let row: Option<(Option<String>, Option<String>)> = db
             .query_row("SELECT role, permissions_json FROM users WHERE username=?", [&uname], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -211,7 +220,7 @@ impl Auth {
     }
 
     pub fn has_local_users(&self) -> bool {
-        let db = self.db.lock();
+        let db = self.readers.get();
         db.query_row("SELECT 1 FROM users LIMIT 1", [], |_| Ok(())).optional().ok().flatten().is_some()
     }
 
@@ -220,7 +229,7 @@ impl Auth {
         if uname.is_empty() {
             return "user".into();
         }
-        let db = self.db.lock();
+        let db = self.readers.get();
         let role: Option<Option<String>> =
             db.query_row("SELECT role FROM users WHERE username=?", [&uname], |r| r.get(0)).optional().unwrap_or(None);
         match role {
@@ -241,7 +250,7 @@ impl Auth {
         if uname.is_empty() {
             return false;
         }
-        let db = self.db.lock();
+        let db = self.readers.get();
         db.query_row("SELECT disabled FROM users WHERE username=?", [&uname], |r| r.get::<_, Option<i64>>(0))
             .optional()
             .ok()
@@ -252,7 +261,7 @@ impl Auth {
     }
 
     pub fn list_users(&self) -> Vec<String> {
-        let db = self.db.lock();
+        let db = self.readers.get();
         let mut stmt = match db.prepare("SELECT username FROM users ORDER BY username") {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -262,7 +271,7 @@ impl Auth {
 
     pub fn list_users_detailed(&self) -> Vec<Value> {
         let now = util::now_secs();
-        let db = self.db.lock();
+        let db = self.readers.get();
         let mut stmt = match db.prepare(
             "SELECT u.username, u.role, u.disabled, u.permissions_json, COUNT(s.id) AS active_sessions
              FROM users u
@@ -303,7 +312,7 @@ impl Auth {
 
     pub fn list_sessions(&self) -> Vec<Value> {
         let now = util::now_secs();
-        let db = self.db.lock();
+        let db = self.readers.get();
         let mut stmt = match db.prepare(
             "SELECT s.id, s.username, u.role, s.platform, s.name, s.expires
              FROM sessions s JOIN users u ON u.username = s.username
@@ -572,7 +581,7 @@ impl Auth {
             return None;
         }
         let digest = sha256(auth[7..].as_bytes());
-        let db = self.db.lock();
+        let db = self.readers.get();
         db.query_row(
             "SELECT id, username, platform, name FROM sessions WHERE digest=? AND expires>?",
             params![digest, util::now_secs()],
@@ -584,7 +593,7 @@ impl Auth {
 
     /// Non-web sessions of a user (`Accounts.devices`).
     pub fn devices(&self, username: &str) -> Vec<(String, String, String, String)> {
-        let db = self.db.lock();
+        let db = self.readers.get();
         let mut stmt = match db.prepare(
             "SELECT id, username, platform, name FROM sessions
              WHERE username=? AND platform!='web' AND expires>? ORDER BY name,id",
@@ -692,13 +701,29 @@ impl Auth {
         if tok.is_empty() {
             return None;
         }
-        let (id, username, platform, name) = self.session_row(&format!("Bearer {tok}"))?;
-        if self.is_user_disabled(&username) {
+        let digest = sha256(tok.as_bytes());
+        let db = self.readers.get();
+        let row: Option<(String, String, String, String, Option<String>, Option<i64>, Option<String>)> = db
+            .query_row(
+                "SELECT s.id, s.username, s.platform, s.name, u.role, u.disabled, u.permissions_json
+                 FROM sessions s JOIN users u ON u.username = s.username
+                 WHERE s.digest=? AND s.expires>?",
+                params![digest, util::now_secs()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let (id, username, platform, name, role_opt, disabled_opt, perms_opt) = row?;
+        if disabled_opt.unwrap_or(0) != 0 {
             return None;
         }
-        let role = self.get_user_role(&username);
-        let permissions = self.get_user_permissions(&username, Some(&role));
-        Some(Session { id, username, platform, name, is_admin: role == "admin", role, permissions })
+        let role = role_opt
+            .map(|r| r.to_lowercase())
+            .filter(|r| VALID_ROLES.contains(&r.as_str()))
+            .unwrap_or_else(|| "user".into());
+        let is_admin = role == "admin";
+        let permissions = Self::normalize_permissions(&Value::String(perms_opt.unwrap_or_default()), is_admin);
+        Some(Session { id, username, platform, name, is_admin, role, permissions })
     }
 
     pub fn logout(&self, authorization: &str, cookie: &str) -> Option<Session> {

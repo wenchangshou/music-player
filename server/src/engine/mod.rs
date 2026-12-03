@@ -200,21 +200,37 @@ impl Engine {
         // Build the mirrored classical catalogues before the first visitor opens the hall.
         let relay = eng.relay.clone();
         let store = eng.store.clone();
+        let eng_warm = eng.clone();
         std::thread::spawn(move || {
             relay.mirror.warm();
             if let Some(e) = store.mirror_entry() {
                 store.mirror.classical_index(&e);
             }
+            eng_warm.checkpoint_all_wals();
             util::trim_heap();
         });
+        let eng_janitor = Arc::downgrade(&eng);
         std::thread::Builder::new()
             .name("heap-trim".into())
-            .spawn(|| loop {
+            .spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(180));
+                if let Some(e) = eng_janitor.upgrade() {
+                    e.checkpoint_all_wals();
+                } else {
+                    break;
+                }
                 util::trim_heap();
             })
             .ok();
         Ok(eng)
+    }
+
+    /// Truncate WAL logs across all SQLite databases to keep disk usage and read latency tight.
+    pub fn checkpoint_all_wals(&self) {
+        let _ = self.store.checkpoint_wal();
+        let _ = self.store.mirror.checkpoint_wal();
+        let _ = self.relay.mirror.checkpoint_wal();
+        let _ = self.auth.checkpoint_wal();
     }
 
     pub fn make_session_key(username: &str, client_id: &str) -> String {
@@ -308,6 +324,15 @@ impl Engine {
         let active_streams = self.store.active_streams.load(std::sync::atomic::Ordering::Relaxed);
         let (relay_devices, relay_online, relay_artworks) = self.relay.stats_summary();
         let mirror = self.store.mirror.summary(crate::sources::DEVICE_ID);
+        let wal_bytes: u64 = [
+            "web_player.sqlite3-wal",
+            "library_mirror.sqlite3-wal",
+            "relay_mirror.db-wal",
+            "web_accounts.sqlite3-wal",
+        ]
+        .iter()
+        .filter_map(|f| std::fs::metadata(self.store.data_dir.join(f)).ok().map(|m| m.len()))
+        .sum();
         json!({
             "sessions": sessions,
             "lrcCache": lrc_cache,
@@ -320,6 +345,10 @@ impl Engine {
             "relayArtworks": relay_artworks,
             "downloadsActive": self.downloads.has_active(),
             "mirror": mirror,
+            "sqlite": {
+                "fts5": self.store.mirror.fts5_enabled(),
+                "walBytes": wal_bytes,
+            },
         })
     }
 

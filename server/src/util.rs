@@ -312,6 +312,82 @@ pub fn parse_json_or(text: &str, default: Value) -> Value {
     serde_json::from_str(text).unwrap_or(default)
 }
 
+/// Apply balanced WAL + memory-bounded SQLite PRAGMAs to a writer connection.
+pub fn tune_sqlite_writer(conn: &rusqlite::Connection, cache_kb: i64) {
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    let _ = conn.pragma_update(None, "busy_timeout", 5000);
+    let _ = conn.pragma_update(None, "cache_size", -cache_kb.abs());
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "mmap_size", 67_108_864i64);
+    let _ = conn.pragma_update(None, "wal_autocheckpoint", 1000i64);
+    let _ = conn.pragma_update(None, "journal_size_limit", 8_388_608i64);
+}
+
+/// Run a non-blocking/truncating WAL checkpoint, returning `(busy, log_pages, checkpointed_pages)`.
+pub fn checkpoint_sqlite_wal(conn: &rusqlite::Connection) -> (i64, i64, i64) {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })
+    .unwrap_or((0, 0, 0))
+}
+
+/// Build a safe FTS5 trigram MATCH expression from tokens of length >= 3 Unicode scalar chars.
+/// Returns `None` if no token is at least 3 chars long.
+pub fn fts5_trigram_query(tokens: &[&str]) -> Option<String> {
+    let parts: Vec<String> = tokens
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| t.chars().count() >= 3)
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" AND "))
+    }
+}
+
+/// Lightweight lock-striped pool of read-only SQLite connections for WAL concurrent reads.
+pub struct SqliteReadPool {
+    conns: Vec<parking_lot::Mutex<rusqlite::Connection>>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl SqliteReadPool {
+    pub fn open(path: &std::path::Path, size: usize, cache_kb: i64) -> anyhow::Result<Self> {
+        use rusqlite::OpenFlags;
+        let count = size.max(1);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let conn = rusqlite::Connection::open_with_flags(path, flags)?;
+            let _ = conn.pragma_update(None, "busy_timeout", 5000);
+            let _ = conn.pragma_update(None, "query_only", "ON");
+            let _ = conn.pragma_update(None, "cache_size", -cache_kb.abs());
+            let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+            let _ = conn.pragma_update(None, "mmap_size", 67_108_864i64);
+            conns.push(parking_lot::Mutex::new(conn));
+        }
+        Ok(Self {
+            conns,
+            next: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Borrow an uncontended read-only connection when possible, otherwise block on the next slot.
+    pub fn get(&self) -> parking_lot::MutexGuard<'_, rusqlite::Connection> {
+        let len = self.conns.len();
+        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % len;
+        for offset in 0..len {
+            if let Some(g) = self.conns[(start + offset) % len].try_lock() {
+                return g;
+            }
+        }
+        self.conns[start].lock()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

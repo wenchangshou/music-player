@@ -565,3 +565,52 @@ fn relay_devices_and_artwork_strictly_isolated_per_user() {
     let rep = route(&st, req(Method::GET, &cover_path, &[], &[("authorization", &alice_web_hdr)], b"", "127.0.0.1"));
     assert_eq!(rep.status, 404);
 }
+
+#[test]
+fn sqlite_read_pool_fts5_search_and_wal_checkpoint() {
+    let tmp = TempDir::new("sqlite-opt");
+    let st = make_state(&tmp);
+
+    // 1. Verify FTS5 trigram index is enabled on mirror and serves CJK & English substring searches
+    assert!(st.eng.store.mirror.fts5_enabled(), "bundled SQLite should have FTS5 enabled");
+    let tracks = json!([
+        {"id": -1, "title": "北方女王", "artist": "尧十三", "album": "飞船，宇航员", "genre": "民谣", "year": "2015", "duration": 295},
+        {"id": -2, "title": "Ok Computer", "artist": "Radiohead", "album": "OK Computer", "genre": "Rock", "year": "1997", "duration": 260},
+        {"id": -3, "title": "小星星", "artist": "巴赫", "album": "测试", "genre": "Pop", "year": "2020", "duration": 180}
+    ]);
+    st.eng.store.mirror.sync("web-library", &json!("v3:100"), &tracks, None, false).unwrap();
+
+    // >=3 char CJK token hits FTS5 trigram index directly
+    let fts_hits = st.eng.store.mirror.fts_search("web-library", &["尧十三"]).expect("expected FTS5 hits");
+    assert!(fts_hits.contains(&-1));
+    assert!(!fts_hits.contains(&-2));
+
+    let res = st.eng.store.mirror.query_local("web-library", &json!({"query": "尧十三"})).unwrap();
+    assert_eq!(res["total"], json!(1));
+    assert_eq!(res["tracks"][0]["title"], json!("北方女王"));
+
+    // >=3 char English substring hits FTS5 trigram index
+    let res_en = st.eng.store.mirror.query_local("web-library", &json!({"query": "radiohead"})).unwrap();
+    assert_eq!(res_en["total"], json!(1));
+    assert_eq!(res_en["tracks"][0]["id"], json!(-2));
+
+    // Short 2-char CJK token smoothly falls back without missing matches
+    let res_short = st.eng.store.mirror.query_local("web-library", &json!({"query": "巴赫"})).unwrap();
+    assert_eq!(res_short["total"], json!(1));
+    assert_eq!(res_short["tracks"][0]["id"], json!(-3));
+
+    // 2. Verify Store read_db() does NOT block while a writer holds the write lock
+    st.eng.store.set_kv("probe_key", "probe_val");
+    {
+        let _write_guard = st.eng.store.db();
+        // Concurrent read via read_db() succeeds immediately while write lock is held!
+        assert_eq!(st.eng.store.get_kv("probe_key", ""), "probe_val");
+    }
+
+    // 3. Verify WAL checkpoint truncates WAL cleanly across all databases
+    st.eng.checkpoint_all_wals();
+    for f in ["web_player.sqlite3-wal", "library_mirror.sqlite3-wal", "web_accounts.sqlite3-wal"] {
+        let sz = std::fs::metadata(tmp.0.join(f)).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(sz, 0, "expected {f} to be truncated to 0 bytes after checkpoint, got {sz}");
+    }
+}
