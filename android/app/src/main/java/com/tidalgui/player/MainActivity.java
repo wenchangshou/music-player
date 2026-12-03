@@ -807,7 +807,8 @@ public final class MainActivity extends UiKit {
         androidx.core.view.ViewCompat.setAccessibilityHeading(title, true);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
 
-        if (!detail && !remoteScreens.remoteMode() && !pure && page != Page.SETTINGS) {
+        if (!detail && !remoteScreens.remoteMode() && !pure && page != Page.SETTINGS
+                && MediaServerClient.isCloudAuthorized(this)) {
             Button cloudToggle = MediaServerClient.globalSwitchPill(this);
             LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(-2, dp(32));
             tp.setMarginEnd(dp(4));

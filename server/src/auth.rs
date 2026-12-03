@@ -25,7 +25,7 @@ static COOKIE_RE: LazyLock<Regex> =
 
 pub const SESSION_AGE: i64 = 90 * 86400;
 pub const COOKIE_NAME: &str = "lr_web_session";
-pub const PERM_KEYS: [&str; 4] = ["allowDownload", "allowTidal", "allowQobuz", "allowNetease"];
+pub const PERM_KEYS: [&str; 5] = ["allowDownload", "allowTidal", "allowQobuz", "allowNetease", "allowCloudLibrary"];
 const VALID_ROLES: [&str; 2] = ["admin", "user"];
 
 /// `hashlib.scrypt(password, salt=salt, n=16384, r=8, p=1)` (dklen 64).
@@ -135,7 +135,7 @@ impl Auth {
     pub fn default_permissions(is_admin: bool) -> Map<String, Value> {
         let mut m = Map::new();
         m.insert("allowDownload".into(), Value::Bool(false));
-        for k in ["allowTidal", "allowQobuz", "allowNetease"] {
+        for k in ["allowTidal", "allowQobuz", "allowNetease", "allowCloudLibrary"] {
             m.insert(k.into(), Value::Bool(is_admin));
         }
         m

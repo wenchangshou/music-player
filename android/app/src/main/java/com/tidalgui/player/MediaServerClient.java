@@ -69,6 +69,7 @@ final class MediaServerClient {
     private static final String KEY_ALLOW_TIDAL = "allow_tidal";
     private static final String KEY_ALLOW_QOBUZ = "allow_qobuz";
     private static final String KEY_ALLOW_NETEASE = "allow_netease";
+    private static final String KEY_ALLOW_CLOUD_LIBRARY = "allow_cloud_library";
     private static final String KEY_MIGRATED_STREAM_V2 = "migrated_stream_5ifly_v1";
     private static final MediaType JSON_TYPE = MediaType.get("application/json; charset=utf-8");
 
@@ -131,19 +132,30 @@ final class MediaServerClient {
         return cid;
     }
 
+    private static SharedPreferences accountPrefs(Context context) {
+        return context.getApplicationContext().getSharedPreferences("tidal", Context.MODE_PRIVATE);
+    }
+
     static String token(Context context) {
-        String tok = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_TOKEN, "");
+        String tok = accountPrefs(context).getString("relay_key", "");
         cachedToken = tok == null ? "" : tok.trim();
         return cachedToken;
     }
 
     static String username(Context context) {
-        String u = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_USERNAME, "");
+        String u = accountPrefs(context).getString("player_account", "");
         return u == null ? "" : u.trim();
     }
 
     static boolean isLoggedIn(Context context) {
-        return !token(context).isEmpty();
+        return context != null && !token(context).isEmpty();
+    }
+
+    static boolean isCloudAuthorized(Context context) {
+        if (context == null || !isLoggedIn(context)) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
+        return prefs.getBoolean(KEY_IS_ADMIN, false) || prefs.getBoolean(KEY_ALLOW_CLOUD_LIBRARY, false);
     }
 
     static boolean isAdmin(Context context) {
@@ -155,7 +167,7 @@ final class MediaServerClient {
     static boolean canDownload(Context context) {
         if (context == null) return true;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (!prefs.getBoolean(KEY_ACTIVE, false) || !isLoggedIn(context)) return true;
+        if (!isLoggedIn(context)) return true;
         if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
         if (prefs.getBoolean(KEY_IS_ADMIN, false)) return true;
         return prefs.getBoolean(KEY_ALLOW_DOWNLOAD, false);
@@ -164,7 +176,7 @@ final class MediaServerClient {
     static boolean isSourceAllowed(Context context, SearchSource source) {
         if (source == null || source == SearchSource.LOCAL || context == null) return true;
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        if (!prefs.getBoolean(KEY_ACTIVE, false) || !isLoggedIn(context)) return true;
+        if (!isLoggedIn(context)) return true;
         if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
         if (prefs.getBoolean(KEY_IS_ADMIN, false)) return true;
         if (source == SearchSource.TIDAL) return prefs.getBoolean(KEY_ALLOW_TIDAL, false);
@@ -173,12 +185,14 @@ final class MediaServerClient {
         return true;
     }
 
-    private static void savePermissionsFromJson(SharedPreferences.Editor ed, JSONObject obj) {
-        if (obj == null) return;
+    private static boolean savePermissionsFromJson(SharedPreferences.Editor ed, JSONObject obj) {
+        if (obj == null) return false;
         boolean admin = obj.optBoolean("isAdmin", "admin".equalsIgnoreCase(obj.optString("role", "")));
         JSONObject perms = obj.optJSONObject("permissions");
+        boolean allowCloud = admin || (perms != null && perms.optBoolean("allowCloudLibrary", admin));
         ed.putBoolean(KEY_IS_ADMIN, admin);
         ed.putBoolean(KEY_PERMS_LOADED, true);
+        ed.putBoolean(KEY_ALLOW_CLOUD_LIBRARY, allowCloud);
         if (perms != null) {
             ed.putBoolean(KEY_ALLOW_DOWNLOAD, perms.optBoolean("allowDownload", admin));
             ed.putBoolean(KEY_ALLOW_TIDAL, perms.optBoolean("allowTidal", admin));
@@ -190,6 +204,53 @@ final class MediaServerClient {
             ed.putBoolean(KEY_ALLOW_QOBUZ, admin);
             ed.putBoolean(KEY_ALLOW_NETEASE, admin);
         }
+        if (!allowCloud) {
+            ed.putBoolean(KEY_ACTIVE, false);
+        }
+        return allowCloud;
+    }
+
+    /** Automatically inherit cloud media authorization when the unified player account signs in. */
+    static void onCloudAccountConnected(Context context, JSONObject loginResponse) {
+        if (context == null) return;
+        String base = origin(context);
+        cachedToken = loginResponse != null ? loginResponse.optString("key", "").trim() : token(context);
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String prevUser = prefs.getString(KEY_USERNAME, "");
+        String nextUser = loginResponse != null ? loginResponse.optString("username", username(context)).trim() : username(context);
+        SharedPreferences.Editor ed = prefs.edit()
+                .putString(KEY_ORIGIN, base)
+                .putString(KEY_USERNAME, nextUser)
+                .remove(KEY_TOKEN);
+        if (!nextUser.equalsIgnoreCase(prevUser)) {
+            ed.remove(KEY_SYNCED_REV);
+        }
+        savePermissionsFromJson(ed, loginResponse);
+        ed.apply();
+        lastSyncError = "";
+        autoSyncedOrigin = "";
+    }
+
+    /** Clear cloud media state when the unified player account signs out. */
+    static void onCloudAccountDisconnected(Context context) {
+        if (context == null) return;
+        cachedToken = "";
+        lastSyncError = "";
+        autoSyncedOrigin = "";
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_ACTIVE, false)
+                .remove(KEY_TOKEN)
+                .remove(KEY_USERNAME)
+                .remove(KEY_SYNCED_REV)
+                .remove(KEY_PERMS_LOADED)
+                .remove(KEY_IS_ADMIN)
+                .remove(KEY_ALLOW_DOWNLOAD)
+                .remove(KEY_ALLOW_TIDAL)
+                .remove(KEY_ALLOW_QOBUZ)
+                .remove(KEY_ALLOW_NETEASE)
+                .remove(KEY_ALLOW_CLOUD_LIBRARY)
+                .apply();
     }
 
     static void refreshPermissions(Context context) {
@@ -205,12 +266,26 @@ final class MediaServerClient {
         try (Response resp = HTTP.newCall(req).execute()) {
             if (!resp.isSuccessful() || resp.body() == null) return;
             JSONObject obj = new JSONObject(resp.body().string());
+            SharedPreferences.Editor ed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
             if (obj.optBoolean("authenticated", false)) {
-                SharedPreferences.Editor ed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
                 savePermissionsFromJson(ed, obj);
-                ed.apply();
+            } else {
+                ed.putBoolean(KEY_ACTIVE, false)
+                        .putBoolean(KEY_PERMS_LOADED, true)
+                        .putBoolean(KEY_IS_ADMIN, false)
+                        .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false);
             }
+            ed.apply();
         } catch (Exception ignored) {}
+    }
+
+    static void refreshPermissionsAsync(Context context, Runnable onDone) {
+        if (context == null) return;
+        final Context appCtx = context.getApplicationContext();
+        new Thread(() -> {
+            refreshPermissions(appCtx);
+            if (onDone != null) onDone.run();
+        }, "cloud-media-perms").start();
     }
 
     static boolean isMediaServerUrl(Context context, String rawUrl) {
@@ -283,27 +358,13 @@ final class MediaServerClient {
     }
 
     static String origin(Context context) {
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String saved = prefs.getString(KEY_ORIGIN, DEFAULT_ORIGIN);
-        // Seamlessly migrate legacy unauthenticated default to stream.5ifly.art once if user hasn't logged in yet
-        if (!prefs.getBoolean(KEY_MIGRATED_STREAM_V2, false)) {
-            if (LEGACY_DEFAULT_ORIGIN.equals(saved) && prefs.getString(KEY_TOKEN, "").isEmpty()) {
-                saved = DEFAULT_ORIGIN;
-                prefs.edit()
-                        .putString(KEY_ORIGIN, DEFAULT_ORIGIN)
-                        .putBoolean(KEY_MIGRATED_STREAM_V2, true)
-                        .remove(KEY_SYNCED_REV)
-                        .apply();
-            } else {
-                prefs.edit().putBoolean(KEY_MIGRATED_STREAM_V2, true).apply();
-            }
-        }
+        String configured = !PlayerAccount.ORIGIN.isEmpty() ? PlayerAccount.ORIGIN : DEFAULT_ORIGIN;
         try {
-            String clean = normalizeOrigin(saved);
+            String clean = normalizeOrigin(configured);
             URI u = URI.create(clean);
             if (u.getHost() != null) activeCustomHost = u.getHost().toLowerCase(Locale.ROOT);
             cachedOrigin = clean;
-            token(context);
+            if (context != null) token(context);
             return clean;
         } catch (Exception ignored) {
             activeCustomHost = "stream.5ifly.art";
@@ -406,9 +467,15 @@ final class MediaServerClient {
         try (Response resp = HTTP_NO_REDIRECT.newCall(rb.build()).execute()) {
             int code = resp.code();
             if (code == 401) {
-                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_TOKEN).apply();
-                cachedToken = "";
-                throw new AuthRequiredException("云端登录已失效，请点「账号」重新登录");
+                throw new AuthRequiredException("播放器账号登录已失效，请在「设置 › 设备与连接」重新登录");
+            }
+            if (code == 403) {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_PERMS_LOADED, true)
+                        .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
+                        .putBoolean(KEY_ACTIVE, false)
+                        .apply();
+                throw new IOException("当前账号未获云端媒体授权，请联系管理员在云端开启");
             }
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = resp.header("Location");
@@ -456,9 +523,15 @@ final class MediaServerClient {
             int code = resp.code();
             String bodyText = resp.body() != null ? resp.body().string() : "";
             if (code == 401) {
-                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_TOKEN).apply();
-                cachedToken = "";
-                throw new AuthRequiredException("云端登录已失效，请点「账号」重新登录");
+                throw new AuthRequiredException("播放器账号登录已失效，请在「设置 › 设备与连接」重新登录");
+            }
+            if (code == 403) {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                        .putBoolean(KEY_PERMS_LOADED, true)
+                        .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
+                        .putBoolean(KEY_ACTIVE, false)
+                        .apply();
+                throw new IOException("当前账号未获云端媒体授权，请联系管理员在云端开启");
             }
             if (code == 403) {
                 throw new IOException("当前云端账号无权限保存歌词（需管理员权限）");
@@ -556,7 +629,8 @@ final class MediaServerClient {
     }
 
     static boolean isActive(Context context) {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ACTIVE, false);
+        return isCloudAuthorized(context)
+                && context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ACTIVE, false);
     }
 
     static void setActive(Context context, boolean active) {
@@ -589,6 +663,18 @@ final class MediaServerClient {
 
     @UnstableApi
     static void switchMode(MainActivity ui, boolean toCloudMedia) {
+        if (toCloudMedia) {
+            if (!isLoggedIn(ui)) {
+                ui.toast("请先登录播放器账号，云端媒体由云端统一授权");
+                ui.settingsScreens.playerAccountLogin();
+                return;
+            }
+            if (!isCloudAuthorized(ui)) {
+                ui.toast("当前账号未获云端媒体授权，请在云端后台开启");
+                showSettingsDialog(ui);
+                return;
+            }
+        }
         if (isActive(ui) == toCloudMedia) return;
         setActive(ui, toCloudMedia);
         ui.localPlaylist = null;
@@ -601,13 +687,6 @@ final class MediaServerClient {
         ui.classicalScreens.resetDetail();
         ui.toast(toCloudMedia ? "已切换至云端曲库" : "已切换至本机曲库");
         if (toCloudMedia) {
-            boolean hasCache = ui.playback != null && ui.playback.mediaServerLibrary != null
-                    && ui.playback.mediaServerLibrary.size() > 0;
-            if (!isLoggedIn(ui) && !hasCache) {
-                ui.render();
-                showSettingsDialog(ui);
-                return;
-            }
             autoSyncedOrigin = origin(ui);
             syncWithUi(ui, false);
         } else {
@@ -693,9 +772,15 @@ final class MediaServerClient {
         String bodyText;
         try (Response response = HTTP.newCall(rb.build()).execute()) {
             if (response.code() == 401) {
-                prefs.edit().remove(KEY_TOKEN).apply();
-                cachedToken = "";
-                throw new AuthRequiredException("云端曲库需要登录独立账号");
+                throw new AuthRequiredException("播放器账号登录已失效，请重新登录");
+            }
+            if (response.code() == 403) {
+                prefs.edit()
+                        .putBoolean(KEY_PERMS_LOADED, true)
+                        .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
+                        .putBoolean(KEY_ACTIVE, false)
+                        .apply();
+                throw new IOException("当前账号未获云端媒体授权，请联系管理员在云端开启");
             }
             if (!response.isSuccessful() || response.body() == null) {
                 throw new IOException("HTTP " + response.code());
@@ -812,8 +897,8 @@ final class MediaServerClient {
             bg.setStroke(ui.dp(1), RAISED);
         }
         btn.setBackground(bg);
-        btn.setContentDescription(cloud ? "当前为云端曲库，点击一键切回本机，长按配置服务账号"
-                : "当前为本机曲库，点击一键切换云端曲库，长按配置服务账号");
+        btn.setContentDescription(cloud ? "当前为云端曲库，点击一键切回本机，长按查看云端授权状态"
+                : "当前为本机曲库，点击一键切换云端曲库，长按查看云端授权状态");
         btn.setOnClickListener(v -> switchMode(ui, !cloud));
         btn.setOnLongClickListener(v -> {
             showSettingsDialog(ui);
@@ -867,7 +952,7 @@ final class MediaServerClient {
         hoBtn.setTextSize(12);
         Button syncBtn = ui.action("同步", "立即同步云端曲库", () -> syncWithUi(ui, true));
         syncBtn.setTextSize(12);
-        Button cfgBtn = ui.action(authed ? "账号" : "登录", "设置云端服务地址与账号", () -> showSettingsDialog(ui));
+        Button cfgBtn = ui.action("授权", "查看云端媒体授权状态", () -> showSettingsDialog(ui));
         cfgBtn.setTextSize(12);
         strip.addView(qBtn);
         strip.addView(eqBtn);
@@ -1394,134 +1479,58 @@ final class MediaServerClient {
                 .show();
     }
 
+    /**
+     * Cloud Media authorization status sheet. Cloud media requires zero phone-side server or
+     * credential configuration: it automatically inherits the unified PlayerAccount session and
+     * cloud-managed {@code allowCloudLibrary} permission from {@code stream.5ifly.art}.
+     */
     @UnstableApi
     static void showSettingsDialog(MainActivity ui) {
+        if (!isLoggedIn(ui)) {
+            ui.toast("请先登录播放器账号，云端媒体由云端统一授权");
+            ui.settingsScreens.playerAccountLogin();
+            return;
+        }
+        boolean authorized = isCloudAuthorized(ui);
+        String user = username(ui);
+        String status = authorized
+                ? "已由云端授权访问云端媒体（无需在手机端配置服务地址或独立账号）。"
+                : "当前账号尚未获得云端媒体授权，请联系管理员在云端后台「用户与权限」开启「云端媒体授权」。";
+
         LinearLayout body = new LinearLayout(ui);
         body.setOrientation(LinearLayout.VERTICAL);
-        body.setPadding(ui.dp(20), ui.dp(10), ui.dp(20), ui.dp(6));
-
-        boolean authed = isLoggedIn(ui);
-        String savedUser = username(ui);
-        String curOrigin = origin(ui);
-
-        TextView lead = ui.text(
-                authed
-                        ? ("当前已登录：" + (savedUser.isEmpty() ? "已认证" : savedUser) + " · " + hostLabel(ui)
-                        + "\n支持 302 网盘直连无损串流；如需切换账号或修改地址请在下方重新输入。")
-                        : "填入独立流媒体服务地址（默认 https://stream.5ifly.art）并输入你在该服务上创建的独立账号与密码：",
-                12, MUTED, false);
-        body.addView(lead);
-
-        TextView lblUrl = ui.text("媒体服务地址", 12, GOLD, false);
-        lblUrl.setPadding(0, ui.dp(10), 0, ui.dp(2));
-        body.addView(lblUrl);
-
-        EditText urlInput = new EditText(ui);
-        urlInput.setSingleLine(true);
-        urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        urlInput.setHint(DEFAULT_ORIGIN);
-        urlInput.setText(curOrigin);
-        body.addView(urlInput);
-
-        TextView lblUser = ui.text("独立用户名", 12, GOLD, false);
-        lblUser.setPadding(0, ui.dp(8), 0, ui.dp(2));
-        body.addView(lblUser);
-
-        EditText userInput = new EditText(ui);
-        userInput.setSingleLine(true);
-        userInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        userInput.setHint("例如：wcs");
-        userInput.setText(savedUser);
-        body.addView(userInput);
-
-        TextView lblPass = ui.text("登录密码", 12, GOLD, false);
-        lblPass.setPadding(0, ui.dp(8), 0, ui.dp(2));
-        body.addView(lblPass);
-
-        EditText passInput = new EditText(ui);
-        passInput.setSingleLine(true);
-        passInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        passInput.setHint(authed ? "已保持登录态（修改密码或换号时再填）" : "输入密码");
-        body.addView(passInput);
-
-        TextView errView = ui.text("", 12, 0xFFFF7B7B, false);
-        errView.setPadding(0, ui.dp(6), 0, 0);
-        body.addView(errView);
+        body.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(8));
+        body.addView(ui.text("云端账号：" + (user.isEmpty() ? "已登录" : user) + " · " + hostLabel(ui), 13, GOLD, true));
+        TextView detail = ui.text(status, 12, MUTED, false);
+        detail.setPadding(0, ui.dp(8), 0, ui.dp(4));
+        body.addView(detail);
+        if (authorized) {
+            TextView qLine = ui.text("当前传输档位：" + qualityShortLabel(streamQuality(ui)), 12, INK, false);
+            qLine.setPadding(0, ui.dp(4), 0, 0);
+            body.addView(qLine);
+        }
 
         AlertDialog.Builder builder = new AlertDialog.Builder(ui)
-                .setTitle("☁️ 云端曲库 · 服务与账号登录")
+                .setTitle("☁️ 云端媒体 · 云端授权")
                 .setView(body)
-                .setNegativeButton("取消", null)
-                .setNeutralButton(authed ? "退出登录" : "恢复默认", null)
-                .setPositiveButton("登录并同步", null);
-        AlertDialog dialog = builder.show();
-
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-            if (authed) {
-                clearSession(ui);
-                lastSyncError = "未登录";
-                dialog.dismiss();
-                ui.toast("已退出云端曲库账号");
-                ui.render();
-            } else {
-                urlInput.setText(DEFAULT_ORIGIN);
-                errView.setText("");
-            }
-        });
-
-        Button saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        saveBtn.setOnClickListener(v -> {
-            String normalized;
-            try {
-                normalized = normalizeOrigin(urlInput.getText().toString());
-            } catch (IOException invalid) {
-                urlInput.setError(invalid.getMessage());
-                return;
-            }
-            String u = userInput.getText().toString().trim();
-            String p = passInput.getText().toString();
-            boolean sameOrigin = normalized.equals(curOrigin);
-
-            // If user didn't enter a password and already has a valid token for the same origin, just re-sync
-            if (p.isEmpty() && authed && sameOrigin && (u.isEmpty() || u.equalsIgnoreCase(savedUser))) {
-                lastSyncError = "";
-                autoSyncedOrigin = "";
-                dialog.dismiss();
+                .setNegativeButton("关闭", null)
+                .setNeutralButton("刷新云端授权", (dialog, which) -> {
+                    ui.toast("正在刷新云端授权状态…");
+                    refreshPermissionsAsync(ui, () -> ui.runOnUiThread(() -> {
+                        if (ui.isDestroyed()) return;
+                        boolean ok = isCloudAuthorized(ui);
+                        ui.toast(ok ? "云端媒体已授权" : "当前账号暂未获云端媒体授权");
+                        ui.render();
+                    }));
+                });
+        if (authorized) {
+            builder.setPositiveButton("立即同步", (dialog, which) -> {
                 setActive(ui, true);
                 syncWithUi(ui, true);
-                return;
-            }
-            if (u.isEmpty() || p.isEmpty()) {
-                errView.setText("请输入流媒体独立账号的用户名和密码");
-                return;
-            }
-
-            saveBtn.setEnabled(false);
-            saveBtn.setText("登录中…");
-            errView.setText("");
-            final Context appCtx = ui.getApplicationContext();
-            ui.worker.submit(() -> {
-                try {
-                    login(appCtx, normalized, u, p);
-                    lastSyncError = "";
-                    autoSyncedOrigin = "";
-                    ui.runOnUiThread(() -> {
-                        if (ui.isDestroyed()) return;
-                        dialog.dismiss();
-                        setActive(ui, true);
-                        ui.toast("登录成功，正在同步云端曲库…");
-                        syncWithUi(ui, true);
-                    });
-                } catch (Exception err) {
-                    String msg = err.getMessage() != null ? err.getMessage() : "登录失败";
-                    ui.runOnUiThread(() -> {
-                        if (ui.isDestroyed()) return;
-                        saveBtn.setEnabled(true);
-                        saveBtn.setText("登录并同步");
-                        errView.setText(msg);
-                    });
-                }
             });
-        });
+        } else {
+            builder.setPositiveButton("账号管理", (dialog, which) -> ui.open(Page.CONNECTIONS));
+        }
+        builder.show();
     }
 }

@@ -4,7 +4,7 @@
       <div>
         <h2>用户与权限管理</h2>
         <p>
-          支持按账号细化权限：独立控制是否允许在前台下载、允许显示与访问哪些网络流媒体源（TIDAL / Qobuz / 网易云），修改后前台实时生效。
+          支持按账号细化权限：独立控制云端媒体访问授权（APK/手机端免配置、自动继承云端授权）、是否允许前台下载，以及可见网络流媒体源（TIDAL / Qobuz / 网易云），修改后实时生效。
         </p>
       </div>
       <n-button secondary :loading="loading" @click="loadUsers">刷新</n-button>
@@ -36,6 +36,7 @@
 
         <div class="perm-preset-bar">
           <span style="font-size: 12.5px; opacity: 0.72">初始前台权限：</span>
+          <n-checkbox v-model:checked="newPerms.allowCloudLibrary">云端媒体</n-checkbox>
           <n-checkbox v-model:checked="newPerms.allowDownload">允许前台下载</n-checkbox>
           <n-divider vertical />
           <span style="font-size: 12.5px; opacity: 0.72">可见网络源：</span>
@@ -119,6 +120,7 @@ const newPerms = reactive<UserPermissions>({
   allowTidal: false,
   allowQobuz: false,
   allowNetease: false,
+  allowCloudLibrary: false,
 });
 
 function onNewRoleChange(role: "user" | "admin") {
@@ -127,11 +129,13 @@ function onNewRoleChange(role: "user" | "admin") {
     newPerms.allowTidal = true;
     newPerms.allowQobuz = true;
     newPerms.allowNetease = true;
+    newPerms.allowCloudLibrary = true;
   } else {
     newPerms.allowDownload = false;
     newPerms.allowTidal = false;
     newPerms.allowQobuz = false;
     newPerms.allowNetease = false;
+    newPerms.allowCloudLibrary = false;
   }
 }
 
@@ -175,6 +179,19 @@ const userColumns: DataTableColumns<UserDetailed> = [
         { size: "small", type: row.role === "admin" ? "warning" : "default", bordered: false, round: true },
         { default: () => (row.role === "admin" ? "管理员" : "普通听众") }
       ),
+  },
+  {
+    title: "云端媒体授权",
+    key: "allowCloudLibrary",
+    width: 118,
+    render: (row) =>
+      h(NSwitch, {
+        value: row.role === "admin" || Boolean(row.permissions?.allowCloudLibrary),
+        disabled: row.role === "admin",
+        size: "small",
+        "onUpdate:value": (val: boolean) =>
+          updatePerm(row.username, { allowCloudLibrary: val }, val ? "已授权访问云端媒体" : "已收回云端媒体授权"),
+      }),
   },
   {
     title: "允许前台下载",

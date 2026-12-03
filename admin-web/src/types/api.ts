@@ -3,6 +3,7 @@ export interface UserPermissions {
   allowTidal: boolean;
   allowQobuz: boolean;
   allowNetease: boolean;
+  allowCloudLibrary: boolean;
 }
 
 export interface BootstrapResponse {

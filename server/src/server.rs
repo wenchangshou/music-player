@@ -641,6 +641,9 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
             return r.json(200, &c);
         }
         "/api/mobile-library" => {
+            if !s.is_admin && !s.perm("allowCloudLibrary") {
+                return r.json(403, &json!({"error": "当前账号未获云端媒体授权，请联系管理员在云端开启"}));
+            }
             return match eng.mobile_library(r.q("rev").trim()) {
                 crate::engine::MobileLibrary::Small(v) => r.json(200, &v),
                 crate::engine::MobileLibrary::Body(b) => {
@@ -711,6 +714,9 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
     }
     if let Some(c) = STREAM.captures(path) {
         let tid: i64 = c[1].parse().unwrap_or(0);
+        if tid < 0 && !s.is_admin && !s.perm("allowCloudLibrary") {
+            return r.json(403, &json!({"error": "当前账号未获云端媒体授权，请联系管理员在云端开启"}));
+        }
         if tid > 0 && !s.is_admin {
             let plat = classify_online_track_id(tid).0;
             let pk = Engine::platform_perm_key(plat);

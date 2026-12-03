@@ -17,6 +17,7 @@ const DEFAULT_PERMS: UserPermissions = {
   allowTidal: false,
   allowQobuz: false,
   allowNetease: false,
+  allowCloudLibrary: false,
 };
 
 export const useAdminStore = defineStore("admin", () => {
@@ -100,7 +101,7 @@ export const useAdminStore = defineStore("admin", () => {
       permissions.value = boot.permissions
         ? { ...DEFAULT_PERMS, ...boot.permissions }
         : boot.isAdmin
-          ? { allowDownload: true, allowTidal: true, allowQobuz: true, allowNetease: true }
+          ? { allowDownload: true, allowTidal: true, allowQobuz: true, allowNetease: true, allowCloudLibrary: true }
           : { ...DEFAULT_PERMS };
       if (boot.authenticated && boot.isAdmin) {
         await refreshOverview();
@@ -122,7 +123,7 @@ export const useAdminStore = defineStore("admin", () => {
     permissions.value = res.permissions
       ? { ...DEFAULT_PERMS, ...res.permissions }
       : res.isAdmin
-        ? { allowDownload: true, allowTidal: true, allowQobuz: true, allowNetease: true }
+        ? { allowDownload: true, allowTidal: true, allowQobuz: true, allowNetease: true, allowCloudLibrary: true }
         : { ...DEFAULT_PERMS };
     needsSetup.value = false;
     if (res.isAdmin) {

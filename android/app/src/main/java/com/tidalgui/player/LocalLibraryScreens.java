@@ -337,18 +337,17 @@ final class LocalLibraryScreens {
         } else if (totalTracks == 0) {
             if (cloudMode) {
                 LinearLayout empty = ui.panel(MediaServerClient.isSyncing() ? "正在加载云端曲库…" : "云端曲库暂无曲目",
-                        "连接 " + MediaServerClient.origin(ui) + " 无损流媒体服务，零空间占用畅听全库 FLAC 母带。");
+                        "已由 " + MediaServerClient.hostLabel(ui) + " 云端授权，零空间占用畅听全库 FLAC 母带。");
                 empty.addView(ui.toolbar(
-                        ui.withIcon(ui.primary(MediaServerClient.isLoggedIn(ui) ? "立即同步" : "登录账号",
-                                () -> {
-                                    if (MediaServerClient.isLoggedIn(ui)) MediaServerClient.syncWithUi(ui, true);
-                                    else MediaServerClient.showSettingsDialog(ui);
-                                }), MediaServerClient.isLoggedIn(ui) ? "refresh" : "user", BG),
-                        ui.secondary("服务与账号", () -> MediaServerClient.showSettingsDialog(ui))));
-            } else {
-                LinearLayout empty = ui.panel("添加本地音乐", "导入本机歌曲，或点击右上角「📱 本机」全局一键切到云端曲库串流播放。");
+                        ui.withIcon(ui.primary("立即同步", () -> MediaServerClient.syncWithUi(ui, true)), "refresh", BG),
+                        ui.secondary("云端授权", () -> MediaServerClient.showSettingsDialog(ui))));
+            } else if (MediaServerClient.isCloudAuthorized(ui)) {
+                LinearLayout empty = ui.panel("添加本地音乐", "导入本机歌曲，或点击右上角「📱 本机」一键切到云端曲库串流播放。");
                 empty.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder), "folder", BG),
                         ui.secondary("一键切到云端", () -> MediaServerClient.switchMode(ui, true))));
+            } else {
+                LinearLayout empty = ui.panel("添加本地音乐", "导入本机歌曲；登录已获云端授权的播放器账号后，将自动开启云端媒体。");
+                empty.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder), "folder", BG)));
             }
         } else if (ui.localTab == 0) {
             addFacetFilterStrip(library);

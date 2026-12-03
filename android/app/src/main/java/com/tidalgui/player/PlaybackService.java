@@ -364,6 +364,7 @@ public final class PlaybackService extends MediaSessionService {
         if (relay != null || PureLocal.on(this) || origin.isEmpty() || !settings.contains("player_account")) return;
         try {
             relay = new CentralRelay(this, origin, settings.getString("relay_id", ""), settings.getString("relay_key", ""));
+            MediaServerClient.refreshPermissionsAsync(this, null);
         } catch (Exception problem) {
             error = "后台配置无效";
         }
@@ -1795,6 +1796,7 @@ public final class PlaybackService extends MediaSessionService {
         settings.edit().putString("player_account", username)
                 .putString("relay_origin", PlayerAccount.ORIGIN).putString("relay_id", id)
                 .putString("relay_key", key).putBoolean("sync_desktop_session", true).apply();
+        MediaServerClient.onCloudAccountConnected(this, account);
     }
 
     void disconnectPlayerAccount() {
@@ -1803,6 +1805,7 @@ public final class PlaybackService extends MediaSessionService {
         if (settings.getBoolean("session_from_desktop", false)) signOut();
         settings.edit().remove("player_account").remove("relay_origin")
                 .remove("relay_id").remove("relay_key").apply();
+        MediaServerClient.onCloudAccountDisconnected(this);
     }
 
     String remoteLink() {

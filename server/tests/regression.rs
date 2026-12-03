@@ -151,11 +151,29 @@ fn health_auth_and_metrics_access_control() {
     let rep = route(&st, req(Method::GET, "/admin/api/overview", &[], &[("authorization", &auth_hdr)], b"", "203.0.113.5"));
     assert_eq!(rep.status, 200);
 
-    // 5. /api/mobile-library caches & honors gzip
+    // 5. /api/mobile-library caches & honors gzip for admin
     let rep = route(&st, req(Method::GET, "/api/mobile-library", &[], &[("authorization", &auth_hdr), ("accept-encoding", "gzip")], b"", "127.0.0.1"));
     let (code, body) = reply_json(rep);
     assert_eq!(code, 200);
     assert!(body["tracks"].is_array());
+
+    // 6. Non-admin user requires explicit cloud authorization (allowCloudLibrary)
+    st.eng.auth.upsert_user("listener", "listener-pass-123", Some("user"), None).unwrap();
+    let ulogin = serde_json::to_vec(&json!({"username": "listener", "password": "listener-pass-123", "name": "Phone"})).unwrap();
+    let (ucode, ubody) = reply_json(route(&st, req(Method::POST, "/account/login", &[], &[], &ulogin, "127.0.0.1")));
+    assert_eq!(ucode, 200);
+    assert_eq!(ubody["permissions"]["allowCloudLibrary"], false);
+    let utok = format!("Bearer {}", ubody["key"].as_str().unwrap());
+
+    let rep = route(&st, req(Method::GET, "/api/mobile-library", &[], &[("authorization", &utok)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 403);
+    let rep = route(&st, req(Method::GET, "/api/stream/-1", &[], &[("authorization", &utok)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 403);
+
+    // Grant allowCloudLibrary in cloud -> user immediately gets access
+    st.eng.auth.set_user_permissions("listener", &json!({"allowCloudLibrary": true})).unwrap();
+    let rep = route(&st, req(Method::GET, "/api/mobile-library", &[], &[("authorization", &utok)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 200);
 }
 
 #[test]

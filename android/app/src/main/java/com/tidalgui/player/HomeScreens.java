@@ -48,17 +48,15 @@ final class HomeScreens {
         int songs = library.popularSize();
         if (songs == 0) {
             if (cloudMode) {
-                if (!MediaServerClient.isLoggedIn(ui)) {
-                    sourceIntro("云端曲库", "登录 " + MediaServerClient.hostLabel(ui) + " 独立账号即可无损直连全库专辑。",
-                            ui.withIcon(ui.primary("登录云端曲库", () -> MediaServerClient.showSettingsDialog(ui)), "user", BG));
-                } else {
-                    sourceIntro("云端曲库", "已连接 " + MediaServerClient.hostLabel(ui) + "，点击同步加载全库无损专辑。",
-                            ui.withIcon(ui.primary("立即同步", () -> MediaServerClient.syncWithUi(ui, true)), "refresh", BG));
-                }
-            } else {
-                sourceIntro("添加音乐或切到云端", "可扫描本机目录，或点击右上角「📱 本机 / ☁️ 云端」全局一键切换无损串流。",
+                sourceIntro("云端曲库", "已获 " + MediaServerClient.hostLabel(ui) + " 云端授权，点击同步加载全库无损专辑。",
+                        ui.withIcon(ui.primary("立即同步", () -> MediaServerClient.syncWithUi(ui, true)), "refresh", BG));
+            } else if (MediaServerClient.isCloudAuthorized(ui)) {
+                sourceIntro("添加音乐或切到云端", "可扫描本机目录，或点击右上角「📱 本机 / ☁️ 云端」一键切换云端无损串流。",
                         ui.withIcon(ui.primary("一键切到云端", () -> MediaServerClient.switchMode(ui, true)), "cloud", BG),
                         ui.withIcon(ui.secondary("扫描本机目录", ui.importExport::pickFolder), "folder", ACCENT));
+            } else {
+                sourceIntro("添加本机音乐", "扫描本机音乐目录；登录已获云端授权的播放器账号后，将自动开启云端媒体。",
+                        ui.withIcon(ui.primary("扫描本机目录", ui.importExport::pickFolder), "folder", BG));
             }
         } else if (cloudMode) {
             ui.content.addView(ui.toolbar(
