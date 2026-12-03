@@ -103,6 +103,7 @@ export interface StreamingStatus {
     name?: string;
     label?: string;
     country?: string;
+    activeRegions?: string[];
     hiRes?: boolean;
     refreshedAt?: number;
     accounts: QobuzAccountItem[];

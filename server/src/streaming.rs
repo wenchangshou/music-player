@@ -10,7 +10,7 @@ use parking_lot::{Mutex, ReentrantMutex, RwLock};
 use regex::Regex;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -476,6 +476,10 @@ pub struct StreamingHub {
     netease_grant: Mutex<Option<Value>>,
     qobuz_refresh_lock: Mutex<()>,
     qobuz_rr: Mutex<usize>,
+    /// Bounded region-affinity cache: native Qobuz track_id -> regions where it was found/streamable.
+    qobuz_track_regions: Mutex<HashMap<i64, Vec<String>>>,
+    /// Bounded region-affinity cache: raw Qobuz album_id -> regions where it was found.
+    qobuz_album_regions: Mutex<HashMap<String, Vec<String>>>,
 }
 
 fn rt_err(msg: impl Into<String>) -> ApiError {
@@ -495,6 +499,8 @@ impl StreamingHub {
             netease_grant: Mutex::new(None),
             qobuz_refresh_lock: Mutex::new(()),
             qobuz_rr: Mutex::new(0),
+            qobuz_track_regions: Mutex::new(HashMap::new()),
+            qobuz_album_regions: Mutex::new(HashMap::new()),
         });
         hub.apply_saved_proxy();
         let me = hub.clone();
@@ -579,6 +585,13 @@ impl StreamingHub {
         let pool = normalize_qobuz_pool(&qobuz, now);
         let active: Vec<&Value> = pool.iter().filter(|a| util::s(a, "status") == "active").collect();
         let primary = active.first().cloned().cloned().or_else(|| pool.first().cloned()).unwrap_or(json!({}));
+        let mut active_regions: Vec<String> = Vec::new();
+        for a in &active {
+            let r = normalize_region(&util::s(a, "country"));
+            if !r.is_empty() && !active_regions.contains(&r) {
+                active_regions.push(r);
+            }
+        }
         let accounts: Vec<Value> = pool
             .iter()
             .map(|a| {
@@ -601,7 +614,7 @@ impl StreamingHub {
             "qobuz": {
                 "loggedIn": !active.is_empty(), "expired": !pool.is_empty() && active.is_empty(), "activeCount": active.len(),
                 "totalCount": pool.len(), "name": util::s(&primary, "name"), "label": util::s(&primary, "label"),
-                "country": util::s(&primary, "country"),
+                "country": util::s(&primary, "country"), "activeRegions": active_regions,
                 "hiRes": if !active.is_empty() { active.iter().any(|a| util::b(a, "hires")) } else { util::b(&primary, "hires") },
                 "refreshedAt": util::i(&primary, "refreshed_at", 0), "accounts": accounts,
             },
@@ -1277,6 +1290,245 @@ impl StreamingHub {
         self.persist_qobuz_pool(&mut sess, pool);
     }
 
+    fn record_track_region(&self, native_id: i64, region: &str) {
+        let r = normalize_region(region);
+        if native_id <= 0 || r.is_empty() {
+            return;
+        }
+        let mut map = self.qobuz_track_regions.lock();
+        if map.len() >= 4096 && !map.contains_key(&native_id) {
+            let drop_n = map.len() / 2;
+            let keys: Vec<i64> = map.keys().take(drop_n).copied().collect();
+            for k in keys {
+                map.remove(&k);
+            }
+        }
+        let entry = map.entry(native_id).or_default();
+        if !entry.contains(&r) {
+            if entry.len() >= 8 {
+                entry.remove(0);
+            }
+            entry.push(r);
+        }
+    }
+
+    fn preferred_track_regions(&self, native_id: i64) -> Vec<String> {
+        self.qobuz_track_regions.lock().get(&native_id).cloned().unwrap_or_default()
+    }
+
+    fn record_album_region(&self, raw_album_id: &str, region: &str) {
+        let aid = raw_album_id.trim();
+        let r = normalize_region(region);
+        if aid.is_empty() || r.is_empty() {
+            return;
+        }
+        let mut map = self.qobuz_album_regions.lock();
+        if map.len() >= 4096 && !map.contains_key(aid) {
+            let drop_n = map.len() / 2;
+            let keys: Vec<String> = map.keys().take(drop_n).cloned().collect();
+            for k in keys {
+                map.remove(&k);
+            }
+        }
+        let entry = map.entry(aid.to_string()).or_default();
+        if !entry.contains(&r) {
+            if entry.len() >= 8 {
+                entry.remove(0);
+            }
+            entry.push(r);
+        }
+    }
+
+    fn preferred_album_regions(&self, raw_album_id: &str) -> Vec<String> {
+        self.qobuz_album_regions.lock().get(raw_album_id.trim()).cloned().unwrap_or_default()
+    }
+
+    fn qobuz_attempt_account(
+        &self,
+        app_id: &str,
+        path: &str,
+        params: &[(&str, String)],
+        post: bool,
+        count_usage: bool,
+        acct: &mut Value,
+    ) -> QobuzAttempt {
+        let send = |tok: &str| -> Result<Response, String> {
+            let mut q: Vec<(String, String)> = vec![("app_id".into(), app_id.to_string())];
+            q.extend(params.iter().map(|(k, v)| (k.to_string(), v.clone())));
+            let url = format!("https://www.qobuz.com/api.json/0.2/{}", path.trim_start_matches('/'));
+            let rb = if post { self.overseas().post(&url).form(&q) } else { self.overseas().get(&url).query(&q) };
+            Self::qobuz_headers(rb.timeout(Duration::from_secs(32)), app_id, tok, true)
+                .send()
+                .map_err(|e| format!("连接 Qobuz 失败: {e}"))
+        };
+        let aid = util::s(acct, "id");
+        if path != "user/login"
+            && util::now_secs() - util::i(acct, "refreshed_at", 0) > 1500
+            && self.refresh_single_qobuz_account(acct, app_id, false)
+        {
+            let snap = acct.clone();
+            self.update_pool_account(&aid, |a| merge_into(a, &snap));
+        }
+        let resp = match send(&util::s(acct, "token")) {
+            Ok(r) => r,
+            Err(e) => return QobuzAttempt::NetErr(e),
+        };
+        let status = resp.status().as_u16();
+        let retry_after = resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
+        let j: Value = resp.json().unwrap_or(json!({}));
+        if status == 200 {
+            if count_usage && !util::b(&j, "sample") {
+                self.update_pool_account(&aid, |a| {
+                    a["used_count"] = json!(util::i(a, "used_count", 0) + 1);
+                    a["last_error"] = json!("");
+                });
+            }
+            return QobuzAttempt::Ok(j);
+        }
+        let msg = util::s(&j, "message");
+        let code = util::s(&j, "error_code");
+        if status == 429 {
+            let cd = retry_after.unwrap_or(120).clamp(60, 600);
+            self.update_pool_account(&aid, |a| {
+                a["status"] = json!("cooldown");
+                a["cooldown_until"] = json!(util::now_secs() + cd);
+                a["last_error"] = json!(format!("HTTP 429 限流冷却({cd}s)"));
+            });
+            return QobuzAttempt::RetryOther(format!("Qobuz 请求频率受限 (HTTP 429)，账号已进入 {cd}s 冷却"));
+        }
+        if status == 401 && path != "user/login" {
+            if self.refresh_single_qobuz_account(acct, app_id, true) {
+                let snap = acct.clone();
+                self.update_pool_account(&aid, |a| merge_into(a, &snap));
+                if let Ok(r2) = send(&util::s(acct, "token")) {
+                    if r2.status().as_u16() == 200 {
+                        let d2: Value = r2.json().unwrap_or(json!({}));
+                        if count_usage && !util::b(&d2, "sample") {
+                            self.update_pool_account(&aid, |a| a["used_count"] = json!(util::i(a, "used_count", 0) + 1));
+                        }
+                        return QobuzAttempt::Ok(d2);
+                    }
+                }
+            }
+            self.update_pool_account(&aid, |a| {
+                a["status"] = json!("expired");
+                a["last_error"] = json!("HTTP 401 令牌失效");
+            });
+            return QobuzAttempt::RetryOther("Qobuz 号池账号登录令牌已过期 (HTTP 401)，请补充或更新 localuser".into());
+        }
+        if code == "USER_BLOCKED" || msg.to_lowercase().contains("account is blocked") {
+            self.update_pool_account(&aid, |a| {
+                a["status"] = json!("blocked");
+                a["last_error"] = json!("USER_BLOCKED 官方封禁");
+            });
+            return QobuzAttempt::RetryOther("Qobuz 号池内所有账号均已被官方风控封禁 (USER_BLOCKED)，请添加新的 Qobuz 账号".into());
+        }
+        QobuzAttempt::HttpErr(
+            status,
+            format!("Qobuz 请求失败 (HTTP {status}){}", if msg.is_empty() { String::new() } else { format!(": {msg}") }),
+        )
+    }
+
+    fn qobuz_active_region_groups(&self, preferred_regions: &[String], prefer_hires: bool) -> ApiResult<Vec<(String, Vec<Value>)>> {
+        let pool = {
+            let _g = self.lock.lock();
+            let mut sess = self.load_session("qobuz_session");
+            let pool = normalize_qobuz_pool(&sess, util::now_secs());
+            if pool.is_empty() {
+                return Err(rt_err("请先在「流媒体账号与代理」中添加 Qobuz 账号"));
+            }
+            self.persist_qobuz_pool(&mut sess, pool.clone());
+            pool
+        };
+        let rr_start = {
+            let mut rr = self.qobuz_rr.lock();
+            let cur = *rr;
+            if !pool.is_empty() {
+                *rr = (cur + 1) % pool.len();
+            }
+            cur
+        };
+        let groups = group_qobuz_pool_by_region(&pool, rr_start, preferred_regions, prefer_hires);
+        if groups.is_empty() {
+            return Err(rt_err("Qobuz 号池内暂无可用账号（均已过期或被风控封禁），请补充新的 Qobuz 账号"));
+        }
+        Ok(groups)
+    }
+
+    /// Query one active account per distinct region in parallel and return all successful (region, response) pairs.
+    fn qobuz_call_all_regions(&self, path: &str, params: &[(&str, String)]) -> ApiResult<Vec<(String, Value)>> {
+        let (app_id, _) = self.ensure_qobuz_app_credentials(false)?;
+        let groups = self.qobuz_active_region_groups(&[], false)?;
+        if groups.len() == 1 {
+            let region = groups[0].0.clone();
+            let val = self.qobuz_call(path, params, true, false, "", false)?;
+            return Ok(vec![(region, val)]);
+        }
+        let results: Vec<Result<(String, Value), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = groups
+                .into_iter()
+                .map(|(region, mut accounts)| {
+                    let app_id = app_id.as_str();
+                    s.spawn(move || {
+                        let mut last_err = String::new();
+                        for acct in accounts.iter_mut() {
+                            match self.qobuz_attempt_account(app_id, path, params, false, false, acct) {
+                                QobuzAttempt::Ok(v) => return Ok((region, v)),
+                                QobuzAttempt::RetryOther(e) => last_err = e,
+                                QobuzAttempt::HttpErr(_, e) | QobuzAttempt::NetErr(e) => return Err(e),
+                            }
+                        }
+                        Err(if last_err.is_empty() { "Qobuz 请求失败".into() } else { last_err })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err("Qobuz 分区查询线程异常".into())))
+                .collect()
+        });
+        let mut ok_list = Vec::new();
+        let mut first_err = String::new();
+        for r in results {
+            match r {
+                Ok(pair) => ok_list.push(pair),
+                Err(e) if first_err.is_empty() => first_err = e,
+                Err(_) => {}
+            }
+        }
+        if ok_list.is_empty() {
+            return Err(rt_err(if first_err.is_empty() { "Qobuz 多区查询失败".into() } else { first_err }));
+        }
+        Ok(ok_list)
+    }
+
+    /// Call an endpoint preferring specific regions first, failing over across other regions on 403/404.
+    fn qobuz_call_region_failover(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        preferred_regions: &[String],
+        prefer_hires: bool,
+    ) -> ApiResult<(String, Value)> {
+        let (app_id, _) = self.ensure_qobuz_app_credentials(false)?;
+        let groups = self.qobuz_active_region_groups(preferred_regions, prefer_hires)?;
+        let mut last_err = String::new();
+        for (region, mut accounts) in groups {
+            for acct in accounts.iter_mut() {
+                match self.qobuz_attempt_account(&app_id, path, params, false, false, acct) {
+                    QobuzAttempt::Ok(v) => return Ok((region, v)),
+                    QobuzAttempt::RetryOther(e) => last_err = e,
+                    QobuzAttempt::HttpErr(403 | 404, e) => {
+                        last_err = e;
+                        break; // Geo-restricted or missing in this region; try next region.
+                    }
+                    QobuzAttempt::HttpErr(_, e) | QobuzAttempt::NetErr(e) => return Err(rt_err(e)),
+                }
+            }
+        }
+        Err(rt_err(if last_err.is_empty() { "Qobuz 请求失败".into() } else { last_err }))
+    }
+
     /// Call the Qobuz API. Authenticated calls round-robin across the active account pool with
     /// failover on 429 (cooldown), 401 (renew once, then expire) and USER_BLOCKED (quarantine).
     pub fn qobuz_call(&self, path: &str, params: &[(&str, String)], auth_required: bool, post: bool, fixed_token: &str, count_usage: bool) -> ApiResult<Value> {
@@ -1324,67 +1576,15 @@ impl StreamingHub {
             let Some(mut acct) = acct else {
                 return Err(rt_err(if last_err.is_empty() { "Qobuz 号池内暂无可用账号（均已过期或被风控封禁），请补充新的 Qobuz 账号".to_string() } else { last_err }));
             };
-            let aid = util::s(&acct, "id");
-            tried.insert(aid.clone());
-            if path != "user/login" && util::now_secs() - util::i(&acct, "refreshed_at", 0) > 1500 && self.refresh_single_qobuz_account(&mut acct, &app_id, false) {
-                let snap = acct.clone();
-                self.update_pool_account(&aid, |a| merge_into(a, &snap));
-            }
-            let resp = send(&util::s(&acct, "token"))?;
-            let status = resp.status().as_u16();
-            let retry_after = resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<i64>().ok());
-            let j: Value = resp.json().unwrap_or(json!({}));
-            if status == 200 {
-                if count_usage && !util::b(&j, "sample") {
-                    self.update_pool_account(&aid, |a| {
-                        a["used_count"] = json!(util::i(a, "used_count", 0) + 1);
-                        a["last_error"] = json!("");
-                    });
+            tried.insert(util::s(&acct, "id"));
+            match self.qobuz_attempt_account(&app_id, path, params, post, count_usage, &mut acct) {
+                QobuzAttempt::Ok(j) => return Ok(j),
+                QobuzAttempt::RetryOther(e) => {
+                    last_err = e;
+                    continue;
                 }
-                return Ok(j);
+                QobuzAttempt::HttpErr(_, e) | QobuzAttempt::NetErr(e) => return Err(rt_err(e)),
             }
-            let msg = util::s(&j, "message");
-            let code = util::s(&j, "error_code");
-            if status == 429 {
-                let cd = retry_after.unwrap_or(120).clamp(60, 600);
-                self.update_pool_account(&aid, |a| {
-                    a["status"] = json!("cooldown");
-                    a["cooldown_until"] = json!(util::now_secs() + cd);
-                    a["last_error"] = json!(format!("HTTP 429 限流冷却({cd}s)"));
-                });
-                last_err = format!("Qobuz 请求频率受限 (HTTP 429)，账号已进入 {cd}s 冷却");
-                continue;
-            }
-            if status == 401 && path != "user/login" {
-                if self.refresh_single_qobuz_account(&mut acct, &app_id, true) {
-                    let snap = acct.clone();
-                    self.update_pool_account(&aid, |a| merge_into(a, &snap));
-                    if let Ok(r2) = send(&util::s(&acct, "token")) {
-                        if r2.status().as_u16() == 200 {
-                            let d2: Value = r2.json().unwrap_or(json!({}));
-                            if count_usage && !util::b(&d2, "sample") {
-                                self.update_pool_account(&aid, |a| a["used_count"] = json!(util::i(a, "used_count", 0) + 1));
-                            }
-                            return Ok(d2);
-                        }
-                    }
-                }
-                self.update_pool_account(&aid, |a| {
-                    a["status"] = json!("expired");
-                    a["last_error"] = json!("HTTP 401 令牌失效");
-                });
-                last_err = "Qobuz 号池账号登录令牌已过期 (HTTP 401)，请补充或更新 localuser".into();
-                continue;
-            }
-            if code == "USER_BLOCKED" || msg.to_lowercase().contains("account is blocked") {
-                self.update_pool_account(&aid, |a| {
-                    a["status"] = json!("blocked");
-                    a["last_error"] = json!("USER_BLOCKED 官方封禁");
-                });
-                last_err = "Qobuz 号池内所有账号均已被官方风控封禁 (USER_BLOCKED)，请添加新的 Qobuz 账号".into();
-                continue;
-            }
-            return Err(rt_err(format!("Qobuz 请求失败 (HTTP {status}){}", if msg.is_empty() { String::new() } else { format!(": {msg}") })));
         }
         Err(rt_err(if last_err.is_empty() { "Qobuz 号池请求失败".to_string() } else { last_err }))
     }
@@ -1551,8 +1751,30 @@ impl StreamingHub {
     }
 
     pub fn qobuz_search_tracks(&self, query: &str, offset: i64) -> ApiResult<Vec<Value>> {
-        let r = self.qobuz_call("catalog/search", &[("query", query.into()), ("type", "tracks".into()), ("limit", "50".into()), ("offset", offset.to_string())], true, false, "", false)?;
-        Ok(map_tracks(util::as_arr(r.get("tracks").and_then(|t| t.get("items"))), |x| format_qobuz_track(x, None)))
+        let per_region = self.qobuz_call_all_regions(
+            "catalog/search",
+            &[("query", query.into()), ("type", "tracks".into()), ("limit", "50".into()), ("offset", offset.to_string())],
+        )?;
+        let mut buckets: Vec<(String, Vec<(Value, bool)>)> = Vec::with_capacity(per_region.len());
+        for (region, r) in per_region {
+            let mut items = Vec::new();
+            for raw in util::as_arr(r.get("tracks").and_then(|t| t.get("items"))) {
+                let streamable = raw.get("streamable").and_then(Value::as_bool).unwrap_or(true);
+                if let Some(tr) = format_qobuz_track(raw, None) {
+                    if streamable {
+                        let (_, native) = classify_online_track_id(util::i(&tr, "id", 0));
+                        self.record_track_region(native, &region);
+                    }
+                    let aid = util::s(&tr, "qobuz_album");
+                    if !aid.is_empty() {
+                        self.record_album_region(&aid, &region);
+                    }
+                    items.push((tr, streamable));
+                }
+            }
+            buckets.push((region, items));
+        }
+        Ok(merge_qobuz_tracks(buckets))
     }
 
     pub fn qobuz_collections(&self, kind: &str, query: &str, offset: i64) -> ApiResult<Vec<Value>> {
@@ -1562,85 +1784,233 @@ impl StreamingHub {
             "PLAYLIST" => "playlists",
             _ => "albums",
         };
-        let r = if !query.trim().is_empty() {
-            self.qobuz_call("catalog/search", &[("query", query.into()), ("type", qtype.into()), ("limit", "40".into()), ("offset", offset.to_string())], true, false, "", false)?
+        let per_region = if !query.trim().is_empty() {
+            self.qobuz_call_all_regions(
+                "catalog/search",
+                &[("query", query.into()), ("type", qtype.into()), ("limit", "40".into()), ("offset", offset.to_string())],
+            )?
         } else {
             qtype = "albums";
-            self.qobuz_call("album/getFeatured", &[("type", "new-releases-full".into()), ("limit", "40".into())], true, false, "", false)?
+            self.qobuz_call_all_regions("album/getFeatured", &[("type", "new-releases-full".into()), ("limit", "40".into())])?
         };
-        Ok(util::as_arr(r.get(qtype).and_then(|t| t.get("items"))).iter().filter_map(|x| format_qobuz_collection(x, &k)).collect())
+        let mut buckets: Vec<(String, Vec<Value>)> = Vec::with_capacity(per_region.len());
+        for (region, r) in per_region {
+            let mut items = Vec::new();
+            for raw in util::as_arr(r.get(qtype).and_then(|t| t.get("items"))) {
+                if let Some(col) = format_qobuz_collection(raw, &k) {
+                    if qtype == "albums" {
+                        let raw_id = util::s(&col, "id");
+                        let raw_id = raw_id.strip_prefix("qobuz:").unwrap_or(&raw_id);
+                        self.record_album_region(raw_id, &region);
+                    }
+                    items.push(col);
+                }
+            }
+            buckets.push((region, items));
+        }
+        Ok(merge_qobuz_collections(buckets))
     }
 
     pub fn qobuz_collection_tracks(&self, kind: &str, cid: &str, offset: i64) -> ApiResult<Vec<Value>> {
         let raw = cid.strip_prefix("qobuz:").unwrap_or(cid).to_string();
         match (if kind.is_empty() { "ALBUM".to_string() } else { kind.to_uppercase() }).as_str() {
             "ALBUM" => {
-                let alb = self.qobuz_call("album/get", &[("album_id", raw), ("limit", "500".into())], true, false, "", false)?;
-                Ok(map_tracks(util::as_arr(alb.get("tracks").and_then(|t| t.get("items"))), |x| format_qobuz_track(x, Some(&alb))))
+                let pref = self.preferred_album_regions(&raw);
+                let (app_id, _) = self.ensure_qobuz_app_credentials(false)?;
+                let groups = self.qobuz_active_region_groups(&pref, false)?;
+                let mut best: Option<(String, Vec<Value>)> = None;
+                let mut last_err = String::new();
+                for (region, mut accounts) in groups {
+                    for acct in accounts.iter_mut() {
+                        match self.qobuz_attempt_account(
+                            &app_id,
+                            "album/get",
+                            &[("album_id", raw.clone()), ("limit", "500".into())],
+                            false,
+                            false,
+                            acct,
+                        ) {
+                            QobuzAttempt::Ok(alb) => {
+                                let raw_items = util::as_arr(alb.get("tracks").and_then(|t| t.get("items")));
+                                let any_streamable = raw_items.iter().any(|x| x.get("streamable").and_then(Value::as_bool).unwrap_or(true));
+                                let mapped = map_tracks(raw_items, |x| format_qobuz_track(x, Some(&alb)));
+                                if !mapped.is_empty() && any_streamable {
+                                    self.record_album_region(&raw, &region);
+                                    for tr in &mapped {
+                                        let (_, native) = classify_online_track_id(util::i(tr, "id", 0));
+                                        self.record_track_region(native, &region);
+                                    }
+                                    return Ok(mapped);
+                                }
+                                if !mapped.is_empty() && best.is_none() {
+                                    best = Some((region.clone(), mapped));
+                                }
+                                break; // Try another region where album tracks may be streamable.
+                            }
+                            QobuzAttempt::RetryOther(e) => last_err = e,
+                            QobuzAttempt::HttpErr(403 | 404, e) => {
+                                last_err = e;
+                                break;
+                            }
+                            QobuzAttempt::HttpErr(_, e) | QobuzAttempt::NetErr(e) => return Err(rt_err(e)),
+                        }
+                    }
+                }
+                if let Some((region, mapped)) = best {
+                    self.record_album_region(&raw, &region);
+                    return Ok(mapped);
+                }
+                Err(rt_err(if last_err.is_empty() { "找不到该 Qobuz 专辑".into() } else { last_err }))
             }
             "ARTIST" => {
-                let a = self.qobuz_call("artist/get", &[("artist_id", raw), ("extra", "tracks".into()), ("limit", "50".into())], true, false, "", false)?;
-                Ok(map_tracks(util::as_arr(a.get("tracks").and_then(|t| t.get("items"))), |x| format_qobuz_track(x, None)))
+                let per_region = self.qobuz_call_all_regions(
+                    "artist/get",
+                    &[("artist_id", raw), ("extra", "tracks".into()), ("limit", "50".into())],
+                )?;
+                let mut buckets = Vec::with_capacity(per_region.len());
+                for (region, a) in per_region {
+                    let mut items = Vec::new();
+                    for raw_t in util::as_arr(a.get("tracks").and_then(|t| t.get("items"))) {
+                        let streamable = raw_t.get("streamable").and_then(Value::as_bool).unwrap_or(true);
+                        if let Some(tr) = format_qobuz_track(raw_t, None) {
+                            if streamable {
+                                let (_, native) = classify_online_track_id(util::i(&tr, "id", 0));
+                                self.record_track_region(native, &region);
+                            }
+                            items.push((tr, streamable));
+                        }
+                    }
+                    buckets.push((region, items));
+                }
+                Ok(merge_qobuz_tracks(buckets))
             }
             _ => {
-                let p = self.qobuz_call("playlist/get", &[("playlist_id", raw), ("extra", "tracks".into()), ("limit", "100".into()), ("offset", offset.to_string())], true, false, "", false)?;
-                Ok(map_tracks(util::as_arr(p.get("tracks").and_then(|t| t.get("items"))), |x| format_qobuz_track(x, None)))
+                let (region, p) = self.qobuz_call_region_failover(
+                    "playlist/get",
+                    &[("playlist_id", raw), ("extra", "tracks".into()), ("limit", "100".into()), ("offset", offset.to_string())],
+                    &[],
+                    false,
+                )?;
+                let mapped = map_tracks(util::as_arr(p.get("tracks").and_then(|t| t.get("items"))), |x| format_qobuz_track(x, None));
+                for tr in &mapped {
+                    let (_, native) = classify_online_track_id(util::i(tr, "id", 0));
+                    self.record_track_region(native, &region);
+                }
+                Ok(mapped)
             }
         }
     }
 
     pub fn qobuz_artist_albums(&self, cid: &str) -> ApiResult<Vec<Value>> {
         let raw = cid.strip_prefix("qobuz:").unwrap_or(cid).to_string();
-        let a = self.qobuz_call("artist/get", &[("artist_id", raw), ("extra", "albums".into()), ("limit", "80".into())], true, false, "", false)?;
-        Ok(util::as_arr(a.get("albums").and_then(|t| t.get("items"))).iter().filter_map(|x| format_qobuz_collection(x, "ALBUM")).collect())
+        let per_region = self.qobuz_call_all_regions(
+            "artist/get",
+            &[("artist_id", raw), ("extra", "albums".into()), ("limit", "80".into())],
+        )?;
+        let mut buckets: Vec<(String, Vec<Value>)> = Vec::with_capacity(per_region.len());
+        for (region, a) in per_region {
+            let mut items = Vec::new();
+            for raw_alb in util::as_arr(a.get("albums").and_then(|t| t.get("items"))) {
+                if let Some(col) = format_qobuz_collection(raw_alb, "ALBUM") {
+                    let id_str = util::s(&col, "id");
+                    let raw_id = id_str.strip_prefix("qobuz:").unwrap_or(&id_str);
+                    self.record_album_region(raw_id, &region);
+                    items.push(col);
+                }
+            }
+            buckets.push((region, items));
+        }
+        Ok(merge_qobuz_collections(buckets))
     }
 
     pub fn qobuz_track_info(&self, track_id: i64) -> ApiResult<Value> {
         let (_, native) = classify_online_track_id(track_id);
-        let raw = self.qobuz_call("track/get", &[("track_id", native.to_string())], true, false, "", false)?;
+        let pref = self.preferred_track_regions(native);
+        let (region, raw) = self.qobuz_call_region_failover("track/get", &[("track_id", native.to_string())], &pref, false)?;
+        if raw.get("streamable").and_then(Value::as_bool).unwrap_or(true) {
+            self.record_track_region(native, &region);
+        }
         format_qobuz_track(&raw, None).ok_or_else(|| rt_err("找不到该 Qobuz 曲目"))
     }
 
     pub fn qobuz_resolve_stream(&self, track_id: i64, format_id: i64) -> ApiResult<Value> {
         let (_, native) = classify_online_track_id(track_id);
+        let pref = self.preferred_track_regions(native);
         let mut last_err = String::new();
         for round in 0..2 {
-            let (_, secrets) = self.ensure_qobuz_app_credentials(round > 0)?;
+            let (app_id, secrets) = self.ensure_qobuz_app_credentials(round > 0)?;
+            let groups = self.qobuz_active_region_groups(&pref, true)?;
             for sec in secrets {
-                let ts = util::now_secs().to_string();
-                let sig = util::md5_hex(format!("trackgetFileUrlformat_id{format_id}intentstreamtrack_id{native}{ts}{sec}"));
-                let res = match self.qobuz_call(
-                    "track/getFileUrl",
-                    &[("request_ts", ts), ("request_sig", sig), ("track_id", native.to_string()), ("format_id", format_id.to_string()), ("intent", "stream".into())],
-                    true,
-                    false,
-                    "",
-                    true,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        last_err = e.message.clone();
-                        if e.message.to_lowercase().contains("signature") || e.message.contains("400") {
-                            continue;
+                let mut sig_failed = false;
+                let mut any_sample_or_geo = false;
+                for (region, mut accounts) in groups.clone() {
+                    for acct in accounts.iter_mut() {
+                        let ts = util::now_secs().to_string();
+                        let sig = util::md5_hex(format!("trackgetFileUrlformat_id{format_id}intentstreamtrack_id{native}{ts}{sec}"));
+                        let params = [
+                            ("request_ts", ts),
+                            ("request_sig", sig),
+                            ("track_id", native.to_string()),
+                            ("format_id", format_id.to_string()),
+                            ("intent", "stream".into()),
+                        ];
+                        match self.qobuz_attempt_account(&app_id, "track/getFileUrl", &params, false, true, acct) {
+                            QobuzAttempt::Ok(res) => {
+                                let mut sess = self.load_session("qobuz_session");
+                                if util::s(&sess, "secret") != sec {
+                                    sess["secret"] = json!(sec);
+                                    self.save_session("qobuz_session", &sess);
+                                }
+                                let url = util::s(&res, "url");
+                                if url.is_empty() || util::b(&res, "sample") {
+                                    any_sample_or_geo = true;
+                                    last_err = "Qobuz 当前区域仅返回试听片段或无完整版版权".into();
+                                    break; // Try the next region in the pool!
+                                }
+                                self.record_track_region(native, &region);
+                                let mime = { let m = util::s(&res, "mime_type"); if m.is_empty() { "audio/flac".to_string() } else { m.to_lowercase() } };
+                                let ext = if mime.contains("flac") { "flac" } else { "mp3" };
+                                let bd = util::i(&res, "bit_depth", if ext == "flac" { 16 } else { 0 });
+                                let sr = util::py_round(util::f(&res, "sampling_rate", 44.1) * 1000.0);
+                                let label = if bd != 0 { format!("Qobuz {} · {bd} bit / {} kHz", ext.to_uppercase(), khz(sr)) } else { format!("Qobuz {}", ext.to_uppercase()) };
+                                return Ok(json!({
+                                    "kind": "direct", "url": url, "mime": mime, "ext": ext,
+                                    "bitDepth": bd, "sampleRate": sr, "resolution": label,
+                                    "region": region, "overseas": true
+                                }));
+                            }
+                            QobuzAttempt::RetryOther(e) => {
+                                last_err = e;
+                                continue;
+                            }
+                            QobuzAttempt::HttpErr(400, e) => {
+                                last_err = e;
+                                sig_failed = true;
+                                break;
+                            }
+                            QobuzAttempt::HttpErr(_, e) if e.to_lowercase().contains("signature") => {
+                                last_err = e;
+                                sig_failed = true;
+                                break;
+                            }
+                            QobuzAttempt::HttpErr(403 | 404, e) => {
+                                any_sample_or_geo = true;
+                                last_err = e;
+                                break; // Geo-restricted in this region; try next region!
+                            }
+                            QobuzAttempt::HttpErr(_, e) | QobuzAttempt::NetErr(e) => return Err(rt_err(e)),
                         }
-                        return Err(e);
                     }
-                };
-                let mut sess = self.load_session("qobuz_session");
-                if util::s(&sess, "secret") != sec {
-                    sess["secret"] = json!(sec);
-                    self.save_session("qobuz_session", &sess);
+                    if sig_failed {
+                        break;
+                    }
                 }
-                let url = util::s(&res, "url");
-                if url.is_empty() || util::b(&res, "sample") {
-                    return Err(rt_err("Qobuz 仅返回试听片段或无版权，请检查订阅状态"));
+                if !sig_failed {
+                    if any_sample_or_geo {
+                        return Err(rt_err("Qobuz 各区账号均仅返回试听片段或无该曲目完整版版权"));
+                    }
+                    return Err(rt_err(if last_err.is_empty() { "Qobuz 流解析失败".into() } else { last_err }));
                 }
-                let mime = { let m = util::s(&res, "mime_type"); if m.is_empty() { "audio/flac".to_string() } else { m.to_lowercase() } };
-                let ext = if mime.contains("flac") { "flac" } else { "mp3" };
-                let bd = util::i(&res, "bit_depth", if ext == "flac" { 16 } else { 0 });
-                let sr = util::py_round(util::f(&res, "sampling_rate", 44.1) * 1000.0);
-                let label = if bd != 0 { format!("Qobuz {} · {bd} bit / {} kHz", ext.to_uppercase(), khz(sr)) } else { format!("Qobuz {}", ext.to_uppercase()) };
-                return Ok(json!({"kind": "direct", "url": url, "mime": mime, "ext": ext, "bitDepth": bd, "sampleRate": sr, "resolution": label, "overseas": true}));
             }
         }
         Err(rt_err(format!("Qobuz 签名密钥失效: {last_err}")))
@@ -1838,6 +2208,156 @@ fn merge_into(a: &mut Value, src: &Value) {
     }
 }
 
+enum QobuzAttempt {
+    Ok(Value),
+    RetryOther(String),
+    HttpErr(u16, String),
+    NetErr(String),
+}
+
+pub fn normalize_region(s: &str) -> String {
+    s.trim().to_uppercase()
+}
+
+/// Group active accounts in the Qobuz pool by normalized region code (up to 8 regions).
+/// Preferred regions come first, then remaining regions rotated from `rr_start`.
+/// Within each region, Hi-Res accounts come first when `prefer_hires` is true.
+pub fn group_qobuz_pool_by_region(
+    pool: &[Value],
+    rr_start: usize,
+    preferred_regions: &[String],
+    prefer_hires: bool,
+) -> Vec<(String, Vec<Value>)> {
+    let n = pool.len();
+    if n == 0 {
+        return vec![];
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut by_region: HashMap<String, Vec<Value>> = HashMap::new();
+    for o in 0..n {
+        let a = &pool[(rr_start + o) % n];
+        if util::s(a, "status") != "active" {
+            continue;
+        }
+        let r = normalize_region(&util::s(a, "country"));
+        if !by_region.contains_key(&r) {
+            order.push(r.clone());
+        }
+        by_region.entry(r).or_default().push(a.clone());
+    }
+    if by_region.is_empty() {
+        return vec![];
+    }
+    let mut final_order: Vec<String> = Vec::new();
+    for p in preferred_regions {
+        let pr = normalize_region(p);
+        if by_region.contains_key(&pr) && !final_order.contains(&pr) {
+            final_order.push(pr);
+        }
+    }
+    for r in order {
+        if !final_order.contains(&r) {
+            final_order.push(r);
+        }
+    }
+    final_order.truncate(8);
+    let mut out = Vec::with_capacity(final_order.len());
+    for r in final_order {
+        if let Some(mut accts) = by_region.remove(&r) {
+            if prefer_hires {
+                accts.sort_by_key(|a| if util::b(a, "hires") { 0 } else { 1 });
+            }
+            out.push((r, accts));
+        }
+    }
+    out
+}
+
+/// Rank-interleaved deduplicating merge of tracks from multiple Qobuz regions.
+/// Preserves streamable & higher-resolution copies when the same track appears in multiple regions,
+/// and records all regions where each track is available in `regions` (and `region`).
+pub fn merge_qobuz_tracks(per_region: Vec<(String, Vec<(Value, bool)>)>) -> Vec<Value> {
+    let max_len = per_region.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+    let mut out: Vec<(Value, bool, Vec<String>)> = Vec::new();
+    let mut index: HashMap<i64, usize> = HashMap::new();
+    for rank in 0..max_len {
+        for (region, items) in &per_region {
+            let Some((tr, streamable)) = items.get(rank) else { continue };
+            let tid = util::i(tr, "id", 0);
+            if tid == 0 {
+                continue;
+            }
+            let r = normalize_region(region);
+            if let Some(&pos) = index.get(&tid) {
+                let (cur, cur_stream, cur_regs) = &mut out[pos];
+                if !r.is_empty() && !cur_regs.contains(&r) {
+                    cur_regs.push(r);
+                }
+                let cur_score = (*cur_stream as i64, util::i(cur, "bitDepth", 0), util::i(cur, "sampleRate", 0));
+                let new_score = (*streamable as i64, util::i(tr, "bitDepth", 0), util::i(tr, "sampleRate", 0));
+                if new_score > cur_score {
+                    *cur = tr.clone();
+                    *cur_stream = *streamable;
+                }
+            } else {
+                let pos = out.len();
+                let regs = if r.is_empty() { vec![] } else { vec![r] };
+                out.push((tr.clone(), *streamable, regs));
+                index.insert(tid, pos);
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(mut tr, _, regs)| {
+            if !regs.is_empty() {
+                tr["region"] = json!(regs[0]);
+                tr["regions"] = json!(regs);
+            }
+            tr
+        })
+        .collect()
+}
+
+/// Rank-interleaved deduplicating merge of collections (albums/artists/playlists) from multiple regions.
+pub fn merge_qobuz_collections(per_region: Vec<(String, Vec<Value>)>) -> Vec<Value> {
+    let max_len = per_region.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+    let mut out: Vec<(Value, Vec<String>)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for rank in 0..max_len {
+        for (region, items) in &per_region {
+            let Some(col) = items.get(rank) else { continue };
+            let cid = util::s(col, "id");
+            if cid.is_empty() {
+                continue;
+            }
+            let r = normalize_region(region);
+            if let Some(&pos) = index.get(&cid) {
+                let (cur, cur_regs) = &mut out[pos];
+                if !r.is_empty() && !cur_regs.contains(&r) {
+                    cur_regs.push(r);
+                }
+                if util::s(cur, "cover").is_empty() && !util::s(col, "cover").is_empty() {
+                    cur["cover"] = col["cover"].clone();
+                }
+            } else {
+                let pos = out.len();
+                let regs = if r.is_empty() { vec![] } else { vec![r] };
+                out.push((col.clone(), regs));
+                index.insert(cid, pos);
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(mut col, regs)| {
+            if !regs.is_empty() {
+                col["region"] = json!(regs[0]);
+                col["regions"] = json!(regs);
+            }
+            col
+        })
+        .collect()
+}
+
 pub fn normalize_qobuz_pool(sess: &Value, now: i64) -> Vec<Value> {
     let mut pool = Vec::new();
     match sess.get("accounts") {
@@ -1982,5 +2502,70 @@ mod tests {
         assert_eq!(codec, "flac");
         assert_eq!(urls.len(), 5);
         assert_eq!(urls[4], "https://c/x/4.mp4");
+    }
+
+    #[test]
+    fn multi_region_pool_grouping_and_merge() {
+        let pool = vec![
+            json!({"id": "us1", "country": "US", "hires": false, "status": "active"}),
+            json!({"id": "us2", "country": "us", "hires": true, "status": "active"}),
+            json!({"id": "jp1", "country": "JP", "hires": true, "status": "active"}),
+            json!({"id": "fr1", "country": "FR", "hires": true, "status": "expired"}),
+            json!({"id": "de1", "country": "DE", "hires": true, "status": "active"}),
+        ];
+        // Preferred JP comes first; expired FR excluded; US prefers hires account us2 over us1
+        let groups = group_qobuz_pool_by_region(&pool, 0, &["jp".to_string()], true);
+        let region_names: Vec<&str> = groups.iter().map(|(r, _)| r.as_str()).collect();
+        assert_eq!(region_names, vec!["JP", "US", "DE"]);
+        assert_eq!(groups[1].1[0]["id"], "us2");
+        assert_eq!(groups[1].1[1]["id"], "us1");
+
+        // Merge tracks across US & JP:
+        // - track 100 in both US (16/44.1) and JP (24/96) -> deduped, keeps 24/96 & regions ["US", "JP"]
+        // - track 200 only in JP -> kept with regions ["JP"]
+        // - track 300 only in US -> kept with regions ["US"]
+        let merged = merge_qobuz_tracks(vec![
+            (
+                "US".into(),
+                vec![
+                    (json!({"id": QOBUZ_ID_BASE + 100, "title": "Shared", "bitDepth": 16, "sampleRate": 44100}), true),
+                    (json!({"id": QOBUZ_ID_BASE + 300, "title": "US Only", "bitDepth": 24, "sampleRate": 48000}), true),
+                ],
+            ),
+            (
+                "JP".into(),
+                vec![
+                    (json!({"id": QOBUZ_ID_BASE + 200, "title": "JP Exclusive", "bitDepth": 24, "sampleRate": 96000}), true),
+                    (json!({"id": QOBUZ_ID_BASE + 100, "title": "Shared HiRes", "bitDepth": 24, "sampleRate": 96000}), true),
+                ],
+            ),
+        ]);
+        assert_eq!(merged.len(), 3);
+        // Rank 0 interleaved: US#0 (100), JP#0 (200), US#1 (300)
+        assert_eq!(merged[0]["id"], QOBUZ_ID_BASE + 100);
+        assert_eq!(merged[0]["bitDepth"], 24);
+        assert_eq!(merged[0]["regions"], json!(["US", "JP"]));
+        assert_eq!(merged[1]["id"], QOBUZ_ID_BASE + 200);
+        assert_eq!(merged[1]["regions"], json!(["JP"]));
+        assert_eq!(merged[2]["id"], QOBUZ_ID_BASE + 300);
+        assert_eq!(merged[2]["regions"], json!(["US"]));
+
+        // Merge collections across regions
+        let cols = merge_qobuz_collections(vec![
+            ("US".into(), vec![json!({"id": "qobuz:a1", "title": "Alb 1", "cover": ""})]),
+            (
+                "JP".into(),
+                vec![
+                    json!({"id": "qobuz:a2", "title": "JP Alb", "cover": "https://c/2.jpg"}),
+                    json!({"id": "qobuz:a1", "title": "Alb 1", "cover": "https://c/1.jpg"}),
+                ],
+            ),
+        ]);
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0]["id"], "qobuz:a1");
+        assert_eq!(cols[0]["cover"], "https://c/1.jpg");
+        assert_eq!(cols[0]["regions"], json!(["US", "JP"]));
+        assert_eq!(cols[1]["id"], "qobuz:a2");
+        assert_eq!(cols[1]["regions"], json!(["JP"]));
     }
 }

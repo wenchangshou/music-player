@@ -131,6 +131,15 @@
           <n-tag :type="qobuzAccounts.length ? 'success' : 'default'" size="small" round :bordered="false">
             {{ qobuzAccounts.length ? `✓ ${status?.qobuz?.activeCount ?? 0} / ${qobuzAccounts.length} 可用` : "未配置号池" }}
           </n-tag>
+          <n-tag
+            v-if="(status?.qobuz?.activeRegions?.length ?? 0) > 1"
+            type="info"
+            size="small"
+            round
+            :bordered="false"
+          >
+            🌐 多区联合检索 ({{ status?.qobuz?.activeRegions?.join(" / ") }})
+          </n-tag>
           <n-button v-if="hasDeadQobuz" size="tiny" secondary type="warning" @click="purgeDeadQobuz">清理失效号</n-button>
           <n-button v-if="qobuzAccounts.length" size="tiny" secondary type="error" @click="clearQobuzPool">清空号池</n-button>
         </n-space>
