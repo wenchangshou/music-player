@@ -22,6 +22,9 @@ import java.util.concurrent.Semaphore;
  */
 final class AiProxy {
     private static final String PREFS = "ai_config";
+    private static final String KEY_MODE = "mode";
+    private static final String MODE_CLOUD = "cloud";
+    private static final String MODE_LOCAL = "local";
     static final int MAX_MESSAGES = 32;
     static final int MAX_CHARS = 48_000;
     static final int MAX_TOKENS = 4096;
@@ -57,7 +60,7 @@ final class AiProxy {
         android.net.NetworkCapabilities caps = network == null ? null : cm.getNetworkCapabilities(network);
         if (caps == null || !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false;
         if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true;
-        return isLanEndpoint(prefs(context).getString("endpoint", ""));
+        return usingLocal(context) && isLanEndpoint(prefs(context).getString("endpoint", ""));
     }
 
     static boolean isLanEndpoint(String endpoint) {
@@ -77,9 +80,37 @@ final class AiProxy {
                 || error instanceof javax.net.ssl.SSLException;
     }
 
-    static boolean configured(Context context) {
+    static boolean localConfigured(Context context) {
         SharedPreferences prefs = prefs(context);
         return !prefs.getString("endpoint", "").isEmpty() && !prefs.getString("model", "").isEmpty();
+    }
+
+    static boolean usingLocal(Context context) {
+        if (!localConfigured(context)) return false;
+        return !MODE_CLOUD.equals(prefs(context).getString(KEY_MODE, ""));
+    }
+
+    static boolean usingCloud(Context context) {
+        return !usingLocal(context) && MediaServerClient.isCloudAiAvailable(context);
+    }
+
+    static boolean configured(Context context) {
+        return usingLocal(context) || usingCloud(context);
+    }
+
+    static void useCloudMode(Context context) {
+        prefs(context).edit().putString(KEY_MODE, MODE_CLOUD).apply();
+        offlineUntil = 0;
+    }
+
+    static void clearLocal(Context context) {
+        prefs(context).edit()
+                .remove("endpoint")
+                .remove("model")
+                .remove("key")
+                .putString(KEY_MODE, MODE_CLOUD)
+                .apply();
+        offlineUntil = 0;
     }
 
     /** Settings the remote may show; the key itself is never included. */
@@ -87,18 +118,35 @@ final class AiProxy {
         SharedPreferences prefs = prefs(context);
         String endpoint = prefs.getString("endpoint", "");
         String model = prefs.getString("model", "");
+        boolean localReady = !endpoint.isEmpty() && !model.isEmpty();
+        boolean localActive = usingLocal(context);
+        boolean cloudAllowed = MediaServerClient.isCloudAiAllowed(context);
+        boolean cloudReady = MediaServerClient.isCloudAiAvailable(context);
+        String cloudModel = MediaServerClient.cloudAiModel(context);
+        boolean cloudActive = !localActive && cloudReady;
+        String effectiveModel = localActive ? model : (cloudActive ? cloudModel : "");
         return new JSONObject()
-                .put("configured", !endpoint.isEmpty() && !model.isEmpty())
-                .put("managed", false)
+                .put("configured", localActive || cloudActive)
+                .put("managed", cloudActive)
+                .put("source", localActive ? MODE_LOCAL : (cloudActive ? MODE_CLOUD : "none"))
+                .put("localConfigured", localReady)
+                .put("localModel", model)
+                .put("cloudAllowed", cloudAllowed)
+                .put("cloudConfigured", cloudReady)
+                .put("cloudModel", cloudModel)
                 .put("provider", prefs.getString("provider", "custom"))
                 .put("endpoint", endpoint)
-                .put("model", model)
+                .put("model", effectiveModel)
                 .put("hasKey", !prefs.getString("key", "").isEmpty())
                 .put("online", reachable(context));
     }
 
     /** Saves settings. An absent or empty apiKey keeps the saved key unless clearKey is set. */
     static JSONObject save(Context context, JSONObject input) throws IOException, JSONException {
+        if (input.optBoolean("useCloud")) {
+            useCloudMode(context);
+            return status(context);
+        }
         String endpoint = input.optString("endpoint").trim().replaceAll("/+$", "");
         String model = input.optString("model").trim();
         String provider = input.optString("provider", "custom").trim();
@@ -109,13 +157,18 @@ final class AiProxy {
             throw new IOException("AI 设置过长");
         }
         if (!endpoint.isEmpty()) new URL(endpoint);
+        String nextMode = (!endpoint.isEmpty() && !model.isEmpty()) ? MODE_LOCAL : MODE_CLOUD;
         SharedPreferences.Editor editor = prefs(context).edit()
-                .putString("endpoint", endpoint).putString("model", model).putString("provider", provider);
+                .putString("endpoint", endpoint)
+                .putString("model", model)
+                .putString("provider", provider)
+                .putString(KEY_MODE, nextMode);
         String apiKey = input.optString("apiKey").trim();
         if (apiKey.length() > 512 || apiKey.matches(".*\\s.*")) throw new IOException("API Key 格式无效");
         if (!apiKey.isEmpty()) editor.putString("key", apiKey);
         else if (input.optBoolean("clearKey")) editor.remove("key");
         editor.apply();
+        offlineUntil = 0;
         return status(context);
     }
 
@@ -217,11 +270,38 @@ final class AiProxy {
     }
 
     static JSONObject chat(Context context, JSONObject input) throws IOException, JSONException {
+        if (usingCloud(context)) {
+            if (!reachable(context)) throw new IOException("当前未联网，AI 功能暂不可用");
+            // Validate conversation payload locally before sending to cloud proxy.
+            requestBody(input, "cloud", "https://stream.5ifly.art");
+            JSONObject cloudPayload = new JSONObject().put("messages", input.getJSONArray("messages"));
+            int tokens = input.optInt("max_tokens", 0);
+            if (tokens > 0) cloudPayload.put("max_tokens", Math.min(tokens, MAX_TOKENS));
+            Object temp = input.opt("temperature");
+            if (temp instanceof Number) cloudPayload.put("temperature", Math.max(0, Math.min(1.5, ((Number) temp).doubleValue())));
+            take();
+            if (!SLOTS.tryAcquire()) throw new IOException("AI 服务繁忙，请稍后再试");
+            try {
+                return MediaServerClient.cloudAiChat(context, cloudPayload);
+            } catch (IOException error) {
+                if (!isNetworkFailure(error)) throw error;
+                offlineUntil = System.currentTimeMillis() + OFFLINE_BACKOFF_MS;
+                throw new IOException(error instanceof java.net.SocketTimeoutException
+                        ? "云端 AI 请求超时，请检查网络" : "云端 AI 服务连接失败，可能未联网");
+            } finally {
+                SLOTS.release();
+            }
+        }
         SharedPreferences prefs = prefs(context);
         String endpoint = prefs.getString("endpoint", "");
         String model = prefs.getString("model", "");
         String key = prefs.getString("key", "");
-        if (endpoint.isEmpty() || model.isEmpty()) throw new IOException("尚未配置 AI 服务");
+        if (!usingLocal(context) || endpoint.isEmpty() || model.isEmpty()) {
+            if (MediaServerClient.isLoggedIn(context) && !MediaServerClient.isCloudAiAllowed(context)) {
+                throw new IOException("当前账号未获云端 AI 授权，请在「AI 服务设置」中填写自己的大模型配置");
+            }
+            throw new IOException("尚未配置 AI 服务");
+        }
         if (!reachable(context)) throw new IOException("当前未联网，AI 功能暂不可用");
         JSONObject body = requestBody(input, model, endpoint);
         take();

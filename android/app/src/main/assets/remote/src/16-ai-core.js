@@ -39,11 +39,11 @@
       device ? call("ai-config").catch(() => null) : null,
       fetchJson("/api/ai/config", {}, 8000).catch(() => null)
     ]);
-    const serverReady = !!(server && server.configured);
+    const serverReady = !!(server && server.configured && server.allowed !== false);
     if (phone && (phone.configured || !serverReady)) {
-      return { ...phone, managed: false, via: "phone", phone, serverModel: serverReady ? server.model : "" };
+      return { ...phone, managed: false, via: "phone", phone, serverModel: serverReady ? server.model : "", serverAllowed: server ? server.allowed !== false : true };
     }
-    if (server) return { ...server, via: "server", phone, serverModel: serverReady ? server.model : "" };
+    if (server) return { ...server, via: "server", phone, serverModel: serverReady ? server.model : "", serverAllowed: server.allowed !== false };
     throw new Error("AI 状态不可用");
   }
 
@@ -106,6 +106,9 @@
     if (!aiReady()) {
       if (aiStatus.configured && aiStatus.online === false) throw new AiUnavailableError("播放器当前未联网，AI 功能暂不可用");
       if (interactive && !aiStatus.managed) openAiSettingsModal();
+      if (aiStatus.managed && aiStatus.allowed === false) {
+        throw new AiUnavailableError("当前账号未获云端 AI 授权，请联系管理员开启或在手机端自定义配置");
+      }
       throw new AiUnavailableError(aiStatus.managed ? "服务器未配置 AI 服务" : "请先在「AI 音乐助理设置」中配置服务");
     }
     if (!aiBudgetTake(scene)) throw new AiUnavailableError("AI 调用过于频繁，请稍后再试");
@@ -232,7 +235,9 @@
           : "配置保存在播放器手机上，云端网页通过手机调用 AI；密钥不会回传到浏览器。";
     } else if (lead) {
       lead.textContent = managed
-        ? (status.configured ? `AI 服务由中转服务器统一提供（模型：${status.model}），无需在此配置。` : "中转服务器尚未配置 AI 服务，请联系服务器管理员。")
+        ? (status.allowed === false
+          ? "当前账号未获云端 AI 授权，请联系管理员在后台开启，或在手机端自行配置自定义模型。"
+          : status.configured ? `AI 服务由云端全局统一提供（模型：${status.model}），无需在此配置。` : "云端尚未配置全局 AI 服务，请联系服务器管理员。")
         : "配置大模型服务。密钥只保存在播放器手机上，不会回传到浏览器。";
     }
     if (managed) return;

@@ -298,6 +298,10 @@ final class SettingsScreens {
                         if (ui.isDestroyed() || ui.playback == null || !dialog.isShowing()) return;
                         try {
                             ui.playback.connectPlayerAccount(account);
+                            ui.remoteScreens.syncDevices();
+                            MediaServerClient.refreshPermissionsAsync(ui, () -> ui.runOnUiThread(() -> {
+                                if (!ui.isDestroyed()) ui.render();
+                            }));
                             password.setText("");
                             dialog.dismiss();
                             ui.toast("已登录：" + name);
@@ -324,15 +328,17 @@ final class SettingsScreens {
                 .setNegativeButton("取消", null).setPositiveButton("退出", (dialog, button) ->
                     ui.worker.submit(() -> {
                         try {
-                            PlayerAccount.logout(key);
-                            ui.runOnUiThread(() -> {
-                                if (ui.playback == null || ui.isDestroyed()) return;
-                                ui.playback.disconnectPlayerAccount();
-                                ui.render();
-                            });
-                        } catch (Exception problem) {
-                            ui.runOnUiThread(() -> ui.toast(CentralRelay.readable(problem)));
+                            if (!key.isEmpty()) PlayerAccount.logout(key);
+                        } catch (Exception ignored) {
+                            // Always clear local session even when offline or token already expired.
                         }
+                        ui.runOnUiThread(() -> {
+                            if (ui.playback == null || ui.isDestroyed()) return;
+                            ui.playback.disconnectPlayerAccount();
+                            ui.remoteScreens.syncDevices();
+                            ui.toast("已退出登录");
+                            ui.render();
+                        });
                     })).show();
     }
 

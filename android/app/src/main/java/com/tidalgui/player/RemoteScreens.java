@@ -61,6 +61,15 @@ final class RemoteScreens {
         if (wanted.equals(devicesKey)) return;
         if (ui.devices != null) ui.devices.close();
         ui.devices = null;
+        borrowedTidal = null;
+        borrowedTidalDevice = null;
+        visibleBorrowsNetease = false;
+        remoteLibTracks.clear();
+        remoteLibGroups.clear();
+        remoteLibPlaylists.clear();
+        remoteLibKey = "";
+        remoteLibError = "";
+        remoteLibNext = -1;
         devicesKey = wanted;
         if (wanted.isEmpty()) return;
         ui.devices = new RemoteDevices(origin, key, this::remoteChanged);

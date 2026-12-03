@@ -49,14 +49,24 @@ final class AiScreens {
 
     /** Settings page panel. */
     void settingsPanel() {
-        boolean configured = AiProxy.configured(ui);
-        String model = "";
-        try {
-            model = AiProxy.status(ui).optString("model");
-        } catch (org.json.JSONException ignored) {}
-        LinearLayout panel = ui.panel("AI 音乐助理", configured ? "已启用 · 模型 " + model
-                : "填写大模型服务后，启用唱片手札、专辑鉴赏和 AI 智能续播。密钥只保存在本机。");
-        panel.addView(ui.menuRow(configured ? "AI 服务设置" : "配置 AI 服务", "AI 服务设置", this::editSettings));
+        boolean usingLocal = AiProxy.usingLocal(ui);
+        boolean usingCloud = AiProxy.usingCloud(ui);
+        boolean configured = usingLocal || usingCloud;
+        String summary;
+        if (usingLocal) {
+            String model = "";
+            try { model = AiProxy.status(ui).optString("localModel"); } catch (org.json.JSONException ignored) {}
+            summary = "已启用 · 本机自定义 · 模型 " + model;
+        } else if (usingCloud) {
+            String cloudModel = MediaServerClient.cloudAiModel(ui);
+            summary = "已启用 · 云端全局 AI" + (cloudModel.isEmpty() ? "" : " · 模型 " + cloudModel);
+        } else if (MediaServerClient.isLoggedIn(ui) && !MediaServerClient.isCloudAiAllowed(ui)) {
+            summary = "当前账号未获云端 AI 授权，可在此填写自己的大模型配置（密钥仅保存在本机）。";
+        } else {
+            summary = "已授权账号自动使用云端全局 AI；也可随时填写自己的大模型服务覆盖使用。";
+        }
+        LinearLayout panel = ui.panel("AI 音乐助理", summary);
+        panel.addView(ui.menuRow(configured ? "AI 服务设置（云端 / 自定义）" : "配置自定义 AI 服务", "AI 服务设置", this::editSettings));
         if (ui.playback != null) {
             boolean on = ui.playback.autoDj;
             panel.addView(ui.menuRow("智能续播 · " + (on ? "已开启" : "已关闭"),
@@ -88,13 +98,33 @@ final class AiScreens {
         } catch (org.json.JSONException impossible) {
             return;
         }
+        boolean cloudAllowed = status.optBoolean("cloudAllowed");
+        boolean cloudReady = status.optBoolean("cloudConfigured");
+        String cloudModel = status.optString("cloudModel");
+        boolean localActive = "local".equals(status.optString("source"));
+        boolean localConfigured = status.optBoolean("localConfigured");
+
         LinearLayout body = ui.column();
         body.setPadding(ui.dp(20), ui.dp(10), ui.dp(20), ui.dp(10));
-        body.addView(ui.text("支持任意 OpenAI 兼容服务。密钥只保存在本机，网页遥控端也共用这份设置。", 12, MUTED, false));
-        EditText endpoint = field(body, "接口地址 (Base URL)", "https://…",
+        String cloudBanner;
+        if (cloudReady) {
+            cloudBanner = (localActive ? "当前模式：本机自定义（可点击下方切换回云端全局 AI：" : "当前模式：云端全局 AI（已授权 · 模型：")
+                    + (cloudModel.isEmpty() ? "默认模型" : cloudModel) + "）";
+        } else if (MediaServerClient.isLoggedIn(ui) && !cloudAllowed) {
+            cloudBanner = "云端全局 AI：当前账号未授权，请在下方填写自己的大模型配置。";
+        } else if (MediaServerClient.isLoggedIn(ui)) {
+            cloudBanner = "云端全局 AI：已授权但云端尚未配置模型，可在下方填写自己的配置。";
+        } else {
+            cloudBanner = "未登录云端账号，可在下方填写自己的 OpenAI 兼容大模型配置。";
+        }
+        body.addView(ui.text(cloudBanner, 12, cloudReady ? ACCENT : MUTED, true));
+        TextView hint = ui.text("下方填写自定义配置后将优先使用本机配置，密钥仅保存在本机。", 12, MUTED, false);
+        hint.setPadding(0, ui.dp(4), 0, 0);
+        body.addView(hint);
+        EditText endpoint = field(body, "自定义接口地址 (Base URL)", "https://…",
                 status.optString("endpoint"), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        EditText model = field(body, "模型名称", "如 deepseek-chat", status.optString("model"), InputType.TYPE_CLASS_TEXT);
-        EditText key = field(body, "API Key", status.optBoolean("hasKey") ? "已保存（留空保持不变）" : "sk-…", "",
+        EditText model = field(body, "自定义模型名称", "如 deepseek-chat", status.optString("localModel"), InputType.TYPE_CLASS_TEXT);
+        EditText key = field(body, "自定义 API Key", status.optBoolean("hasKey") ? "已保存（留空保持不变）" : "sk-…", "",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         String[] provider = {status.optString("provider", "custom")};
         LinearLayout presets = ui.row();
@@ -107,30 +137,29 @@ final class AiScreens {
             });
             presets.addView(chip);
         }
-        body.addView(presets, 1);
+        body.addView(presets, 2);
         TextView result = ui.text("", 12, MUTED, false);
         result.setPadding(0, ui.dp(8), 0, 0);
         body.addView(result);
         ScrollView scroll = new ScrollView(ui);
         scroll.addView(body);
 
-        AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("AI 音乐助理")
-                .setView(scroll).setNegativeButton("取消", null).setPositiveButton("测试并保存", null).show();
+        AlertDialog.Builder builder = new AlertDialog.Builder(ui).setTitle("AI 音乐助理")
+                .setView(scroll).setNegativeButton("关闭", null).setPositiveButton("保存并测试自定义", null);
+        if (cloudReady) {
+            builder.setNeutralButton(localActive ? "改用云端 AI" : "测试云端 AI", null);
+        } else if (localConfigured) {
+            builder.setNeutralButton("清空自定义", null);
+        }
+        AlertDialog dialog = builder.show();
         Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        save.setOnClickListener(view -> {
-            JSONObject input = new JSONObject();
-            try {
-                input.put("provider", provider[0]).put("endpoint", endpoint.getText().toString().trim())
-                        .put("model", model.getText().toString().trim()).put("apiKey", key.getText().toString().trim());
-                AiProxy.save(ui, input);
-            } catch (Exception problem) {
-                result.setTextColor(ListeningRoomColors.DANGER);
-                result.setText(problem.getMessage());
-                return;
-            }
+        Button neutral = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+
+        Runnable testCurrent = () -> {
             save.setEnabled(false);
+            if (neutral != null) neutral.setEnabled(false);
             result.setTextColor(MUTED);
-            result.setText("已保存，正在测试连接…");
+            result.setText("正在测试连接…");
             long start = System.currentTimeMillis();
             ui.worker.execute(() -> {
                 String outcome;
@@ -150,11 +179,51 @@ final class AiScreens {
                 ui.handler.post(() -> {
                     if (ui.isDestroyed()) return;
                     save.setEnabled(true);
+                    if (neutral != null) neutral.setEnabled(true);
                     result.setTextColor(success ? ACCENT : ListeningRoomColors.DANGER);
                     result.setText(text);
                     if (ui.page == Page.SETTINGS) ui.render();
                 });
             });
+        };
+
+        if (neutral != null) {
+            neutral.setOnClickListener(view -> {
+                if (cloudReady) {
+                    AiProxy.useCloudMode(ui);
+                    if (ui.page == Page.SETTINGS) ui.render();
+                    testCurrent.run();
+                } else {
+                    AiProxy.clearLocal(ui);
+                    endpoint.setText("");
+                    model.setText("");
+                    key.setText("");
+                    result.setTextColor(MUTED);
+                    result.setText("已清空本机自定义配置");
+                    if (ui.page == Page.SETTINGS) ui.render();
+                }
+            });
+        }
+
+        save.setOnClickListener(view -> {
+            String ep = endpoint.getText().toString().trim();
+            String md = model.getText().toString().trim();
+            if (ep.isEmpty() || md.isEmpty()) {
+                result.setTextColor(ListeningRoomColors.DANGER);
+                result.setText("请填写自定义接口地址和模型名称");
+                return;
+            }
+            JSONObject input = new JSONObject();
+            try {
+                input.put("provider", provider[0]).put("endpoint", ep)
+                        .put("model", md).put("apiKey", key.getText().toString().trim());
+                AiProxy.save(ui, input);
+            } catch (Exception problem) {
+                result.setTextColor(ListeningRoomColors.DANGER);
+                result.setText(problem.getMessage());
+                return;
+            }
+            testCurrent.run();
         });
     }
 

@@ -77,7 +77,7 @@ impl RelayDevice {
 #[derive(Default)]
 struct Inner {
     devices: HashMap<String, RelayDevice>,
-    artworks: HashMap<String, Vec<u8>>,
+    artworks: HashMap<String, (String, Vec<u8>)>,
     mirror_art_inflight: HashMap<String, Arc<(Mutex<bool>, Condvar)>>,
 }
 
@@ -160,7 +160,7 @@ impl RelayHub {
     pub fn device_for_token(&self, identifier: &str, auth_header: &str) -> ApiResult<DeviceRef> {
         let row = self.auth.session_row(auth_header);
         match row {
-            Some((id, username, platform, name)) if id == identifier && platform != "web" => {
+            Some((id, username, platform, name)) if id == identifier && platform != "web" && !self.auth.is_user_disabled(&username) => {
                 let mut inner = self.inner.lock();
                 // A revoked device object is dropped from the map; re-registering is fine since
                 // its session (checked above) is still valid.
@@ -174,10 +174,49 @@ impl RelayHub {
     pub fn target_device_for_user(&self, username: &str, device_id: &str) -> ApiResult<DeviceRef> {
         let uname = username.trim().to_lowercase();
         let sel = self.auth.devices(&uname).into_iter().find(|d| d.0 == device_id);
-        let (id, username, platform, name) = sel.ok_or_else(|| ApiError::not_found("设备不存在"))?;
+        let (id, owner, platform, name) = sel.ok_or_else(|| ApiError::not_found("设备不存在"))?;
+        if owner.to_lowercase() != uname {
+            return util::fail(403, "无权访问其他用户的设备");
+        }
         let mut inner = self.inner.lock();
-        let dev = Self::get_or_create(&mut inner, &id, &name, &platform, &username);
+        let dev = Self::get_or_create(&mut inner, &id, &name, &platform, &owner);
         Ok(Self::dev_ref(&id, dev))
+    }
+
+    /// Immediately evict a single device session from memory (e.g. on logout or admin revoke).
+    pub fn evict_device(&self, device_id: &str) {
+        let id = device_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        if inner.devices.contains_key(id) {
+            Self::drop_artwork(&mut inner, id);
+            inner.devices.remove(id);
+            self.signal.notify_all();
+        }
+    }
+
+    /// Immediately evict all devices belonging to a user (e.g. when disabled or deleted).
+    pub fn evict_user_devices(&self, username: &str) {
+        let uname = username.trim().to_lowercase();
+        if uname.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        let ids: Vec<String> = inner
+            .devices
+            .iter()
+            .filter(|(_, d)| d.username.eq_ignore_ascii_case(&uname))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !ids.is_empty() {
+            for id in ids {
+                Self::drop_artwork(&mut inner, &id);
+                inner.devices.remove(&id);
+            }
+            self.signal.notify_all();
+        }
     }
 
     fn drop_artwork(inner: &mut Inner, id: &str) {
@@ -458,11 +497,18 @@ impl RelayHub {
         }
     }
 
-    pub fn artwork_bytes(&self, token: &str) -> Option<Vec<u8>> {
+    pub fn artwork_bytes_for_user(&self, username: &str, token: &str) -> Option<Vec<u8>> {
         if !ARTWORK_TOKEN_RE.is_match(token) {
             return None;
         }
-        self.inner.lock().artworks.get(token).cloned()
+        let uname = username.trim().to_lowercase();
+        self.inner.lock().artworks.get(token).and_then(|(owner, bytes)| {
+            if owner.eq_ignore_ascii_case(&uname) {
+                Some(bytes.clone())
+            } else {
+                None
+            }
+        })
     }
 
     pub fn library_sync(&self, dref: &DeviceRef, payload: &Value) -> ApiResult<Value> {
@@ -503,7 +549,7 @@ impl RelayHub {
                 "mirror": self.mirror.summary(&id),
             }));
         }
-        json!({"devices": listing})
+        json!({"username": uname, "devices": listing})
     }
 
     pub fn snapshot(&self, dref: &DeviceRef, slim: bool) -> ApiResult<Value> {
@@ -725,7 +771,7 @@ fn merge_unchanged_queue(dev: &RelayDevice, mut state: Map<String, Value>, reply
 /// cover with `artwork_needed` whenever the current track changes.
 fn sync_artwork(
     dev: &mut RelayDevice,
-    artworks: &mut HashMap<String, Vec<u8>>,
+    artworks: &mut HashMap<String, (String, Vec<u8>)>,
     message: &Value,
     mut state: Map<String, Value>,
     reply: &mut Map<String, Value>,
@@ -743,7 +789,7 @@ fn sync_artwork(
             match data {
                 Some(d) => {
                     let token = util::token_urlsafe(18);
-                    artworks.insert(token.clone(), d);
+                    artworks.insert(token.clone(), (dev.username.clone(), d));
                     dev.artwork = Some((key.clone(), Some(token)));
                 }
                 None => dev.artwork = Some((key.clone(), None)),

@@ -10,12 +10,15 @@
 
     <div class="two-col-grid" style="margin-bottom: 16px">
       <!-- AI Config -->
-      <n-card title="✦ AI 音乐助理大模型配置" size="small">
+      <n-card title="✦ 全局云端 AI 大模型配置" size="small">
         <template #header-extra>
           <n-tag :type="aiConfigured ? 'success' : 'default'" size="small" round :bordered="false">
             {{ aiConfigured ? `✓ ${aiForm.model || "已配置"}` : "未配置" }}
           </n-tag>
         </template>
+        <p style="font-size: 12px; opacity: 0.72; margin: 0 0 10px">
+          此处为云端全局模型配置，可在「用户与权限」中按账号分配调用权限；手机/边缘端也可自行填写独立密钥覆盖使用。
+        </p>
         <n-form label-placement="top" size="small">
           <n-grid :cols="2" :x-gap="12">
             <n-form-item-gi label="服务商预设">
@@ -23,6 +26,7 @@
                 v-model:value="aiForm.provider"
                 :options="[
                   { label: 'DeepSeek', value: 'deepseek' },
+                  { label: '火山方舟', value: 'ark' },
                   { label: 'OpenAI', value: 'openai' },
                   { label: 'OpenRouter', value: 'openrouter' },
                   { label: '自定义兼容接口', value: 'custom' },
@@ -213,6 +217,7 @@ const dialog = useDialog();
 
 const AI_PRESETS: Record<string, { endpoint: string; model: string }> = {
   deepseek: { endpoint: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  ark: { endpoint: "https://ark.cn-beijing.volces.com/api/v3", model: "deepseek-v4-1-flash-261017" },
   openai: { endpoint: "https://api.openai.com/v1", model: "gpt-4o-mini" },
   openrouter: { endpoint: "https://openrouter.ai/api/v1", model: "google/gemini-2.5-flash" },
   custom: { endpoint: "", model: "" },

@@ -21,12 +21,14 @@ final class PlayerAccount {
         android.content.SharedPreferences prefs = context.getApplicationContext()
                 .getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
         String saved = prefs.getString("device_uid", "");
-        if (!saved.isEmpty()) return saved;
+        if (!saved.isEmpty() && !"and-0000000000000000".equals(saved)) return saved;
         String uid = "";
         try {
             String aid = android.provider.Settings.Secure.getString(
                     context.getContentResolver(), android.provider.Settings.Secure.ANDROID_ID);
-            if (aid != null && !aid.trim().isEmpty() && !"9774d56d682e549c".equals(aid)) {
+            if (aid != null && !aid.trim().isEmpty()
+                    && !"9774d56d682e549c".equals(aid)
+                    && !"0000000000000000".equals(aid)) {
                 uid = "and-" + aid.trim();
             }
         } catch (Exception ignored) {}

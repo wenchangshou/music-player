@@ -34,9 +34,12 @@
     </n-card>
 
     <!-- Connected Devices under Unified SSO -->
-    <n-card title="在线与已绑定终端设备" size="small">
+    <n-card :title="adminStore.username ? `我的终端设备（${adminStore.username}）` : '我的终端设备'" size="small">
+      <template #header-extra>
+        <n-tag size="small" round :bordered="false">仅显示当前登录账号的设备</n-tag>
+      </template>
       <div v-if="!devices.length" style="padding: 20px 0; font-size: 13px; opacity: 0.65">
-        当前 SSO 账号下暂无其他在线播放终端（手机 App 或家庭无损主机登录同一账号后会自动在此出现）。
+        当前账号下暂无其他在线播放终端（手机 App 或桌面端登录同一账号后会自动在此出现）。
       </div>
       <div v-else class="dev-grid">
         <div v-for="d in devices" :key="d.id" class="dev-card">
@@ -66,10 +69,13 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, ref, watch } from "vue";
 import { NButton, NCard, NSpace, NTag, useMessage } from "naive-ui";
 import { callDeviceControl, fetchAndroidOtaLatest, fetchRelayDevices } from "../../api/client";
+import { useAdminStore } from "../../stores/admin";
 import { fmtBytes } from "../../utils/format";
+
+const adminStore = useAdminStore();
 
 interface RelayDeviceItem {
   id: string;
@@ -119,6 +125,14 @@ async function sendCmd(deviceId: string, op: string) {
     message.error(err instanceof Error ? err.message : "远程控制失败");
   }
 }
+
+watch(
+  () => adminStore.username,
+  (u) => {
+    devices.value = [];
+    if (u) void loadAll();
+  }
+);
 
 onMounted(() => {
   void loadAll();

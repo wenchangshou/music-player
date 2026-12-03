@@ -70,6 +70,9 @@ final class MediaServerClient {
     private static final String KEY_ALLOW_QOBUZ = "allow_qobuz";
     private static final String KEY_ALLOW_NETEASE = "allow_netease";
     private static final String KEY_ALLOW_CLOUD_LIBRARY = "allow_cloud_library";
+    private static final String KEY_ALLOW_AI = "allow_ai";
+    private static final String KEY_CLOUD_AI_CONFIGURED = "cloud_ai_configured";
+    private static final String KEY_CLOUD_AI_MODEL = "cloud_ai_model";
     private static final String KEY_MIGRATED_STREAM_V2 = "migrated_stream_5ifly_v1";
     private static final MediaType JSON_TYPE = MediaType.get("application/json; charset=utf-8");
 
@@ -87,6 +90,12 @@ final class MediaServerClient {
             .proxy(java.net.Proxy.NO_PROXY)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .build();
+
+    private static final OkHttpClient HTTP_AI = new OkHttpClient.Builder()
+            .proxy(java.net.Proxy.NO_PROXY)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(55, TimeUnit.SECONDS)
             .build();
 
     private static final OkHttpClient HTTP_NO_REDIRECT = new OkHttpClient.Builder()
@@ -187,14 +196,132 @@ final class MediaServerClient {
         return true;
     }
 
+    static boolean isCloudAiAllowed(Context context) {
+        if (context == null || !isLoggedIn(context)) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return false;
+        return prefs.getBoolean(KEY_IS_ADMIN, false) || prefs.getBoolean(KEY_ALLOW_AI, false);
+    }
+
+    static boolean isCloudAiAvailable(Context context) {
+        if (!isCloudAiAllowed(context)) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return prefs.getBoolean(KEY_CLOUD_AI_CONFIGURED, false);
+    }
+
+    static String cloudAiModel(Context context) {
+        if (context == null) return "";
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_CLOUD_AI_MODEL, "");
+    }
+
+    static void markCloudAiUnauthorized(Context context) {
+        if (context == null) return;
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_ALLOW_AI, false)
+                .putBoolean(KEY_CLOUD_AI_CONFIGURED, false)
+                .apply();
+    }
+
+    static void markCloudAiUnconfigured(Context context) {
+        if (context == null) return;
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(KEY_CLOUD_AI_CONFIGURED, false)
+                .apply();
+    }
+
+    static void refreshCloudAiConfig(Context context) {
+        if (context == null || !isLoggedIn(context)) return;
+        String base = origin(context);
+        String tok = token(context);
+        Request req = new Request.Builder()
+                .url(base + "/api/ai/config")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + tok)
+                .header("X-Client-ID", clientId(context))
+                .build();
+        try (Response resp = HTTP.newCall(req).execute()) {
+            if (!resp.isSuccessful() || resp.body() == null) return;
+            JSONObject obj = new JSONObject(resp.body().string());
+            boolean allowed = obj.optBoolean("allowed", isCloudAiAllowed(context));
+            boolean configured = allowed && obj.optBoolean("configured", false);
+            String model = configured ? obj.optString("model", "").trim() : "";
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_ALLOW_AI, allowed)
+                    .putBoolean(KEY_CLOUD_AI_CONFIGURED, configured)
+                    .putString(KEY_CLOUD_AI_MODEL, model)
+                    .apply();
+        } catch (Exception ignored) {}
+    }
+
+    static JSONObject cloudAiChat(Context context, JSONObject input) throws IOException {
+        if (context == null || !isLoggedIn(context)) {
+            throw new IOException("请先登录播放器账号，或在「AI 服务设置」中填写自定义配置");
+        }
+        String base = origin(context);
+        String tok = token(context);
+        RequestBody body = RequestBody.create(input.toString(), JSON_TYPE);
+        Request req = new Request.Builder()
+                .url(base + "/api/ai")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + tok)
+                .header("X-Client-ID", clientId(context))
+                .post(body)
+                .build();
+        try (Response resp = HTTP_AI.newCall(req).execute()) {
+            int code = resp.code();
+            String raw = resp.body() == null ? "" : resp.body().string();
+            if (code == 403) {
+                markCloudAiUnauthorized(context);
+                String msg = "当前账号未获云端 AI 授权，可在「AI 服务设置」中填写自己的大模型配置";
+                try {
+                    String err = new JSONObject(raw).optString("error", "").trim();
+                    if (!err.isEmpty()) msg = err;
+                } catch (Exception ignored) {}
+                throw new IOException(msg);
+            }
+            if (code == 503) {
+                markCloudAiUnconfigured(context);
+                String msg = "云端全局 AI 尚未配置，可在「AI 服务设置」中填写自己的大模型配置";
+                try {
+                    String err = new JSONObject(raw).optString("error", "").trim();
+                    if (!err.isEmpty()) msg = err;
+                } catch (Exception ignored) {}
+                throw new IOException(msg);
+            }
+            if (!resp.isSuccessful()) {
+                String msg = "云端 AI 服务返回错误 (" + code + ")";
+                try {
+                    String err = new JSONObject(raw).optString("error", "").trim();
+                    if (!err.isEmpty()) msg = err;
+                } catch (Exception ignored) {}
+                throw new IOException(msg);
+            }
+            try {
+                JSONObject data = new JSONObject(raw);
+                String text = data.optString("content", data.optString("reply", "")).trim();
+                if (text.isEmpty()) throw new IOException("AI 返回内容为空");
+                return new JSONObject()
+                        .put("content", text)
+                        .put("finish", data.optString("finish", ""));
+            } catch (org.json.JSONException bad) {
+                throw new IOException("云端 AI 返回格式无效");
+            }
+        }
+    }
+
     private static boolean savePermissionsFromJson(SharedPreferences.Editor ed, JSONObject obj) {
         if (obj == null) return false;
         boolean admin = obj.optBoolean("isAdmin", "admin".equalsIgnoreCase(obj.optString("role", "")));
         JSONObject perms = obj.optJSONObject("permissions");
         boolean allowCloud = admin || (perms != null && perms.optBoolean("allowCloudLibrary", admin));
+        boolean allowAi = admin || (perms != null && perms.optBoolean("allowAi", admin));
         ed.putBoolean(KEY_IS_ADMIN, admin);
         ed.putBoolean(KEY_PERMS_LOADED, true);
         ed.putBoolean(KEY_ALLOW_CLOUD_LIBRARY, allowCloud);
+        ed.putBoolean(KEY_ALLOW_AI, allowAi);
+        if (!allowAi) {
+            ed.putBoolean(KEY_CLOUD_AI_CONFIGURED, false);
+        }
         if (perms != null) {
             ed.putBoolean(KEY_ALLOW_DOWNLOAD, perms.optBoolean("allowDownload", admin));
             ed.putBoolean(KEY_ALLOW_TIDAL, perms.optBoolean("allowTidal", admin));
@@ -252,6 +379,9 @@ final class MediaServerClient {
                 .remove(KEY_ALLOW_QOBUZ)
                 .remove(KEY_ALLOW_NETEASE)
                 .remove(KEY_ALLOW_CLOUD_LIBRARY)
+                .remove(KEY_ALLOW_AI)
+                .remove(KEY_CLOUD_AI_CONFIGURED)
+                .remove(KEY_CLOUD_AI_MODEL)
                 .apply();
     }
 
@@ -275,9 +405,14 @@ final class MediaServerClient {
                 ed.putBoolean(KEY_ACTIVE, false)
                         .putBoolean(KEY_PERMS_LOADED, true)
                         .putBoolean(KEY_IS_ADMIN, false)
-                        .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false);
+                        .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
+                        .putBoolean(KEY_ALLOW_AI, false)
+                        .putBoolean(KEY_CLOUD_AI_CONFIGURED, false);
             }
             ed.apply();
+            if (isCloudAiAllowed(context)) {
+                refreshCloudAiConfig(context);
+            }
         } catch (Exception ignored) {}
     }
 
@@ -302,10 +437,12 @@ final class MediaServerClient {
         if (now - lastPermsRefreshMs >= 5 * 60_000L) {
             boolean beforeCloud = isCloudAuthorized(ui);
             boolean beforeDl = canDownload(ui);
+            boolean beforeAi = isCloudAiAvailable(ui);
             refreshPermissionsAsync(ui, () -> {
                 boolean afterCloud = isCloudAuthorized(ui);
                 boolean afterDl = canDownload(ui);
-                if (afterCloud != beforeCloud || afterDl != beforeDl) {
+                boolean afterAi = isCloudAiAvailable(ui);
+                if (afterCloud != beforeCloud || afterDl != beforeDl || afterAi != beforeAi) {
                     ui.runOnUiThread(() -> {
                         if (!ui.isDestroyed()) ui.render();
                     });

@@ -51,6 +51,7 @@
       try { await fetchJson("/account/logout", { method: "POST" }, 8000); } catch {}
       key = "";
       saveLanPair("");
+      try { localStorage.removeItem("tidal-central-device"); } catch {}
       saveOutputTarget("browser");
       location.reload();
     });
@@ -78,10 +79,14 @@
     try {
       const res = await fetchJson("/api/devices", {}, 10000);
       loading.remove();
+      const leadEl = overlay.querySelector(".output-lead");
+      if (leadEl && res.username) {
+        leadEl.textContent = `当前账号：${res.username}（仅显示本人名下的在线设备）。选择在哪里出声。`;
+      }
       const devices = (res.devices || []).filter(d => d.platform !== "web")
         .sort((a, b) => (b.online - a.online) || String(a.name).localeCompare(String(b.name)));
       if (!devices.length) {
-        loading.textContent = "这个账号下还没有终端。在 M7 或手机的 App 里登录同一个账号后会出现在这里。";
+        loading.textContent = "当前账号下还没有已登录的终端。在 M7 或手机 App 登录同一账号后会出现在这里。";
         list.append(loading);
       }
       for (const d of devices) {

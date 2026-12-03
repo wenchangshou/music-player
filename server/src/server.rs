@@ -636,8 +636,25 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
             return r.json(200, &eng.build_state(slim, &skey, &s.username));
         }
         "/api/ai/config" => {
+            let allowed = s.is_admin || s.perm("allowAi");
+            if !allowed {
+                return r.json(200, &json!({
+                    "configured": false,
+                    "allowed": false,
+                    "managed": true,
+                    "provider": "",
+                    "model": "",
+                    "hasKey": false,
+                }));
+            }
             let mut c = eng.ai.handle_config(&json!({}));
             c["managed"] = json!(true);
+            c["allowed"] = json!(true);
+            if !s.is_admin {
+                if let Some(m) = c.as_object_mut() {
+                    m.remove("endpoint");
+                }
+            }
             return r.json(200, &c);
         }
         "/api/mobile-library" => {
@@ -701,7 +718,7 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         return if t.is_empty() { Reply::bytes(404, "text/plain; charset=utf-8", vec![], "no-store") } else { Reply::bytes(200, "text/plain; charset=utf-8", t.into_bytes(), "private, no-cache") };
     }
     if let Some(c) = RELAY_ART.captures(path) {
-        return match eng.relay.artwork_bytes(&c[1]) {
+        return match eng.relay.artwork_bytes_for_user(&s.username, &c[1]) {
             Some(b) => Reply::bytes(200, "image/jpeg", b, "private, max-age=86400, immutable"),
             None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "no-store"),
         };
@@ -809,7 +826,9 @@ fn post(st: &AppState, r: &Req) -> Reply {
             };
         }
         "/account/logout" => {
-            eng.auth.logout(r.h("authorization"), r.h("cookie"));
+            if let Some(sess) = eng.auth.logout(r.h("authorization"), r.h("cookie")) {
+                eng.relay.evict_device(&sess.id);
+            }
             return r.json(200, &json!({"ok": true})).header("Set-Cookie", format!("{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"));
         }
         "/account/logout-others" => {
@@ -854,7 +873,12 @@ fn post(st: &AppState, r: &Req) -> Reply {
         }
         "/api/ai" => {
             return match web_auth(st, r) {
-                Ok(_) => res(eng.ai.complete(&body)),
+                Ok(s) => {
+                    if !s.is_admin && !s.perm("allowAi") {
+                        return r.json(403, &json!({"error": "当前账号未获云端 AI 授权，请联系管理员开启或在本地自定义配置"}));
+                    }
+                    res(eng.ai.complete(&body))
+                }
                 Err(rep) => rep,
             }
         }

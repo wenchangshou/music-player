@@ -4,7 +4,7 @@
       <div>
         <h2>用户与权限管理</h2>
         <p>
-          支持按账号细化权限：独立控制云端媒体访问授权、下载云端资源授权（手机/APK 免配置、自动继承），以及可见网络流媒体源（TIDAL / Qobuz / 网易云），修改后实时生效。
+          支持按账号细化权限：独立控制云端媒体授权、下载云端资源授权、云端 AI 调用授权（手机端也支持单独自定义自己的 AI 配置），以及可见网络流媒体源（TIDAL / Qobuz / 网易云），修改后实时生效。
         </p>
       </div>
       <n-button secondary :loading="loading" @click="loadUsers">刷新</n-button>
@@ -38,6 +38,7 @@
           <span style="font-size: 12.5px; opacity: 0.72">初始前台权限：</span>
           <n-checkbox v-model:checked="newPerms.allowCloudLibrary">云端媒体</n-checkbox>
           <n-checkbox v-model:checked="newPerms.allowDownload">下载云端资源</n-checkbox>
+          <n-checkbox v-model:checked="newPerms.allowAi">云端 AI</n-checkbox>
           <n-divider vertical />
           <span style="font-size: 12.5px; opacity: 0.72">可见网络源：</span>
           <n-checkbox v-model:checked="newPerms.allowTidal">TIDAL</n-checkbox>
@@ -121,6 +122,7 @@ const newPerms = reactive<UserPermissions>({
   allowQobuz: false,
   allowNetease: false,
   allowCloudLibrary: false,
+  allowAi: false,
 });
 
 function onNewRoleChange(role: "user" | "admin") {
@@ -130,12 +132,14 @@ function onNewRoleChange(role: "user" | "admin") {
     newPerms.allowQobuz = true;
     newPerms.allowNetease = true;
     newPerms.allowCloudLibrary = true;
+    newPerms.allowAi = true;
   } else {
     newPerms.allowDownload = false;
     newPerms.allowTidal = false;
     newPerms.allowQobuz = false;
     newPerms.allowNetease = false;
     newPerms.allowCloudLibrary = false;
+    newPerms.allowAi = false;
   }
 }
 
@@ -204,6 +208,19 @@ const userColumns: DataTableColumns<UserDetailed> = [
         size: "small",
         "onUpdate:value": (val: boolean) =>
           updatePerm(row.username, { allowDownload: val }, val ? "已授权下载云端资源" : "已关闭下载云端资源"),
+      }),
+  },
+  {
+    title: "云端 AI 授权",
+    key: "allowAi",
+    width: 110,
+    render: (row) =>
+      h(NSwitch, {
+        value: row.role === "admin" || Boolean(row.permissions?.allowAi),
+        disabled: row.role === "admin",
+        size: "small",
+        "onUpdate:value": (val: boolean) =>
+          updatePerm(row.username, { allowAi: val }, val ? "已授权调用云端 AI" : "已收回云端 AI 授权"),
       }),
   },
   {

@@ -422,7 +422,7 @@ impl Engine {
             "sourcesCount": self.store.list_sources(true).iter().filter(|s| util::b(s, "enabled")).count(),
             "downloadsActive": self.downloads.has_active(), "downloadsRevision": self.downloads.revision().to_string(),
             "streamingStatus": self.hub.status_summary(),
-            "centralRelay": self.central.get().map(|c| c.status()).unwrap_or(Value::Null),
+            "centralRelay": if role == "admin" { self.central.get().map(|c| c.status()).unwrap_or(Value::Null) } else { Value::Null },
         });
         if slim {
             out["slim"] = json!(true);
@@ -620,6 +620,9 @@ impl Engine {
             if op == "ai-config" && util::b(body, "save") {
                 return util::fail(403, "仅管理员可修改 AI 大模型配置");
             }
+            if op == "ai" && !perm("allowAi") {
+                return util::fail(403, "当前账号未获云端 AI 授权，请联系管理员开启或在本地自定义配置");
+            }
             if op == "download" {
                 if !perm("allowDownload") {
                     return util::fail(403, "当前账号未获授权执行下载操作");
@@ -652,6 +655,9 @@ impl Engine {
                 }
                 if act.starts_with("netease-") && !perm("allowNetease") {
                     return util::fail(403, "当前账号未获授权访问网易云音乐网络源");
+                }
+                if (act == "lyrics-translate" || (act == "listening-guide" && util::b(body, "generate"))) && !perm("allowAi") {
+                    return util::fail(403, "当前账号未获云端 AI 授权，请联系管理员开启");
                 }
             }
         }
@@ -697,7 +703,27 @@ impl Engine {
             "streaming-auth" => return self.streaming_auth(body),
             "download" => return self.downloads.enqueue_request(body).map_err(bad),
             "downloads" => return self.downloads.handle_action(body).map_err(bad),
-            "ai-config" => return Ok(self.ai.handle_config(body)),
+            "ai-config" => {
+                let allowed = is_admin || perm("allowAi");
+                if !allowed {
+                    return Ok(json!({
+                        "configured": false,
+                        "allowed": false,
+                        "managed": true,
+                        "provider": "",
+                        "model": "",
+                        "hasKey": false,
+                    }));
+                }
+                let mut c = self.ai.handle_config(body);
+                c["allowed"] = json!(true);
+                if !is_admin {
+                    if let Some(m) = c.as_object_mut() {
+                        m.remove("endpoint");
+                    }
+                }
+                return Ok(c);
+            }
             "ai" => return self.ai.call(body),
             "client-sync" => return Ok(self.client_sync(body, skey, username)),
             "handoff" => return self.handoff(body, skey, username),
@@ -942,6 +968,7 @@ impl Engine {
                     return util::fail(400, "不能删除当前正在登录的账号");
                 }
                 self.auth.delete_user(&target)?;
+                self.relay.evict_user_devices(&target);
                 Ok(lists(json!({"ok": true})))
             }
             a => util::fail(400, format!("未知 web-users 操作: {a}")),
@@ -1234,8 +1261,33 @@ impl Engine {
                 }
                 return Ok(res);
             }
+            "classical-prefer" => {
+                let wk = util::st(body, "workKey");
+                let ak = util::st(body, "albumKey");
+                if wk.is_empty() {
+                    return util::fail(400, "缺少 workKey");
+                }
+                let raw = store.get_kv("classical_preferred_v1", "{}");
+                let mut map = match util::parse_json_or(&raw, json!({})) {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                if ak.is_empty() {
+                    map.remove(&wk);
+                } else {
+                    map.insert(wk.clone(), json!(ak));
+                }
+                store.set_kv("classical_preferred_v1", &util::to_json(&Value::Object(map)));
+                return Ok(json!({"ok": true, "workKey": wk, "albumKey": ak}));
+            }
             "classical" => {
-                let res = store.mirror.query_classical(DEVICE_ID, body).unwrap_or_else(|| json!({
+                let pref_raw = store.get_kv("classical_preferred_v1", "{}");
+                let pref_val = util::parse_json_or(&pref_raw, json!({}));
+                let mut cmd = body.clone();
+                if let Value::Object(ref mut m) = cmd {
+                    m.insert("_preferred".into(), pref_val);
+                }
+                let res = store.mirror.query_classical(DEVICE_ID, &cmd).unwrap_or_else(|| json!({
                     "stats": {"works": 0, "composers": 0, "performers": 0, "albums": 0, "tracks": 0},
                     "composers": [], "performers": [], "albums": [], "works": [], "shuffledTracks": [],
                 }));

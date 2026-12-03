@@ -65,6 +65,8 @@
     }, 15000);
     if (!res.key) throw new Error("登录失败，未收到会话密钥");
     key = res.key;
+    cloudSaveDevice("");
+    if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
     saveLanPair(key);
   }
 
@@ -73,6 +75,7 @@
     key = "";
     saveLanPair("");
     cloudSaveDevice("");
+    if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
     cloudRequireLogin();
     $("status").textContent = "已退出登录";
   }
@@ -85,8 +88,11 @@
     return `${Math.round(seconds / 86400)} 天前在线`;
   }
 
+  let cloudAccountUsername = "";
+
   async function cloudLoadDevices() {
     const res = await fetchJson("/api/devices", {}, 10000);
+    cloudAccountUsername = res.username || cloudAccountUsername;
     // 只列可遥控的终端（播放器手机 / 桌面端），不列其他网页会话。
     cloudDevices = (res.devices || []).filter(d => d.platform !== "web");
     return cloudDevices;
@@ -201,6 +207,13 @@
     if (saved) chooseCloudDevice(saved);
     else if (online.length === 1) chooseCloudDevice(online[0]);
     else {
+      // 上次记录的设备不属于当前登录用户（例如切换了账号）：统一页自动切回本浏览器播放。
+      cloudSaveDevice("");
+      if (unifiedPage && !devices.length) {
+        saveOutputTarget("browser");
+        location.reload();
+        return;
+      }
       $("status").textContent = "请选择要遥控的终端";
       if (unifiedPage) {
         cloudLock(false);

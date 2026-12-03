@@ -4,6 +4,7 @@ export interface UserPermissions {
   allowQobuz: boolean;
   allowNetease: boolean;
   allowCloudLibrary: boolean;
+  allowAi: boolean;
 }
 
 export interface BootstrapResponse {

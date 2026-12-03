@@ -41,6 +41,7 @@
     allowTidal: false,
     allowQobuz: false,
     allowNetease: false,
+    allowAi: false,
   };
   let prevPermsSig = "";
 
@@ -59,8 +60,9 @@
       allowTidal: Boolean(perms?.allowTidal),
       allowQobuz: Boolean(perms?.allowQobuz),
       allowNetease: Boolean(perms?.allowNetease),
+      allowAi: Boolean(perms?.allowAi),
     };
-    const sig = `${p.allowDownload}|${p.allowTidal}|${p.allowQobuz}|${p.allowNetease}`;
+    const sig = `${p.allowDownload}|${p.allowTidal}|${p.allowQobuz}|${p.allowNetease}|${p.allowAi}`;
     webAuthPerms = p;
 
     const root = document.documentElement;
@@ -68,6 +70,7 @@
     root.classList.toggle("perm-allow-tidal", p.allowTidal);
     root.classList.toggle("perm-allow-qobuz", p.allowQobuz);
     root.classList.toggle("perm-allow-netease", p.allowNetease);
+    root.classList.toggle("perm-allow-ai", p.allowAi);
 
     document.querySelectorAll('[data-lib="tidal-favorites"], [data-lib="tidal-collections"]').forEach(el => {
       el.hidden = !p.allowTidal;
@@ -1410,6 +1413,8 @@
     applyWebUserPermissions({});
     lastState = null;
     saveLanPair("");
+    try { localStorage.removeItem("tidal-central-device"); } catch {}
+    if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -1513,6 +1518,9 @@
           syncAdminConsoleEntry(Boolean(data.isAdmin));
           applyWebUserPermissions(data.permissions || {});
           saveLanPair(key);
+          try { localStorage.removeItem("tidal-central-device"); } catch {}
+          if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
+          if (typeof refreshAiStatus === "function") refreshAiStatus(true);
           if ($("accountPassword")) $("accountPassword").value = "";
           webSetLocked(false);
           toast(webNeedsSetup ? `管理员账号 ${webAuthUsername} 创建成功！` : `欢迎回来，${webAuthUsername}`, "i-check");

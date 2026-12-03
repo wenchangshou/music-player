@@ -385,3 +385,183 @@ fn local_lossy_track_serves_original_at_q1_without_ffmpeg() {
     assert!(hdr(&rep, "X-Audio-Transcode").is_empty());
     assert_eq!(reply_bytes(rep), b"FAKE-M4A");
 }
+
+#[test]
+fn cloud_ai_permission_gates_config_and_calls() {
+    let tmp = TempDir::new("ai-perms");
+    let st = make_state(&tmp);
+
+    let setup = serde_json::to_vec(&json!({"username": "admin", "password": "test-password-123", "name": "Admin"})).unwrap();
+    let (status, admin_login) = reply_json(route(&st, req(Method::POST, "/account/setup", &[], &[], &setup, "127.0.0.1")));
+    assert_eq!(status, 200);
+    let admin_hdr = format!("Bearer {}", admin_login["key"].as_str().unwrap());
+
+    // Admin configures global cloud AI
+    let cfg_body = serde_json::to_vec(&json!({
+        "provider": "deepseek",
+        "endpoint": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "apiKey": "sk-test-secret-key"
+    })).unwrap();
+    let (status, saved) = reply_json(route(
+        &st,
+        req(Method::POST, "/api/ai/config", &[], &[("authorization", &admin_hdr)], &cfg_body, "127.0.0.1"),
+    ));
+    assert_eq!(status, 200);
+    assert_eq!(saved["configured"], json!(true));
+    assert_eq!(saved["model"], json!("deepseek-chat"));
+
+    // Create regular user (allowAi defaults to false)
+    st.eng.auth.upsert_user("alice", "alice-pass-123", Some("user"), None).unwrap();
+    let login_body = serde_json::to_vec(&json!({"username": "alice", "password": "alice-pass-123", "name": "Web"})).unwrap();
+    let (status, alice_login) = reply_json(route(&st, req(Method::POST, "/account/login", &[], &[], &login_body, "127.0.0.1")));
+    assert_eq!(status, 200);
+    assert_eq!(alice_login["permissions"]["allowAi"], json!(false));
+    let alice_hdr = format!("Bearer {}", alice_login["key"].as_str().unwrap());
+
+    // Unauthorized user: /api/ai/config shows allowed=false, configured=false; /api/ai and /api/control op=ai return 403
+    let (status, cfg) = reply_json(route(&st, req(Method::GET, "/api/ai/config", &[], &[("authorization", &alice_hdr)], b"", "127.0.0.1")));
+    assert_eq!(status, 200);
+    assert_eq!(cfg["allowed"], json!(false));
+    assert_eq!(cfg["configured"], json!(false));
+    assert!(cfg.get("endpoint").is_none());
+
+    let chat_body = serde_json::to_vec(&json!({"messages": [{"role": "user", "content": "hi"}]})).unwrap();
+    let (status, _) = reply_json(route(&st, req(Method::POST, "/api/ai", &[], &[("authorization", &alice_hdr)], &chat_body, "127.0.0.1")));
+    assert_eq!(status, 403);
+
+    let ctrl_ai = serde_json::to_vec(&json!({"op": "ai", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+    let (status, _) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &alice_hdr)], &ctrl_ai, "127.0.0.1")));
+    assert_eq!(status, 403);
+
+    let (status, _) = reply_json(route(&st, req(Method::POST, "/api/ai/config", &[], &[("authorization", &alice_hdr)], &cfg_body, "127.0.0.1")));
+    assert_eq!(status, 403);
+
+    // Grant allowAi to alice
+    st.eng.auth.set_user_permissions("alice", &json!({"allowAi": true})).unwrap();
+    let (status, cfg) = reply_json(route(&st, req(Method::GET, "/api/ai/config", &[], &[("authorization", &alice_hdr)], b"", "127.0.0.1")));
+    assert_eq!(status, 200);
+    assert_eq!(cfg["allowed"], json!(true));
+    assert_eq!(cfg["configured"], json!(true));
+    assert_eq!(cfg["model"], json!("deepseek-chat"));
+    assert!(cfg.get("endpoint").is_none(), "non-admin should not receive admin AI endpoint URL");
+
+    // Passes auth check (empty messages yields 400 validation error rather than 403)
+    let bad_chat = serde_json::to_vec(&json!({"messages": []})).unwrap();
+    let (status, _) = reply_json(route(&st, req(Method::POST, "/api/ai", &[], &[("authorization", &alice_hdr)], &bad_chat, "127.0.0.1")));
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn relay_devices_and_artwork_strictly_isolated_per_user() {
+    let tmp = TempDir::new("relay-iso");
+    let st = make_state(&tmp);
+
+    let setup = serde_json::to_vec(&json!({"username": "admin", "password": "test-password-123", "name": "Admin"})).unwrap();
+    let (status, _) = reply_json(route(&st, req(Method::POST, "/account/setup", &[], &[], &setup, "127.0.0.1")));
+    assert_eq!(status, 200);
+
+    st.eng.auth.upsert_user("alice", "alice-pass-123", Some("user"), None).unwrap();
+    st.eng.auth.upsert_user("bob", "bob-pass-123", Some("user"), None).unwrap();
+
+    // Alice signs in on an Android phone
+    let dev_login = serde_json::to_vec(&json!({
+        "username": "alice",
+        "password": "alice-pass-123",
+        "platform": "android",
+        "name": "Alice Phone",
+        "device_uid": "and-alice-device-001"
+    })).unwrap();
+    let (status, alice_dev) = reply_json(route(&st, req(Method::POST, "/account/login", &[], &[], &dev_login, "127.0.0.1")));
+    assert_eq!(status, 200);
+    let alice_dev_id = alice_dev["id"].as_str().unwrap().to_string();
+    let alice_dev_hdr = format!("Bearer {}", alice_dev["key"].as_str().unwrap());
+
+    // Alice's phone polls with state and a tiny valid JPEG cover
+    // Minimal JPEG header bytes (FF D8 FF E0) base64 = "/9j/4A=="
+    let poll_body = serde_json::to_vec(&json!({
+        "state": {"playing": true, "nowPlaying": {"id": -10, "title": "Secret Song", "artist": "Alice Artist"}},
+        "artwork_key": "-10:1:4",
+        "artwork": {"key": "-10:1:4", "jpeg": "/9j/4A=="},
+        "wait": false
+    })).unwrap();
+    let (status, _) = reply_json(route(
+        &st,
+        req(
+            Method::POST,
+            "/device/poll",
+            &[],
+            &[("authorization", &alice_dev_hdr), ("x-device-id", &alice_dev_id)],
+            &poll_body,
+            "127.0.0.1",
+        ),
+    ));
+    assert_eq!(status, 200);
+
+    // Alice & Bob sign in on Web
+    let alice_web_login = serde_json::to_vec(&json!({"username": "alice", "password": "alice-pass-123", "name": "Alice Web"})).unwrap();
+    let (_, alice_web) = reply_json(route(&st, req(Method::POST, "/account/login", &[], &[], &alice_web_login, "127.0.0.1")));
+    let alice_web_hdr = format!("Bearer {}", alice_web["key"].as_str().unwrap());
+
+    let bob_web_login = serde_json::to_vec(&json!({"username": "bob", "password": "bob-pass-123", "name": "Bob Web"})).unwrap();
+    let (_, bob_web) = reply_json(route(&st, req(Method::POST, "/account/login", &[], &[], &bob_web_login, "127.0.0.1")));
+    let bob_web_hdr = format!("Bearer {}", bob_web["key"].as_str().unwrap());
+
+    // Alice sees her own device and can read its state + cover artwork
+    let (status, devs) = reply_json(route(&st, req(Method::GET, "/api/devices", &[], &[("authorization", &alice_web_hdr)], b"", "127.0.0.1")));
+    assert_eq!(status, 200);
+    assert_eq!(devs["username"], json!("alice"));
+    assert_eq!(devs["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(devs["devices"][0]["id"], json!(alice_dev_id));
+    let cover_path = devs["devices"][0]["nowPlaying"]["cover"].as_str().unwrap().to_string();
+    assert!(cover_path.starts_with("/artwork/r/"));
+
+    let (status, state) = reply_json(route(
+        &st,
+        req(Method::GET, "/api/state", &[("device", &alice_dev_id)], &[("authorization", &alice_web_hdr)], b"", "127.0.0.1"),
+    ));
+    assert_eq!(status, 200);
+    assert_eq!(state["playing"], json!(true));
+
+    let rep = route(&st, req(Method::GET, &cover_path, &[], &[("authorization", &alice_web_hdr)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 200);
+
+    // Bob MUST NOT see Alice's device, state, control, receipt, or cover artwork
+    let (status, bob_devs) = reply_json(route(&st, req(Method::GET, "/api/devices", &[], &[("authorization", &bob_web_hdr)], b"", "127.0.0.1")));
+    assert_eq!(status, 200);
+    assert_eq!(bob_devs["username"], json!("bob"));
+    assert_eq!(bob_devs["devices"].as_array().unwrap().len(), 0);
+
+    let (status, _) = reply_json(route(
+        &st,
+        req(Method::GET, "/api/state", &[("device", &alice_dev_id)], &[("authorization", &bob_web_hdr)], b"", "127.0.0.1"),
+    ));
+    assert_eq!(status, 404);
+
+    let toggle = serde_json::to_vec(&json!({"op": "toggle"})).unwrap();
+    let (status, _) = reply_json(route(
+        &st,
+        req(Method::POST, "/api/control", &[("device", &alice_dev_id)], &[("authorization", &bob_web_hdr)], &toggle, "127.0.0.1"),
+    ));
+    assert_eq!(status, 404);
+
+    let (status, _) = reply_json(route(
+        &st,
+        req(Method::GET, "/api/receipt", &[("device", &alice_dev_id), ("command", "abc")], &[("authorization", &bob_web_hdr)], b"", "127.0.0.1"),
+    ));
+    assert_eq!(status, 404);
+
+    let rep = route(&st, req(Method::GET, &cover_path, &[], &[("authorization", &bob_web_hdr)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 404);
+
+    // When Alice's phone logs out, device and artwork are immediately evicted
+    let (status, _) = reply_json(route(&st, req(Method::POST, "/account/logout", &[], &[("authorization", &alice_dev_hdr)], b"{}", "127.0.0.1")));
+    assert_eq!(status, 200);
+
+    let (status, devs_after) = reply_json(route(&st, req(Method::GET, "/api/devices", &[], &[("authorization", &alice_web_hdr)], b"", "127.0.0.1")));
+    assert_eq!(status, 200);
+    assert_eq!(devs_after["devices"].as_array().unwrap().len(), 0);
+
+    let rep = route(&st, req(Method::GET, &cover_path, &[], &[("authorization", &alice_web_hdr)], b"", "127.0.0.1"));
+    assert_eq!(rep.status, 404);
+}

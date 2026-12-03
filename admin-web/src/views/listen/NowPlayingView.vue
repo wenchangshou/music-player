@@ -107,7 +107,7 @@
             {{ player.showTranslation ? "译文: 开" : "译文: 关" }}
           </n-button>
           <n-button
-            v-if="!player.guideMode && player.lyricsLines.length"
+            v-if="!player.guideMode && player.lyricsLines.length && (adminStore.isAdmin || adminStore.permissions.allowAi)"
             size="tiny"
             round
             secondary
@@ -189,9 +189,11 @@ import { useRouter } from "vue-router";
 import { NButton, NEmpty, NIcon, NInput, NModal, NSlider, NSpace, NTag, useMessage } from "naive-ui";
 import { PauseOutline, PlayOutline, PlaySkipBackOutline, PlaySkipForwardOutline } from "@vicons/ionicons5";
 import { callControl } from "../../api/client";
+import { useAdminStore } from "../../stores/admin";
 import { artworkUrl, usePlayerStore } from "../../stores/player";
 import { fmtAudioSpec, fmtTrackTime } from "../../utils/format";
 
+const adminStore = useAdminStore();
 const player = usePlayerStore();
 const router = useRouter();
 const message = useMessage();

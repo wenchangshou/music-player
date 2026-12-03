@@ -702,6 +702,7 @@ impl Engine {
                     return util::fail(400, "缺少会话 ID");
                 }
                 let ok = self.auth.revoke_session(&sid);
+                self.relay.evict_device(&sid);
                 self.logs.add("INFO", "auth", &format!("撤销会话 {}…", util::clip(&sid, 8)), current_user);
                 Ok(json!({"ok": ok, "sessions": self.auth.list_sessions(), "users": self.auth.list_users_detailed()}))
             }
@@ -722,6 +723,9 @@ impl Engine {
                     return util::fail(400, "不能停用当前正在登录的管理员账号");
                 }
                 let eff = self.auth.set_user_disabled(&target, disabled)?;
+                if eff {
+                    self.relay.evict_user_devices(&target);
+                }
                 self.logs.add(if eff { "WARN" } else { "INFO" }, "auth", &format!("{}用户 {target}", if eff { "停用" } else { "启用" }), current_user);
                 Ok(json!({"ok": true, "username": target, "disabled": eff, "users": self.auth.list_users_detailed(), "sessions": self.auth.list_sessions()}))
             }
