@@ -236,6 +236,46 @@ public class ClassicalMetaTest {
         }
     }
 
+    @Test
+    public void editorialComposerProfileAndCatalogueHelpers() {
+        ClassicalMeta.ComposerProfile bach = ClassicalMeta.composerProfile("bach", "巴赫 · J.S. Bach");
+        assertEquals("巴赫", bach.primaryName);
+        assertEquals("J.S. Bach", bach.secondaryName);
+        assertEquals(ClassicalMeta.ERA_BAROQUE, bach.era);
+        assertEquals("1685–1750", bach.years);
+        assertEquals("巴洛克 · 1685–1750", bach.eraAndYears());
+
+        ClassicalMeta.ComposerProfile gorecki = ClassicalMeta.composerProfile("gorecki", "Henryk Górecki");
+        assertEquals("Henryk Górecki", gorecki.primaryName);
+        assertEquals("", gorecki.secondaryName);
+        assertEquals(ClassicalMeta.ERA_MODERN, gorecki.era);
+
+        ClassicalMeta.ComposerProfile unknown = ClassicalMeta.composerProfile("unknown_composer_xyz", "Unknown Master");
+        assertEquals("Unknown Master", unknown.primaryName);
+        assertEquals("", unknown.era);
+
+        assertEquals("交响曲", ClassicalMeta.classifyWorkForm("降E大调第3号交响曲“英雄”，Op. 55"));
+        assertEquals("协奏曲", ClassicalMeta.classifyWorkForm("Piano Concerto No. 5 in E-Flat Major, Op. 73"));
+        assertEquals("宗教与合唱", ClassicalMeta.classifyWorkForm("b小调弥撒，BWV 232"));
+        assertEquals("独奏与组曲", ClassicalMeta.classifyWorkForm("哥德堡变奏曲，BWV 988"));
+
+        assertEquals("BWV 988", ClassicalMeta.extractCatalogueCode("Goldberg Variations, bwv988"));
+        assertEquals("Op. 67", ClassicalMeta.extractCatalogueCode("Symphony No. 5 in C Minor, op.67"));
+        assertEquals("K. 626", ClassicalMeta.extractCatalogueCode("Requiem KV 626"));
+        assertEquals("", ClassicalMeta.extractCatalogueCode("Lerchenmusik: Recitatives and Ariosos"));
+
+        assertEquals("I", ClassicalMeta.romanMovement(1));
+        assertEquals("IV", ClassicalMeta.romanMovement(4));
+        assertEquals("XIV", ClassicalMeta.romanMovement(14));
+        assertEquals("32", ClassicalMeta.romanMovement(32));
+
+        ClassicalMeta.PerformanceEntry p1 = new ClassicalMeta.PerformanceEntry("a", "Alb1", "Glenn Gould / Sony", "1955", "Sony", 1, 2340);
+        ClassicalMeta.PerformanceEntry p2 = new ClassicalMeta.PerformanceEntry("b", "Alb2", "Glenn Gould", "1981", "Sony", 1, 3060);
+        assertEquals("39–51 分钟", ClassicalMeta.durationRangeLabel(java.util.Arrays.asList(p1, p2)));
+        assertEquals("39 分钟", ClassicalMeta.durationRangeLabel(java.util.Collections.singletonList(p1)));
+        assertEquals("1955 · Glenn Gould", ClassicalMeta.shortPerformerLabel(p1, 1));
+    }
+
     private static ClassicalMeta.WorkEntry workNamed(ClassicalMeta.Catalogue cat, String needle) {
         for (ClassicalMeta.WorkEntry work : cat.works) {
             if (work.title.contains(needle)) return work;

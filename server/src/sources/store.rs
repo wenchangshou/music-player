@@ -135,6 +135,7 @@ pub struct Store {
     pub data_dir: PathBuf,
     pub mirror: Arc<LibraryMirror>,
     conn: Mutex<Connection>,
+    readers: util::SqliteReadPool,
     drivers: Mutex<HashMap<String, Arc<dyn Driver>>>,
     art_sems: Mutex<HashMap<String, Arc<Semaphore>>>,
     art_inflight: Mutex<HashMap<String, Event>>,
@@ -143,6 +144,7 @@ pub struct Store {
     scan_lock: Mutex<()>,
     mirror_sync_lock: Mutex<()>,
     scan_active: AtomicBool,
+    art_warming: AtomicBool,
     pub scan_status: Mutex<Map<String, Value>>,
     pub files_revision: AtomicI64,
 }
@@ -213,10 +215,11 @@ impl Store {
     pub fn open(data_dir: &Path) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
         let mirror = Arc::new(LibraryMirror::open_with(&data_dir.join("library_mirror.sqlite3"), Some(&data_dir.join("mirror_artwork")))?);
-        let conn = Connection::open(data_dir.join("web_player.sqlite3"))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let db_path = data_dir.join("web_player.sqlite3");
+        let conn = Connection::open(&db_path)?;
+        util::tune_sqlite_writer(&conn, 4000);
         conn.execute_batch(SCHEMA)?;
+        let readers = util::SqliteReadPool::open(&db_path, 4, 2000)?;
         let mut status = Map::new();
         for (k, v) in [
             ("active", json!(false)),
@@ -234,6 +237,7 @@ impl Store {
             data_dir: data_dir.to_path_buf(),
             mirror,
             conn: Mutex::new(conn),
+            readers,
             drivers: Mutex::new(HashMap::new()),
             art_sems: Mutex::new(HashMap::new()),
             art_inflight: Mutex::new(HashMap::new()),
@@ -242,10 +246,12 @@ impl Store {
             scan_lock: Mutex::new(()),
             mirror_sync_lock: Mutex::new(()),
             scan_active: AtomicBool::new(false),
+            art_warming: AtomicBool::new(false),
             scan_status: Mutex::new(status),
             files_revision: AtomicI64::new(util::now_secs()),
         });
         store.sync_mirror_from_db();
+        store.spawn_artwork_warmer();
         Ok(store)
     }
 
@@ -253,10 +259,19 @@ impl Store {
         self.conn.lock()
     }
 
+    pub fn read_db(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.readers.get()
+    }
+
+    pub fn checkpoint_wal(&self) -> (i64, i64, i64) {
+        let db = self.db();
+        util::checkpoint_sqlite_wal(&db)
+    }
+
     // ------------------------------------------------------------------ kv
 
     pub fn get_kv(&self, key: &str, default: &str) -> String {
-        self.db()
+        self.read_db()
             .query_row("SELECT value FROM kv_store WHERE key = ?", [key], |r| r.get(0))
             .optional()
             .ok()
@@ -366,7 +381,7 @@ impl Store {
 
     fn lookup_seed(&self, file_name: &str, file_size: i64) -> Option<Map<String, Value>> {
         let fl = file_name.to_lowercase();
-        let db = self.db();
+        let db = self.read_db();
         if file_size > 0 {
             let r: Option<String> = db
                 .query_row("SELECT meta_json FROM tag_seed_cache WHERE file_name_lower = ? AND file_size = ?", params![fl, file_size], |r| r.get(0))
@@ -387,7 +402,7 @@ impl Store {
     // ------------------------------------------------------------------ sources
 
     pub fn list_sources(&self, redact: bool) -> Vec<Value> {
-        let db = self.db();
+        let db = self.read_db();
         let mut st = match db.prepare("SELECT * FROM sources ORDER BY rowid ASC") {
             Ok(s) => s,
             Err(_) => return vec![],
@@ -419,7 +434,7 @@ impl Store {
     }
 
     pub fn get_source_raw(&self, id: &str) -> Option<SourceRaw> {
-        self.db().query_row("SELECT * FROM sources WHERE id = ?", [id], source_from_row).optional().ok().flatten()
+        self.read_db().query_row("SELECT * FROM sources WHERE id = ?", [id], source_from_row).optional().ok().flatten()
     }
 
     pub fn get_driver(&self, source_id: &str) -> ApiResult<Arc<dyn Driver>> {
@@ -629,7 +644,7 @@ impl Store {
             ("updatedAt", json!(util::now_secs())),
         ]);
         let existing: HashMap<i64, (String, i64, i64, String)> = {
-            let db = self.db();
+            let db = self.read_db();
             let mut st = db.prepare("SELECT id, fingerprint, tags_enriched, favorite, meta_json FROM source_tracks WHERE source_id = ?")?;
             let rows = st.query_map([source_id], |r| Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?;
             rows.flatten().collect()
@@ -847,7 +862,7 @@ impl Store {
     pub fn sync_mirror_from_db(&self) {
         let _g = self.mirror_sync_lock.lock();
         let (rows, pl_rows): (Vec<(i64, i64, String, String, String)>, Vec<(String, String)>) = {
-            let db = self.db();
+            let db = self.read_db();
             let rows = db
                 .prepare(
                     "SELECT st.id, st.favorite, st.lrc_rel_path, st.meta_json, s.library_type FROM source_tracks st
@@ -890,7 +905,7 @@ impl Store {
     // ------------------------------------------------------------------ track lookup
 
     pub fn get_track_record(&self, track_id: i64) -> Option<TrackRecord> {
-        self.db()
+        self.read_db()
             .query_row(
                 "SELECT st.*, s.kind AS source_kind, s.name AS source_name, s.library_type, s.rate_limited
                  FROM source_tracks st JOIN sources s ON s.id = st.source_id WHERE st.id = ?",
@@ -996,7 +1011,7 @@ impl Store {
         }
         let mut events: Vec<Ev> = Vec::new();
         {
-            let db = self.db();
+            let db = self.read_db();
             let mut sql = "SELECT track_id, title, artist, composer, album, duration_ms, played_ms, sample_rate, bit_depth, fmt, played_at FROM play_events".to_string();
             let mut where_: Vec<&str> = Vec::new();
             let mut ps: Vec<rusqlite::types::Value> = Vec::new();
@@ -1393,7 +1408,7 @@ impl Store {
         let mut cands = Vec::new();
         {
             let mut inflight = self.enrich_inflight.lock();
-            let db = self.db();
+            let db = self.read_db();
             for tid in track_ids.iter().take(24) {
                 if inflight.contains(tid) {
                     continue;
@@ -1478,6 +1493,26 @@ impl Store {
         jpeg
     }
 
+    pub fn spawn_artwork_warmer(self: &Arc<Self>) {
+        if self.art_warming.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return;
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            // Brief startup delay so initial mirror warm & HTTP ready happen first.
+            std::thread::sleep(Duration::from_secs(3));
+            let pending = me.mirror.pending_artwork_tokens(DEVICE_ID);
+            for tok in pending.into_iter().take(400) {
+                while me.active_streams.load(Ordering::Relaxed) > 0 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                let _ = me.fetch_artwork_by_token(&tok);
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            me.art_warming.store(false, Ordering::SeqCst);
+        });
+    }
+
     pub fn fetch_artwork_by_track(&self, track_id: i64) -> Option<Vec<u8>> {
         if let Some(e) = self.mirror.load(DEVICE_ID) {
             if let Some(t) = e.track(track_id) {
@@ -1499,7 +1534,7 @@ impl Store {
                 }
             }
         }
-        if probe::ext_of(&rec.file_name) == ".flac" && rec.cover_rel_path.is_empty() {
+        if probe::ext_of(&rec.file_name) == ".flac" {
             if let Ok(head) = drv.read_range(&rec.rel_path, 0, 524_288) {
                 if let Some(pic) = probe::extract_flac_picture(&head) {
                     return resize_cover_jpeg(&pic, 540);
@@ -1705,7 +1740,7 @@ impl Store {
         }
         let entries = drv.list_dir(&rel).map_err(|e| ApiError::new(502, e.to_string()))?;
         let track_map: HashMap<String, i64> = {
-            let db = self.db();
+            let db = self.read_db();
             let pat = if rel.is_empty() { "%".to_string() } else { format!("{rel}/%") };
             db.prepare("SELECT id, rel_path FROM source_tracks WHERE source_id = ? AND rel_path LIKE ?")
                 .and_then(|mut s| s.query_map(params![source_id, pat], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(0)?))).map(|it| it.flatten().collect()))
@@ -1728,7 +1763,7 @@ impl Store {
 
     /// All enabled tracks (id, record) for admin listings.
     pub fn all_records(&self) -> Vec<TrackRecord> {
-        self.db()
+        self.read_db()
             .prepare(
                 "SELECT st.*, s.kind AS source_kind, s.name AS source_name, s.library_type, s.rate_limited
                  FROM source_tracks st JOIN sources s ON s.id = st.source_id ORDER BY s.rowid ASC, st.ord ASC",

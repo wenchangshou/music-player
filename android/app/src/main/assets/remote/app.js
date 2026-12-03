@@ -361,7 +361,7 @@
   ]);
   const MUTATING_LIBRARY_ACTIONS = new Set([
     "create", "delete", "playlist-add", "playlist-remove",
-    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill"
+    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-bookmarks"
   ]);
 
   const remoteCacheMem = new Map();
@@ -582,7 +582,7 @@
       const action = fields.action || "";
       if (LOCAL_READ_LIBRARY_ACTIONS.has(action)) {
         if (!filesRev) return null;
-        const libPrefix = action === "classical" ? "classical-v18|" : (fields.category === 1 ? "album-v6|" : "");
+        const libPrefix = action === "classical" ? "classical-v22|" : (fields.category === 1 ? "album-v6|" : "");
         return { ns, group: "files", rev: filesRev, ttl: 0, key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}` };
       }
       if (action === "listening-guide" && !fields.generate && !fields.job) {
@@ -625,6 +625,9 @@
       const action = fields.action || "";
       if (MUTATING_LIBRARY_ACTIONS.has(action) || (action === "listening-guide" && fields.generate)) {
         invalidateRemoteCacheGroup("files");
+        if (action === "classical-prefer" || action === "classical-bookmarks") {
+          remoteCacheMem.clear();
+        }
       }
       if (action === "tidal-favorite") {
         invalidateRemoteCacheGroup("online");
@@ -830,6 +833,21 @@
         if (typeof classicalWebState !== "undefined" && classicalWebState.tab && classicalWebState.tab !== "composers") {
           p.set("sub", classicalWebState.tab);
         }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.era) {
+          p.set("era", classicalWebState.era);
+        }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.form) {
+          p.set("form", classicalWebState.form);
+        }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.label) {
+          p.set("label", classicalWebState.label);
+        }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.hiRes) {
+          p.set("hires", "1");
+        }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.multiOnly) {
+          p.set("multi", "1");
+        }
       } else {
         if (localSubCat && localSubCat !== "songs") p.set("sub", localSubCat);
         if (currentPlaylist) p.set("playlist", currentPlaylist);
@@ -906,6 +924,13 @@
       if (tab === "classical") {
         if (typeof classicalWebState !== "undefined" && ["composers", "albums", "works", "performers"].includes(sub)) {
           classicalWebState.tab = sub;
+        }
+        if (typeof classicalWebState !== "undefined") {
+          classicalWebState.era = params.get("era") || "";
+          classicalWebState.form = params.get("form") || "";
+          classicalWebState.label = params.get("label") || "";
+          classicalWebState.hiRes = params.get("hires") === "1";
+          classicalWebState.multiOnly = params.get("multi") === "1";
         }
       } else {
         localSubCat = sub || "songs";
@@ -1082,7 +1107,7 @@
         showView("library");
       } else if (target === "classical") {
         libraryTab = "classical";
-        classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "" };
+        classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "", era: "", form: "", label: "", hiRes: false, multiOnly: false, focusOpen: false };
         detailStack = [];
         currentCollection = null;
         $("librarySearchInput").value = "";
@@ -2743,15 +2768,73 @@
       });
       frag.appendChild(prevLi);
     }
+    const workKeyOf = item => {
+      if (!item) return "";
+      const w = String(item.workTitle || item.work || "").trim();
+      return w;
+    };
+
+    // Detect contiguous multi-movement / classical work runs for Roon-style queue grouping
+    const groupInfo = new Array(queue.length).fill(null);
+    let hasClassicalWork = false;
+    for (let i = 0; i < queue.length; ) {
+      const wName = workKeyOf(queue[i]);
+      if (!wName) {
+        i++;
+        continue;
+      }
+      let j = i + 1;
+      while (j < queue.length && workKeyOf(queue[j]) === wName) j++;
+      const runLen = j - i;
+      const isWorkGroup = runLen >= 2 || Boolean(queue[i].classical || queue[i].workTitle || queue[i].part || queue[i].movementLabel);
+      if (isWorkGroup) {
+        hasClassicalWork = true;
+        const activeInRun = currentIndex >= i && currentIndex < j;
+        for (let k = i; k < j; k++) {
+          groupInfo[k] = {
+            isHead: k === i,
+            workName: wName,
+            composer: (queue[i].composer || "").split(" · ")[0],
+            count: runLen,
+            active: activeInRun,
+            indented: runLen >= 2
+          };
+        }
+      }
+      i = j;
+    }
+
+    if (list === $("queueList") && $("btnNextWork")) {
+      $("btnNextWork").hidden = !hasClassicalWork || queue.length === 0;
+    }
+
     queue.forEach((item, index) => {
       const realIndex = queueOffset + index;
+      const gi = groupInfo[index];
+      if (gi && gi.isHead) {
+        const headLi = document.createElement("li");
+        headLi.className = "queue-work-group-head" + (gi.active ? " active" : "");
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "queue-work-group-title";
+        titleSpan.textContent = gi.workName;
+        titleSpan.title = gi.composer ? `${gi.composer} · ${gi.workName}` : gi.workName;
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "queue-work-group-meta";
+        metaSpan.textContent = [gi.composer, gi.count > 1 ? `${gi.count} 乐章` : ""].filter(Boolean).join(" · ");
+        headLi.append(titleSpan, metaSpan);
+        frag.appendChild(headLi);
+      }
+
       const li = document.createElement("li");
-      li.className = `track-row ${index === currentIndex ? "active" : ""}`;
+      li.className = `track-row ${index === currentIndex ? "active" : ""}${gi && gi.indented ? " queue-movement-row" : ""}`;
       const isFsQueue = list === $("fsQueueList");
       const cover = getArtworkUrl(item, 160);
       const numCell = (isFsQueue && index === currentIndex)
         ? `<div class="track-num" aria-label="正在播放"><span class="fs-eq-bars"><i></i><i></i><i></i></span></div>`
         : `<div class="track-num" aria-label="队列第 ${realIndex + 1} 首">${realIndex + 1}</div>`;
+      const displayTitle = (gi && (item.movementLabel || item.part))
+        ? (item.movementLabel || item.part)
+        : (item.title || "");
       const subText = isFsQueue && item.album
         ? `${item.artist || "未知艺人"} · ${item.album}`
         : (item.artist || "未知艺人");
@@ -2761,7 +2844,7 @@
           <img alt="" loading="lazy">
         </div>
         <div class="track-info">
-          <div class="track-title">${escapeHtml(item.title || "")}</div>
+          <div class="track-title">${escapeHtml(displayTitle)}</div>
           <div class="track-subtitle">${escapeHtml(subText)}</div>
         </div>
         ${(!isFsQueue && index === currentIndex) ? `<div class="eq-wave"><span></span><span></span><span></span></div>` : ""}
@@ -2823,15 +2906,199 @@
     toast("已清空后续队列");
   });
 
+  // Skip directly to the next complete work in queue (or invoke Classical Radio when at the last work)
+  if ($("btnNextWork")) {
+    $("btnNextWork").addEventListener("click", async () => {
+      const q = lastState?.queue || [];
+      const curIdx = Number(lastState?.index ?? -1);
+      const offset = Number(lastState?.queueOffset || 0);
+      const curItem = curIdx >= 0 && curIdx < q.length ? q[curIdx] : null;
+      const curWork = String(curItem?.workTitle || curItem?.work || "").trim();
+      let targetLocal = -1;
+      for (let i = Math.max(0, curIdx + 1); i < q.length; i++) {
+        const w = String(q[i]?.workTitle || q[i]?.work || "").trim();
+        if (!curWork || w !== curWork) {
+          targetLocal = i;
+          break;
+        }
+      }
+      if (targetLocal >= 0) {
+        const curRev = lastState ? (lastState.revision ?? lastState.queueRevision) : null;
+        try {
+          const res = await call("play", curRev != null ? { index: offset + targetLocal, revision: curRev } : { index: offset + targetLocal });
+          if (res && (res.slim || res.queue)) renderPlayback(res);
+          const targetWork = String(q[targetLocal]?.workTitle || q[targetLocal]?.work || q[targetLocal]?.title || "").trim();
+          toast(`切换至下一部作品：${targetWork}`);
+        } catch (err) {
+          toast(`切换失败：${err.message}`, "i-trash");
+        }
+        return;
+      }
+      // Already on the last work in queue -> Classical Radio picks & starts the next complete work
+      try {
+        const res = await call("library", { action: "classical-radio", play: true });
+        if (res?.state) renderPlayback(res.state);
+        toast(`📻 古典电台续播：${[res.composer?.split(" · ")[0], res.workTitle].filter(Boolean).join(" · ")}`, "i-sparkles");
+      } catch (err) {
+        toast(`古典电台续播失败：${err.message}`, "i-trash");
+      }
+    });
+  }
+
+  // Roon-Style Signal Path Modal
+  function openSignalPathModal() {
+    const modal = $("signalPathModal");
+    if (!modal) return;
+    const state = lastState || {};
+    const track = state.nowPlaying || (typeof loadedWebTrackObj !== "undefined" ? loadedWebTrackObj : null) || state.queue?.[state.index];
+    if (!track) {
+      toast("当前没有正在播放的曲目");
+      return;
+    }
+    const fmt = (track.audioFormat || "").toUpperCase() || (track.lossless ? "FLAC" : "STREAM");
+    const isDsd = fmt === "DSF" || fmt === "DFF" || fmt.includes("DSD");
+    const bit = Number(track.bitDepth || 0);
+    const sr = Number(track.sampleRate || 0);
+    const br = Number(track.bitrate || 0);
+    const isLossless = Boolean(track.lossless || isDsd || fmt === "FLAC" || fmt === "ALAC" || fmt === "WAV" || fmt === "APE" || fmt === "WV");
+    const peqOn = Boolean(typeof peqProfile !== "undefined" && peqProfile?.enabled);
+    const rgInfo = typeof computeReplayGainInfo === "function" ? computeReplayGainInfo(track) : { active: false, db: null };
+    const rgOn = Boolean(typeof replayGainMode !== "undefined" && replayGainMode !== "off" && rgInfo.active);
+    const dspActive = peqOn || rgOn;
+
+    const grade = !isLossless ? "highquality" : (dspActive ? "enhanced" : "lossless");
+    const gradeTitle = grade === "lossless" ? "无损直通" : (grade === "enhanced" ? "无损增强（DSP）" : "高质流媒体");
+    const gradeSub = grade === "lossless"
+      ? "Lossless Signal Path · 未经有损重采样"
+      : (grade === "enhanced" ? "Enhanced Signal Path · 64-bit WebAudio DSP" : "High Quality Stream");
+
+    $("spGradeDot").className = `signal-dot ${grade}`;
+    $("spGradeTitle").textContent = gradeTitle;
+    $("spGradeSub").textContent = gradeSub;
+
+    const srLabel = sr >= 1000 ? `${(sr / 1000).toFixed(sr % 1000 === 0 ? 0 : 1)} kHz` : (sr > 0 ? `${sr} Hz` : "");
+    const specParts = [
+      fmt,
+      bit > 0 ? `${bit}-bit` : "",
+      srLabel,
+      br > 0 ? `${br} kbps` : ""
+    ].filter(Boolean);
+    const sourceDetail = [
+      specParts.join(" · ") || track.audioSummary || track.audioBadge || "标准音频流",
+      track.label ? `厂牌：${track.label}` : "",
+      track.source ? `音源：${track.source}` : ""
+    ].filter(Boolean).join(" | ");
+
+    const nodes = [
+      {
+        cls: isLossless ? "lossless" : "highquality",
+        title: "源介质（Source）",
+        detail: sourceDetail
+      },
+      {
+        cls: isLossless ? "lossless" : "highquality",
+        title: "服务端传输（Listening Room Engine）",
+        detail: [
+          isLossless ? "HTTP Range 无损直通流" : "自适应流媒体传输",
+          (typeof gaplessEnabled !== "undefined" && gaplessEnabled) ? "双缓冲无缝衔接（Gapless 已开）" : "常规缓冲切换"
+        ].join(" · ")
+      }
+    ];
+
+    if (peqOn) {
+      const presetName = typeof peqFindPresetName === "function" ? (peqFindPresetName(peqProfile.presetId) || "自定义") : "已开启";
+      const activeBands = (peqProfile.bands || []).filter(b => Math.abs(Number(b.gainDb || 0)) >= 0.05).length;
+      nodes.push({
+        cls: "enhanced",
+        title: "10 段参数均衡器（PEQ）",
+        detail: `预设：${presetName} · ${activeBands} 个生效频段 · 前级 ${Number(peqProfile.preampDb || 0).toFixed(1)} dB`
+      });
+    }
+    if (rgOn) {
+      const modeName = replayGainMode === "album" ? "专辑模式" : "单曲模式";
+      nodes.push({
+        cls: "enhanced",
+        title: "响度均衡（ReplayGain）",
+        detail: `${modeName} · 实时增益 ${rgInfo.db > 0 ? "+" : ""}${rgInfo.db} dB（防削波保护）`
+      });
+    }
+    if (!dspActive) {
+      nodes.push({
+        cls: isLossless ? "lossless" : "highquality",
+        title: "音频 DSP 引擎",
+        detail: "Bypass · PEQ 与响度均衡已旁路直通"
+      });
+    }
+
+    const ctxRate = (typeof peqAudioCtx !== "undefined" && peqAudioCtx && peqAudioCtx.sampleRate)
+      ? `${(peqAudioCtx.sampleRate / 1000).toFixed(peqAudioCtx.sampleRate % 1000 === 0 ? 0 : 1)} kHz`
+      : "";
+    nodes.push({
+      cls: grade,
+      title: webPlayerMode ? "Web 播放端输出（Browser Audio）" : "远端播放器输出",
+      detail: [
+        webPlayerMode ? (ctxRate ? `WebAudio 引擎 · 输出采样率 ${ctxRate}` : "原生 HTML5 无损音频管线") : "设备原生硬解输出",
+        state.playing ? "正在播放" : "已暂停"
+      ].join(" · ")
+    });
+
+    const host = $("spNodes");
+    host.replaceChildren();
+    nodes.forEach(n => {
+      const el = document.createElement("div");
+      el.className = "signal-node";
+      el.innerHTML = `
+        <div class="signal-node-rail">
+          <span class="signal-node-pin ${n.cls}"></span>
+          <span class="signal-node-line"></span>
+        </div>
+        <div>
+          <div class="signal-node-title">${escapeHtml(n.title)}</div>
+          <div class="signal-node-detail">${escapeHtml(n.detail)}</div>
+        </div>
+      `;
+      host.appendChild(el);
+    });
+    modal.hidden = false;
+  }
+
+  ["miniQualityTag", "qualityBadge"].forEach(id => {
+    const el = $(id);
+    if (el) {
+      el.title = "点击查看 Signal Path 音频信号路径";
+      el.addEventListener("click", e => {
+        e.stopPropagation();
+        openSignalPathModal();
+      });
+    }
+  });
+  if ($("btnCloseSignalPath")) {
+    $("btnCloseSignalPath").addEventListener("click", () => { $("signalPathModal").hidden = true; });
+  }
+  if ($("signalPathModal")) {
+    $("signalPathModal").addEventListener("click", e => {
+      if (e.target === $("signalPathModal")) $("signalPathModal").hidden = true;
+    });
+  }
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && $("signalPathModal") && !$("signalPathModal").hidden) {
+      $("signalPathModal").hidden = true;
+    }
+  });
+
   const btnAutoDj = $("btnToggleAutoDj");
   if (btnAutoDj) {
-    // 续播由手机自己执行（不依赖打开的网页），这里只读写手机上的开关。
     btnAutoDj.classList.toggle("active", autoDjEnabled);
     btnAutoDj.addEventListener("click", async () => {
       const enabled = !autoDjEnabled;
       try {
-        await call("library", { action: "autodj", enabled });
-        toast(enabled ? "✨ 已开启智能续播：队列快播完时，手机会自动续上同频曲目" : "已关闭智能续播", "i-sparkles");
+        const res = await call("library", { action: "autodj", enabled });
+        if (res && (res.slim || res.queue)) renderPlayback(res);
+        else {
+          autoDjEnabled = enabled;
+          btnAutoDj.classList.toggle("active", enabled);
+        }
+        toast(enabled ? "✨ 已开启智能续播：古典作品播完将自动整曲续播下一部" : "已关闭智能续播", "i-sparkles");
       } catch (err) {
         toast(`设置失败：${err.message}`, "i-trash");
       }
@@ -2914,7 +3181,7 @@
       currentDetail = null;
       currentDetailTracks = [];
       if (libraryTab === "classical") {
-        classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "" };
+        classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "", era: "", form: "", label: "", hiRes: false, multiOnly: false, focusOpen: false };
         $("librarySearchInput").value = "";
       }
       if (activeView !== "library") {
@@ -3615,6 +3882,14 @@
     const titleWrap = li.querySelector(".track-title-wrap");
     if (track.searchSourceName) titleWrap.prepend(searchSourceBadge(track.searchSourceName));
     li.querySelector(".track-title").textContent = track.title || "未知曲目";
+    const regInfo = formatRegionInfo(track);
+    if (regInfo) {
+      const rb = document.createElement("span");
+      rb.className = "badge-tag";
+      rb.textContent = regInfo.label;
+      rb.title = regInfo.tooltip;
+      titleWrap.appendChild(rb);
+    }
 
     const spec = (depth, rate) => depth > 0 && rate > 0 ? `${depth} bit / ${rate / 1000} kHz` : "";
     const tidal = track.kind === "tidal";
@@ -3741,14 +4016,24 @@
       li.querySelector(".track-duration").textContent = formatTime(track.duration);
     }
 
-    // TIDAL songs by id; 网易云 songs with their details, since the phone cannot look them up by id.
-    const canDownload = !track.isLocal && track.id > 0 && track.kind !== "local"
+    // Online tracks enqueue to server/phone downloader; local/cloud-library tracks download original file directly.
+    const canDownloadOnline = !track.isLocal && track.id > 0 && track.kind !== "local"
       && track.kind !== "webdav" && track.kind !== "smb";
-    if (canDownload) {
+    const canDownloadLocal = isStreamingServerMode()
+      && (track.isLocal || track.kind === "local")
+      && Number(track.id) < 0
+      && (!webPlayerMode || webAuthIsAdmin || webAuthPerms.allowDownload);
+    if (canDownloadOnline || canDownloadLocal) {
       const btnDl = li.querySelector(".btn-dl-track");
       btnDl.hidden = false;
-      btnDl.title = webPlayerMode ? "下载无损音源至存储目录" : "下载到手机";
+      btnDl.title = canDownloadLocal
+        ? "下载原盘音频到本机"
+        : (webPlayerMode ? "下载无损音源至存储目录" : "下载到手机");
       btnDl.addEventListener("click", () => {
+        if (canDownloadLocal) {
+          downloadLocalTrackFile(track);
+          return;
+        }
         toast("正在发送下载请求…");
         const request = track.kind === "netease" ? { netease: [track], quality: "BEST" }
           : track.kind === "qobuz" ? { source: "qobuz", ids: [track.id], quality: "BEST" }
@@ -4133,6 +4418,91 @@
     container.appendChild(frag);
   }
 
+  const REGION_LABELS = {
+    US: "美区", JP: "日区", GB: "英区", UK: "英区", FR: "法区", DE: "德区",
+    AU: "澳区", CA: "加区", NZ: "新西兰区", NL: "荷区", BE: "比区", CH: "瑞区",
+    IT: "意区", ES: "西区", SE: "瑞典区", NO: "挪威区", DK: "丹麦区", FI: "芬兰区",
+    AT: "奥区", IE: "爱尔兰区", BR: "巴西区", MX: "墨区", AR: "阿区", CL: "智利区",
+    CO: "哥区", HK: "港区", TW: "台区", SG: "新坡区", KR: "韩区"
+  };
+
+  function formatRegionInfo(item) {
+    if (!item) return null;
+    const raw = Array.isArray(item.regions) && item.regions.length
+      ? item.regions
+      : (item.region ? [item.region] : []);
+    const list = [...new Set(raw.map(r => String(r || "").trim().toUpperCase()).filter(Boolean))];
+    if (!list.length) return null;
+    const label = list.length === 1
+      ? (REGION_LABELS[list[0]] ? `${REGION_LABELS[list[0]]} ${list[0]}` : `${list[0]}区`)
+      : `${list.join("/")}区`;
+    const tooltip = "可用地区：" + list.map(c => REGION_LABELS[c] ? `${REGION_LABELS[c]} (${c})` : c).join(" · ");
+    return { label, tooltip, list };
+  }
+
+  function localTrackFilename(track, contentType) {
+    const clean = s => String(s || "").replace(/[\\/:*?"<>|\r\n]+/g, "_").trim();
+    const base = [clean(track?.artist), clean(track?.title)].filter(Boolean).join(" - ") || `track_${Math.abs(Number(track?.id || 0))}`;
+    const ct = String(contentType || "").toLowerCase();
+    const fmt = String(track?.audioFormat || "").toLowerCase();
+    const ext = ct.includes("flac") || fmt.includes("flac") ? ".flac"
+      : ct.includes("mp4") || ct.includes("m4a") || ct.includes("aac") ? ".m4a"
+      : ct.includes("mpeg") || ct.includes("mp3") ? ".mp3"
+      : ct.includes("wav") ? ".wav"
+      : ct.includes("ogg") ? ".ogg"
+      : ct.includes("dsf") || fmt.includes("dsd") ? ".dsf"
+      : ".flac";
+    return base.toLowerCase().endsWith(ext) ? base : base + ext;
+  }
+
+  async function downloadLocalTrackFile(track) {
+    const tid = Number(track?.id || 0);
+    if (!tid) return;
+    const url = `/api/stream/${tid}?raw=1&download=1`;
+    toast(`正在准备下载「${track.title || "曲目"}」…`);
+    try {
+      const headRes = await fetch(url, { method: "HEAD", credentials: "same-origin" });
+      if (headRes.ok) {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = localTrackFilename(track, headRes.headers.get("content-type"));
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        toast(`已开始下载「${track.title || "曲目"}」`, "i-music");
+        return;
+      }
+      if (headRes.status === 403) {
+        toast("当前账号未获下载授权，请联系管理员开启", "i-trash");
+        return;
+      }
+      if (headRes.status === 401 && key) {
+        const res = await fetch(url, { headers: { Authorization: `Bearer ${key}` } });
+        if (res.status === 403) {
+          toast("当前账号未获下载授权，请联系管理员开启", "i-trash");
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = localTrackFilename(track, res.headers.get("content-type") || blob.type);
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        toast(`已下载「${track.title || "曲目"}」`, "i-music");
+        return;
+      }
+      throw new Error(`HTTP ${headRes.status}`);
+    } catch (err) {
+      toast(`下载失败：${err.message || err}`, "i-trash");
+    }
+  }
+
   function searchSourceBadge(name) {
     const badge = document.createElement("span");
     badge.className = "search-result-source";
@@ -4171,16 +4541,24 @@
       const kindName = isArtist ? "艺人" : kind === "PLAYLIST" ? "歌单" : "专辑";
       card.querySelector(".card-subtitle").textContent =
         (item.sourceName && !item.searchSourceName ? item.sourceName + " · " : "") + (item.subtitle || kindName);
-      if (!isArtist && (item.genre || item.country)) {
+      const regInfo = formatRegionInfo(item);
+      if ((!isArtist && (item.genre || item.country)) || regInfo) {
         const tagsWrap = document.createElement("div");
         tagsWrap.className = "card-tags";
-        if (item.genre) {
+        if (regInfo) {
+          const rTag = document.createElement("span");
+          rTag.className = "card-tag region";
+          rTag.textContent = regInfo.label;
+          rTag.title = regInfo.tooltip;
+          tagsWrap.appendChild(rTag);
+        }
+        if (!isArtist && item.genre) {
           const g = document.createElement("span");
           g.className = "card-tag genre";
           g.textContent = item.genre;
           tagsWrap.appendChild(g);
         }
-        if (item.country) {
+        if (!isArtist && item.country) {
           const c = document.createElement("span");
           c.className = "card-tag region";
           c.textContent = item.country;
@@ -4404,44 +4782,99 @@
     $("albumHeroTag").textContent = "专辑 · 古典音乐馆";
     $("albumHeroTitle").textContent = album.title || "未知专辑";
 
-    const renderClassicalSubtitle = (compText, compKey, perfLine) => {
+    const exitDetailToClassical = patch => {
+      detailStack = [];
+      currentDetail = null;
+      currentDetailTracks = [];
+      $("libraryDetailView").hidden = true;
+      if ($("albumAiCuratorCard")) $("albumAiCuratorCard").hidden = true;
+      libraryTab = "classical";
+      classicalWebState = {
+        tab: "works",
+        composerKey: "",
+        performerKey: "",
+        workKey: "",
+        albumKey: "",
+        alpha: "",
+        role: "",
+        era: "",
+        form: "",
+        label: "",
+        hiRes: false,
+        multiOnly: false,
+        focusOpen: false,
+        ...patch
+      };
+      syncRouteToHash(true);
+      loadLibrary();
+    };
+
+    const renderClassicalSubtitle = (compText, compKey, perfLine, detailObj) => {
       const subWrap = $("albumHeroSubtitle");
       subWrap.replaceChildren();
-      if (compText) {
-        if (compKey) {
-          const compLink = document.createElement("a");
-          compLink.textContent = compText;
-          compLink.addEventListener("click", e => {
+      const composersArr = Array.isArray(detailObj?.composers) && detailObj.composers.length
+        ? detailObj.composers
+        : (compText ? [{ key: compKey || "", name: compText }] : []);
+      composersArr.forEach((c, i) => {
+        if (i > 0) subWrap.appendChild(document.createTextNode(" / "));
+        if (c.key) {
+          const link = document.createElement("a");
+          link.textContent = c.name;
+          link.addEventListener("click", e => {
             e.preventDefault();
-            detailStack = [];
-            currentDetail = null;
-            currentDetailTracks = [];
-            $("libraryDetailView").hidden = true;
-            if ($("albumAiCuratorCard")) $("albumAiCuratorCard").hidden = true;
-            classicalWebState.composerKey = compKey;
-            classicalWebState.performerKey = "";
-            classicalWebState.workKey = "";
-            loadLibrary();
+            exitDetailToClassical({ tab: "works", composerKey: c.key });
           });
-          subWrap.appendChild(compLink);
+          subWrap.appendChild(link);
         } else {
-          subWrap.appendChild(document.createTextNode(compText));
+          subWrap.appendChild(document.createTextNode(c.name));
         }
-      }
-      if (perfLine) {
-        if (compText) subWrap.appendChild(document.createTextNode(" · "));
+      });
+      if (perfLine && !(Array.isArray(detailObj?.credits) && detailObj.credits.length)) {
+        if (composersArr.length) subWrap.appendChild(document.createTextNode(" · "));
         const perfSpan = document.createElement("span");
         perfSpan.style.color = "var(--muted)";
         perfSpan.style.fontWeight = "500";
         perfSpan.textContent = perfLine;
         subWrap.appendChild(perfSpan);
       }
-      if (!compText && !perfLine) {
+      if (!composersArr.length && !perfLine) {
         subWrap.textContent = "古典唱片";
+      }
+      const credits = Array.isArray(detailObj?.credits) ? detailObj.credits : [];
+      const extraEra = detailObj?.era || "";
+      const extraLabel = detailObj?.label || "";
+      if (credits.length || extraEra || extraLabel) {
+        const linksRow = document.createElement("div");
+        linksRow.className = "album-credit-links";
+        credits.slice(0, 8).forEach(cr => {
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "ed-link-pill";
+          pill.innerHTML = `<span>${escapeHtml(cr.name)}</span>` + (cr.role ? `<span class="pill-sub">${escapeHtml(cr.role)}</span>` : "");
+          pill.onclick = () => exitDetailToClassical({ tab: "works", performerKey: cr.key });
+          linksRow.appendChild(pill);
+        });
+        if (extraLabel) {
+          const lbPill = document.createElement("button");
+          lbPill.type = "button";
+          lbPill.className = "ed-link-pill";
+          lbPill.innerHTML = `<span>${escapeHtml(extraLabel)}</span><span class="pill-sub">厂牌</span>`;
+          lbPill.onclick = () => exitDetailToClassical({ tab: "albums", label: extraLabel, focusOpen: true });
+          linksRow.appendChild(lbPill);
+        }
+        if (extraEra) {
+          const eraPill = document.createElement("button");
+          eraPill.type = "button";
+          eraPill.className = "ed-link-pill";
+          eraPill.innerHTML = `<span>${escapeHtml(extraEra)}</span><span class="pill-sub">时期</span>`;
+          eraPill.onclick = () => exitDetailToClassical({ tab: "albums", era: extraEra });
+          linksRow.appendChild(eraPill);
+        }
+        subWrap.appendChild(linksRow);
       }
     };
 
-    renderClassicalSubtitle(album.composer || "", album.composerKey || "", album.performerLine || "");
+    renderClassicalSubtitle(album.composer || "", album.composerKey || "", album.performerLine || "", album);
     $("albumHeroMeta").textContent = "正在加载曲目…";
 
     try {
@@ -4461,7 +4894,7 @@
       const finalComp = detail.composer || album.composer || "";
       const finalCompKey = detail.composerKey || album.composerKey || "";
       const finalPerf = detail.performerLine || album.performerLine || "";
-      renderClassicalSubtitle(finalComp, finalCompKey, finalPerf);
+      renderClassicalSubtitle(finalComp, finalCompKey, finalPerf, detail);
 
       const bestCover = detail.cover || album.cover || getArtworkUrl(tracks[0], 640);
       if (bestCover) applyArtwork(heroArt, heroImg, bestCover, finalTitle);
@@ -4845,7 +5278,13 @@
     workKey: "",
     albumKey: "",
     alpha: "",
-    role: ""
+    role: "",
+    era: "",
+    form: "",
+    label: "",
+    hiRes: false,
+    multiOnly: false,
+    focusOpen: false
   };
   let shelfPaint = 0;
 
@@ -4971,13 +5410,34 @@
     }
     const query = $("librarySearchInput").value.trim();
 
-    // 1. Work Multi-Recording Comparison View
+    const navToClassical = patch => {
+      classicalWebState = {
+        ...classicalWebState,
+        composerKey: "",
+        performerKey: "",
+        workKey: "",
+        alpha: "",
+        role: "",
+        era: "",
+        form: "",
+        label: "",
+        hiRes: false,
+        multiOnly: false,
+        focusOpen: false,
+        ...patch
+      };
+      syncRouteToHash(true);
+      loadLibrary();
+    };
+
+    // 1. Work Multi-Recording Comparison View (Roon Compositions / Versions Style)
     if (classicalWebState.workKey) {
       const work = await call("library", { action: "classical", workKey: classicalWebState.workKey, query });
       if (rev !== libraryRevision) return;
       container.replaceChildren();
+      const perfs = work.performances || [];
       $("libraryTitle").textContent = work.title || "古典作品";
-      $("libraryCountText").textContent = `${work.composer || ""} · ${(work.performances || []).length} 个录音版本`;
+      $("libraryCountText").textContent = `${work.composer || ""} · ${perfs.length} 个录音版本`;
 
       const backBar = document.createElement("div");
       backBar.className = "shelf-nav";
@@ -4988,23 +5448,147 @@
       backBar.appendChild(backBtn);
       container.appendChild(backBar);
 
-      (work.performances || []).forEach((perf, idx) => {
+      // Editorial Work Summary Header (Clickable Composer + Era/Form + Duration Spread)
+      const workHead = document.createElement("div");
+      workHead.className = "work-editorial-header";
+      const wEyebrow = document.createElement("div");
+      wEyebrow.className = "ed-eyebrow";
+      if (work.composer) {
+        const compPill = document.createElement("button");
+        compPill.type = "button";
+        compPill.className = "ed-link-pill active";
+        compPill.textContent = work.composer;
+        if (work.composerKey) {
+          compPill.onclick = () => navToClassical({ tab: "works", composerKey: work.composerKey });
+        }
+        wEyebrow.appendChild(compPill);
+      }
+      if (work.era) {
+        const eraPill = document.createElement("button");
+        eraPill.type = "button";
+        eraPill.className = "ed-link-pill";
+        eraPill.textContent = work.era;
+        eraPill.onclick = () => navToClassical({ tab: "works", era: work.era });
+        wEyebrow.appendChild(eraPill);
+      }
+      if (work.form) {
+        const formPill = document.createElement("button");
+        formPill.type = "button";
+        formPill.className = "ed-link-pill";
+        formPill.textContent = work.form;
+        formPill.onclick = () => navToClassical({ tab: "works", form: work.form, focusOpen: true });
+        wEyebrow.appendChild(formPill);
+      }
+      const wTitle = document.createElement("h2");
+      wTitle.className = "ed-title";
+      wTitle.textContent = work.title || "古典作品";
+      const wStats = document.createElement("div");
+      wStats.className = "ed-stats";
+      const durs = perfs.map(p => Number(p.duration || 0)).filter(d => d > 0);
+      const statLine = [`共 ${perfs.length} 个馆藏录音`];
+      if (durs.length >= 2) {
+        const minD = Math.min(...durs);
+        const maxD = Math.max(...durs);
+        statLine.push(minD === maxD ? `时长 ${clock(minD)}` : `演奏时长区间 ${clock(minD)} – ${clock(maxD)}`);
+      } else if (durs.length === 1) {
+        statLine.push(`总时长 ${clock(durs[0])}`);
+      }
+      wStats.textContent = statLine.join(" · ");
+      workHead.append(wEyebrow, wTitle, wStats);
+      container.appendChild(workHead);
+
+      perfs.forEach((perf, idx) => {
         const card = document.createElement("section");
-        card.className = "shelf-score";
+        card.className = "shelf-score" + (perf.preferred ? " is-preferred" : "");
         const header = document.createElement("header");
         header.appendChild(shelfCover(perf.cover, perf.performerLine || perf.album || work.title, false));
         const meta = document.createElement("div");
         meta.style.minWidth = "0";
         const titleEl = document.createElement("div");
         titleEl.className = "shelf-title";
-        const version = (work.performances || []).length > 1 ? `录音 ${idx + 1} · ` : "";
-        titleEl.textContent = version + (perf.performerLine || perf.album || "未知演绎");
-        const subEl = document.createElement("div");
-        subEl.className = "shelf-meta";
-        subEl.textContent = [perf.editionMeta, formatTotalDuration(perf.duration)].filter(Boolean).join(" · ");
-        meta.append(titleEl, subEl);
+        if (perf.preferred) {
+          const prefTag = document.createElement("span");
+          prefTag.className = "ver-badge-pref";
+          prefTag.textContent = "★ 首选版本";
+          titleEl.appendChild(prefTag);
+        }
+        const version = perfs.length > 1 ? `录音 ${idx + 1} · ` : "";
+        titleEl.appendChild(document.createTextNode(version + (perf.performerLine || perf.album || "未知演绎")));
+        meta.appendChild(titleEl);
+
+        // Structured Comparison Spec Row (Duration + Year + Clickable Label + Audio Spec)
+        const specRow = document.createElement("div");
+        specRow.className = "ver-spec-row";
+        if (perf.duration > 0) {
+          const durChip = document.createElement("span");
+          durChip.className = "ver-dur-chip";
+          durChip.textContent = clock(perf.duration);
+          specRow.appendChild(durChip);
+        }
+        if (perf.year) {
+          const yr = document.createElement("span");
+          yr.textContent = `${perf.year}年`;
+          specRow.appendChild(yr);
+        }
+        if (perf.label) {
+          const lbBtn = document.createElement("button");
+          lbBtn.type = "button";
+          lbBtn.className = "ed-link-pill";
+          lbBtn.textContent = perf.label;
+          lbBtn.onclick = () => navToClassical({ tab: "albums", label: perf.label, focusOpen: true });
+          specRow.appendChild(lbBtn);
+        }
+        if (perf.audioBadge) {
+          const ab = document.createElement("span");
+          ab.className = "comp-era-pill";
+          ab.style.marginTop = "0";
+          ab.textContent = perf.audioBadge;
+          specRow.appendChild(ab);
+        }
+        if (perf.album && perf.album !== "未知专辑") {
+          const al = document.createElement("span");
+          al.textContent = perf.album;
+          specRow.appendChild(al);
+        }
+        meta.appendChild(specRow);
+
+        // Hyperlinked Credits Row (Conductors / Soloists / Ensembles)
+        if (Array.isArray(perf.credits) && perf.credits.length > 0) {
+          const credRow = document.createElement("div");
+          credRow.className = "ver-credits-row";
+          perf.credits.slice(0, 6).forEach(cr => {
+            const pill = document.createElement("button");
+            pill.type = "button";
+            pill.className = "ed-link-pill";
+            pill.innerHTML = `<span>${escapeHtml(cr.name)}</span>` + (cr.role ? `<span class="pill-sub">${escapeHtml(cr.role)}</span>` : "");
+            pill.onclick = () => navToClassical({ tab: "works", performerKey: cr.key });
+            credRow.appendChild(pill);
+          });
+          meta.appendChild(credRow);
+        }
+
         const actionsWrap = document.createElement("div");
         actionsWrap.style.cssText = "display:flex; gap:8px; align-items:center; flex-wrap:wrap;";
+        if (perfs.length > 1 && perf.albumKey) {
+          const prefBtn = document.createElement("button");
+          prefBtn.type = "button";
+          prefBtn.className = "subtle ver-pref-btn" + (perf.preferred ? " active" : "");
+          prefBtn.textContent = perf.preferred ? "★ 已设首选" : "☆ 设为首选";
+          prefBtn.onclick = async () => {
+            try {
+              await call("library", {
+                action: "classical-prefer",
+                workKey: work.key,
+                albumKey: perf.preferred ? "" : perf.albumKey
+              });
+              toast(perf.preferred ? "已取消首选版本" : "已设为该作品首选版本", "i-star");
+              loadLibrary();
+            } catch (e) {
+              toast(e.message || "设置失败", "i-trash");
+            }
+          };
+          actionsWrap.appendChild(prefBtn);
+        }
         if (perf.album && perf.album !== "未知专辑") {
           const albBtn = document.createElement("button");
           albBtn.type = "button";
@@ -5041,16 +5625,111 @@
         });
         container.appendChild(card);
       });
+
+      // Route D: Cross-Source Streaming Versions (Qobuz / TIDAL)
+      const svPlats = ["qobuz", "tidal"].filter(p => typeof isSearchPlatformAllowed !== "function" || isSearchPlatformAllowed(p));
+      if (svPlats.length > 0) {
+        const svBox = document.createElement("section");
+        svBox.className = "streaming-versions-section";
+        const svHead = document.createElement("div");
+        svHead.className = "sv-head";
+        const svLeft = document.createElement("div");
+        svLeft.innerHTML = `<div class="sv-title">流媒体更多录音版本（Qobuz / TIDAL）</div><div class="sv-sub">与本地馆藏互补，点击唱片可直接试听或一键加入下载入库</div>`;
+        const svCtrls = document.createElement("div");
+        svCtrls.className = "sv-controls";
+        const svInput = document.createElement("input");
+        svInput.type = "search";
+        svInput.className = "sv-query-input";
+        svInput.value = work.streamingQuery || work.title || "";
+        svInput.placeholder = "输入作曲家与作品编号…";
+        const svBtn = document.createElement("button");
+        svBtn.type = "button";
+        svBtn.className = "primary";
+        svBtn.textContent = "检索名版";
+        svCtrls.append(svInput, svBtn);
+        svHead.append(svLeft, svCtrls);
+        const svStatus = document.createElement("div");
+        svStatus.className = "sv-sub";
+        svStatus.style.marginTop = "10px";
+        const svGrid = document.createElement("div");
+        svGrid.className = "sv-grid";
+        svGrid.hidden = true;
+        svBox.append(svHead, svStatus, svGrid);
+
+        const runSvSearch = async () => {
+          const qText = svInput.value.trim();
+          if (!qText) return;
+          svBtn.disabled = true;
+          svBtn.textContent = "检索中…";
+          svStatus.textContent = `正在并行检索 ${svPlats.map(p => p.toUpperCase()).join(" / ")}：“${qText}”…`;
+          svGrid.replaceChildren();
+          svGrid.hidden = true;
+          try {
+            const results = await Promise.allSettled(
+              svPlats.map(p => call("library", { action: `${p}-collections`, kind: "ALBUM", query: qText }).then(r => ({ plat: p, items: r.collections || [] })))
+            );
+            const merged = [];
+            results.forEach(r => {
+              if (r.status === "fulfilled") {
+                r.value.items.slice(0, 8).forEach(it => merged.push({ ...it, _plat: r.value.plat, source: r.value.plat, kind: r.value.plat, isLocal: false }));
+              }
+            });
+            if (!merged.length) {
+              svStatus.textContent = "未检索到匹配的流媒体专辑，可尝试微调关键词（如改用英文作曲家姓氏 + 作品号）。";
+            } else {
+              svStatus.textContent = `找到 ${merged.length} 张流媒体录音唱片：`;
+              svGrid.hidden = false;
+              merged.forEach(item => {
+                const card = document.createElement("button");
+                card.type = "button";
+                card.className = "sv-card";
+                card.appendChild(shelfCover(getArtworkUrl(item, 320), item.title, false));
+                const info = document.createElement("div");
+                info.style.minWidth = "0";
+                info.innerHTML = `
+                  <div class="sv-card-title">${escapeHtml(item.title || "")}</div>
+                  <div class="sv-card-meta">${escapeHtml(item.artist || item.subtitle || "")}</div>
+                  <span class="sv-plat-tag">${item._plat === "qobuz" ? "Qobuz" : "TIDAL"}</span>
+                `;
+                card.appendChild(info);
+                card.onclick = () => openAlbumDetail(item);
+                svGrid.appendChild(card);
+              });
+            }
+          } catch (err) {
+            svStatus.textContent = `检索失败：${err.message}`;
+          } finally {
+            svBtn.disabled = false;
+            svBtn.textContent = "检索名版";
+          }
+        };
+        svBtn.onclick = runSvSearch;
+        svInput.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); runSvSearch(); } });
+        container.appendChild(svBox);
+      }
       return;
     }
 
     // 2. Main 4-Tab Classical Hall (作曲家 / 专辑 / 作品目录 / 指挥与乐团)
     const currentTab = classicalWebState.tab || "composers";
+    const allowFocus = !classicalWebState.composerKey && !classicalWebState.performerKey && currentTab !== "performers";
+    const activeEra = allowFocus ? (classicalWebState.era || "") : "";
+    const activeForm = (allowFocus || Boolean(classicalWebState.composerKey)) ? (classicalWebState.form || "") : "";
+    const activeLabel = allowFocus ? (classicalWebState.label || "") : "";
+    const activeHiRes = allowFocus ? Boolean(classicalWebState.hiRes) : false;
+    const activeMultiOnly = ((allowFocus && currentTab === "works") || Boolean(classicalWebState.composerKey))
+      ? Boolean(classicalWebState.multiOnly)
+      : false;
     const res = await call("library", {
       action: "classical",
       tab: currentTab,
       composerKey: classicalWebState.composerKey,
       performerKey: classicalWebState.performerKey,
+      era: activeEra,
+      form: activeForm,
+      label: activeLabel,
+      hiRes: activeHiRes,
+      multiOnly: activeMultiOnly,
       query
     });
     if (rev !== libraryRevision) return;
@@ -5065,6 +5744,341 @@
     $("libraryCountText").textContent = statParts.join(" · ");
 
     const activeTab = res.filterTitle && currentTab !== "albums" ? "works" : currentTab;
+
+    const hasFocusFilters = () => Boolean(
+      classicalWebState.era || classicalWebState.form || classicalWebState.label || classicalWebState.hiRes || (activeTab === "works" && classicalWebState.multiOnly)
+    );
+
+    const renderClassicalEraBar = bucketKey => {
+      if (res.filterTitle) return;
+      const order = Array.isArray(res.eraOrder) && res.eraOrder.length
+        ? res.eraOrder
+        : ["巴洛克", "古典主义", "浪漫主义", "印象与现代"];
+      const counts = (res.eraCounts && res.eraCounts[bucketKey]) || {};
+      const total = (res.eraTotals && typeof res.eraTotals[bucketKey] === "number")
+        ? res.eraTotals[bucketKey]
+        : 0;
+      const eraChips = [];
+      for (const e of order) {
+        const n = Number(counts[e] || 0);
+        if (n > 0 || classicalWebState.era === e) eraChips.push([e, e, n]);
+      }
+
+      const formOrder = Array.isArray(res.formOrder) ? res.formOrder : [];
+      const formCounts = (res.formCounts && res.formCounts[bucketKey]) || {};
+      const formChips = [];
+      for (const f of formOrder) {
+        const n = Number(formCounts[f] || 0);
+        if (n > 0 || classicalWebState.form === f) formChips.push([f, f, n]);
+      }
+
+      const labelList = Array.isArray(res.labelCounts && res.labelCounts[bucketKey])
+        ? res.labelCounts[bucketKey]
+        : [];
+      const hiResCount = Number(res.focusCounts?.hiRes?.[bucketKey] || 0);
+      const multiCount = Number(res.focusCounts?.multiOnly?.works || 0);
+
+      const extraCount = (classicalWebState.form ? 1 : 0)
+        + (classicalWebState.label ? 1 : 0)
+        + (classicalWebState.hiRes ? 1 : 0)
+        + (bucketKey === "works" && classicalWebState.multiOnly ? 1 : 0);
+
+      if (!eraChips.length && !formChips.length && !labelList.length && !hiResCount && !multiCount) return;
+
+      const wrap = document.createElement("div");
+      wrap.className = "classical-focus-wrap";
+
+      // Route E: Roon Focus Bookmarks Strip
+      const savedBookmarks = Array.isArray(res.bookmarks) ? res.bookmarks : [];
+      if (savedBookmarks.length > 0) {
+        const bmStrip = document.createElement("div");
+        bmStrip.className = "bookmark-strip";
+        const bmLbl = document.createElement("span");
+        bmLbl.className = "bookmark-strip-label";
+        bmLbl.textContent = "书签";
+        bmStrip.appendChild(bmLbl);
+        savedBookmarks.forEach(bm => {
+          const pill = document.createElement("div");
+          pill.className = "bookmark-pill";
+          const nameSpan = document.createElement("span");
+          nameSpan.textContent = `★ ${bm.name}`;
+          nameSpan.onclick = () => navToClassical({
+            tab: bm.tab || currentTab,
+            era: bm.era || "",
+            form: bm.form || "",
+            label: bm.label || "",
+            hiRes: Boolean(bm.hiRes),
+            multiOnly: Boolean(bm.multiOnly),
+            focusOpen: Boolean(bm.form || bm.label || bm.hiRes || bm.multiOnly)
+          });
+          const delSpan = document.createElement("span");
+          delSpan.className = "bookmark-pill-del";
+          delSpan.textContent = "✕";
+          delSpan.title = "删除书签";
+          delSpan.onclick = async e => {
+            e.stopPropagation();
+            try {
+              await call("library", { action: "classical-bookmarks", op: "delete", id: bm.id });
+              toast(`已删除书签：${bm.name}`);
+              loadLibrary();
+            } catch (err) {
+              toast(err.message, "i-trash");
+            }
+          };
+          pill.append(nameSpan, delSpan);
+          bmStrip.appendChild(pill);
+        });
+        wrap.appendChild(bmStrip);
+      }
+
+      const saveCurrentBookmark = async () => {
+        const parts = [
+          classicalWebState.era,
+          classicalWebState.form,
+          classicalWebState.label,
+          classicalWebState.hiRes ? "Hi-Res" : "",
+          classicalWebState.multiOnly ? "多版本" : ""
+        ].filter(Boolean);
+        const suggested = parts.join(" · ") || "古典精选";
+        const name = window.prompt("保存当前 Focus 筛选为书签名称：", suggested);
+        if (!name || !name.trim()) return;
+        try {
+          await call("library", {
+            action: "classical-bookmarks",
+            op: "save",
+            name: name.trim(),
+            tab: activeTab,
+            era: classicalWebState.era || "",
+            form: classicalWebState.form || "",
+            label: classicalWebState.label || "",
+            hiRes: Boolean(classicalWebState.hiRes),
+            multiOnly: Boolean(classicalWebState.multiOnly)
+          });
+          toast(`已保存 Focus 书签：${name.trim()}`, "i-star");
+          loadLibrary();
+        } catch (err) {
+          toast(err.message || "保存书签失败", "i-trash");
+        }
+      };
+
+      const bar = document.createElement("div");
+      bar.className = "classical-era-bar";
+      bar.setAttribute("role", "tablist");
+      bar.setAttribute("aria-label", "按历史时期与 Focus 筛选");
+      [["", "全部时期", total], ...eraChips].forEach(([val, label, count]) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = (classicalWebState.era || "") === val ? "active" : "";
+        const txt = document.createElement("span");
+        txt.textContent = label;
+        btn.appendChild(txt);
+        if (count > 0) {
+          const cnt = document.createElement("span");
+          cnt.className = "era-count";
+          cnt.textContent = String(count);
+          btn.appendChild(cnt);
+        }
+        btn.onclick = () => {
+          classicalWebState.era = val;
+          classicalWebState.alpha = "";
+          syncRouteToHash(true);
+          loadLibrary();
+        };
+        bar.appendChild(btn);
+      });
+
+      const hasDrawer = formChips.length > 0 || labelList.length > 0 || hiResCount > 0 || (bucketKey === "works" && multiCount > 0);
+      if (hasDrawer) {
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "focus-toggle-btn" + (classicalWebState.focusOpen || extraCount > 0 ? " active" : "");
+        toggle.innerHTML = `<span>Focus 筛选</span>`
+          + (extraCount > 0 ? `<span class="focus-toggle-badge">${extraCount}</span>` : "")
+          + `<span style="font-size:10px;opacity:0.75;">${classicalWebState.focusOpen ? "▲" : "▼"}</span>`;
+        toggle.onclick = () => {
+          classicalWebState.focusOpen = !classicalWebState.focusOpen;
+          loadLibrary();
+        };
+        bar.appendChild(toggle);
+      }
+      wrap.appendChild(bar);
+
+      // Active Focus removable chips (shown cleanly when drawer is collapsed)
+      if (extraCount > 0 && !classicalWebState.focusOpen) {
+        const activeStrip = document.createElement("div");
+        activeStrip.className = "focus-active-strip";
+        const addActiveChip = (text, onRemove) => {
+          const c = document.createElement("button");
+          c.type = "button";
+          c.className = "focus-active-chip";
+          c.textContent = `${text} ✕`;
+          c.onclick = () => {
+            onRemove();
+            classicalWebState.alpha = "";
+            syncRouteToHash(true);
+            loadLibrary();
+          };
+          activeStrip.appendChild(c);
+        };
+        if (classicalWebState.form) addActiveChip(`体裁：${classicalWebState.form}`, () => { classicalWebState.form = ""; });
+        if (classicalWebState.label) addActiveChip(`厂牌：${classicalWebState.label}`, () => { classicalWebState.label = ""; });
+        if (classicalWebState.hiRes) addActiveChip("Hi-Res / DSD", () => { classicalWebState.hiRes = false; });
+        if (bucketKey === "works" && classicalWebState.multiOnly) addActiveChip("多版本作品", () => { classicalWebState.multiOnly = false; });
+        if (extraCount + (classicalWebState.era ? 1 : 0) > 1) {
+          const resetBtn = document.createElement("button");
+          resetBtn.type = "button";
+          resetBtn.className = "focus-reset-btn";
+          resetBtn.textContent = "重置全部";
+          resetBtn.onclick = () => {
+            classicalWebState.era = "";
+            classicalWebState.form = "";
+            classicalWebState.label = "";
+            classicalWebState.hiRes = false;
+            classicalWebState.multiOnly = false;
+            classicalWebState.alpha = "";
+            syncRouteToHash(true);
+            loadLibrary();
+          };
+          activeStrip.appendChild(resetBtn);
+        }
+        wrap.appendChild(activeStrip);
+      }
+
+      // Expandable Roon Focus Panel
+      if (hasDrawer && classicalWebState.focusOpen) {
+        const panel = document.createElement("div");
+        panel.className = "classical-focus-panel";
+
+        const makeChip = (label, count, active, onClick) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          if (active) btn.className = "active";
+          const txt = document.createElement("span");
+          txt.textContent = label;
+          btn.appendChild(txt);
+          if (typeof count === "number" && count > 0) {
+            const cnt = document.createElement("span");
+            cnt.className = "era-count";
+            cnt.textContent = String(count);
+            btn.appendChild(cnt);
+          }
+          btn.onclick = onClick;
+          return btn;
+        };
+
+        if (formChips.length > 0) {
+          const row = document.createElement("div");
+          row.className = "focus-row";
+          const lbl = document.createElement("div");
+          lbl.className = "focus-row-label";
+          lbl.textContent = "体裁";
+          const chips = document.createElement("div");
+          chips.className = "focus-chips";
+          chips.appendChild(makeChip("全部", null, !classicalWebState.form, () => {
+            classicalWebState.form = "";
+            classicalWebState.alpha = "";
+            syncRouteToHash(true);
+            loadLibrary();
+          }));
+          formChips.forEach(([val, label, count]) => {
+            chips.appendChild(makeChip(label, count, classicalWebState.form === val, () => {
+              classicalWebState.form = classicalWebState.form === val ? "" : val;
+              classicalWebState.alpha = "";
+              syncRouteToHash(true);
+              loadLibrary();
+            }));
+          });
+          row.append(lbl, chips);
+          panel.appendChild(row);
+        }
+
+        if (labelList.length > 0 || classicalWebState.label) {
+          const row = document.createElement("div");
+          row.className = "focus-row";
+          const lbl = document.createElement("div");
+          lbl.className = "focus-row-label";
+          lbl.textContent = "厂牌";
+          const chips = document.createElement("div");
+          chips.className = "focus-chips";
+          chips.appendChild(makeChip("全部", null, !classicalWebState.label, () => {
+            classicalWebState.label = "";
+            classicalWebState.alpha = "";
+            syncRouteToHash(true);
+            loadLibrary();
+          }));
+          const shownLabels = [...labelList];
+          if (classicalWebState.label && !shownLabels.some(x => x.name === classicalWebState.label)) {
+            shownLabels.unshift({ name: classicalWebState.label, count: 0 });
+          }
+          shownLabels.slice(0, 14).forEach(item => {
+            chips.appendChild(makeChip(item.name, item.count, classicalWebState.label === item.name, () => {
+              classicalWebState.label = classicalWebState.label === item.name ? "" : item.name;
+              classicalWebState.alpha = "";
+              syncRouteToHash(true);
+              loadLibrary();
+            }));
+          });
+          row.append(lbl, chips);
+          panel.appendChild(row);
+        }
+
+        if (hiResCount > 0 || classicalWebState.hiRes || (bucketKey === "works" && (multiCount > 0 || classicalWebState.multiOnly)) || hasFocusFilters()) {
+          const row = document.createElement("div");
+          row.className = "focus-row";
+          const lbl = document.createElement("div");
+          lbl.className = "focus-row-label";
+          lbl.textContent = "品质";
+          const chips = document.createElement("div");
+          chips.className = "focus-chips";
+          if (hiResCount > 0 || classicalWebState.hiRes) {
+            chips.appendChild(makeChip("Hi-Res / DSD", hiResCount, Boolean(classicalWebState.hiRes), () => {
+              classicalWebState.hiRes = !classicalWebState.hiRes;
+              classicalWebState.alpha = "";
+              syncRouteToHash(true);
+              loadLibrary();
+            }));
+          }
+          if (bucketKey === "works" && (multiCount > 0 || classicalWebState.multiOnly)) {
+            chips.appendChild(makeChip("仅看多版本作品", multiCount, Boolean(classicalWebState.multiOnly), () => {
+              classicalWebState.multiOnly = !classicalWebState.multiOnly;
+              syncRouteToHash(true);
+              loadLibrary();
+            }));
+          }
+          if (hasFocusFilters()) {
+            const bmSaveBtn = document.createElement("button");
+            bmSaveBtn.type = "button";
+            bmSaveBtn.className = "focus-reset-btn";
+            bmSaveBtn.style.color = "var(--accent)";
+            bmSaveBtn.textContent = "☆ 存为书签";
+            bmSaveBtn.onclick = saveCurrentBookmark;
+            chips.appendChild(bmSaveBtn);
+
+            const resetBtn = document.createElement("button");
+            resetBtn.type = "button";
+            resetBtn.className = "focus-reset-btn";
+            resetBtn.textContent = "✕ 重置 Focus";
+            resetBtn.onclick = () => {
+              classicalWebState.era = "";
+              classicalWebState.form = "";
+              classicalWebState.label = "";
+              classicalWebState.hiRes = false;
+              classicalWebState.multiOnly = false;
+              classicalWebState.alpha = "";
+              syncRouteToHash(true);
+              loadLibrary();
+            };
+            chips.appendChild(resetBtn);
+          }
+          row.append(lbl, chips);
+          panel.appendChild(row);
+        }
+
+        wrap.appendChild(panel);
+      }
+
+      container.appendChild(wrap);
+    };
 
     const nav = document.createElement("div");
     nav.className = "shelf-nav";
@@ -5085,7 +6099,13 @@
           performerKey: "",
           workKey: "",
           alpha: "",
-          role: ""
+          role: "",
+          era: id === "performers" ? "" : (classicalWebState.era || ""),
+          form: id === "performers" ? "" : (classicalWebState.form || ""),
+          label: id === "performers" ? "" : (classicalWebState.label || ""),
+          hiRes: id === "performers" ? false : Boolean(classicalWebState.hiRes),
+          multiOnly: id === "works" ? Boolean(classicalWebState.multiOnly) : false,
+          focusOpen: id === "performers" ? false : Boolean(classicalWebState.focusOpen)
         };
         syncRouteToHash(true);
         loadLibrary();
@@ -5095,6 +6115,28 @@
 
     const rightControls = document.createElement("div");
     rightControls.className = "shelf-nav-right";
+    const insightsBtn = document.createElement("button");
+    insightsBtn.type = "button";
+    insightsBtn.className = "subtle";
+    insightsBtn.textContent = "聆听画像";
+    insightsBtn.title = "查看古典聆听时长、常听作曲家与时期/体裁分布";
+    insightsBtn.onclick = () => openClassicalInsightsModal(navToClassical);
+    rightControls.appendChild(insightsBtn);
+    const radioBtn = document.createElement("button");
+    radioBtn.type = "button";
+    radioBtn.className = "subtle";
+    radioBtn.innerHTML = `<svg class="icon" style="width:15px;height:15px;"><use href="#i-sparkles"/></svg> 古典电台`;
+    radioBtn.title = "基于当前聆听脉络，挑选一部完整的关联古典作品入队播放";
+    radioBtn.onclick = async () => {
+      try {
+        const rr = await call("library", { action: "classical-radio", play: true });
+        if (rr?.state) renderPlayback(rr.state);
+        toast(`📻 古典电台：${[rr.composer?.split(" · ")[0], rr.workTitle].filter(Boolean).join(" · ")}`, "i-sparkles");
+      } catch (err) {
+        toast(`古典电台启动失败：${err.message}`, "i-trash");
+      }
+    };
+    rightControls.appendChild(radioBtn);
     if ((res.shuffledTracks || []).length > 0) {
       const shuf = document.createElement("button");
       shuf.type = "button";
@@ -5106,7 +6148,282 @@
     nav.appendChild(rightControls);
     container.appendChild(nav);
 
-    if (res.filterTitle) {
+    if (res.composerProfile && res.composerProfile.key) {
+      const cp = res.composerProfile;
+      const { primary, secondary } = splitBilingualName(cp.name);
+      const hero = document.createElement("section");
+      hero.className = "classical-editorial-hero";
+      hero.appendChild(shelfCover(cp.cover, primary, false));
+
+      const body = document.createElement("div");
+      body.className = "ed-body";
+
+      const topRow = document.createElement("div");
+      topRow.className = "ed-top-row";
+      const headLeft = document.createElement("div");
+      const eye = document.createElement("div");
+      eye.className = "ed-eyebrow";
+      eye.appendChild(document.createTextNode("作曲家档案"));
+      if (cp.era) {
+        const eraPill = document.createElement("button");
+        eraPill.type = "button";
+        eraPill.className = "ed-link-pill active";
+        eraPill.textContent = cp.years ? `${cp.era} · ${cp.years}` : cp.era;
+        eraPill.onclick = () => navToClassical({ tab: "composers", era: cp.era });
+        eye.appendChild(eraPill);
+      }
+      const h2 = document.createElement("h2");
+      h2.className = "ed-title";
+      h2.textContent = primary;
+      headLeft.append(eye, h2);
+      if (secondary) {
+        const orig = document.createElement("div");
+        orig.className = "ed-orig";
+        orig.textContent = secondary;
+        headLeft.appendChild(orig);
+      }
+
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "ghost";
+      backBtn.style.cssText = "font-size:12.5px; color:var(--accent);";
+      backBtn.textContent = "✕ 返回全部馆藏";
+      backBtn.onclick = () => navToClassical({ tab: "composers" });
+      topRow.append(headLeft, backBtn);
+      body.appendChild(topRow);
+
+      const statLine = document.createElement("div");
+      statLine.className = "ed-stats";
+      statLine.textContent = [
+        `${cp.workCount || 0} 部作品`,
+        `${cp.albumCount || 0} 张专辑`,
+        `${cp.trackCount || 0} 个乐章`,
+        cp.multiVersionCount ? `${cp.multiVersionCount} 部多版本` : "",
+        cp.hiResCount ? `${cp.hiResCount} 部 Hi-Res` : ""
+      ].filter(Boolean).join(" · ");
+      body.appendChild(statLine);
+
+      // Actions: 作品 / 专辑 + 多版本开关
+      const actions = document.createElement("div");
+      actions.className = "ed-actions";
+      [
+        ["works", `作品 (${stats.works || 0})`],
+        ["albums", `专辑 (${stats.albums || 0})`]
+      ].forEach(([mode, text]) => {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = activeTab === mode ? "primary" : "subtle";
+        pill.style.cssText = "padding:4px 12px; font-size:12.5px;";
+        pill.textContent = text;
+        pill.onclick = () => {
+          classicalWebState.tab = mode;
+          syncRouteToHash(true);
+          loadLibrary();
+        };
+        actions.appendChild(pill);
+      });
+      if (cp.multiVersionCount > 0) {
+        const multiBtn = document.createElement("button");
+        multiBtn.type = "button";
+        multiBtn.className = "ed-link-pill" + (classicalWebState.multiOnly ? " active" : "");
+        multiBtn.textContent = `仅看多版本 (${cp.multiVersionCount})`;
+        multiBtn.onclick = () => {
+          classicalWebState.multiOnly = !classicalWebState.multiOnly;
+          classicalWebState.tab = "works";
+          syncRouteToHash(true);
+          loadLibrary();
+        };
+        actions.appendChild(multiBtn);
+      }
+      if (cp.streamingQuery) {
+        const streamBtn = document.createElement("button");
+        streamBtn.type = "button";
+        streamBtn.className = "ed-link-pill";
+        streamBtn.textContent = "Qobuz / TIDAL 探索 ↗";
+        streamBtn.onclick = () => {
+          currentSearchSource = "qobuz,tidal";
+          currentSearchKind = "ALBUM";
+          $("globalSearchInput").value = cp.streamingQuery;
+          syncSearchSourceControls();
+          document.querySelectorAll("[data-search-kind]").forEach(b => b.setAttribute("aria-current", String(b.dataset.searchKind === "ALBUM")));
+          showView("search");
+          executeGlobalSearch();
+        };
+        actions.appendChild(streamBtn);
+      }
+      body.appendChild(actions);
+
+      // Composer Forms quick filter
+      if (Array.isArray(cp.forms) && cp.forms.length > 1) {
+        const fRow = document.createElement("div");
+        fRow.className = "ed-link-row";
+        const fl = document.createElement("span");
+        fl.className = "ed-link-label";
+        fl.textContent = "作品体裁";
+        fRow.appendChild(fl);
+        const allF = document.createElement("button");
+        allF.type = "button";
+        allF.className = "ed-link-pill" + (!classicalWebState.form ? " active" : "");
+        allF.textContent = "全部";
+        allF.onclick = () => { classicalWebState.form = ""; syncRouteToHash(true); loadLibrary(); };
+        fRow.appendChild(allF);
+        cp.forms.forEach(f => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ed-link-pill" + (classicalWebState.form === f.name ? " active" : "");
+          btn.innerHTML = `<span>${escapeHtml(f.name)}</span><span class="pill-sub">${f.count}</span>`;
+          btn.onclick = () => {
+            classicalWebState.form = classicalWebState.form === f.name ? "" : f.name;
+            classicalWebState.tab = "works";
+            syncRouteToHash(true);
+            loadLibrary();
+          };
+          fRow.appendChild(btn);
+        });
+        body.appendChild(fRow);
+      }
+
+      // Hyperlinked Top Performers
+      if (Array.isArray(cp.topPerformers) && cp.topPerformers.length > 0) {
+        const pRow = document.createElement("div");
+        pRow.className = "ed-link-row";
+        const pl = document.createElement("span");
+        pl.className = "ed-link-label";
+        pl.textContent = "代表演绎";
+        pRow.appendChild(pl);
+        cp.topPerformers.slice(0, 8).forEach(tp => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ed-link-pill";
+          const shortN = splitBilingualName(tp.name).primary;
+          btn.innerHTML = `<span>${escapeHtml(shortN)}</span>` + (tp.role ? `<span class="pill-sub">${escapeHtml(tp.role)}</span>` : "");
+          btn.onclick = () => navToClassical({ tab: "works", performerKey: tp.key });
+          pRow.appendChild(btn);
+        });
+        body.appendChild(pRow);
+      }
+
+      // Hyperlinked Labels
+      if (Array.isArray(cp.labels) && cp.labels.length > 0) {
+        const lRow = document.createElement("div");
+        lRow.className = "ed-link-row";
+        const ll = document.createElement("span");
+        ll.className = "ed-link-label";
+        ll.textContent = "唱片厂牌";
+        lRow.appendChild(ll);
+        cp.labels.slice(0, 6).forEach(lb => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ed-link-pill";
+          btn.innerHTML = `<span>${escapeHtml(lb.name)}</span><span class="pill-sub">${lb.count}</span>`;
+          btn.onclick = () => navToClassical({ tab: "albums", label: lb.name, focusOpen: true });
+          lRow.appendChild(btn);
+        });
+        body.appendChild(lRow);
+      }
+
+      hero.appendChild(body);
+      container.appendChild(hero);
+    } else if (res.performerProfile && res.performerProfile.key) {
+      const pp = res.performerProfile;
+      const { primary, secondary } = splitBilingualName(pp.name);
+      const hero = document.createElement("section");
+      hero.className = "classical-editorial-hero";
+      hero.appendChild(shelfCover(pp.cover, primary, false));
+
+      const body = document.createElement("div");
+      body.className = "ed-body";
+
+      const topRow = document.createElement("div");
+      topRow.className = "ed-top-row";
+      const headLeft = document.createElement("div");
+      const eye = document.createElement("div");
+      eye.className = "ed-eyebrow";
+      eye.textContent = pp.role ? `演绎家档案 · ${pp.role}` : "演绎家档案";
+      const h2 = document.createElement("h2");
+      h2.className = "ed-title";
+      h2.textContent = primary;
+      headLeft.append(eye, h2);
+      if (secondary) {
+        const orig = document.createElement("div");
+        orig.className = "ed-orig";
+        orig.textContent = secondary;
+        headLeft.appendChild(orig);
+      }
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "ghost";
+      backBtn.style.cssText = "font-size:12.5px; color:var(--accent);";
+      backBtn.textContent = "✕ 返回全部馆藏";
+      backBtn.onclick = () => navToClassical({ tab: "performers" });
+      topRow.append(headLeft, backBtn);
+      body.appendChild(topRow);
+
+      const statLine = document.createElement("div");
+      statLine.className = "ed-stats";
+      statLine.textContent = `${pp.workCount || 0} 部作品 · ${pp.albumCount || 0} 张专辑 · ${pp.trackCount || 0} 个乐章`;
+      body.appendChild(statLine);
+
+      const actions = document.createElement("div");
+      actions.className = "ed-actions";
+      [
+        ["works", `作品 (${stats.works || 0})`],
+        ["albums", `专辑 (${stats.albums || 0})`]
+      ].forEach(([mode, text]) => {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = activeTab === mode ? "primary" : "subtle";
+        pill.style.cssText = "padding:4px 12px; font-size:12.5px;";
+        pill.textContent = text;
+        pill.onclick = () => {
+          classicalWebState.tab = mode;
+          syncRouteToHash(true);
+          loadLibrary();
+        };
+        actions.appendChild(pill);
+      });
+      body.appendChild(actions);
+
+      if (Array.isArray(pp.topComposers) && pp.topComposers.length > 0) {
+        const cRow = document.createElement("div");
+        cRow.className = "ed-link-row";
+        const cl = document.createElement("span");
+        cl.className = "ed-link-label";
+        cl.textContent = "常演绎作曲家";
+        cRow.appendChild(cl);
+        pp.topComposers.slice(0, 8).forEach(tc => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ed-link-pill";
+          const shortN = splitBilingualName(tc.name).primary;
+          btn.innerHTML = `<span>${escapeHtml(shortN)}</span><span class="pill-sub">${tc.workCount}</span>`;
+          btn.onclick = () => navToClassical({ tab: "works", composerKey: tc.key });
+          cRow.appendChild(btn);
+        });
+        body.appendChild(cRow);
+      }
+
+      if (Array.isArray(pp.labels) && pp.labels.length > 0) {
+        const lRow = document.createElement("div");
+        lRow.className = "ed-link-row";
+        const ll = document.createElement("span");
+        ll.className = "ed-link-label";
+        ll.textContent = "合作厂牌";
+        lRow.appendChild(ll);
+        pp.labels.slice(0, 6).forEach(lb => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ed-link-pill";
+          btn.innerHTML = `<span>${escapeHtml(lb.name)}</span><span class="pill-sub">${lb.count}</span>`;
+          btn.onclick = () => navToClassical({ tab: "albums", label: lb.name, focusOpen: true });
+          lRow.appendChild(btn);
+        });
+        body.appendChild(lRow);
+      }
+
+      hero.appendChild(body);
+      container.appendChild(hero);
+    } else if (res.filterTitle) {
       const strip = document.createElement("div");
       strip.className = "status-strip";
       strip.style.marginBottom = "20px";
@@ -5144,19 +6461,26 @@
       clearBtn.onclick = () => {
         classicalWebState.composerKey = "";
         classicalWebState.performerKey = "";
+        classicalWebState.era = "";
+        classicalWebState.form = "";
+        classicalWebState.label = "";
+        classicalWebState.hiRes = false;
+        classicalWebState.multiOnly = false;
+        syncRouteToHash(true);
         loadLibrary();
       };
       strip.append(left, clearBtn);
       container.appendChild(strip);
     }
 
-    // Tab A: 作曲家 (Featured Masters Showcase + A-Z Concert Programme Directory)
+    // Tab A: 作曲家 (Historical Era Bar + Featured Masters Showcase + A-Z Concert Programme Directory)
     if (activeTab === "composers") {
+      renderClassicalEraBar("composers");
       const allComposers = res.composers || [];
       if (!allComposers.length) {
         const empty = document.createElement("div");
         empty.style.cssText = "padding:48px 0; text-align:center; color:var(--muted);";
-        empty.textContent = "暂无匹配的作曲家";
+        empty.textContent = classicalWebState.era ? `「${classicalWebState.era}」时期暂无匹配的作曲家` : "暂无匹配的作曲家";
         container.appendChild(empty);
         return;
       }
@@ -5174,7 +6498,8 @@
 
         const featHead = document.createElement("div");
         featHead.className = "classical-section-head";
-        featHead.innerHTML = `<h3>核心名家</h3><span>按馆藏作品与乐章规模精选</span>`;
+        const featTitle = classicalWebState.era ? `${classicalWebState.era} · 核心名家` : "核心名家";
+        featHead.innerHTML = `<h3>${featTitle}</h3><span>按馆藏作品与乐章规模精选</span>`;
         container.appendChild(featHead);
 
         const featGrid = document.createElement("div");
@@ -5197,6 +6522,12 @@
             origEl.textContent = secondary;
             body.appendChild(origEl);
           }
+          if (c.era) {
+            const eraEl = document.createElement("span");
+            eraEl.className = "comp-era-pill";
+            eraEl.textContent = c.years ? `${c.era} · ${c.years}` : c.era;
+            body.appendChild(eraEl);
+          }
           const statEl = document.createElement("span");
           statEl.className = "comp-stat";
           statEl.textContent = `${c.workCount} 部作品 · ${c.trackCount} 个乐章`;
@@ -5211,7 +6542,8 @@
       // Alphabetical Surname Index Bar + Full Directory
       const dirHead = document.createElement("div");
       dirHead.className = "classical-section-head";
-      dirHead.innerHTML = `<h3>全部名录</h3><span>共 ${allComposers.length} 位 · 按姓氏首字母检索</span>`;
+      const dirTitle = classicalWebState.era ? `${classicalWebState.era} · 作曲家名录` : "全部名录";
+      dirHead.innerHTML = `<h3>${dirTitle}</h3><span>共 ${allComposers.length} 位 · 按姓氏首字母检索</span>`;
       container.appendChild(dirHead);
 
       const withInitial = allComposers.map(c => ({ ...c, initial: composerSurnameInitial(c.name) }));
@@ -5258,11 +6590,22 @@
         cnEl.className = "comp-dir-cn";
         cnEl.textContent = primary;
         names.appendChild(cnEl);
-        if (secondary) {
-          const origEl = document.createElement("span");
-          origEl.className = "comp-dir-orig";
-          origEl.textContent = secondary;
-          names.appendChild(origEl);
+        if (secondary || c.era) {
+          const metaRow = document.createElement("div");
+          metaRow.className = "comp-dir-meta-row";
+          if (secondary) {
+            const origEl = document.createElement("span");
+            origEl.className = "comp-dir-orig";
+            origEl.textContent = secondary;
+            metaRow.appendChild(origEl);
+          }
+          if (c.era) {
+            const eraEl = document.createElement("span");
+            eraEl.className = "comp-era-pill";
+            eraEl.textContent = c.years ? `${c.era} · ${c.years}` : c.era;
+            metaRow.appendChild(eraEl);
+          }
+          names.appendChild(metaRow);
         }
         const countEl = document.createElement("span");
         countEl.className = "comp-dir-count";
@@ -5334,6 +6677,7 @@
     }
     // Tab C: 专辑 (Matches 本地曲库 -> 专辑: Grid/List/Slides + Frameless Sleeves + Hero Detail)
     else if (activeTab === "albums") {
+      renderClassicalEraBar("albums");
       let albums = Array.isArray(res.albums) ? res.albums : null;
       if (!albums) {
         const fallbackWorks = await call("library", {
@@ -5341,17 +6685,29 @@
           tab: "works",
           composerKey: classicalWebState.composerKey,
           performerKey: classicalWebState.performerKey,
+          era: activeEra,
+          form: activeForm,
+          label: activeLabel,
+          hiRes: activeHiRes,
           query
         });
         if (rev !== libraryRevision) return;
         albums = deriveClassicalAlbumsFromWorks(fallbackWorks.works || []);
       }
 
+      if (!albums.length) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding:48px 0; text-align:center; color:var(--muted);";
+        empty.textContent = hasFocusFilters() ? "当前 Focus 筛选条件下暂无匹配的专辑" : "暂无匹配的专辑";
+        container.appendChild(empty);
+        return;
+      }
+
       const normalizedAlbums = albums.map(a => ({
         ...a,
         classicalKey: a.key || a.title,
         artist: a.composer || a.performerLine || "古典专辑",
-        detail: [a.composer, a.performerLine].filter(Boolean).join(" · "),
+        detail: [a.composer, a.performerLine, a.label].filter(Boolean).join(" · "),
         count: a.trackCount || (Array.isArray(a.tracks) ? a.tracks.length : 0),
         isLocal: true,
         source: "local"
@@ -5367,10 +6723,19 @@
     }
     // Tab D: 作品目录 (Clean Frameless Editorial Rows)
     else {
+      renderClassicalEraBar("works");
+      const worksList = res.works || [];
+      if (!worksList.length) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "padding:48px 0; text-align:center; color:var(--muted);";
+        empty.textContent = hasFocusFilters() ? "当前 Focus 筛选条件下暂无匹配的作品" : "暂无匹配的作品";
+        container.appendChild(empty);
+        return;
+      }
       const list = document.createElement("div");
       list.className = "shelf-works-list";
       container.appendChild(list);
-      paintShelf(list, res.works || [], rev, w => {
+      paintShelf(list, worksList, rev, w => {
         const row = document.createElement("div");
         row.className = "shelf-row";
         row.appendChild(shelfCover(w.cover, w.title, false));
@@ -5378,16 +6743,19 @@
         info.style.minWidth = "0";
         const comp = document.createElement("span");
         comp.className = "shelf-kicker";
-        comp.textContent = w.composer || "";
+        comp.textContent = [w.composer, w.era, w.form].filter(Boolean).join(" · ");
         const title = document.createElement("span");
         title.className = "shelf-title";
         title.textContent = w.title;
         const sub = document.createElement("span");
         sub.className = "shelf-meta";
         const parts = [];
+        if (w.preferredAlbumKey) parts.push("★ 首选版本");
         if (w.versionCount > 1) parts.push(`${w.versionCount} 个录音版本`);
         parts.push(`${w.movementCount} 乐章`);
-        if (w.performerLine && w.versionCount === 1) parts.push(w.performerLine);
+        if (w.performerLine && (w.versionCount === 1 || w.preferredAlbumKey)) parts.push(w.performerLine);
+        if (w.label && (w.versionCount === 1 || w.preferredAlbumKey)) parts.push(w.label);
+        if (w.hiRes) parts.push("Hi-Res");
         sub.textContent = parts.join(" · ");
         info.append(comp, title, sub);
         const playBtn = document.createElement("button");
@@ -5407,6 +6775,131 @@
     }
   }
 
+
+  async function openClassicalInsightsModal(navFn) {
+    const modal = $("classicalInsightsModal");
+    const body = $("classicalInsightsBody");
+    if (!modal || !body) return;
+    body.innerHTML = `<div style="padding:36px 0;text-align:center;color:var(--muted);font-size:13px;">正在生成古典聆听画像…</div>`;
+    modal.hidden = false;
+    const jump = patch => {
+      modal.hidden = true;
+      if (typeof navFn === "function") navFn(patch);
+    };
+    try {
+      const data = await call("library", { action: "classical-insights" });
+      body.replaceChildren();
+      const col = data.collection || {};
+      const hasHistory = Number(data.totalPlays || 0) > 0;
+
+      const kpis = document.createElement("div");
+      kpis.className = "insights-kpis";
+      const kpiItems = hasHistory
+        ? [
+            [String(data.totalPlays || 0), "古典播放次数"],
+            [`${data.totalMinutes || 0} 分`, "累计古典时长"],
+            [String(data.distinctWorks || 0), "已听作品数"],
+            [String(col.works || 0), "馆藏作品总数"]
+          ]
+        : [
+            [String(col.composers || 0), "馆藏作曲家"],
+            [String(col.albums || 0), "古典专辑数"],
+            [String(col.works || 0), "馆藏作品数"],
+            [String(col.tracks || 0), "馆藏乐章数"]
+          ];
+      kpiItems.forEach(([v, l]) => {
+        const box = document.createElement("div");
+        box.className = "insights-kpi";
+        box.innerHTML = `<div class="insights-kpi-val">${escapeHtml(v)}</div><div class="insights-kpi-lbl">${escapeHtml(l)}</div>`;
+        kpis.appendChild(box);
+      });
+      body.appendChild(kpis);
+
+      const renderBars = (title, items, valKey, unit, onPick) => {
+        if (!Array.isArray(items) || !items.length) return;
+        const sec = document.createElement("div");
+        const h = document.createElement("div");
+        h.className = "insights-section-title";
+        h.textContent = title;
+        sec.appendChild(h);
+        const maxV = Math.max(1, ...items.map(i => Number(i[valKey] || 0)));
+        items.forEach(it => {
+          const val = Number(it[valKey] || 0);
+          const pct = Math.max(4, Math.round((val / maxV) * 100));
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "insights-bar-row";
+          row.innerHTML = `
+            <span>${escapeHtml(it.name)}</span>
+            <div class="insights-bar-track"><div class="insights-bar-fill" style="width:${pct}%"></div></div>
+            <span class="insights-bar-val">${val} ${unit}</span>
+          `;
+          row.onclick = () => onPick(it);
+          sec.appendChild(row);
+        });
+        body.appendChild(sec);
+      };
+
+      if (hasHistory && (data.eras || []).length) {
+        renderBars("我的历史时期偏好（点击进入）", data.eras, "minutes", "分钟", it => jump({ tab: "composers", era: it.name }));
+      } else {
+        renderBars("馆藏历史时期分布（点击进入）", col.eras || [], "works", "部作品", it => jump({ tab: "composers", era: it.name }));
+      }
+
+      if (hasHistory && (data.forms || []).length) {
+        renderBars("我的体裁偏好（点击进入）", data.forms, "minutes", "分钟", it => jump({ tab: "works", form: it.name, focusOpen: true }));
+      } else {
+        renderBars("馆藏体裁分布（点击进入）", col.forms || [], "works", "部作品", it => jump({ tab: "works", form: it.name, focusOpen: true }));
+      }
+
+      const topC = hasHistory && (data.topComposers || []).length ? data.topComposers : (col.topComposers || []);
+      if (topC.length) {
+        const sec = document.createElement("div");
+        sec.innerHTML = `<div class="insights-section-title">${hasHistory ? "常听作曲家" : "馆藏核心作曲家"}</div>`;
+        const pills = document.createElement("div");
+        pills.style.cssText = "display:flex; flex-wrap:wrap; gap:6px;";
+        topC.forEach(c => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ed-link-pill";
+          const shortN = splitBilingualName(c.name).primary;
+          const sub = hasHistory ? `${c.minutes}分` : `${c.workCount}部`;
+          btn.innerHTML = `<span>${escapeHtml(shortN)}</span><span class="pill-sub">${escapeHtml(sub)}</span>`;
+          btn.onclick = () => jump({ tab: "works", composerKey: c.key });
+          pills.appendChild(btn);
+        });
+        sec.appendChild(pills);
+        body.appendChild(sec);
+      }
+
+      if (Array.isArray(data.recentWorks) && data.recentWorks.length) {
+        const sec = document.createElement("div");
+        sec.innerHTML = `<div class="insights-section-title">最近聆听的古典作品</div>`;
+        const pills = document.createElement("div");
+        pills.style.cssText = "display:flex; flex-wrap:wrap; gap:6px;";
+        data.recentWorks.forEach(rw => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "ed-link-pill";
+          btn.textContent = `${(rw.composer || "").split(" · ")[0]} · ${rw.title}`;
+          btn.onclick = () => jump({ tab: "works", workKey: rw.workKey });
+          pills.appendChild(btn);
+        });
+        sec.appendChild(pills);
+        body.appendChild(sec);
+      }
+    } catch (err) {
+      body.innerHTML = `<div style="padding:36px 0;text-align:center;color:var(--muted);">加载失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+  if ($("btnCloseInsights")) {
+    $("btnCloseInsights").addEventListener("click", () => { $("classicalInsightsModal").hidden = true; });
+  }
+  if ($("classicalInsightsModal")) {
+    $("classicalInsightsModal").addEventListener("click", e => {
+      if (e.target === $("classicalInsightsModal")) $("classicalInsightsModal").hidden = true;
+    });
+  }
 
   // --- Global Search System ---
   const searchPlatforms = [...document.querySelectorAll("[data-search-platform]")];
@@ -8226,11 +9719,11 @@
       device ? call("ai-config").catch(() => null) : null,
       fetchJson("/api/ai/config", {}, 8000).catch(() => null)
     ]);
-    const serverReady = !!(server && server.configured);
+    const serverReady = !!(server && server.configured && server.allowed !== false);
     if (phone && (phone.configured || !serverReady)) {
-      return { ...phone, managed: false, via: "phone", phone, serverModel: serverReady ? server.model : "" };
+      return { ...phone, managed: false, via: "phone", phone, serverModel: serverReady ? server.model : "", serverAllowed: server ? server.allowed !== false : true };
     }
-    if (server) return { ...server, via: "server", phone, serverModel: serverReady ? server.model : "" };
+    if (server) return { ...server, via: "server", phone, serverModel: serverReady ? server.model : "", serverAllowed: server.allowed !== false };
     throw new Error("AI 状态不可用");
   }
 
@@ -8293,6 +9786,9 @@
     if (!aiReady()) {
       if (aiStatus.configured && aiStatus.online === false) throw new AiUnavailableError("播放器当前未联网，AI 功能暂不可用");
       if (interactive && !aiStatus.managed) openAiSettingsModal();
+      if (aiStatus.managed && aiStatus.allowed === false) {
+        throw new AiUnavailableError("当前账号未获云端 AI 授权，请联系管理员开启或在手机端自定义配置");
+      }
       throw new AiUnavailableError(aiStatus.managed ? "服务器未配置 AI 服务" : "请先在「AI 音乐助理设置」中配置服务");
     }
     if (!aiBudgetTake(scene)) throw new AiUnavailableError("AI 调用过于频繁，请稍后再试");
@@ -8419,7 +9915,9 @@
           : "配置保存在播放器手机上，云端网页通过手机调用 AI；密钥不会回传到浏览器。";
     } else if (lead) {
       lead.textContent = managed
-        ? (status.configured ? `AI 服务由中转服务器统一提供（模型：${status.model}），无需在此配置。` : "中转服务器尚未配置 AI 服务，请联系服务器管理员。")
+        ? (status.allowed === false
+          ? "当前账号未获云端 AI 授权，请联系管理员在后台开启，或在手机端自行配置自定义模型。"
+          : status.configured ? `AI 服务由云端全局统一提供（模型：${status.model}），无需在此配置。` : "云端尚未配置全局 AI 服务，请联系服务器管理员。")
         : "配置大模型服务。密钥只保存在播放器手机上，不会回传到浏览器。";
     }
     if (managed) return;
@@ -11662,6 +13160,8 @@ ${lines.join("\n")}
     }, 15000);
     if (!res.key) throw new Error("登录失败，未收到会话密钥");
     key = res.key;
+    cloudSaveDevice("");
+    if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
     saveLanPair(key);
   }
 
@@ -11670,6 +13170,7 @@ ${lines.join("\n")}
     key = "";
     saveLanPair("");
     cloudSaveDevice("");
+    if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
     cloudRequireLogin();
     $("status").textContent = "已退出登录";
   }
@@ -11682,8 +13183,11 @@ ${lines.join("\n")}
     return `${Math.round(seconds / 86400)} 天前在线`;
   }
 
+  let cloudAccountUsername = "";
+
   async function cloudLoadDevices() {
     const res = await fetchJson("/api/devices", {}, 10000);
+    cloudAccountUsername = res.username || cloudAccountUsername;
     // 只列可遥控的终端（播放器手机 / 桌面端），不列其他网页会话。
     cloudDevices = (res.devices || []).filter(d => d.platform !== "web");
     return cloudDevices;
@@ -11798,6 +13302,13 @@ ${lines.join("\n")}
     if (saved) chooseCloudDevice(saved);
     else if (online.length === 1) chooseCloudDevice(online[0]);
     else {
+      // 上次记录的设备不属于当前登录用户（例如切换了账号）：统一页自动切回本浏览器播放。
+      cloudSaveDevice("");
+      if (unifiedPage && !devices.length) {
+        saveOutputTarget("browser");
+        location.reload();
+        return;
+      }
       $("status").textContent = "请选择要遥控的终端";
       if (unifiedPage) {
         cloudLock(false);
@@ -12064,6 +13575,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
     allowTidal: false,
     allowQobuz: false,
     allowNetease: false,
+    allowAi: false,
   };
   let prevPermsSig = "";
 
@@ -12082,8 +13594,9 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
       allowTidal: Boolean(perms?.allowTidal),
       allowQobuz: Boolean(perms?.allowQobuz),
       allowNetease: Boolean(perms?.allowNetease),
+      allowAi: Boolean(perms?.allowAi),
     };
-    const sig = `${p.allowDownload}|${p.allowTidal}|${p.allowQobuz}|${p.allowNetease}`;
+    const sig = `${p.allowDownload}|${p.allowTidal}|${p.allowQobuz}|${p.allowNetease}|${p.allowAi}`;
     webAuthPerms = p;
 
     const root = document.documentElement;
@@ -12091,6 +13604,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
     root.classList.toggle("perm-allow-tidal", p.allowTidal);
     root.classList.toggle("perm-allow-qobuz", p.allowQobuz);
     root.classList.toggle("perm-allow-netease", p.allowNetease);
+    root.classList.toggle("perm-allow-ai", p.allowAi);
 
     document.querySelectorAll('[data-lib="tidal-favorites"], [data-lib="tidal-collections"]').forEach(el => {
       el.hidden = !p.allowTidal;
@@ -13433,6 +14947,8 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
     applyWebUserPermissions({});
     lastState = null;
     saveLanPair("");
+    try { localStorage.removeItem("tidal-central-device"); } catch {}
+    if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;
@@ -13536,6 +15052,9 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
           syncAdminConsoleEntry(Boolean(data.isAdmin));
           applyWebUserPermissions(data.permissions || {});
           saveLanPair(key);
+          try { localStorage.removeItem("tidal-central-device"); } catch {}
+          if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
+          if (typeof refreshAiStatus === "function") refreshAiStatus(true);
           if ($("accountPassword")) $("accountPassword").value = "";
           webSetLocked(false);
           toast(webNeedsSetup ? `管理员账号 ${webAuthUsername} 创建成功！` : `欢迎回来，${webAuthUsername}`, "i-check");
@@ -14381,6 +15900,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
       try { await fetchJson("/account/logout", { method: "POST" }, 8000); } catch {}
       key = "";
       saveLanPair("");
+      try { localStorage.removeItem("tidal-central-device"); } catch {}
       saveOutputTarget("browser");
       location.reload();
     });
@@ -14408,10 +15928,14 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
     try {
       const res = await fetchJson("/api/devices", {}, 10000);
       loading.remove();
+      const leadEl = overlay.querySelector(".output-lead");
+      if (leadEl && res.username) {
+        leadEl.textContent = `当前账号：${res.username}（仅显示本人名下的在线设备）。选择在哪里出声。`;
+      }
       const devices = (res.devices || []).filter(d => d.platform !== "web")
         .sort((a, b) => (b.online - a.online) || String(a.name).localeCompare(String(b.name)));
       if (!devices.length) {
-        loading.textContent = "这个账号下还没有终端。在 M7 或手机的 App 里登录同一个账号后会出现在这里。";
+        loading.textContent = "当前账号下还没有已登录的终端。在 M7 或手机 App 登录同一账号后会出现在这里。";
         list.append(loading);
       }
       for (const d of devices) {
@@ -14495,7 +16019,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
           currentCollection = null;
           currentGroup = null;
           if (typeof classicalWebState === "object") {
-            classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "" };
+            classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "", era: "", form: "", label: "", hiRes: false, multiOnly: false, focusOpen: false };
           }
           loadLibrary();
         });

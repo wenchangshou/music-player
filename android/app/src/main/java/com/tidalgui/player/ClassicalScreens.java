@@ -67,6 +67,9 @@ final class ClassicalScreens {
 
     private String eraFilter = "";
     private int workFilter = WORK_FILTER_ALL;
+    private String workFormFilter = "";
+    private boolean workHiResOnly = false;
+    private String composerFormFilter = "";
     private String performerRoleFilter = "";
     private boolean composerMultiOnly = false;
     private final Set<String> expandedEditions = new HashSet<>();
@@ -357,7 +360,8 @@ final class ClassicalScreens {
     }
 
     String stateKey() {
-        return subTab + ":" + eraFilter + ":" + workFilter + ":" + performerRoleFilter
+        return subTab + ":" + eraFilter + ":" + workFilter + ":" + workFormFilter + ":" + workHiResOnly
+                + ":" + composerFormFilter + ":" + performerRoleFilter
                 + ":" + composerMultiOnly
                 + ":" + (composerKey == null ? "" : composerKey)
                 + ":" + (performerKey == null ? "" : performerKey)
@@ -608,6 +612,7 @@ final class ClassicalScreens {
         card.setOnClickListener(v -> {
             composerKey = comp.key;
             composerMultiOnly = false;
+            composerFormFilter = "";
             ui.render();
         });
         return card;
@@ -707,51 +712,138 @@ final class ClassicalScreens {
             ui.section("作品目录");
         }
 
+        // Composer Form Focus bar (when composer has >= 2 classical forms)
+        int[] compFormCounts = new int[ClassicalMeta.FORM_ORDER.length];
+        int nonZeroForms = 0;
+        for (ClassicalMeta.WorkEntry w : comp.works) {
+            String f = ClassicalMeta.classifyWorkForm(w.title);
+            for (int fi = 0; fi < ClassicalMeta.FORM_ORDER.length; fi++) {
+                if (ClassicalMeta.FORM_ORDER[fi].equals(f)) {
+                    if (compFormCounts[fi] == 0) nonZeroForms++;
+                    compFormCounts[fi]++;
+                    break;
+                }
+            }
+        }
+        if (nonZeroForms >= 2) {
+            List<String> fLabels = new ArrayList<>();
+            List<String> fVals = new ArrayList<>();
+            fLabels.add("全部体裁");
+            fVals.add("");
+            for (int fi = 0; fi < ClassicalMeta.FORM_ORDER.length; fi++) {
+                if (compFormCounts[fi] > 0) {
+                    fLabels.add(ClassicalMeta.FORM_ORDER[fi] + " " + compFormCounts[fi]);
+                    fVals.add(ClassicalMeta.FORM_ORDER[fi]);
+                }
+            }
+            if (!composerFormFilter.isEmpty() && !fVals.contains(composerFormFilter)) composerFormFilter = "";
+            ui.content.addView(filterChipBar(fLabels, fVals, composerFormFilter, chosen -> {
+                composerFormFilter = chosen;
+                ui.render();
+            }));
+        } else {
+            composerFormFilter = "";
+        }
+
         List<ClassicalMeta.WorkEntry> shown = new ArrayList<>();
         for (ClassicalMeta.WorkEntry w : comp.works) {
-            if (!composerMultiOnly || w.performances.size() > 1) shown.add(w);
+            if (composerMultiOnly && w.performances.size() <= 1) continue;
+            if (!composerFormFilter.isEmpty() && !composerFormFilter.equals(ClassicalMeta.classifyWorkForm(w.title))) continue;
+            shown.add(w);
         }
         renderWorksList(shown, false);
     }
 
-    // ───────────── Sub-Tab 1: Works (Catalogue Badges & Multi-Edition Showcase) ─────────────
+    // ───────────── Sub-Tab 1: Works (Catalogue Badges & Roon Focus Filters) ─────────────
 
     private void renderWorksTab(ClassicalMeta.Catalogue cat) {
         int multiEditionCount = 0;
         int multiMovementCount = 0;
+        int hiResCount = 0;
+        int[] formCounts = new int[ClassicalMeta.FORM_ORDER.length];
         for (ClassicalMeta.WorkEntry w : cat.works) {
-            if (w.performances.size() > 1) multiEditionCount++;
-            if (!w.performances.isEmpty() && w.performances.get(0).tracks.size() > 1) multiMovementCount++;
+            boolean matchesForm = workFormFilter.isEmpty() || workFormFilter.equals(ClassicalMeta.classifyWorkForm(w.title));
+            boolean isHr = ClassicalMeta.isHiResWork(w);
+            if (matchesForm) {
+                if (w.performances.size() > 1) multiEditionCount++;
+                if (!w.performances.isEmpty() && w.performances.get(0).tracks.size() > 1) multiMovementCount++;
+                if (isHr) hiResCount++;
+            }
+            if (!workHiResOnly || isHr) {
+                String f = ClassicalMeta.classifyWorkForm(w.title);
+                for (int fi = 0; fi < ClassicalMeta.FORM_ORDER.length; fi++) {
+                    if (ClassicalMeta.FORM_ORDER[fi].equals(f)) {
+                        formCounts[fi]++;
+                        break;
+                    }
+                }
+            }
         }
 
+        // Row 1: Work Form Focus bar
+        List<String> fLabels = new ArrayList<>();
+        List<String> fVals = new ArrayList<>();
+        fLabels.add("全部体裁 " + cat.works.size());
+        fVals.add("");
+        for (int fi = 0; fi < ClassicalMeta.FORM_ORDER.length; fi++) {
+            if (formCounts[fi] > 0) {
+                fLabels.add(ClassicalMeta.FORM_ORDER[fi] + " " + formCounts[fi]);
+                fVals.add(ClassicalMeta.FORM_ORDER[fi]);
+            }
+        }
+        if (!workFormFilter.isEmpty() && !fVals.contains(workFormFilter)) workFormFilter = "";
+        if (fLabels.size() > 1) {
+            ui.content.addView(filterChipBar(fLabels, fVals, workFormFilter, chosen -> {
+                workFormFilter = chosen;
+                ui.render();
+            }));
+        }
+
+        // Row 2: Edition / Movement / Hi-Res filter bar
         List<String> labels = new ArrayList<>();
         List<String> vals = new ArrayList<>();
-        labels.add("全部作品 " + cat.works.size());
-        vals.add(String.valueOf(WORK_FILTER_ALL));
+        labels.add("全部");
+        vals.add("all");
         if (multiEditionCount > 0) {
             labels.add("多版本对比 " + multiEditionCount);
-            vals.add(String.valueOf(WORK_FILTER_MULTI_EDITION));
+            vals.add("multi");
         }
         if (multiMovementCount > 0) {
             labels.add("多乐章 " + multiMovementCount);
-            vals.add(String.valueOf(WORK_FILTER_MULTI_MOVEMENT));
+            vals.add("mov");
+        }
+        if (hiResCount > 0) {
+            labels.add("Hi-Res " + hiResCount);
+            vals.add("hires");
         }
         if (workFilter == WORK_FILTER_MULTI_EDITION && multiEditionCount == 0) workFilter = WORK_FILTER_ALL;
         if (workFilter == WORK_FILTER_MULTI_MOVEMENT && multiMovementCount == 0) workFilter = WORK_FILTER_ALL;
+        if (workHiResOnly && hiResCount == 0) workHiResOnly = false;
+        String activeKey = workHiResOnly ? "hires"
+                : (workFilter == WORK_FILTER_MULTI_EDITION ? "multi"
+                : (workFilter == WORK_FILTER_MULTI_MOVEMENT ? "mov" : "all"));
 
         if (labels.size() > 1) {
-            ui.content.addView(filterChipBar(labels, vals, String.valueOf(workFilter), chosen -> {
-                workFilter = Integer.parseInt(chosen);
+            ui.content.addView(filterChipBar(labels, vals, activeKey, chosen -> {
+                workHiResOnly = "hires".equals(chosen);
+                workFilter = "multi".equals(chosen) ? WORK_FILTER_MULTI_EDITION
+                        : ("mov".equals(chosen) ? WORK_FILTER_MULTI_MOVEMENT : WORK_FILTER_ALL);
                 ui.render();
             }));
         }
 
         List<ClassicalMeta.WorkEntry> filtered = new ArrayList<>();
         for (ClassicalMeta.WorkEntry w : cat.works) {
+            if (!workFormFilter.isEmpty() && !workFormFilter.equals(ClassicalMeta.classifyWorkForm(w.title))) continue;
+            if (workHiResOnly && !ClassicalMeta.isHiResWork(w)) continue;
             if (workFilter == WORK_FILTER_MULTI_EDITION && w.performances.size() <= 1) continue;
             if (workFilter == WORK_FILTER_MULTI_MOVEMENT
                     && (w.performances.isEmpty() || w.performances.get(0).tracks.size() <= 1)) continue;
             filtered.add(w);
+        }
+        if (filtered.isEmpty()) {
+            ui.empty("当前筛选条件下暂无古典作品", "");
+            return;
         }
         renderWorksList(filtered, true);
     }
@@ -786,8 +878,9 @@ final class ClassicalScreens {
         info.setPadding(ui.dp(11), 0, ui.dp(8), 0);
 
         String catCode = ClassicalMeta.extractCatalogueCode(work.title);
+        String formBadge = ClassicalMeta.classifyWorkForm(work.title);
         boolean hasComposer = showComposer && !work.composer.isEmpty() && !"其他古典作品".equals(work.composer);
-        if (hasComposer || !catCode.isEmpty()) {
+        if (hasComposer || !catCode.isEmpty() || !formBadge.isEmpty()) {
             LinearLayout eyebrowRow = ui.row();
             eyebrowRow.setGravity(Gravity.CENTER_VERTICAL);
             if (hasComposer) {
@@ -797,11 +890,17 @@ final class ClassicalScreens {
                 TextView comp = ui.single(compLabel, 11, GOLD, true);
                 eyebrowRow.addView(comp, new LinearLayout.LayoutParams(0, -2, 1));
             }
+            if (!formBadge.isEmpty()) {
+                TextView fPill = microBadge(formBadge, MUTED, RAISED, BORDER);
+                LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(-2, -2);
+                if (hasComposer) fLp.leftMargin = ui.dp(5);
+                eyebrowRow.addView(fPill, fLp);
+            }
             if (!catCode.isEmpty()) {
                 TextView codePill = microBadge(catCode, GOLD, ACCENT_TINT, ACCENT_BORDER);
                 codePill.setFontFeatureSettings("tnum");
                 LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-2, -2);
-                if (hasComposer) cLp.leftMargin = ui.dp(6);
+                if (hasComposer || !formBadge.isEmpty()) cLp.leftMargin = ui.dp(5);
                 eyebrowRow.addView(codePill, cLp);
             }
             info.addView(eyebrowRow);

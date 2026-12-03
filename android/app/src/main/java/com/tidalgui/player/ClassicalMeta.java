@@ -1381,4 +1381,270 @@ final class ClassicalMeta {
         String performer = !pw.performerLine.isEmpty() ? pw.performerLine : track.artist;
         return new NowPlayingInfo(true, pw.composer, primary, movement, performer);
     }
+
+    // ───────────── Editorial Concert Hall Metadata (Eras, Lifespans, Catalogue Badges) ─────────────
+
+    static final String ERA_BAROQUE = "巴洛克";
+    static final String ERA_CLASSICAL = "古典主义";
+    static final String ERA_ROMANTIC = "浪漫主义";
+    static final String ERA_MODERN = "印象与现代";
+    static final String[] ERA_ORDER = {ERA_BAROQUE, ERA_CLASSICAL, ERA_ROMANTIC, ERA_MODERN};
+
+    static final class ComposerProfile {
+        final String key;
+        final String primaryName;
+        final String secondaryName;
+        final String era;
+        final String years;
+
+        ComposerProfile(String key, String primaryName, String secondaryName, String era, String years) {
+            this.key = key == null ? "" : key;
+            this.primaryName = primaryName == null ? "" : primaryName;
+            this.secondaryName = secondaryName == null ? "" : secondaryName;
+            this.era = era == null ? "" : era;
+            this.years = years == null ? "" : years;
+        }
+
+        String eraAndYears() {
+            if (!era.isEmpty() && !years.isEmpty()) return era + " · " + years;
+            return !era.isEmpty() ? era : years;
+        }
+    }
+
+    private static final Map<String, String[]> COMPOSER_META = new HashMap<>();
+    static {
+        // {era, lifespan}
+        COMPOSER_META.put("monteverdi", new String[]{ERA_BAROQUE, "1567–1643"});
+        COMPOSER_META.put("corelli", new String[]{ERA_BAROQUE, "1653–1713"});
+        COMPOSER_META.put("pachelbel", new String[]{ERA_BAROQUE, "1653–1706"});
+        COMPOSER_META.put("purcell", new String[]{ERA_BAROQUE, "1659–1695"});
+        COMPOSER_META.put("vivaldi", new String[]{ERA_BAROQUE, "1678–1741"});
+        COMPOSER_META.put("telemann", new String[]{ERA_BAROQUE, "1681–1767"});
+        COMPOSER_META.put("bach", new String[]{ERA_BAROQUE, "1685–1750"});
+        COMPOSER_META.put("handel", new String[]{ERA_BAROQUE, "1685–1759"});
+        COMPOSER_META.put("scarlatti", new String[]{ERA_BAROQUE, "1685–1757"});
+        COMPOSER_META.put("cpe_bach", new String[]{ERA_CLASSICAL, "1714–1788"});
+        COMPOSER_META.put("haydn", new String[]{ERA_CLASSICAL, "1732–1809"});
+        COMPOSER_META.put("mozart", new String[]{ERA_CLASSICAL, "1756–1791"});
+        COMPOSER_META.put("beethoven", new String[]{ERA_CLASSICAL, "1770–1827"});
+        COMPOSER_META.put("paganini", new String[]{ERA_ROMANTIC, "1782–1840"});
+        COMPOSER_META.put("rossini", new String[]{ERA_ROMANTIC, "1792–1868"});
+        COMPOSER_META.put("schubert", new String[]{ERA_ROMANTIC, "1797–1828"});
+        COMPOSER_META.put("berlioz", new String[]{ERA_ROMANTIC, "1803–1869"});
+        COMPOSER_META.put("mendelssohn", new String[]{ERA_ROMANTIC, "1809–1847"});
+        COMPOSER_META.put("chopin", new String[]{ERA_ROMANTIC, "1810–1849"});
+        COMPOSER_META.put("schumann", new String[]{ERA_ROMANTIC, "1810–1856"});
+        COMPOSER_META.put("liszt", new String[]{ERA_ROMANTIC, "1811–1886"});
+        COMPOSER_META.put("wagner", new String[]{ERA_ROMANTIC, "1813–1883"});
+        COMPOSER_META.put("verdi", new String[]{ERA_ROMANTIC, "1813–1901"});
+        COMPOSER_META.put("clara_schumann", new String[]{ERA_ROMANTIC, "1819–1896"});
+        COMPOSER_META.put("franck", new String[]{ERA_ROMANTIC, "1822–1890"});
+        COMPOSER_META.put("bruckner", new String[]{ERA_ROMANTIC, "1824–1896"});
+        COMPOSER_META.put("smetana", new String[]{ERA_ROMANTIC, "1824–1884"});
+        COMPOSER_META.put("strauss_j", new String[]{ERA_ROMANTIC, "1825–1899"});
+        COMPOSER_META.put("brahms", new String[]{ERA_ROMANTIC, "1833–1897"});
+        COMPOSER_META.put("saint_saens", new String[]{ERA_ROMANTIC, "1835–1921"});
+        COMPOSER_META.put("bizet", new String[]{ERA_ROMANTIC, "1838–1875"});
+        COMPOSER_META.put("mussorgsky", new String[]{ERA_ROMANTIC, "1839–1881"});
+        COMPOSER_META.put("tchaikovsky", new String[]{ERA_ROMANTIC, "1840–1893"});
+        COMPOSER_META.put("dvorak", new String[]{ERA_ROMANTIC, "1841–1904"});
+        COMPOSER_META.put("grieg", new String[]{ERA_ROMANTIC, "1843–1907"});
+        COMPOSER_META.put("rimsky", new String[]{ERA_ROMANTIC, "1844–1908"});
+        COMPOSER_META.put("faure", new String[]{ERA_ROMANTIC, "1845–1924"});
+        COMPOSER_META.put("janacek", new String[]{ERA_MODERN, "1854–1928"});
+        COMPOSER_META.put("elgar", new String[]{ERA_ROMANTIC, "1857–1934"});
+        COMPOSER_META.put("puccini", new String[]{ERA_ROMANTIC, "1858–1924"});
+        COMPOSER_META.put("mahler", new String[]{ERA_ROMANTIC, "1860–1911"});
+        COMPOSER_META.put("debussy", new String[]{ERA_MODERN, "1862–1918"});
+        COMPOSER_META.put("strauss_r", new String[]{ERA_ROMANTIC, "1864–1949"});
+        COMPOSER_META.put("sibelius", new String[]{ERA_ROMANTIC, "1865–1957"});
+        COMPOSER_META.put("satie", new String[]{ERA_MODERN, "1866–1925"});
+        COMPOSER_META.put("scriabin", new String[]{ERA_MODERN, "1872–1915"});
+        COMPOSER_META.put("vaughan_williams", new String[]{ERA_MODERN, "1872–1958"});
+        COMPOSER_META.put("rachmaninoff", new String[]{ERA_ROMANTIC, "1873–1943"});
+        COMPOSER_META.put("holst", new String[]{ERA_MODERN, "1874–1934"});
+        COMPOSER_META.put("ravel", new String[]{ERA_MODERN, "1875–1937"});
+        COMPOSER_META.put("bartok", new String[]{ERA_MODERN, "1881–1945"});
+        COMPOSER_META.put("stravinsky", new String[]{ERA_MODERN, "1882–1971"});
+        COMPOSER_META.put("prokofiev", new String[]{ERA_MODERN, "1891–1953"});
+        COMPOSER_META.put("shostakovich", new String[]{ERA_MODERN, "1906–1975"});
+        COMPOSER_META.put("messiaen", new String[]{ERA_MODERN, "1908–1992"});
+        COMPOSER_META.put("britten", new String[]{ERA_MODERN, "1913–1976"});
+        COMPOSER_META.put("part", new String[]{ERA_MODERN, "1935–"});
+        COMPOSER_META.put("he_zhanhao", new String[]{ERA_MODERN, "1933–"});
+        COMPOSER_META.put("he-zhanhao", new String[]{ERA_MODERN, "1933–"});
+        COMPOSER_META.put("chen_gang", new String[]{ERA_MODERN, "1935–"});
+        COMPOSER_META.put("chen-gang", new String[]{ERA_MODERN, "1935–"});
+        COMPOSER_META.put("strauss", new String[]{ERA_ROMANTIC, "1864–1949"});
+        COMPOSER_META.put("saint-saens", new String[]{ERA_ROMANTIC, "1835–1921"});
+        COMPOSER_META.put("vaughan-williams", new String[]{ERA_MODERN, "1872–1958"});
+        COMPOSER_META.put("rimsky-korsakov", new String[]{ERA_ROMANTIC, "1844–1908"});
+        COMPOSER_META.put("poulenc", new String[]{ERA_MODERN, "1899–1963"});
+        COMPOSER_META.put("glass", new String[]{ERA_MODERN, "1937–"});
+        COMPOSER_META.put("respighi", new String[]{ERA_MODERN, "1879–1936"});
+        COMPOSER_META.put("delibes", new String[]{ERA_ROMANTIC, "1836–1891"});
+        COMPOSER_META.put("adam", new String[]{ERA_ROMANTIC, "1803–1856"});
+        COMPOSER_META.put("gorecki", new String[]{ERA_MODERN, "1933–2010"});
+        COMPOSER_META.put("einaudi", new String[]{ERA_MODERN, "1955–"});
+        COMPOSER_META.put("max-richter", new String[]{ERA_MODERN, "1966–"});
+        COMPOSER_META.put("bruch", new String[]{ERA_ROMANTIC, "1838–1920"});
+        COMPOSER_META.put("boccherini", new String[]{ERA_CLASSICAL, "1743–1805"});
+        COMPOSER_META.put("tartini", new String[]{ERA_BAROQUE, "1692–1770"});
+    }
+
+    static final String[] FORM_ORDER = {
+            "交响曲", "协奏曲", "奏鸣曲", "室内乐", "独奏与组曲", "管弦与芭蕾", "声乐与歌剧", "宗教与合唱"
+    };
+
+    private static boolean containsAny(String hay, String... keys) {
+        for (String k : keys) {
+            if (hay.contains(k)) return true;
+        }
+        return false;
+    }
+
+    static String classifyWorkForm(String title) {
+        if (title == null) return "";
+        String s = title.trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty()) return "";
+        if (containsAny(s, "交响曲", "交响诗", "交响变奏", "交响舞曲", "交响组曲", "symphony", "symphonic", "sinfonia")) {
+            return "交响曲";
+        }
+        if (containsAny(s, "协奏曲", "小协奏曲", "大协奏曲", "concerto", "concertino")) {
+            return "协奏曲";
+        }
+        if (containsAny(s, "四重奏", "三重奏", "五重奏", "六重奏", "七重奏", "八重奏", "二重奏", "室内乐",
+                "quartet", "trio", "quintet", "sextet", "octet", "duo")) {
+            return "室内乐";
+        }
+        if (containsAny(s, "奏鸣曲", "小奏鸣曲", "sonata", "sonatina")) {
+            return "奏鸣曲";
+        }
+        if (containsAny(s, "弥撒", "安魂曲", "受难曲", "清唱剧", "康塔塔", "圣母悼歌", "圣母颂", "经文歌", "众赞歌", "圣咏",
+                "弥赛亚", "诗篇", "赞美诗", "圣歌", "耶稣", "救主", "bwv 6",
+                "mass", "requiem", "passion", "cantata", "oratorio", "stabat", "magnificat", "te deum", "ave maria",
+                "messiah", "psalm", "hymn", "chorale", "salve", "vespers", "gloria", "kyrie", "credo", "agnus dei")) {
+            return "宗教与合唱";
+        }
+        if (containsAny(s, "歌剧", "咏叹调", "序曲", "前奏曲与爱之死", "女武神", "特里斯坦", "莱茵的黄金", "齐格弗里德", "众神的黄昏",
+                "帕西法尔", "罗恩格林", "汤豪瑟", "纽伦堡", "漂泊的荷兰人", "尼伯龙根", "奥赛罗", "托斯卡", "蝴蝶夫人",
+                "波希米亚人", "图兰朵", "卡门", "茶花女", "魔笛", "费加罗", "唐璜", "弄臣", "阿依达",
+                "艺术歌曲", "声乐", "合唱", "歌曲", "之歌", "民歌", "恋歌", "连篇歌曲", "幕",
+                "opera", "aria", "lieder", "lied", "song", "chanson", "melodie", "mélodie", "overture", "vocalise")) {
+            return "声乐与歌剧";
+        }
+        if (containsAny(s, "前奏曲", "赋格", "练习曲", "夜曲", "叙事曲", "谐谑曲", "圆舞曲", "玛祖卡", "波兰舞曲", "即兴曲",
+                "变奏曲", "主题与变奏", "组曲", "帕蒂塔", "托卡塔", "幻想曲", "狂想曲", "创意曲", "平均律", "哥德堡",
+                "音乐的奉献", "赋格的艺术", "镜子", "幽默曲", "无伴奏", "键盘", "管风琴", "羽管键琴", "钢琴",
+                "大提琴组曲", "小提琴帕蒂塔", "prelude", "prélude", "fugue", "etude", "étude", "nocturne", "ballade",
+                "scherzo", "waltz", "mazurka", "polonaise", "impromptu", "variations", "suite", "partita", "toccata",
+                "fantasia", "rhapsody", "piano", "keyboard", "organ", "invention", "well-tempered", "goldberg",
+                "bagatelle", "arabesque", "berceuse", "barcarolle", "humoresque")) {
+            return "独奏与组曲";
+        }
+        if (containsAny(s, "芭蕾", "舞曲", "管弦乐", "小夜曲", "嬉游曲", "进行曲", "间奏曲", "音诗", "田园", "随想曲",
+                "船歌", "摇篮曲", "哀歌", "悲歌", "浪漫曲", "大海", "图画展览会", "波莱罗", "达芙妮", "春之祭",
+                "火鸟", "彼得鲁什卡", "天鹅湖", "胡桃夹子", "睡美人", "水上音乐", "焰火", "动物狂欢节", "行星",
+                "四季", "查拉图斯特拉", "蒂尔", "英雄生涯", "水仙女", "游戏",
+                "ballet", "dance", "orchestr", "serenade", "divertimento", "march", "intermezzo", "capriccio",
+                "elegy", "romance", "bolero", "firebird", "rite of spring", "pictures at an exhibition",
+                "carnival of the animals", "water music", "planets", "four seasons")) {
+            return "管弦与芭蕾";
+        }
+        return "";
+    }
+
+    static boolean isHiResWork(WorkEntry work) {
+        if (work == null || work.performances == null) return false;
+        for (PerformanceEntry p : work.performances) {
+            if (p == null || p.tracks == null) continue;
+            for (TidalClient.Track t : p.tracks) {
+                if (t == null || t.payload == null) continue;
+                int bit = t.payload.optInt("bitDepth", t.payload.optInt("bit_depth", 0));
+                int sr = t.payload.optInt("sampleRate", t.payload.optInt("sample_rate", 0));
+                if (bit >= 24 || sr >= 88200) return true;
+                String fmt = t.payload.optString("audioFormat", t.payload.optString("audio_format", "")).toLowerCase(Locale.ROOT);
+                if (fmt.equals("dsf") || fmt.equals("dff") || fmt.contains("dsd")) return true;
+                String badge = t.payload.optString("audioBadge", t.payload.optString("audio_badge", "")).toLowerCase(Locale.ROOT);
+                if (badge.contains("hi-res") || badge.contains("dsd") || badge.contains("24bit")) return true;
+            }
+        }
+        return false;
+    }
+
+    static ComposerProfile composerProfile(String key, String displayName) {
+        String safeName = displayName == null ? "" : displayName.trim();
+        String primary = safeName;
+        String secondary = "";
+        int sep = safeName.indexOf(" · ");
+        if (sep > 0) {
+            primary = safeName.substring(0, sep).trim();
+            secondary = safeName.substring(sep + 3).trim();
+        }
+        String[] meta = key == null ? null : COMPOSER_META.get(key);
+        String era = meta != null ? meta[0] : "";
+        String years = meta != null ? meta[1] : "";
+        return new ComposerProfile(key, primary, secondary, era, years);
+    }
+
+    static String extractCatalogueCode(String title) {
+        if (title == null || title.isEmpty()) return "";
+        Matcher m = CATALOGUE_CODE.matcher(title);
+        if (!m.find()) return "";
+        String raw = SPACES.matcher(m.group(1).trim()).replaceAll(" ");
+        // Normalize common prefixes for crisp typographic display (e.g. "bwv988" -> "BWV 988", "op.67" -> "Op. 67")
+        raw = raw.replaceFirst("(?i)^bwv\\s*", "BWV ");
+        raw = raw.replaceFirst("(?i)^hwv\\s*", "HWV ");
+        raw = raw.replaceFirst("(?i)^rv\\s*", "RV ");
+        raw = raw.replaceFirst("(?i)^woo\\s*", "WoO ");
+        raw = raw.replaceFirst("(?i)^kv?\\.?\\s*", "K. ");
+        raw = raw.replaceFirst("(?i)^op\\.?\\s*", "Op. ");
+        raw = raw.replaceFirst("(?i)^hob\\.?\\s*", "Hob. ");
+        raw = raw.replaceFirst("(?i)^d\\.?\\s*", "D. ");
+        raw = raw.replaceFirst("(?i)^s\\.?\\s*", "S. ");
+        return raw.trim();
+    }
+
+    private static final String[] ROMANS = {
+            "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
+            "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX",
+            "XXI", "XXII", "XXIII", "XXIV", "XXV", "XXVI", "XXVII", "XXVIII", "XXIX", "XXX"
+    };
+
+    static String romanMovement(int index) {
+        if (index >= 1 && index <= ROMANS.length) return ROMANS[index - 1];
+        return String.format(Locale.ROOT, "%02d", Math.max(0, index));
+    }
+
+    static String durationRangeLabel(List<PerformanceEntry> performances) {
+        if (performances == null || performances.isEmpty()) return "";
+        long minSec = Long.MAX_VALUE;
+        long maxSec = 0;
+        for (PerformanceEntry p : performances) {
+            if (p != null && p.totalDurationSeconds >= 60) {
+                minSec = Math.min(minSec, p.totalDurationSeconds);
+                maxSec = Math.max(maxSec, p.totalDurationSeconds);
+            }
+        }
+        if (maxSec <= 0 || minSec == Long.MAX_VALUE) return "";
+        long minMin = Math.max(1, Math.round(minSec / 60.0));
+        long maxMin = Math.max(1, Math.round(maxSec / 60.0));
+        if (minMin == maxMin) return minMin + " 分钟";
+        return minMin + "–" + maxMin + " 分钟";
+    }
+
+    static String shortPerformerLabel(PerformanceEntry perf, int index) {
+        if (perf == null) return "版本 " + index;
+        String base = perf.performerLine != null && !perf.performerLine.trim().isEmpty()
+                ? perf.performerLine.trim()
+                : (perf.album != null ? perf.album.trim() : "");
+        if (base.contains(" / ")) base = base.substring(0, base.indexOf(" / ")).trim();
+        if (base.contains(" · ")) base = base.substring(0, base.indexOf(" · ")).trim();
+        if (base.length() > 18) base = base.substring(0, 17).trim() + "…";
+        String year = perf.year != null ? perf.year.trim() : "";
+        if (!year.isEmpty() && !base.isEmpty()) return year + " · " + base;
+        if (!base.isEmpty()) return base;
+        if (!year.isEmpty()) return year + " 录音";
+        return "版本 " + index;
+    }
 }

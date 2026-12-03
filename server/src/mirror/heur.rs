@@ -28,6 +28,182 @@ struct Tables {
 static TABLES: LazyLock<Tables> =
     LazyLock::new(|| serde_json::from_str(include_str!("../../data/mirror_tables.json")).expect("mirror tables"));
 
+#[derive(Deserialize)]
+struct ComposerEras {
+    era_order: Vec<String>,
+    by_key: HashMap<String, (String, String)>,
+    by_alias: HashMap<String, (String, String)>,
+}
+
+static COMPOSER_ERAS: LazyLock<ComposerEras> =
+    LazyLock::new(|| serde_json::from_str(include_str!("../../data/composer_eras.json")).expect("composer eras"));
+
+pub fn era_order() -> &'static [String] {
+    &COMPOSER_ERAS.era_order
+}
+
+pub const FORM_ORDER: &[&str] = &[
+    "交响曲",
+    "协奏曲",
+    "奏鸣曲",
+    "室内乐",
+    "独奏与组曲",
+    "管弦与芭蕾",
+    "声乐与歌剧",
+    "宗教与合唱",
+];
+
+pub fn form_order() -> &'static [&'static str] {
+    FORM_ORDER
+}
+
+pub fn composer_english_name(key: &str, name: &str) -> String {
+    if let Some((_, right)) = name.split_once(" · ") {
+        let r = right.trim();
+        if !r.is_empty() && r.chars().any(|c| c.is_ascii_alphabetic()) {
+            return r.to_string();
+        }
+    }
+    let k = key.trim().to_lowercase();
+    for (tk, tlabel, _) in TABLES.composers.iter() {
+        if tk.to_lowercase() == k || tk.replace('-', "_") == k.replace('-', "_") {
+            if let Some((_, right)) = tlabel.split_once(" · ") {
+                return right.trim().to_string();
+            }
+        }
+    }
+    if name.chars().any(|c| c.is_ascii_alphabetic()) {
+        return name.trim().to_string();
+    }
+    name.trim().to_string()
+}
+
+pub fn classical_streaming_query(comp_key: &str, comp_name: &str, work_title: &str) -> String {
+    let eng_comp = composer_english_name(comp_key, comp_name);
+    if work_title.trim().is_empty() {
+        return eng_comp;
+    }
+    static CAT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        rx(r"(?i)\b((?:BWV|HWV|RV|WoO|KV|K|Op|Hob|D|S|TrV|TWV|Wq|Anh|SZ|BB|MWV|WWV)\s*\.?\s*\d+[a-z]?)\b")
+    });
+    if let Some(m) = CAT_RE.find(work_title) {
+        let code = m.as_str().trim();
+        if !eng_comp.is_empty() {
+            return format!("{eng_comp} {code}");
+        }
+        return code.to_string();
+    }
+    let clean_work = work_title.split(['（', '(']).next().unwrap_or(work_title).trim();
+    if !eng_comp.is_empty() {
+        format!("{eng_comp} {clean_work}")
+    } else {
+        clean_work.to_string()
+    }
+}
+
+pub fn classify_work_form(title: &str) -> &'static str {
+    let s = title.trim().to_lowercase();
+    if s.is_empty() {
+        return "";
+    }
+    let has = |keys: &[&str]| keys.iter().any(|k| s.contains(k));
+    if has(&["交响曲", "交响诗", "交响变奏", "交响舞曲", "交响组曲", "symphony", "symphonic", "sinfonia"]) {
+        return "交响曲";
+    }
+    if has(&["协奏曲", "小协奏曲", "大协奏曲", "concerto", "concertino"]) {
+        return "协奏曲";
+    }
+    if has(&["四重奏", "三重奏", "五重奏", "六重奏", "七重奏", "八重奏", "二重奏", "室内乐", "quartet", "trio", "quintet", "sextet", "octet", "duo"]) {
+        return "室内乐";
+    }
+    if has(&["奏鸣曲", "小奏鸣曲", "sonata", "sonatina"]) {
+        return "奏鸣曲";
+    }
+    if has(&[
+        "弥撒", "安魂曲", "受难曲", "清唱剧", "康塔塔", "圣母悼歌", "圣母颂", "经文歌", "众赞歌", "圣咏",
+        "弥赛亚", "诗篇", "赞美诗", "圣歌", "耶稣", "救主", "bwv 6",
+        "mass", "requiem", "passion", "cantata", "oratorio", "stabat", "magnificat", "te deum", "ave maria",
+        "messiah", "psalm", "hymn", "chorale", "salve", "vespers", "gloria", "kyrie", "credo", "agnus dei",
+    ]) {
+        return "宗教与合唱";
+    }
+    if has(&[
+        "歌剧", "咏叹调", "序曲", "前奏曲与爱之死", "女武神", "特里斯坦", "莱茵的黄金", "齐格弗里德", "众神的黄昏",
+        "帕西法尔", "罗恩格林", "汤豪瑟", "纽伦堡", "漂泊的荷兰人", "尼伯龙根", "奥赛罗", "托斯卡", "蝴蝶夫人",
+        "波希米亚人", "图兰朵", "卡门", "茶花女", "魔笛", "费加罗", "唐璜", "弄臣", "阿依达",
+        "艺术歌曲", "声乐", "合唱", "歌曲", "之歌", "民歌", "恋歌", "连篇歌曲", "幕",
+        "opera", "aria", "lieder", "lied", "song", "chanson", "melodie", "mélodie", "overture", "vocalise",
+    ]) {
+        return "声乐与歌剧";
+    }
+    if has(&[
+        "前奏曲", "赋格", "练习曲", "夜曲", "叙事曲", "谐谑曲", "圆舞曲", "玛祖卡", "波兰舞曲", "即兴曲",
+        "变奏曲", "主题与变奏", "组曲", "帕蒂塔", "托卡塔", "幻想曲", "狂想曲", "创意曲", "平均律", "哥德堡",
+        "音乐的奉献", "赋格的艺术", "镜子", "幽默曲", "无伴奏", "键盘", "管风琴", "羽管键琴", "钢琴",
+        "大提琴组曲", "小提琴帕蒂塔", "prelude", "prélude", "fugue", "etude", "étude", "nocturne", "ballade",
+        "scherzo", "waltz", "mazurka", "polonaise", "impromptu", "variations", "suite", "partita", "toccata",
+        "fantasia", "rhapsody", "piano", "keyboard", "organ", "invention", "well-tempered", "goldberg",
+        "bagatelle", "arabesque", "berceuse", "barcarolle", "humoresque",
+    ]) {
+        return "独奏与组曲";
+    }
+    if has(&[
+        "芭蕾", "舞曲", "管弦乐", "小夜曲", "嬉游曲", "进行曲", "间奏曲", "音诗", "田园", "随想曲",
+        "船歌", "摇篮曲", "哀歌", "悲歌", "浪漫曲", "大海", "图画展览会", "波莱罗", "达芙妮", "春之祭",
+        "火鸟", "彼得鲁什卡", "天鹅湖", "胡桃夹子", "睡美人", "水上音乐", "焰火", "动物狂欢节", "行星",
+        "四季", "查拉图斯特拉", "蒂尔", "英雄生涯", "水仙女", "游戏",
+        "ballet", "dance", "orchestr", "serenade", "divertimento", "march", "intermezzo", "capriccio",
+        "elegy", "romance", "bolero", "firebird", "rite of spring", "pictures at an exhibition",
+        "carnival of the animals", "water music", "planets", "four seasons",
+    ]) {
+        return "管弦与芭蕾";
+    }
+    ""
+}
+
+pub fn composer_era_years(key: &str, name: &str) -> (String, String) {
+    let k = key.trim().to_lowercase();
+    if !k.is_empty() {
+        if let Some(v) = COMPOSER_ERAS.by_key.get(&k) {
+            return v.clone();
+        }
+        let k_under = k.replace('-', "_");
+        if let Some(v) = COMPOSER_ERAS.by_key.get(&k_under) {
+            return v.clone();
+        }
+        let k_dash = k.replace('_', "-");
+        if let Some(v) = COMPOSER_ERAS.by_key.get(&k_dash) {
+            return v.clone();
+        }
+    }
+    let trimmed = name.trim();
+    if !trimmed.is_empty() {
+        let lower = trimmed.to_lowercase();
+        if let Some(v) = COMPOSER_ERAS.by_alias.get(&lower) {
+            return v.clone();
+        }
+        for sep in [" · ", " / ", "·", "/"] {
+            if trimmed.contains(sep) {
+                for part in trimmed.split(sep) {
+                    let p = part.trim().to_lowercase();
+                    if let Some(v) = COMPOSER_ERAS.by_alias.get(&p) {
+                        return v.clone();
+                    }
+                    let pf = ascii_fold(part.trim());
+                    if let Some(v) = COMPOSER_ERAS.by_alias.get(&pf) {
+                        return v.clone();
+                    }
+                }
+            }
+        }
+        let folded = ascii_fold(trimmed);
+        if let Some(v) = COMPOSER_ERAS.by_alias.get(&folded) {
+            return v.clone();
+        }
+    }
+    (String::new(), String::new())
+}
+
 pub type Pair = (String, String);
 
 pub fn composers() -> &'static [(String, String, Vec<String>)] {

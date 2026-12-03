@@ -20,7 +20,7 @@ use parking_lot::Mutex;
 use rand::seq::SliceRandom;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, OnceLock};
 
@@ -840,6 +840,13 @@ impl Engine {
                     ps.repeat = (ps.repeat + 1) % 3;
                     self.persist_queue(ps);
                 }
+                "auto-dj" => {
+                    ps.auto_dj = match body.get("enabled").and_then(Value::as_bool) {
+                        Some(v) => v,
+                        None => !ps.auto_dj,
+                    };
+                    self.persist_queue(ps);
+                }
                 "clear" => {
                     ps.queue.clear();
                     ps.unshuffled.clear();
@@ -1124,6 +1131,8 @@ impl Engine {
                     self.select_index(ps, ps.index + 1, true);
                 } else if ps.repeat == 1 {
                     self.select_index(ps, 0, true);
+                } else if ps.auto_dj && self.append_classical_radio(ps, false).is_some() {
+                    // Classical Radio seamlessly enqueued and started the next complete work.
                 } else {
                     ps.playing = false;
                     ps.position_ms = 0;
@@ -1142,6 +1151,34 @@ impl Engine {
             }
         });
         self.build_state(true, skey, username)
+    }
+
+    fn preferred_recordings_map(&self) -> HashMap<String, String> {
+        let raw = self.store.get_kv("classical_preferred_v1", "{}");
+        match util::parse_json_or(&raw, json!({})) {
+            Value::Object(m) => m.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect(),
+            _ => HashMap::new(),
+        }
+    }
+
+    fn append_classical_radio(&self, ps: &mut PlayerSession, force: bool) -> Option<Value> {
+        let seed_id = ps.current().map(tid_of).unwrap_or(0);
+        let exclude: HashSet<i64> = ps.queue.iter().map(tid_of).filter(|i| *i != 0).collect();
+        let pref = self.preferred_recordings_map();
+        let res = self.store.mirror.next_classical_radio_work(DEVICE_ID, seed_id, &exclude, &pref, force)?;
+        let tracks = util::as_arr(res.get("tracks"));
+        if tracks.is_empty() {
+            return None;
+        }
+        let start_idx = ps.queue.len() as i64;
+        for t in tracks {
+            ps.queue.push(t.clone());
+            ps.unshuffled.push(t.clone());
+        }
+        ps.queue_revision += 1;
+        self.select_index(ps, start_idx, true);
+        self.persist_queue(ps);
+        Some(res)
     }
 
     fn save_handoff(&self, username: &str, ps: &PlayerSession, device: &str) -> Value {
@@ -1261,6 +1298,98 @@ impl Engine {
                 }
                 return Ok(res);
             }
+            "autodj" => {
+                let enabled = util::b_or(body, "enabled", true);
+                self.with_session(skey, |ps| {
+                    ps.auto_dj = enabled;
+                    self.persist_queue(ps);
+                });
+                return Ok(self.build_state(false, skey, username));
+            }
+            "classical-radio" => {
+                let seed_id = util::py_int(body.get("seedTrackId").unwrap_or(&json!(0)), 0);
+                let play_now = util::b_or(body, "play", true);
+                let picked = self.with_session(skey, |ps| {
+                    let eff_seed = if seed_id != 0 {
+                        seed_id
+                    } else {
+                        ps.current().map(tid_of).unwrap_or(0)
+                    };
+                    let exclude: HashSet<i64> = ps.queue.iter().map(tid_of).filter(|i| *i != 0).collect();
+                    let pref = self.preferred_recordings_map();
+                    let res = self.store.mirror.next_classical_radio_work(DEVICE_ID, eff_seed, &exclude, &pref, true)?;
+                    let tracks = util::as_arr(res.get("tracks"));
+                    if tracks.is_empty() {
+                        return None;
+                    }
+                    let start_idx = ps.queue.len() as i64;
+                    for t in tracks {
+                        ps.queue.push(t.clone());
+                        ps.unshuffled.push(t.clone());
+                    }
+                    ps.queue_revision += 1;
+                    if play_now || ps.index < 0 {
+                        self.select_index(ps, start_idx, true);
+                    }
+                    self.persist_queue(ps);
+                    Some(res)
+                });
+                let Some(mut res) = picked else {
+                    return util::fail(404, "暂无可续播的古典作品");
+                };
+                res["state"] = self.build_state(false, skey, username);
+                return Ok(res);
+            }
+            "classical-bookmarks" => {
+                let uname = util::or(username.trim().to_lowercase(), "default");
+                let kv_key = format!("classical_bookmarks_v1:{uname}");
+                let raw = store.get_kv(&kv_key, "[]");
+                let mut list: Vec<Value> = match util::parse_json_or(&raw, json!([])) {
+                    Value::Array(a) => a,
+                    _ => vec![],
+                };
+                match util::or(util::st(body, "op"), "list").as_str() {
+                    "save" => {
+                        let name = util::clip(&util::st(body, "name"), 64);
+                        if name.is_empty() {
+                            return util::fail(400, "请输入书签名称");
+                        }
+                        let id = format!("bm_{}", util::now_ms());
+                        let entry = json!({
+                            "id": id,
+                            "name": name,
+                            "tab": util::or(util::st(body, "tab"), "composers"),
+                            "era": util::st(body, "era"),
+                            "form": util::st(body, "form"),
+                            "label": util::st(body, "label"),
+                            "hiRes": util::b(body, "hiRes"),
+                            "multiOnly": util::b(body, "multiOnly"),
+                            "createdAt": util::now_secs(),
+                        });
+                        list.retain(|x| util::st(x, "name") != name);
+                        list.insert(0, entry);
+                        list.truncate(24);
+                        store.set_kv(&kv_key, &util::to_json(&Value::Array(list.clone())));
+                        return Ok(json!({"ok": true, "bookmarks": list}));
+                    }
+                    "delete" => {
+                        let id = util::st(body, "id");
+                        list.retain(|x| util::st(x, "id") != id);
+                        store.set_kv(&kv_key, &util::to_json(&Value::Array(list.clone())));
+                        return Ok(json!({"ok": true, "bookmarks": list}));
+                    }
+                    _ => return Ok(json!({"ok": true, "bookmarks": list})),
+                }
+            }
+            "classical-insights" => {
+                let rows: Vec<(i64, String, String, i64, i64)> = {
+                    let db = store.db();
+                    db.prepare("SELECT track_id, composer, title, played_ms, played_at FROM play_events ORDER BY played_at DESC LIMIT 3000")
+                        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()))
+                        .unwrap_or_default()
+                };
+                return Ok(store.mirror.classical_insights(DEVICE_ID, &rows));
+            }
             "classical-prefer" => {
                 let wk = util::st(body, "workKey");
                 let ak = util::st(body, "albumKey");
@@ -1287,10 +1416,15 @@ impl Engine {
                 if let Value::Object(ref mut m) = cmd {
                     m.insert("_preferred".into(), pref_val);
                 }
-                let res = store.mirror.query_classical(DEVICE_ID, &cmd).unwrap_or_else(|| json!({
+                let mut res = store.mirror.query_classical(DEVICE_ID, &cmd).unwrap_or_else(|| json!({
                     "stats": {"works": 0, "composers": 0, "performers": 0, "albums": 0, "tracks": 0},
                     "composers": [], "performers": [], "albums": [], "works": [], "shuffledTracks": [],
                 }));
+                if util::s(body, "albumKey").is_empty() && util::s(body, "workKey").is_empty() {
+                    let uname = util::or(username.trim().to_lowercase(), "default");
+                    let bm_raw = store.get_kv(&format!("classical_bookmarks_v1:{uname}"), "[]");
+                    res["bookmarks"] = util::parse_json_or(&bm_raw, json!([]));
+                }
                 if util::b(body, "album") {
                     let ids: Vec<i64> = util::as_arr(res.get("tracks")).iter().take(20).map(tid_of).collect();
                     if !ids.is_empty() {
