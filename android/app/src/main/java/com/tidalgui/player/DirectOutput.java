@@ -43,6 +43,31 @@ import java.util.concurrent.atomic.AtomicLong;
 final class DirectOutput {
 
     static final String PREF_KEY = "direct_output_enabled";
+    static final int AUTO_DEVICE_ID = -1;
+
+    /** A selectable local hardware audio output device for the Now Playing output picker. */
+    static final class OutputDeviceOption {
+        final int id;
+        final int type;
+        final String name;
+        final String typeLabel;
+        final boolean isUsb;
+        final boolean supportsBitPerfect;
+        final String ratesSummary;
+        final AudioDeviceInfo device;
+
+        OutputDeviceOption(int id, int type, String name, String typeLabel, boolean isUsb,
+                           boolean supportsBitPerfect, String ratesSummary, AudioDeviceInfo device) {
+            this.id = id;
+            this.type = type;
+            this.name = name;
+            this.typeLabel = typeLabel;
+            this.isUsb = isUsb;
+            this.supportsBitPerfect = supportsBitPerfect;
+            this.ratesSummary = ratesSummary;
+            this.device = device;
+        }
+    }
 
     /** Pure value object for format selection, testable on JVM without Android framework classes. */
     static final class FormatCandidate {
@@ -126,6 +151,8 @@ final class DirectOutput {
 
     private volatile boolean enabled;
     private AudioDeviceCallback deviceCallback;
+    private int preferredDeviceId = AUTO_DEVICE_ID;
+    private AudioDeviceInfo selectedOutputDevice;
     private AudioDeviceInfo currentUsbDevice;
     private AudioDeviceInfo appliedUsbDevice;
     private boolean dacSupportsBitPerfect;
@@ -173,6 +200,98 @@ final class DirectOutput {
         synchronized (lock) {
             return currentUsbDevice;
         }
+    }
+
+    /**
+     * Resolves the {@link AudioDeviceInfo} that ExoPlayer should route to via
+     * {@code player.setPreferredAudioDevice(...)}. Returns {@code null} for system auto-routing.
+     */
+    AudioDeviceInfo resolvePreferredAudioDevice() {
+        synchronized (lock) {
+            if (selectedOutputDevice != null) return selectedOutputDevice;
+            return enabled ? currentUsbDevice : null;
+        }
+    }
+
+    int selectedDeviceId() {
+        synchronized (lock) {
+            return selectedOutputDevice != null ? selectedOutputDevice.getId() : AUTO_DEVICE_ID;
+        }
+    }
+
+    String selectedDeviceName() {
+        synchronized (lock) {
+            return selectedOutputDevice != null ? deviceDisplayName(selectedOutputDevice) : "";
+        }
+    }
+
+    /** Short label for the Now Playing bottom-bar Output button. */
+    String outputButtonLabel() {
+        synchronized (lock) {
+            if (active && currentUsbDevice != null) {
+                return "直通·" + compactDeviceName(deviceDisplayName(currentUsbDevice));
+            }
+            if (selectedOutputDevice != null) {
+                return compactDeviceName(deviceDisplayName(selectedOutputDevice));
+            }
+            return "输出";
+        }
+    }
+
+    /** Selects a specific local audio output by {@link AudioDeviceInfo#getId()}, or {@link #AUTO_DEVICE_ID}. */
+    void selectOutputDevice(int deviceId) {
+        synchronized (lock) {
+            preferredDeviceId = deviceId > 0 ? deviceId : AUTO_DEVICE_ID;
+            refreshUsbDeviceLocked();
+            if (selectedOutputDevice != null && !isUsbOutput(selectedOutputDevice)) {
+                clearAppliedMixerLocked();
+                fallbackReason = "";
+            } else if (enabled && lastRequestedSampleRate > 0) {
+                clearAppliedMixerLocked();
+                negotiateLocked(lastRequestedSampleRate, lastRequestedBitDepth, lastRequestedFloat, lastRequestedChannels);
+            }
+        }
+        bumpAndNotify();
+    }
+
+    /** Enumerates user-selectable media audio outputs connected to this Android device. */
+    List<OutputDeviceOption> listOutputDevices() {
+        List<OutputDeviceOption> out = new ArrayList<>();
+        if (audioManager == null) return out;
+        AudioDeviceInfo[] outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        if (outputs == null) return out;
+        for (AudioDeviceInfo dev : outputs) {
+            if (dev == null || !dev.isSink()) continue;
+            int type = dev.getType();
+            if (!isSelectableMediaOutput(type)) continue;
+            boolean usb = isUsbOutput(dev);
+            boolean bp = false;
+            String rates = "";
+            if (Build.VERSION.SDK_INT >= 34 && usb) {
+                List<Integer> bpRates = queryApi34BitPerfectRates(dev);
+                bp = !bpRates.isEmpty();
+                rates = formatRatesList(bpRates);
+            }
+            if (rates.isEmpty()) {
+                rates = formatRatesArray(dev.getSampleRates());
+            }
+            out.add(new OutputDeviceOption(
+                    dev.getId(),
+                    type,
+                    deviceDisplayName(dev),
+                    deviceTypeLabel(type),
+                    usb,
+                    bp,
+                    rates,
+                    dev
+            ));
+        }
+        Collections.sort(out, (a, b) -> {
+            int cmp = Integer.compare(outputSortOrder(a.type), outputSortOrder(b.type));
+            if (cmp != 0) return cmp;
+            return a.name.compareToIgnoreCase(b.name);
+        });
+        return out;
     }
 
     void setEnabled(boolean enable) {
@@ -257,6 +376,7 @@ final class DirectOutput {
         synchronized (lock) {
             clearAppliedMixerLocked();
             currentUsbDevice = null;
+            selectedOutputDevice = null;
         }
     }
 
@@ -280,6 +400,9 @@ final class DirectOutput {
             } else if (!apiOk) {
                 headline = "已旁路 PEQ（需 Android 14+）";
                 detail = "当前为 Android " + Build.VERSION.RELEASE + "，系统未提供原生 USB Bit-Perfect API；已自动旁路 PEQ 音效，保持纯正音轨输出。";
+            } else if (selectedOutputDevice != null && !isUsbOutput(selectedOutputDevice)) {
+                headline = "已手动指定非 USB 输出";
+                detail = "当前已手动选择「" + deviceDisplayName(selectedOutputDevice) + "」输出；切回 USB DAC 或自动路由后恢复源码直通。";
             } else if (!usb) {
                 headline = "等待接入 USB DAC";
                 detail = "已开启源码直通并旁路 PEQ；插入支持 Bit-Perfect 的 USB DAC/小尾巴 后将自动按原采样率锁定。";
@@ -387,32 +510,47 @@ final class DirectOutput {
     private void refreshUsbDeviceLocked() {
         if (audioManager == null) {
             currentUsbDevice = null;
+            selectedOutputDevice = null;
             dacSupportsBitPerfect = false;
             supportedRatesSummary = "";
             return;
         }
-        AudioDeviceInfo found = null;
+        AudioDeviceInfo foundUsb = null;
+        AudioDeviceInfo foundSelected = null;
         AudioDeviceInfo[] outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
         if (outputs != null) {
             for (AudioDeviceInfo dev : outputs) {
+                if (dev == null || !dev.isSink()) continue;
+                if (preferredDeviceId != AUTO_DEVICE_ID && dev.getId() == preferredDeviceId) {
+                    foundSelected = dev;
+                }
                 if (isUsbOutput(dev)) {
-                    found = dev;
-                    // Prefer dedicated USB DAC (TYPE_USB_DEVICE) over USB headset if both exist.
-                    if (dev.getType() == AudioDeviceInfo.TYPE_USB_DEVICE) break;
+                    if (foundUsb == null || dev.getType() == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                        foundUsb = dev;
+                    }
                 }
             }
         }
-        currentUsbDevice = found;
-        if (found == null) {
+        selectedOutputDevice = foundSelected;
+        if (preferredDeviceId != AUTO_DEVICE_ID && foundSelected == null) {
+            // Previously pinned device was unplugged: gracefully return to Auto.
+            preferredDeviceId = AUTO_DEVICE_ID;
+        }
+        // If user explicitly pinned a specific USB DAC, negotiate Bit-Perfect against that exact device.
+        if (foundSelected != null && isUsbOutput(foundSelected)) {
+            foundUsb = foundSelected;
+        }
+        currentUsbDevice = foundUsb;
+        if (foundUsb == null) {
             dacSupportsBitPerfect = false;
             supportedRatesSummary = "";
             return;
         }
         if (Build.VERSION.SDK_INT >= 34) {
-            inspectApi34CapabilitiesLocked(found);
+            inspectApi34CapabilitiesLocked(foundUsb);
         } else {
             dacSupportsBitPerfect = false;
-            supportedRatesSummary = formatRatesArray(found.getSampleRates());
+            supportedRatesSummary = formatRatesArray(foundUsb.getSampleRates());
         }
     }
 
@@ -422,6 +560,11 @@ final class DirectOutput {
             activeSampleRate = 0;
             activeBitDepth = 0;
             activeEncodingLabel = "";
+            return;
+        }
+        if (selectedOutputDevice != null && !isUsbOutput(selectedOutputDevice)) {
+            clearAppliedMixerLocked();
+            fallbackReason = "";
             return;
         }
         negotiateApi34Locked(currentUsbDevice, sampleRate, bitDepth, isFloat, channels);
@@ -456,7 +599,7 @@ final class DirectOutput {
     }
 
     @RequiresApi(34)
-    private void inspectApi34CapabilitiesLocked(AudioDeviceInfo device) {
+    private List<Integer> queryApi34BitPerfectRates(AudioDeviceInfo device) {
         try {
             List<AudioMixerAttributes> attrs = audioManager.getSupportedMixerAttributes(device);
             Set<Integer> bpRates = new LinkedHashSet<>();
@@ -467,14 +610,21 @@ final class DirectOutput {
                     bpRates.add(fmt.getSampleRate());
                 }
             }
-            dacSupportsBitPerfect = !bpRates.isEmpty();
             List<Integer> sorted = new ArrayList<>(bpRates);
             Collections.sort(sorted);
-            supportedRatesSummary = formatRatesList(sorted);
+            return sorted;
         } catch (Throwable ignored) {
-            dacSupportsBitPerfect = false;
-            supportedRatesSummary = formatRatesArray(device.getSampleRates());
+            return Collections.emptyList();
         }
+    }
+
+    @RequiresApi(34)
+    private void inspectApi34CapabilitiesLocked(AudioDeviceInfo device) {
+        List<Integer> sorted = queryApi34BitPerfectRates(device);
+        dacSupportsBitPerfect = !sorted.isEmpty();
+        supportedRatesSummary = dacSupportsBitPerfect
+                ? formatRatesList(sorted)
+                : formatRatesArray(device.getSampleRates());
     }
 
     @RequiresApi(34)
@@ -699,11 +849,72 @@ final class DirectOutput {
             case AudioDeviceInfo.TYPE_USB_ACCESSORY: return "USB 音频附件";
             case AudioDeviceInfo.TYPE_WIRED_HEADPHONES: return "3.5mm 有线耳机";
             case AudioDeviceInfo.TYPE_WIRED_HEADSET: return "有线耳麦";
+            case AudioDeviceInfo.TYPE_LINE_ANALOG: return "模拟线性输出";
+            case AudioDeviceInfo.TYPE_LINE_DIGITAL: return "数字同轴/光纤";
             case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return "内置扬声器";
             case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP: return "蓝牙 A2DP";
+            case 26: return "LE Audio 蓝牙耳机"; // TYPE_BLE_HEADSET (API 31)
+            case 27: return "LE Audio 蓝牙音箱"; // TYPE_BLE_SPEAKER (API 31)
             case AudioDeviceInfo.TYPE_HDMI: return "HDMI";
+            case AudioDeviceInfo.TYPE_HDMI_ARC: return "HDMI ARC";
+            case 29: return "HDMI eARC"; // TYPE_HDMI_EARC (API 31)
+            case AudioDeviceInfo.TYPE_DOCK: return "底座输出";
+            case AudioDeviceInfo.TYPE_AUX_LINE: return "AUX 线性输出";
             default: return "音频输出 (" + type + ")";
         }
+    }
+
+    static boolean isSelectableMediaOutput(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_USB_DEVICE:
+            case AudioDeviceInfo.TYPE_USB_HEADSET:
+            case AudioDeviceInfo.TYPE_USB_ACCESSORY:
+            case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET:
+            case AudioDeviceInfo.TYPE_LINE_ANALOG:
+            case AudioDeviceInfo.TYPE_LINE_DIGITAL:
+            case AudioDeviceInfo.TYPE_AUX_LINE:
+            case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+            case 26: // TYPE_BLE_HEADSET
+            case 27: // TYPE_BLE_SPEAKER
+            case AudioDeviceInfo.TYPE_HDMI:
+            case AudioDeviceInfo.TYPE_HDMI_ARC:
+            case 29: // TYPE_HDMI_EARC
+            case AudioDeviceInfo.TYPE_DOCK:
+            case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static int outputSortOrder(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_USB_DEVICE: return 0;
+            case AudioDeviceInfo.TYPE_USB_HEADSET: return 1;
+            case AudioDeviceInfo.TYPE_USB_ACCESSORY: return 2;
+            case AudioDeviceInfo.TYPE_LINE_DIGITAL: return 3;
+            case AudioDeviceInfo.TYPE_WIRED_HEADPHONES: return 4;
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET: return 5;
+            case AudioDeviceInfo.TYPE_LINE_ANALOG:
+            case AudioDeviceInfo.TYPE_AUX_LINE: return 6;
+            case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+            case 26:
+            case 27: return 7;
+            case AudioDeviceInfo.TYPE_HDMI:
+            case AudioDeviceInfo.TYPE_HDMI_ARC:
+            case 29: return 8;
+            case AudioDeviceInfo.TYPE_DOCK: return 9;
+            case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return 10;
+            default: return 20;
+        }
+    }
+
+    static String compactDeviceName(String name) {
+        if (name == null) return "输出";
+        String trimmed = name.trim();
+        if (trimmed.isEmpty()) return "输出";
+        return trimmed.length() > 10 ? trimmed.substring(0, 9) + "…" : trimmed;
     }
 
     static String formatRate(int hz) {

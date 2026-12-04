@@ -45,6 +45,7 @@ final class NowPlayingScreen {
     TextView time;
     TextView composerLabel;
     TextView movementLabel;
+    Button outputButton;
 
     void buildMini() {
         ui.mini = ui.column();
@@ -107,10 +108,8 @@ final class NowPlayingScreen {
             return true;
         });
 
-        if (ui.devices != null) {
-            bar.addView(ui.glyph("devices", ui.remoteScreens.remoteMode() ? ACCENT : MUTED, 18, "切换播放设备", ui.remoteScreens::showDevicePicker),
-                    new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
-        }
+        bar.addView(ui.glyph("devices", ui.remoteScreens.remoteMode() ? ACCENT : MUTED, 18, "选择输出设备", this::showOutputDevicePicker),
+                new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         bar.addView(ui.glyph("queue", MUTED, 18, "查看播放队列", () -> ui.open(Page.QUEUE)),
                 new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         ui.miniPlay = ui.glyph("play", INK, 18, "播放", this::toggle);
@@ -490,10 +489,10 @@ final class NowPlayingScreen {
         // Kept off screen: other screens still update its visibility.
         ui.playerLyrics = new Button(ui);
         spectrumButton = null;
-        Button output = ui.secondary(remote ? ui.devices.targetName() : "输出", ui.remoteScreens::showDevicePicker);
+        outputButton = ui.secondary(remote ? ui.devices.targetName() : "输出", this::showOutputDevicePicker);
         ui.playerQueueBtn = ui.secondary("队列", () -> ui.open(Page.QUEUE));
         Button notes = ui.secondary("手札", ui.aiScreens::showNotes);
-        for (Button action : new Button[]{ui.withIcon(output, "devices", MUTED),
+        for (Button action : new Button[]{ui.withIcon(outputButton, "devices", MUTED),
                 ui.withIcon(ui.playerQueueBtn, "queue", MUTED), ui.withIcon(notes, "note", MUTED)}) {
             action.setSingleLine();
             action.setEllipsize(TextUtils.TruncateAt.END);
@@ -502,6 +501,7 @@ final class NowPlayingScreen {
             if (extras.getChildCount() > 0) cell.setMarginStart(ui.dp(6));
             extras.addView(action, cell);
         }
+        updateOutputButton();
         body.addView(extras);
         lyricExtras = extras;
 
@@ -797,8 +797,10 @@ final class NowPlayingScreen {
         androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig output = service.outputConfig;
         DirectOutput.Status direct = service.directOutput == null ? null : service.directOutput.status();
         float speed = service.player.getPlaybackParameters().speed;
-        String outDevice = (direct != null && direct.active && !direct.deviceName.isEmpty())
-                ? direct.deviceName : audioDevice();
+        String pinnedName = service.directOutput == null ? "" : service.directOutput.selectedDeviceName();
+        String outDevice = !pinnedName.isEmpty() ? pinnedName
+                : (direct != null && direct.active && !direct.deviceName.isEmpty()) ? direct.deviceName
+                : audioDevice();
         String outRateLabel = output == null ? "未知" : audioRate(output.sampleRate);
         if (direct != null && direct.active && direct.activeSampleRate > 0) {
             outRateLabel = DirectOutput.formatRate(direct.activeSampleRate)
@@ -820,11 +822,13 @@ final class NowPlayingScreen {
         if (service.directOutput != null) {
             boolean directOn = service.directOutput.isEnabled();
             body.addView(ui.toolbar(
+                    ui.secondary("切换输出设备", this::showOutputDevicePicker),
                     ui.secondary(directOn ? "关闭 USB DAC 直通" : "开启 USB DAC 直通", () -> {
                         service.setDirectOutput(!directOn);
                         DirectOutput.Status next = service.directOutput.status();
                         ui.toast(!directOn ? ("已开启源码直通 · " + next.headline) : "已关闭源码直通");
                         refreshInfo();
+                        updateOutputButton();
                     }),
                     ui.secondary("检测 DAC 能力", ui.settingsScreens::showDirectOutputDiagnostics)
             ));
@@ -1206,6 +1210,7 @@ final class NowPlayingScreen {
             if (composerLabel != null) composerLabel.setVisibility(View.GONE);
             if (movementLabel != null) movementLabel.setVisibility(View.GONE);
             ui.remoteScreens.updateRemotePlayer();
+            updateOutputButton();
             if (ui.seek != null) {
                 RemoteDevices.State state = ui.devices.state;
                 RemoteDevices.Track track = state == null ? null : state.current();
@@ -1313,7 +1318,137 @@ final class NowPlayingScreen {
         ui.message.setText(!ui.playback.error.isEmpty() ? ui.playback.error : ui.playback.loading ? loadingMessage
                 : ui.playback.player.getPlaybackState() == Player.STATE_BUFFERING ? "正在缓冲…" : "");
         ui.message.setVisibility(ui.message.length() == 0 ? View.GONE : View.VISIBLE);
+        updateOutputButton();
         updatePosition();
+    }
+
+    /** Updates the Now Playing "输出" button to reflect active USB DAC Bit-Perfect, pinned device, or remote target. */
+    void updateOutputButton() {
+        if (outputButton == null) return;
+        boolean remote = ui.remoteScreens.remoteMode();
+        if (remote) {
+            outputButton.setText(ui.devices.targetName());
+            outputButton.setTextColor(ACCENT);
+            ui.withIcon(outputButton, "devices", ACCENT);
+            return;
+        }
+        DirectOutput direct = ui.playback == null ? null : ui.playback.directOutput;
+        if (direct == null) {
+            outputButton.setText("输出");
+            outputButton.setTextColor(INK);
+            ui.withIcon(outputButton, "devices", MUTED);
+            return;
+        }
+        DirectOutput.Status st = direct.status();
+        outputButton.setText(direct.outputButtonLabel());
+        int tint = st.active ? GOLD : (direct.selectedDeviceId() != DirectOutput.AUTO_DEVICE_ID ? ACCENT : MUTED);
+        outputButton.setTextColor(st.active ? GOLD : (direct.selectedDeviceId() != DirectOutput.AUTO_DEVICE_ID ? ACCENT : INK));
+        ui.withIcon(outputButton, "devices", tint);
+    }
+
+    /**
+     * Unified Output Device Picker directly accessible from the Now Playing screen:
+     * switches local hardware outputs (USB DAC / Wired / Bluetooth / Speaker / Auto),
+     * toggles USB DAC Bit-Perfect mode, and also lets users switch to LAN/Cloud remote players.
+     */
+    void showOutputDevicePicker() {
+        PlaybackService svc = ui.playback;
+        DirectOutput direct = svc == null ? null : svc.directOutput;
+        boolean remote = ui.remoteScreens.remoteMode();
+
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+
+        if (direct != null) {
+            int selectedId = direct.selectedDeviceId();
+            DirectOutput.Status st = direct.status();
+
+            // 1. Local auto routing
+            boolean autoActive = !remote && selectedId == DirectOutput.AUTO_DEVICE_ID;
+            String autoSub = st.active
+                    ? "当前直通：" + st.deviceName + " · " + DirectOutput.formatRate(st.activeSampleRate)
+                    : "跟随 Android 系统默认路由";
+            labels.add((autoActive ? "●  " : "○  ") + "本机 · 自动路由\n      " + autoSub);
+            actions.add(() -> {
+                if (ui.remoteScreens.remoteMode()) ui.remoteScreens.selectDevice(null);
+                svc.setPreferredOutputDevice(DirectOutput.AUTO_DEVICE_ID);
+                ui.toast("已切换为自动路由输出");
+                updateOutputButton();
+                refreshInfo();
+            });
+
+            // 2. Local hardware audio outputs (USB DAC, 3.5mm, Bluetooth, HDMI, Speaker...)
+            List<DirectOutput.OutputDeviceOption> hwDevices = direct.listOutputDevices();
+            for (DirectOutput.OutputDeviceOption opt : hwDevices) {
+                boolean isSelected = !remote && selectedId == opt.id;
+                boolean isActiveBitPerfect = !remote && st.active && opt.isUsb
+                        && (selectedId == opt.id || (selectedId == DirectOutput.AUTO_DEVICE_ID && opt.name.equals(st.deviceName)));
+                StringBuilder sub = new StringBuilder(opt.typeLabel);
+                if (opt.supportsBitPerfect) sub.append(" · 支持 Bit-Perfect");
+                else if (opt.isUsb && android.os.Build.VERSION.SDK_INT >= 34) sub.append(" · USB 音频");
+                if (!opt.ratesSummary.isEmpty()) sub.append(" · ").append(opt.ratesSummary);
+                String prefix = isSelected ? "●  " : (isActiveBitPerfect ? "⚡  " : "○  ");
+                labels.add(prefix + opt.name + "\n      " + sub);
+                actions.add(() -> {
+                    if (ui.remoteScreens.remoteMode()) ui.remoteScreens.selectDevice(null);
+                    svc.setPreferredOutputDevice(opt.id);
+                    DirectOutput.Status next = direct.status();
+                    if (next.active) {
+                        ui.toast("已输出至 " + opt.name + " · Bit-Perfect 源码直通");
+                    } else if (opt.isUsb && opt.supportsBitPerfect && !direct.isEnabled()) {
+                        ui.toast("已输出至 " + opt.name + "（可在下方一键开启 USB DAC 直通）");
+                    } else {
+                        ui.toast("已切换输出设备：" + opt.name);
+                    }
+                    updateOutputButton();
+                    refreshInfo();
+                });
+            }
+
+            // 3. Direct Output quick toggle + diagnostics
+            boolean directOn = direct.isEnabled();
+            labels.add((directOn ? "⚡  关闭 USB DAC 源码直通" : "⚡  开启 USB DAC 源码直通 (Bit-Perfect)")
+                    + "\n      " + st.headline);
+            actions.add(() -> {
+                svc.setDirectOutput(!directOn);
+                DirectOutput.Status next = direct.status();
+                ui.toast(!directOn ? ("已开启源码直通 · " + next.headline) : "已关闭源码直通（恢复常规音轨与 PEQ）");
+                updateOutputButton();
+                refreshInfo();
+            });
+
+            labels.add("检测 USB DAC 与输出能力…");
+            actions.add(ui.settingsScreens::showDirectOutputDiagnostics);
+        }
+
+        // 4. Remote multi-device targets (LAN / Cloud) when logged in
+        if (ui.devices != null) {
+            ui.devices.refreshSoon();
+            RemoteDevices.Track remoteCurrent = remote && ui.devices.state != null ? ui.devices.state.current() : null;
+            if (remoteCurrent != null && remoteCurrent.tidalId > 0) {
+                labels.add("⇠  在本机继续播放");
+                actions.add(ui.remoteScreens::transferHere);
+            }
+            for (RemoteDevices.Device device : ui.devices.devices) {
+                if (device.self) continue;
+                boolean selected = remote && device.id.equals(ui.devices.target);
+                labels.add((selected ? "●  " : "○  ") + "遥控 · " + device.name + "\n      " + RemoteScreens.deviceStatus(device));
+                actions.add(() -> {
+                    if (device.online) ui.remoteScreens.selectDevice(device.id);
+                    else ui.toast(device.name + " 离线");
+                });
+            }
+            labels.add("管理跨端播放设备…");
+            actions.add(() -> ui.open(Page.DEVICES));
+        }
+
+        if (labels.isEmpty()) {
+            ui.toast("暂无可切换的输出设备");
+            return;
+        }
+        ActionSheet.list(ui, "选择输出设备", labels.toArray(new String[0]), which -> {
+            if (which >= 0 && which < actions.size()) actions.get(which).run();
+        });
     }
 
     void applyMiniVisibility() {

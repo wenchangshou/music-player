@@ -247,7 +247,7 @@ public final class PlaybackService extends MediaSessionService {
             }
         }).build();
         if (directOutput.isEnabled()) {
-            player.setPreferredAudioDevice(directOutput.connectedUsbDevice());
+            player.setPreferredAudioDevice(directOutput.resolvePreferredAudioDevice());
         }
         player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
             @Override public void onAudioTrackInitialized(EventTime time,
@@ -865,15 +865,29 @@ public final class PlaybackService extends MediaSessionService {
                     player.setPlaybackParameters(PlaybackParameters.DEFAULT);
                 }
             }
-            player.setPreferredAudioDevice(enabled ? directOutput.connectedUsbDevice() : null);
+            player.setPreferredAudioDevice(directOutput.resolvePreferredAudioDevice());
             rebindAudioTrackForDirectOutput();
+        }
+        changed();
+    }
+
+    void setPreferredOutputDevice(int deviceId) {
+        if (directOutput == null) return;
+        boolean wasActive = directOutput.status().active;
+        directOutput.selectOutputDevice(deviceId);
+        if (player != null) {
+            player.setPreferredAudioDevice(directOutput.resolvePreferredAudioDevice());
+            // Re-open AudioTrack when entering or leaving USB Bit-Perfect so mixer attributes apply immediately.
+            if (directOutput.isEnabled() && (wasActive || directOutput.status().active)) {
+                rebindAudioTrackForDirectOutput();
+            }
         }
         changed();
     }
 
     private void onDirectOutputChanged() {
         if (player != null && directOutput != null) {
-            player.setPreferredAudioDevice(directOutput.isEnabled() ? directOutput.connectedUsbDevice() : null);
+            player.setPreferredAudioDevice(directOutput.resolvePreferredAudioDevice());
         }
         changed();
     }

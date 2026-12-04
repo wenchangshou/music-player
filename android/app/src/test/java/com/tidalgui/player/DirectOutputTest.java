@@ -96,4 +96,25 @@ public final class DirectOutputTest {
         assertEquals(32, DirectOutput.bitDepthFromAndroidEncoding(22));
         assertEquals("PCM 24-bit", DirectOutput.androidEncodingLabel(21));
     }
+
+    @Test
+    public void filtersAndSortsSelectableMediaOutputs() {
+        // USB DAC (11), Wired Headphones (3), Bluetooth A2DP (8), Built-in Speaker (2)
+        assertEquals(true, DirectOutput.isSelectableMediaOutput(11));
+        assertEquals(true, DirectOutput.isSelectableMediaOutput(22));
+        assertEquals(true, DirectOutput.isSelectableMediaOutput(8));
+        assertEquals(true, DirectOutput.isSelectableMediaOutput(2));
+        // Earpiece (1) and Telephony (18) should be excluded from music output picker
+        assertEquals(false, DirectOutput.isSelectableMediaOutput(1));
+        assertEquals(false, DirectOutput.isSelectableMediaOutput(18));
+
+        // USB DAC sorts ahead of Wired, which sorts ahead of Bluetooth and Speaker
+        assertEquals(true, DirectOutput.outputSortOrder(11) < DirectOutput.outputSortOrder(3));
+        assertEquals(true, DirectOutput.outputSortOrder(3) < DirectOutput.outputSortOrder(8));
+        assertEquals(true, DirectOutput.outputSortOrder(8) < DirectOutput.outputSortOrder(2));
+
+        assertEquals("FiiO KA17", DirectOutput.compactDeviceName("FiiO KA17"));
+        assertEquals("Shanling …", DirectOutput.compactDeviceName("Shanling UA4 Pro"));
+        assertEquals("输出", DirectOutput.compactDeviceName(""));
+    }
 }
