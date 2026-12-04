@@ -322,14 +322,14 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
                 "set_proxy" => {
                     let url = util::s(a, "proxy_url");
                     let en = a.get("proxy_enabled").map(util::truthy).unwrap_or(!url.is_empty());
-                    let cfg = hub.save_proxy_config(en, &url)?;
+                    let cfg = hub.save_proxy_config(en, &url, a.get("scopes"))?;
                     Ok(json!({"proxy": cfg, "status": hub.status_summary()}))
                 }
                 "test_proxy" => {
                     let cur = hub.get_proxy_config();
                     let url = if a.get("proxy_url").is_some() { util::py_str(&a["proxy_url"]) } else { util::s(&cur, "url") };
                     let en = if a.get("proxy_enabled").is_some() { util::b(a, "proxy_enabled") } else { util::b(&cur, "enabled") };
-                    Ok(hub.test_proxy(&url, en)?)
+                    Ok(hub.test_proxy(&url, en, a.get("scopes"))?)
                 }
                 "qobuz_login" => {
                     let st = hub.qobuz_login("", "", &util::s(a, "credential"), "")?;

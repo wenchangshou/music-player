@@ -10,7 +10,7 @@ use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use num_bigint::BigUint;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rand::{Rng, RngCore};
 use reqwest::blocking::Client;
 use serde_json::{json, Map, Value};
@@ -261,7 +261,7 @@ enum Crypto {
 }
 
 pub struct NeteaseClient {
-    http: Client,
+    http: RwLock<Client>,
     device_id: String,
     nuid: String,
     nnid: String,
@@ -298,7 +298,7 @@ impl NeteaseClient {
         let mut qr_secret = [0u8; 32];
         r.fill_bytes(&mut qr_secret);
         Ok(Self {
-            http: Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(25)).gzip(true).build()?,
+            http: RwLock::new(Self::build_http("")?),
             device_id,
             nnid: format!("{nuid},{now}"),
             nuid,
@@ -342,8 +342,25 @@ impl NeteaseClient {
         c
     }
 
+    fn build_http(proxy: &str) -> anyhow::Result<Client> {
+        let mut b = Client::builder().no_proxy().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(25)).gzip(true);
+        if !proxy.is_empty() {
+            if let Ok(p) = reqwest::Proxy::all(proxy) {
+                b = b.proxy(p);
+            }
+        }
+        Ok(b.build()?)
+    }
+
+    pub fn set_proxy(&self, proxy: &str) {
+        if let Ok(c) = Self::build_http(proxy) {
+            *self.http.write() = c;
+        }
+    }
+
     fn post(&self, url: &str, headers: &[(&str, String)], body: String) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), String> {
-        let mut rb = self.http.post(url).body(body);
+        let http = self.http.read().clone();
+        let mut rb = http.post(url).body(body);
         let mut has_ct = false;
         for (k, v) in headers {
             has_ct |= k.eq_ignore_ascii_case("content-type");
@@ -353,10 +370,10 @@ impl NeteaseClient {
             rb = rb.header("Content-Type", "application/x-www-form-urlencoded");
         }
         let req = rb.build().map_err(|e| e.to_string())?;
-        let resp = match self.http.execute(req.try_clone().ok_or("request not clonable")?) {
+        let resp = match http.execute(req.try_clone().ok_or("request not clonable")?) {
             Ok(r) => r,
             // A pooled keep-alive connection may have been closed by the server: retry once.
-            Err(e) if e.is_connect() || e.is_request() => self.http.execute(req).map_err(|e| format!("{e:?}"))?,
+            Err(e) if e.is_connect() || e.is_request() => http.execute(req).map_err(|e| format!("{e:?}"))?,
             Err(e) => return Err(format!("{e:?}")),
         };
         let status = resp.status().as_u16();

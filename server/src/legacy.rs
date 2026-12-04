@@ -534,6 +534,10 @@ impl NeteaseGateway {
         true
     }
 
+    pub fn set_proxy(&self, proxy: &str) {
+        self.client.set_proxy(proxy);
+    }
+
     /// Register the guest session in the background so the first request is fast.
     pub fn warm(self: &std::sync::Arc<Self>) {
         let me = self.clone();

@@ -1233,9 +1233,9 @@ pub fn handle_online_stream(hub: &Arc<StreamingHub>, cache: &Arc<AudioCache>, ti
     let (plat, _) = classify_online_track_id(tid);
     let uq = upstream_quality_for_tier(plat, q_tier);
     let res = match plat {
-        "tidal" => hub.tidal_resolve_stream(tid, uq).map(|s| (s, hub.overseas())),
-        "qobuz" => hub.qobuz_resolve_stream(tid, uq.parse().unwrap_or(27)).map(|s| (s, hub.overseas())),
-        _ => hub.netease_resolve_stream(tid, uq).map(|s| (s, hub.direct.clone())),
+        "tidal" => hub.tidal_resolve_stream(tid, uq).map(|s| (s, hub.tidal_client())),
+        "qobuz" => hub.qobuz_resolve_stream(tid, uq.parse().unwrap_or(27)).map(|s| (s, hub.qobuz_client())),
+        _ => hub.netease_resolve_stream(tid, uq).map(|s| (s, hub.netease_client())),
     };
     let (sinfo, client) = match res {
         Ok(r) => r,

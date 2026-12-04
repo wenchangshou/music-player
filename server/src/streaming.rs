@@ -466,11 +466,79 @@ static MD5_HEX: LazyLock<Regex> = LazyLock::new(|| rx(r"^[0-9a-f]{32}$"));
 static MUSIC_U: LazyLock<Regex> = LazyLock::new(|| rx(r"MUSIC_U=([A-Za-z0-9._~%+-]+)"));
 static SESSION_PAT: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z0-9._~%+-]{16,4096}$"));
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyScopes {
+    pub tidal: bool,
+    pub qobuz: bool,
+    pub netease: bool,
+    pub lyrics: bool,
+    pub ai: bool,
+}
+
+impl Default for ProxyScopes {
+    fn default() -> Self {
+        Self { tidal: true, qobuz: true, netease: false, lyrics: false, ai: false }
+    }
+}
+
+impl ProxyScopes {
+    pub fn from_value(v: Option<&Value>, base: Self) -> Self {
+        let Some(obj) = v.and_then(Value::as_object) else {
+            return base;
+        };
+        let pick = |k: &str, def: bool| obj.get(k).map(util::truthy).unwrap_or(def);
+        Self {
+            tidal: pick("tidal", base.tidal),
+            qobuz: pick("qobuz", base.qobuz),
+            netease: pick("netease", base.netease),
+            lyrics: pick("lyrics", base.lyrics),
+            ai: pick("ai", base.ai),
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({
+            "tidal": self.tidal,
+            "qobuz": self.qobuz,
+            "netease": self.netease,
+            "lyrics": self.lyrics,
+            "ai": self.ai,
+        })
+    }
+
+    pub fn matches(self, scope: &str) -> bool {
+        match scope.to_ascii_lowercase().as_str() {
+            "tidal" => self.tidal,
+            "qobuz" => self.qobuz,
+            "netease" => self.netease,
+            "lyrics" | "lrclib" => self.lyrics,
+            "ai" => self.ai,
+            _ => false,
+        }
+    }
+}
+
+/// Resolves the effective proxy URL for a given scope directly from stored KV config.
+pub fn resolve_proxy_url_for(store: &Store, scope: &str) -> String {
+    let cfg = store.get_kv_json("streaming_proxy");
+    if !util::b(&cfg, "enabled") {
+        return String::new();
+    }
+    let url = util::s(&cfg, "url");
+    if url.is_empty() {
+        return String::new();
+    }
+    let scopes = ProxyScopes::from_value(cfg.get("scopes"), ProxyScopes::default());
+    if scopes.matches(scope) { url } else { String::new() }
+}
+
 pub struct StreamingHub {
     store: Arc<Store>,
     lock: ReentrantMutex<()>,
     pub netease: Arc<crate::legacy::NeteaseGateway>,
     overseas: RwLock<Client>,
+    proxy_enabled: RwLock<bool>,
+    proxy_scopes: RwLock<ProxyScopes>,
     pub direct: Client,
     tidal_grant: Mutex<Option<Value>>,
     netease_grant: Mutex<Option<Value>>,
@@ -494,6 +562,8 @@ impl StreamingHub {
             lock: ReentrantMutex::new(()),
             netease,
             overseas: RwLock::new(direct.clone()),
+            proxy_enabled: RwLock::new(false),
+            proxy_scopes: RwLock::new(ProxyScopes::default()),
             direct,
             tidal_grant: Mutex::new(None),
             netease_grant: Mutex::new(None),
@@ -517,16 +587,51 @@ impl StreamingHub {
         hub
     }
 
-    /// The client used for overseas services (honours the configured proxy).
+    /// The client used when proxy is active (honours the configured proxy URL).
     pub fn overseas(&self) -> Client {
         self.overseas.read().clone()
+    }
+
+    /// Whether the given scope (`tidal`, `qobuz`, `netease`, `lyrics`, `ai`) currently routes through proxy.
+    pub fn uses_proxy(&self, scope: &str) -> bool {
+        *self.proxy_enabled.read() && self.proxy_scopes.read().matches(scope)
+    }
+
+    /// Returns the proxied client if proxy is enabled for `scope`, otherwise the direct client.
+    pub fn client_for(&self, scope: &str) -> Client {
+        if self.uses_proxy(scope) {
+            self.overseas.read().clone()
+        } else {
+            self.direct.clone()
+        }
+    }
+
+    pub fn tidal_client(&self) -> Client {
+        self.client_for("tidal")
+    }
+
+    pub fn qobuz_client(&self) -> Client {
+        self.client_for("qobuz")
+    }
+
+    pub fn netease_client(&self) -> Client {
+        self.client_for("netease")
+    }
+
+    pub fn lyrics_client(&self) -> Client {
+        self.client_for("lyrics")
     }
 
     // ------------------------------------------------------------------ proxy
 
     pub fn get_proxy_config(&self) -> Value {
         let cfg = self.store.get_kv_json("streaming_proxy");
-        json!({"enabled": util::b(&cfg, "enabled"), "url": util::s(&cfg, "url")})
+        let scopes = ProxyScopes::from_value(cfg.get("scopes"), ProxyScopes::default());
+        json!({
+            "enabled": util::b(&cfg, "enabled"),
+            "url": util::s(&cfg, "url"),
+            "scopes": scopes.to_json(),
+        })
     }
 
     fn build_client(proxy: &str) -> Client {
@@ -541,40 +646,86 @@ impl StreamingHub {
 
     fn apply_saved_proxy(&self) {
         let cfg = self.get_proxy_config();
-        let url = if util::b(&cfg, "enabled") { util::s(&cfg, "url") } else { String::new() };
+        let enabled = util::b(&cfg, "enabled");
+        let raw_url = util::s(&cfg, "url");
+        let active = enabled && !raw_url.is_empty();
+        let scopes = ProxyScopes::from_value(cfg.get("scopes"), ProxyScopes::default());
+        let url = if active { raw_url } else { String::new() };
         *self.overseas.write() = Self::build_client(&url);
+        *self.proxy_enabled.write() = active;
+        *self.proxy_scopes.write() = scopes;
+        self.netease.set_proxy(if active && scopes.netease { &url } else { "" });
     }
 
-    pub fn save_proxy_config(&self, enabled: bool, raw_url: &str) -> ApiResult<Value> {
+    pub fn save_proxy_config(&self, enabled: bool, raw_url: &str, scopes: Option<&Value>) -> ApiResult<Value> {
         let clean = if raw_url.trim().is_empty() { String::new() } else { normalize_proxy_url(raw_url)? };
         if enabled && clean.is_empty() {
             return util::fail(400, "启用代理时请填写代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）");
         }
-        let cfg = json!({"enabled": enabled && !clean.is_empty(), "url": clean});
+        let existing_cfg = self.store.get_kv_json("streaming_proxy");
+        let existing_scopes = ProxyScopes::from_value(existing_cfg.get("scopes"), ProxyScopes::default());
+        let next_scopes = ProxyScopes::from_value(scopes, existing_scopes);
+        let cfg = json!({
+            "enabled": enabled && !clean.is_empty(),
+            "url": clean,
+            "scopes": next_scopes.to_json(),
+        });
         self.store.set_kv("streaming_proxy", &util::to_json(&cfg));
         self.apply_saved_proxy();
         Ok(cfg)
     }
 
-    pub fn test_proxy(&self, raw_url: &str, enabled: bool) -> ApiResult<Value> {
+    pub fn test_proxy(&self, raw_url: &str, enabled: bool, scopes: Option<&Value>) -> ApiResult<Value> {
         let clean = if raw_url.trim().is_empty() { String::new() } else { normalize_proxy_url(raw_url)? };
-        let mut b = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(14));
-        if enabled && !clean.is_empty() {
-            if let Ok(p) = reqwest::Proxy::all(&clean) {
-                b = b.proxy(p);
+        let existing_cfg = self.store.get_kv_json("streaming_proxy");
+        let existing_scopes = ProxyScopes::from_value(existing_cfg.get("scopes"), ProxyScopes::default());
+        let eff_scopes = ProxyScopes::from_value(scopes, existing_scopes);
+        let active = enabled && !clean.is_empty();
+        let build_probe = |use_proxy: bool| -> ApiResult<Client> {
+            let mut b = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(14));
+            if use_proxy && !clean.is_empty() {
+                if let Ok(p) = reqwest::Proxy::all(&clean) {
+                    b = b.proxy(p);
+                }
             }
-        }
-        let c = b.build()?;
+            Ok(b.build()?)
+        };
+        let proxied_c = build_probe(active)?;
+        let direct_c = build_probe(false)?;
         let mut results = Map::new();
-        for (name, u) in [("TIDAL", "https://auth.tidal.com"), ("Qobuz", "https://www.qobuz.com")] {
+        for (name, scope, u) in [
+            ("TIDAL", "tidal", "https://auth.tidal.com"),
+            ("Qobuz", "qobuz", "https://www.qobuz.com"),
+            ("网易云", "netease", "https://music.163.com"),
+            ("LRCLIB", "lyrics", "https://lrclib.net"),
+        ] {
+            let via_proxy = active && eff_scopes.matches(scope);
+            // Always test TIDAL & Qobuz; test NetEase/LRCLIB when their proxy scope is turned on
+            if (scope == "netease" || scope == "lyrics") && !via_proxy {
+                continue;
+            }
+            let c = if via_proxy { &proxied_c } else { &direct_c };
             let t0 = std::time::Instant::now();
             let v = match c.get(u).send() {
-                Ok(r) => json!({"ok": r.status().as_u16() < 500, "status": r.status().as_u16(), "ms": t0.elapsed().as_millis() as i64}),
-                Err(e) => json!({"ok": false, "error": util::clip(&e.to_string(), 120)}),
+                Ok(r) => json!({
+                    "ok": r.status().as_u16() < 500,
+                    "status": r.status().as_u16(),
+                    "ms": t0.elapsed().as_millis() as i64,
+                    "via": if via_proxy { "proxy" } else { "direct" },
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "error": util::clip(&e.to_string(), 120),
+                    "via": if via_proxy { "proxy" } else { "direct" },
+                }),
             };
             results.insert(name.into(), v);
         }
-        Ok(json!({"proxy": if enabled { clean } else { "直连".into() }, "results": results}))
+        Ok(json!({
+            "proxy": if active { clean } else { "直连".into() },
+            "scopes": eff_scopes.to_json(),
+            "results": results,
+        }))
     }
 
     pub fn status_summary(&self) -> Value {
@@ -644,7 +795,7 @@ impl StreamingHub {
     pub fn tidal_device_start(&self) -> ApiResult<Value> {
         let (cid, _) = tidal_default_client();
         let resp = self
-            .overseas()
+            .tidal_client()
             .post("https://auth.tidal.com/v1/oauth2/device_authorization")
             .form(&[("client_id", cid.as_str()), ("scope", "r_usr+w_usr+w_sub")])
             .timeout(Duration::from_secs(25))
@@ -679,7 +830,7 @@ impl StreamingHub {
         };
         let (cid, sec) = tidal_default_client();
         let resp = self
-            .overseas()
+            .tidal_client()
             .post("https://auth.tidal.com/v1/oauth2/token")
             .basic_auth(&cid, Some(&sec))
             .form(&[
@@ -725,7 +876,7 @@ impl StreamingHub {
         if at.is_empty() {
             return util::fail(400, "Access Token 不能为空");
         }
-        let resp = self.overseas().get("https://api.tidal.com/v1/sessions").bearer_auth(&at).timeout(Duration::from_secs(25)).send()?;
+        let resp = self.tidal_client().get("https://api.tidal.com/v1/sessions").bearer_auth(&at).timeout(Duration::from_secs(25)).send()?;
         if resp.status().as_u16() >= 400 {
             return Err(rt_err(format!("TIDAL Token 验证失败 (HTTP {})", resp.status().as_u16())));
         }
@@ -754,7 +905,7 @@ impl StreamingHub {
         if (force_refresh || util::i(&sess, "expires_at", 0) <= now + 90) && util::b(&sess, "refresh_token") {
             let (cid, sec) = tidal_default_client();
             if let Ok(resp) = self
-                .overseas()
+                .tidal_client()
                 .post("https://auth.tidal.com/v1/oauth2/token")
                 .basic_auth(&cid, Some(&sec))
                 .form(&[("client_id", cid.as_str()), ("refresh_token", &util::s(&sess, "refresh_token")), ("grant_type", "refresh_token"), ("scope", "r_usr+w_usr+w_sub")])
@@ -787,7 +938,7 @@ impl StreamingHub {
             return String::new();
         }
         let resp = self
-            .overseas()
+            .tidal_client()
             .post("https://auth.tidal.com/v1/oauth2/token")
             .form(&[
                 ("client_id", TIDAL_HIRES_CID),
@@ -820,7 +971,7 @@ impl StreamingHub {
         let url = format!("https://api.tidal.com/v1/{}", path.trim_start_matches('/'));
         let send = |tok: &str| -> ApiResult<Response> {
             let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-            let mut rb = self.overseas().request(m, &url).query(&q).bearer_auth(tok).timeout(Duration::from_secs(30));
+            let mut rb = self.tidal_client().request(m, &url).query(&q).bearer_auth(tok).timeout(Duration::from_secs(30));
             if let Some(f) = form {
                 rb = rb.form(f);
             }
@@ -967,7 +1118,7 @@ impl StreamingHub {
         let url = format!("https://api.tidal.com/v1/tracks/{track_id}/playbackinfopostpaywall");
         let get = |tok: &str, q: &str| -> ApiResult<(u16, Value)> {
             let r = self
-                .overseas()
+                .tidal_client()
                 .get(&url)
                 .query(&[("playbackmode", "STREAM"), ("assetpresentation", "FULL"), ("audioquality", q), ("countryCode", &country)])
                 .bearer_auth(tok)
@@ -1114,9 +1265,9 @@ impl StreamingHub {
             c.extend(util::as_arr(sess.get("secrets")).iter().map(util::py_str).filter(|s| *s != secret));
             return Ok((util::s(&sess, "app_id"), c));
         }
-        let html = self.overseas().get("https://play.qobuz.com/login").timeout(Duration::from_secs(32)).send()?.text()?;
-        let bundle = BUNDLE.captures(&html).ok_or_else(|| rt_err("无法获取 Qobuz Web 播放器脚本，请检查海外代理"))?[1].to_string();
-        let js = self.overseas().get(format!("https://play.qobuz.com{bundle}")).timeout(Duration::from_secs(47)).send()?.text()?;
+        let html = self.qobuz_client().get("https://play.qobuz.com/login").timeout(Duration::from_secs(32)).send()?.text()?;
+        let bundle = BUNDLE.captures(&html).ok_or_else(|| rt_err("无法获取 Qobuz Web 播放器脚本，请检查代理或网络"))?[1].to_string();
+        let js = self.qobuz_client().get(format!("https://play.qobuz.com{bundle}")).timeout(Duration::from_secs(47)).send()?.text()?;
         let app = APP.captures(&js).ok_or_else(|| rt_err("Qobuz 脚本中未找到 app_id"))?;
         let app_id = app[1].to_string();
         let fallback_secret = app[2].to_string();
@@ -1214,7 +1365,7 @@ impl StreamingHub {
             return util::s(acct, "status") == "active";
         }
         let rb = self
-            .overseas()
+            .qobuz_client()
             .post("https://www.qobuz.com/api.json/0.2/user/login")
             .query(&[("app_id", app_id), ("extra", "partner")])
             .form(&[("extra", "partner")])
@@ -1373,7 +1524,7 @@ impl StreamingHub {
             let mut q: Vec<(String, String)> = vec![("app_id".into(), app_id.to_string())];
             q.extend(params.iter().map(|(k, v)| (k.to_string(), v.clone())));
             let url = format!("https://www.qobuz.com/api.json/0.2/{}", path.trim_start_matches('/'));
-            let rb = if post { self.overseas().post(&url).form(&q) } else { self.overseas().get(&url).query(&q) };
+            let rb = if post { self.qobuz_client().post(&url).form(&q) } else { self.qobuz_client().get(&url).query(&q) };
             Self::qobuz_headers(rb.timeout(Duration::from_secs(32)), app_id, tok, true)
                 .send()
                 .map_err(|e| format!("连接 Qobuz 失败: {e}"))
@@ -1554,7 +1705,7 @@ impl StreamingHub {
             let mut q: Vec<(String, String)> = vec![("app_id".into(), app_id.clone())];
             q.extend(params.iter().map(|(k, v)| (k.to_string(), v.clone())));
             let url = format!("https://www.qobuz.com/api.json/0.2/{}", path.trim_start_matches('/'));
-            let rb = if post { self.overseas().post(&url).form(&q) } else { self.overseas().get(&url).query(&q) };
+            let rb = if post { self.qobuz_client().post(&url).form(&q) } else { self.qobuz_client().get(&url).query(&q) };
             Ok(Self::qobuz_headers(rb.timeout(Duration::from_secs(32)), &app_id, tok, true).send()?)
         };
         let fail_msg = |status: u16, j: &Value| -> ApiError {
@@ -2584,5 +2735,32 @@ mod tests {
         assert_eq!(cols[0]["regions"], json!(["US", "JP"]));
         assert_eq!(cols[1]["id"], "qobuz:a2");
         assert_eq!(cols[1]["regions"], json!(["JP"]));
+    }
+
+    #[test]
+    fn proxy_scopes_default_and_override() {
+        let def = ProxyScopes::default();
+        assert!(def.matches("tidal"));
+        assert!(def.matches("qobuz"));
+        assert!(!def.matches("netease"));
+        assert!(!def.matches("lyrics"));
+        assert!(!def.matches("ai"));
+
+        // Scenario: TIDAL direct, Qobuz via proxy, AI via proxy
+        let raw = json!({"tidal": false, "qobuz": true, "ai": true});
+        let parsed = ProxyScopes::from_value(Some(&raw), def);
+        assert!(!parsed.matches("tidal"));
+        assert!(parsed.matches("qobuz"));
+        assert!(!parsed.matches("netease"));
+        assert!(!parsed.matches("lyrics"));
+        assert!(parsed.matches("ai"));
+
+        // Partial update preserves previous fields
+        let patch = json!({"lyrics": true});
+        let updated = ProxyScopes::from_value(Some(&patch), parsed);
+        assert!(!updated.matches("tidal"));
+        assert!(updated.matches("qobuz"));
+        assert!(updated.matches("lyrics"));
+        assert!(updated.matches("ai"));
     }
 }

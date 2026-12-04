@@ -63,6 +63,7 @@ fn is_reasoner(model: &str) -> bool {
 pub struct Ai {
     store: Arc<Store>,
     client: Client,
+    proxy_cache: Mutex<(String, Option<Client>)>,
     jobs: Mutex<HashMap<String, Value>>,
     /// Managed gateway (relay config / TIDAL_AI_* env): per-owner call history and slots.
     managed: Option<ManagedGateway>,
@@ -99,7 +100,33 @@ impl Ai {
             calls: Mutex::new(HashMap::new()),
             slots: AtomicUsize::new(0),
         });
-        Ok(Arc::new(Self { store, client, jobs: Mutex::new(HashMap::new()), managed }))
+        Ok(Arc::new(Self {
+            store,
+            client,
+            proxy_cache: Mutex::new((String::new(), None)),
+            jobs: Mutex::new(HashMap::new()),
+            managed,
+        }))
+    }
+
+    fn http_client(&self) -> Client {
+        let proxy_url = crate::streaming::resolve_proxy_url_for(&self.store, "ai");
+        if proxy_url.is_empty() {
+            return self.client.clone();
+        }
+        let mut cache = self.proxy_cache.lock();
+        if cache.0 == proxy_url {
+            if let Some(c) = &cache.1 {
+                return c.clone();
+            }
+        }
+        let mut b = Client::builder().no_proxy().connect_timeout(Duration::from_secs(12)).timeout(Duration::from_secs(70));
+        if let Ok(p) = reqwest::Proxy::all(&proxy_url) {
+            b = b.proxy(p);
+        }
+        let built = b.build().unwrap_or_else(|_| self.client.clone());
+        *cache = (proxy_url, Some(built.clone()));
+        built
     }
 
     fn stored_config(&self) -> Value {
@@ -209,7 +236,7 @@ impl Ai {
         if endpoint.contains("volces.com") && !reasoner {
             payload.insert("thinking".into(), json!({"type": "disabled"}));
         }
-        let mut rb = self.client.post(&endpoint).header("User-Agent", "ListeningRoomWeb/2.0").json(&Value::Object(payload));
+        let mut rb = self.http_client().post(&endpoint).header("User-Agent", "ListeningRoomWeb/2.0").json(&Value::Object(payload));
         if !key.is_empty() {
             rb = rb.bearer_auth(&key);
         }
@@ -349,7 +376,7 @@ impl Ai {
             return util::fail(429, "AI 服务繁忙，请稍后再试");
         }
         let res = (|| {
-            let mut rb = self.client.post(&m.endpoint).timeout(Duration::from_secs(45)).json(&Value::Object(body));
+            let mut rb = self.http_client().post(&m.endpoint).timeout(Duration::from_secs(45)).json(&Value::Object(body));
             if !m.key.is_empty() {
                 rb = rb.bearer_auth(&m.key);
             }

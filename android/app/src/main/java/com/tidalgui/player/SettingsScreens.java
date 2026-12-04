@@ -203,7 +203,10 @@ final class SettingsScreens {
         lan.addView(ui.menuRow("设备与连接", "管理播放器账号、配对与文件权限", () -> ui.open(Page.CONNECTIONS)));
 
         String proxy = PlayerNetwork.endpoint(ui);
-        LinearLayout network = ui.panel("网络", "");
+        String scopeDesc = PlayerNetwork.scopeSummary(ui);
+        LinearLayout network = ui.panel("网络", PlayerNetwork.enabled(ui) && !proxy.isEmpty()
+                ? "当前生效范围：" + scopeDesc + "（其余服务及局域网直连）"
+                : "可按平台单独指定走代理或直连，例如仅 Qobuz 走代理、TIDAL 直连。");
         android.widget.CheckBox proxyEnabled = new android.widget.CheckBox(ui);
         proxyEnabled.setText("启用应用内代理");
         proxyEnabled.setChecked(PlayerNetwork.enabled(ui));
@@ -212,11 +215,15 @@ final class SettingsScreens {
             if (!PlayerNetwork.setEnabled(ui, proxyEnabled.isChecked())) {
                 proxyEnabled.setChecked(PlayerNetwork.enabled(ui));
                 ui.toast("代理设置保存失败");
+            } else {
+                ui.render();
             }
         });
         network.addView(proxyEnabled);
-        network.addView(ui.menuRow(proxy.isEmpty() ? "应用内代理 · 未配置" : "应用内代理 · " + proxy,
-                "为在线请求配置 HTTP 或 SOCKS5 代理", this::editAppProxy));
+        network.addView(ui.menuRow(
+                proxy.isEmpty() ? "应用内代理 · 未配置" : "应用内代理 · " + proxy,
+                proxy.isEmpty() ? "配置 HTTP / SOCKS5 代理及生效范围" : "生效范围：" + scopeDesc + "（点击配置）",
+                this::editAppProxy));
 
         LinearLayout sound = ui.panel("播放设置", "");
         toggle(sound, "无缝播放本地文件", ui.playback == null || ui.playback.gapless, (view, enabled) -> {
@@ -558,30 +565,75 @@ final class SettingsScreens {
         input.setSingleLine(true);
         input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_VARIATION_URI);
-        input.setHint("socks5://192.168.1.10:1080");
+        input.setHint("http://192.168.1.10:7890 或 socks5://192.168.1.10:1080");
         input.setText(PlayerNetwork.endpoint(ui));
+        android.widget.ScrollView scroll = new android.widget.ScrollView(ui);
         LinearLayout box = ui.column();
-        box.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), 0);
+        box.setPadding(ui.dp(24), ui.dp(8), ui.dp(24), ui.dp(8));
+        scroll.addView(box);
         box.addView(input);
         android.widget.CheckBox enabled = new android.widget.CheckBox(ui);
         enabled.setText("启用应用内代理");
         enabled.setChecked(PlayerNetwork.enabled(ui) || PlayerNetwork.endpoint(ui).isEmpty());
         box.addView(enabled);
-        box.addView(ui.text("下载使用代理的音源", 14, MUTED, true));
+
+        TextView scopeTitle = ui.text("代理生效范围（未勾选的服务自动直连）", 13, MUTED, true);
+        scopeTitle.setPadding(0, ui.dp(10), 0, ui.dp(4));
+        box.addView(scopeTitle);
+
         android.widget.CheckBox tidal = new android.widget.CheckBox(ui);
-        tidal.setText("TIDAL");
-        tidal.setChecked(PlayerNetwork.downloadProxyEnabled(ui, "TIDAL"));
-        box.addView(tidal);
+        tidal.setText("TIDAL（登录 / 浏览 / 播放 / 下载）");
+        tidal.setChecked(PlayerNetwork.scopeEnabled(ui, PlayerNetwork.SCOPE_TIDAL));
         android.widget.CheckBox qobuz = new android.widget.CheckBox(ui);
-        qobuz.setText("Qobuz");
-        qobuz.setChecked(PlayerNetwork.downloadProxyEnabled(ui, "Qobuz"));
+        qobuz.setText("Qobuz（登录 / 浏览 / 播放 / 下载）");
+        qobuz.setChecked(PlayerNetwork.scopeEnabled(ui, PlayerNetwork.SCOPE_QOBUZ));
+        android.widget.CheckBox netease = new android.widget.CheckBox(ui);
+        netease.setText("网易云音乐（默认直连）");
+        netease.setChecked(PlayerNetwork.scopeEnabled(ui, PlayerNetwork.SCOPE_NETEASE));
+        android.widget.CheckBox lyrics = new android.widget.CheckBox(ui);
+        lyrics.setText("在线歌词 LRCLIB（默认直连）");
+        lyrics.setChecked(PlayerNetwork.scopeEnabled(ui, PlayerNetwork.SCOPE_LYRICS));
+        android.widget.CheckBox other = new android.widget.CheckBox(ui);
+        other.setText("AI 及其他外网服务（默认直连）");
+        other.setChecked(PlayerNetwork.scopeEnabled(ui, PlayerNetwork.SCOPE_OTHER));
+
+        box.addView(ui.toolbar(
+                ui.secondary("仅 Qobuz", () -> {
+                    tidal.setChecked(false);
+                    qobuz.setChecked(true);
+                    netease.setChecked(false);
+                    lyrics.setChecked(false);
+                    other.setChecked(false);
+                }),
+                ui.secondary("仅 TIDAL", () -> {
+                    tidal.setChecked(true);
+                    qobuz.setChecked(false);
+                    netease.setChecked(false);
+                    lyrics.setChecked(false);
+                    other.setChecked(false);
+                }),
+                ui.secondary("TIDAL+Qobuz", () -> {
+                    tidal.setChecked(true);
+                    qobuz.setChecked(true);
+                    netease.setChecked(false);
+                    lyrics.setChecked(false);
+                    other.setChecked(false);
+                })
+        ));
+        box.addView(tidal);
         box.addView(qobuz);
-        AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("应用内代理")
-                .setMessage("输入 http://主机:端口 或 socks5://主机:端口。关闭代理会保留地址。下方的音源勾选只影响对应下载。")
-                .setView(box).setNegativeButton("取消", null).setPositiveButton("保存", null).show();
+        box.addView(netease);
+        box.addView(lyrics);
+        box.addView(other);
+
+        AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("应用内代理与分流范围")
+                .setMessage("输入 http://主机:端口 或 socks5://主机:端口。局域网与自建听音室服务器始终直连。")
+                .setView(scroll).setNegativeButton("取消", null).setPositiveButton("保存", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             try {
-                if (!PlayerNetwork.save(ui, input.getText().toString(), enabled.isChecked(), tidal.isChecked(), qobuz.isChecked())) {
+                if (!PlayerNetwork.save(ui, input.getText().toString(), enabled.isChecked(),
+                        tidal.isChecked(), qobuz.isChecked(), netease.isChecked(),
+                        lyrics.isChecked(), other.isChecked())) {
                     input.setError("保存失败，请重试");
                     return;
                 }
@@ -590,6 +642,7 @@ final class SettingsScreens {
                 return;
             }
             dialog.dismiss();
+            ui.toast("代理设置已保存 · " + (enabled.isChecked() ? PlayerNetwork.scopeSummary(ui) : "已关闭"));
             ui.render();
         });
     }

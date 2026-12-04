@@ -698,7 +698,8 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
             if let Some(b) = read(&f).filter(|b| !b.is_empty()) {
                 return Reply::bytes(200, "image/jpeg", b, "public, max-age=604800, immutable");
             }
-            if let Ok(resp) = eng.hub.overseas().get(&raw).timeout(std::time::Duration::from_secs(24)).send() {
+            let art_client = if raw.contains("tidal.com") { eng.hub.tidal_client() } else { eng.hub.qobuz_client() };
+            if let Ok(resp) = art_client.get(&raw).timeout(std::time::Duration::from_secs(24)).send() {
                 if resp.status().as_u16() == 200 {
                     let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").split(';').next().unwrap_or("image/jpeg").trim().to_string();
                     if let Ok(b) = resp.bytes() {

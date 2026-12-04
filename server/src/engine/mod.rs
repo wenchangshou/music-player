@@ -1080,10 +1080,10 @@ impl Engine {
         let r: ApiResult<Value> = (|| match act.as_str() {
             "status" => Ok(hub.status_summary()),
             "save-proxy" => {
-                let cfg = hub.save_proxy_config(util::b(body, "enabled"), &util::s(body, "url"))?;
+                let cfg = hub.save_proxy_config(util::b(body, "enabled"), &util::s(body, "url"), body.get("scopes"))?;
                 Ok(json!({"proxy": cfg, "status": hub.status_summary()}))
             }
-            "test-proxy" => hub.test_proxy(&util::s(body, "url"), util::b_or(body, "enabled", true)),
+            "test-proxy" => hub.test_proxy(&util::s(body, "url"), util::b_or(body, "enabled", true), body.get("scopes")),
             "tidal-device-start" => hub.tidal_device_start(),
             "tidal-device-poll" => {
                 let mut r = hub.tidal_device_poll()?;
@@ -1654,7 +1654,8 @@ impl Engine {
                         let q_tr = self.with_session(skey, |ps| ps.queue.iter().find(|t| tid_of(t) == tid).cloned());
                         if let Some(q) = q_tr.filter(|q| util::b(q, "title")) {
                             let qs = format!("{} {}", util::s(&q, "title"), util::s(&q, "artist")).trim().to_string();
-                            for it in lrclib_search(&self.hub.direct, &qs, 6).iter().take(3) {
+                            let lrc_client = self.hub.lyrics_client();
+                            for it in lrclib_search(&lrc_client, &qs, 6).iter().take(3) {
                                 let txt = util::or(util::s(it, "syncedLyrics"), &util::s(it, "plainLyrics"));
                                 if !txt.is_empty() {
                                     res = json!({"lyrics": txt, "subtitles": util::s(it, "syncedLyrics")});
@@ -1916,7 +1917,8 @@ impl Engine {
                     cands.push(json!({"id": cid, "source": "网易云", "title": ct, "artist": ca, "album": util::s(t, "album"), "duration": cd, "synced": true, "match": is_match(&ct, &ca, cd)}));
                 }
             }
-            for it in lrclib_search(&self.hub.direct, qt, 5).iter().take(10) {
+            let lrc_client = self.hub.lyrics_client();
+            for it in lrclib_search(&lrc_client, qt, 5).iter().take(10) {
                 let synced = util::st(it, "syncedLyrics");
                 let plain = util::st(it, "plainLyrics");
                 let lrc = util::or(synced.clone(), &plain);

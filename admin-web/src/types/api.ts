@@ -83,10 +83,19 @@ export interface QobuzAccountItem {
   cooldownLeft: number;
 }
 
+export interface ProxyScopes {
+  tidal: boolean;
+  qobuz: boolean;
+  netease: boolean;
+  lyrics: boolean;
+  ai: boolean;
+}
+
 export interface StreamingStatus {
   proxy: {
     enabled: boolean;
     url: string;
+    scopes?: ProxyScopes;
   };
   tidal: {
     loggedIn: boolean;

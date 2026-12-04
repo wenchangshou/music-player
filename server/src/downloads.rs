@@ -1064,11 +1064,13 @@ impl Downloads {
             return Some(c.clone());
         }
         let (url, client) = if TIDAL_UUID.is_match(&raw) {
-            (format!("https://resources.tidal.com/images/{}/1280x1280.jpg", raw.replace('-', "/")), self.hub.overseas())
-        } else if raw.contains("tidal.com") || raw.contains("qobuz") {
-            (if raw.contains("qobuz") { raw.replace("_600.", "_max.") } else { raw.clone() }, self.hub.overseas())
+            (format!("https://resources.tidal.com/images/{}/1280x1280.jpg", raw.replace('-', "/")), self.hub.tidal_client())
+        } else if raw.contains("tidal.com") {
+            (raw.clone(), self.hub.tidal_client())
+        } else if raw.contains("qobuz") {
+            (raw.replace("_600.", "_max."), self.hub.qobuz_client())
         } else {
-            (raw.clone(), self.hub.direct.clone())
+            (raw.clone(), self.hub.netease_client())
         };
         let get = |u: &str| client.get(u).timeout(Duration::from_secs(35)).send().ok().filter(|r| r.status().as_u16() == 200).and_then(|r| r.bytes().ok());
         let body = get(&url).or_else(|| if url.contains("_max.") { get(&raw) } else { None })?;
@@ -1094,7 +1096,8 @@ impl Downloads {
         if q.is_empty() {
             return String::new();
         }
-        lrclib_search(&self.hub.direct, &q, 8)
+        let lrc_client = self.hub.lyrics_client();
+        lrclib_search(&lrc_client, &q, 8)
             .into_iter()
             .take(3)
             .find_map(|it| { let s = util::st(&it, "syncedLyrics"); (!s.is_empty()).then_some(s) })
@@ -1287,7 +1290,7 @@ impl Downloads {
             }
         }
         self.set_job(id, &upd);
-        let client = if overseas { self.hub.overseas() } else { self.hub.direct.clone() };
+        let client = self.hub.client_for(plat);
         let tmp_root = self.staging.join(format!("job_{}", util::token_hex(6)));
         std::fs::create_dir_all(&tmp_root)?;
         let result = (|| -> anyhow::Result<()> {

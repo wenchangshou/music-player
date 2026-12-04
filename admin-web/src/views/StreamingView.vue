@@ -2,19 +2,24 @@
   <div>
     <div class="page-header">
       <div>
-        <h2>流媒体平台与海外代理</h2>
-        <p>仅 TIDAL 与 Qobuz 经由海外代理访问；网易云音乐、WebDAV 及局域网 SMB 自动保持国内直连。</p>
+        <h2>流媒体平台与网络代理</h2>
+        <p>可按平台精细化配置代理生效范围（例如仅 Qobuz 走代理、TIDAL 直连）；WebDAV 与局域网 SMB 始终保持直连。</p>
       </div>
       <n-button secondary :loading="loading" @click="loadStatus">刷新状态</n-button>
     </div>
 
-    <!-- Overseas Proxy -->
-    <n-card title="🌐 海外网络代理（TIDAL / Qobuz 专用）" size="small" style="margin-bottom: 16px">
+    <!-- Network Proxy & Scopes -->
+    <n-card title="🌐 网络代理与分流范围" size="small" style="margin-bottom: 16px">
       <template #header-extra>
-        <n-switch v-model:value="proxyEnabled">
-          <template #checked>已启用</template>
-          <template #unchecked>直连</template>
-        </n-switch>
+        <n-space align="center" :size="10">
+          <n-tag v-if="proxyEnabled" size="small" type="info" round :bordered="false">
+            生效范围：{{ activeScopeSummary }}
+          </n-tag>
+          <n-switch v-model:value="proxyEnabled">
+            <template #checked>已启用</template>
+            <template #unchecked>直连</template>
+          </n-switch>
+        </n-space>
       </template>
       <n-space wrap align="center">
         <n-input
@@ -25,6 +30,41 @@
         <n-button secondary :loading="testingProxy" @click="testProxy">测试连通性</n-button>
         <n-button type="primary" :loading="savingProxy" @click="saveProxy">保存代理</n-button>
       </n-space>
+
+      <div class="proxy-scopes-box">
+        <div class="proxy-scopes-head">
+          <span class="proxy-scopes-title">代理生效范围（未勾选的服务自动直连）</span>
+          <n-space :size="6" wrap>
+            <n-button size="tiny" quaternary @click="applyScopePreset('qobuz-only')">仅 Qobuz</n-button>
+            <n-button size="tiny" quaternary @click="applyScopePreset('tidal-only')">仅 TIDAL</n-button>
+            <n-button size="tiny" quaternary @click="applyScopePreset('overseas')">TIDAL + Qobuz</n-button>
+            <n-button size="tiny" quaternary @click="applyScopePreset('all')">全部启用</n-button>
+          </n-space>
+        </div>
+        <div class="proxy-scopes-grid">
+          <n-checkbox v-model:checked="proxyScopes.tidal">
+            <strong>TIDAL</strong>
+            <span class="scope-hint">授权 / 搜索 / 封面 / 播放与下载</span>
+          </n-checkbox>
+          <n-checkbox v-model:checked="proxyScopes.qobuz">
+            <strong>Qobuz</strong>
+            <span class="scope-hint">号池 / 搜索 / 封面 / 播放与下载</span>
+          </n-checkbox>
+          <n-checkbox v-model:checked="proxyScopes.netease">
+            <strong>网易云音乐</strong>
+            <span class="scope-hint">默认直连（海外机房按需开启）</span>
+          </n-checkbox>
+          <n-checkbox v-model:checked="proxyScopes.lyrics">
+            <strong>在线歌词 (LRCLIB)</strong>
+            <span class="scope-hint">默认直连</span>
+          </n-checkbox>
+          <n-checkbox v-model:checked="proxyScopes.ai">
+            <strong>AI 乐评与对话</strong>
+            <span class="scope-hint">OpenAI / Gemini 等海外接口按需开启</span>
+          </n-checkbox>
+        </div>
+      </div>
+
       <n-alert
         v-if="proxyMsg"
         :type="proxyMsg.ok ? 'success' : 'warning'"
@@ -188,11 +228,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref } from "vue";
+import { computed, h, onMounted, onUnmounted, reactive, ref } from "vue";
 import {
   NAlert,
   NButton,
   NCard,
+  NCheckbox,
   NCollapse,
   NCollapseItem,
   NDataTable,
@@ -206,7 +247,7 @@ import {
 } from "naive-ui";
 import { callControl } from "../api/client";
 import { useAdminStore } from "../stores/admin";
-import type { QobuzAccountItem, StreamingStatus } from "../types/api";
+import type { ProxyScopes, QobuzAccountItem, StreamingStatus } from "../types/api";
 
 const store = useAdminStore();
 const message = useMessage();
@@ -218,9 +259,38 @@ const status = ref<StreamingStatus | null>(store.overview?.streaming ?? null);
 // Proxy
 const proxyEnabled = ref(false);
 const proxyUrl = ref("");
+const proxyScopes = reactive<ProxyScopes>({
+  tidal: true,
+  qobuz: true,
+  netease: false,
+  lyrics: false,
+  ai: false,
+});
 const testingProxy = ref(false);
 const savingProxy = ref(false);
 const proxyMsg = ref<{ ok: boolean; text: string } | null>(null);
+
+const activeScopeSummary = computed(() => {
+  const names: string[] = [];
+  if (proxyScopes.tidal) names.push("TIDAL");
+  if (proxyScopes.qobuz) names.push("Qobuz");
+  if (proxyScopes.netease) names.push("网易云");
+  if (proxyScopes.lyrics) names.push("歌词");
+  if (proxyScopes.ai) names.push("AI");
+  return names.length ? names.join(" · ") : "未勾选（全部直连）";
+});
+
+function applyScopePreset(preset: "qobuz-only" | "tidal-only" | "overseas" | "all") {
+  if (preset === "qobuz-only") {
+    Object.assign(proxyScopes, { tidal: false, qobuz: true, netease: false, lyrics: false, ai: false });
+  } else if (preset === "tidal-only") {
+    Object.assign(proxyScopes, { tidal: true, qobuz: false, netease: false, lyrics: false, ai: false });
+  } else if (preset === "overseas") {
+    Object.assign(proxyScopes, { tidal: true, qobuz: true, netease: false, lyrics: false, ai: false });
+  } else {
+    Object.assign(proxyScopes, { tidal: true, qobuz: true, netease: true, lyrics: true, ai: true });
+  }
+}
 
 // TIDAL
 const tidalStarting = ref(false);
@@ -293,6 +363,12 @@ function applyStatus(st: StreamingStatus) {
   status.value = st;
   proxyEnabled.value = Boolean(st.proxy?.enabled);
   proxyUrl.value = st.proxy?.url || "";
+  const sc = st.proxy?.scopes;
+  proxyScopes.tidal = sc?.tidal ?? true;
+  proxyScopes.qobuz = sc?.qobuz ?? true;
+  proxyScopes.netease = sc?.netease ?? false;
+  proxyScopes.lyrics = sc?.lyrics ?? false;
+  proxyScopes.ai = sc?.ai ?? false;
   if (st.tidal?.loggedIn) tidalDevice.value = null;
   if (st.netease?.loggedIn) neQr.value = null;
   if (store.overview) store.overview.streaming = st;
@@ -320,11 +396,20 @@ async function testProxy() {
   proxyMsg.value = null;
   try {
     const u = proxyUrl.value.trim();
-    const res = await callControl<{ proxy: string; results: Record<string, { ok: boolean; ms?: number; error?: string }> }>(
-      "streaming-auth",
-      { action: "test-proxy", url: u, enabled: proxyEnabled.value || Boolean(u) }
-    );
-    const parts = Object.entries(res.results || {}).map(([k, v]) => (v.ok ? `${k}: ✓ ${v.ms}ms` : `${k}: ✕ ${v.error || "失败"}`));
+    const res = await callControl<{
+      proxy: string;
+      results: Record<string, { ok: boolean; ms?: number; error?: string; via?: string }>;
+    }>("streaming-auth", {
+      action: "test-proxy",
+      url: u,
+      enabled: proxyEnabled.value || Boolean(u),
+      scopes: { ...proxyScopes },
+    });
+    const parts = Object.entries(res.results || {}).map(([k, v]) => {
+      const via = v.via === "proxy" ? "代理" : v.via === "direct" ? "直连" : "";
+      const tag = via ? `(${via})` : "";
+      return v.ok ? `${k}${tag}: ✓ ${v.ms}ms` : `${k}${tag}: ✕ ${v.error || "失败"}`;
+    });
     const allOk = Object.values(res.results || {}).every((v) => v.ok);
     proxyMsg.value = { ok: allOk, text: `测试完成 (${res.proxy}) — ${parts.join(" | ")}` };
   } catch (err) {
@@ -343,9 +428,10 @@ async function saveProxy() {
       action: "save-proxy",
       enabled: proxyEnabled.value,
       url: u,
+      scopes: { ...proxyScopes },
     });
     applyStatus(res.status);
-    message.success("海外代理设置已保存");
+    message.success(`代理设置已保存（${proxyEnabled.value ? activeScopeSummary.value : "全部直连"}）`);
   } catch (err) {
     message.error(err instanceof Error ? err.message : "保存代理失败");
   } finally {
@@ -555,5 +641,36 @@ onUnmounted(() => stopPolls());
   border-radius: 10px;
   background: rgba(229, 184, 105, 0.05);
   border: 1px dashed rgba(229, 184, 105, 0.35);
+}
+.proxy-scopes-box {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(128, 128, 128, 0.06);
+  border: 1px solid rgba(128, 128, 128, 0.14);
+}
+.proxy-scopes-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.proxy-scopes-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  opacity: 0.78;
+}
+.proxy-scopes-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  align-items: center;
+}
+.scope-hint {
+  margin-left: 5px;
+  font-size: 11.5px;
+  opacity: 0.62;
 }
 </style>
