@@ -20,6 +20,8 @@ import androidx.media3.common.Player;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.audio.AudioSink;
@@ -30,6 +32,8 @@ import androidx.media3.exoplayer.dash.DashMediaSource;
 import androidx.media3.exoplayer.dash.manifest.DashManifest;
 import androidx.media3.exoplayer.dash.manifest.DashManifestParser;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
 
@@ -86,6 +90,12 @@ public final class PlaybackService extends MediaSessionService {
     /** Automatic retries left for the current track; reset whenever a track is chosen. */
     private int retriesLeft;
     private boolean retrying;
+    /** Reconnects of the current cloud song after the signal dropped; reset once it plays again. */
+    private int cloudRetries;
+    private static final int CLOUD_RETRY_LIMIT = 12;
+    private static final long PREFETCH_CHECK_MS = 10_000;
+    /** Weak signal: start fetching the following songs once this much of the current one is buffered. */
+    private static final long PREFETCH_AFTER_BUFFERED_MS = 90_000;
     private LanRemote remote;
     private android.content.SharedPreferences remoteSettings;
     private boolean remoteRequested;
@@ -245,7 +255,15 @@ public final class PlaybackService extends MediaSessionService {
                     }
                 };
             }
-        }).build();
+        })
+                // A few minutes of audio in memory to ride out tunnels and weak signal. Bytes
+                // bound it (heap is 128 MB on some players); queue prefetch covers the rest on disk.
+                .setLoadControl(new DefaultLoadControl.Builder()
+                        .setBufferDurationsMs(60_000, 600_000, 2_500, 5_000)
+                        .setTargetBufferBytes(32 * 1024 * 1024)
+                        .setPrioritizeTimeOverSizeThresholds(false)
+                        .build())
+                .build();
         if (directOutput.isEnabled()) {
             player.setPreferredAudioDevice(directOutput.resolvePreferredAudioDevice());
         }
@@ -269,6 +287,7 @@ public final class PlaybackService extends MediaSessionService {
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
                 if (state == Player.STATE_ENDED) advance();
+                if (state == Player.STATE_READY) cloudRetries = 0;
             }
 
             @Override public void onPlayerError(PlaybackException problem) {
@@ -281,6 +300,8 @@ public final class PlaybackService extends MediaSessionService {
                 listening.playing(playing, player.getDuration());
                 main.removeCallbacks(saveCheckpoint);
                 saveProgress();
+                main.removeCallbacks(prefetchQueue);
+                if (playing) main.postDelayed(prefetchQueue, PREFETCH_CHECK_MS);
                 if (playing) {
                     TidalClient.Track track = current();
                     MediaItem item = player.getCurrentMediaItem();
@@ -1334,7 +1355,10 @@ public final class PlaybackService extends MediaSessionService {
         String selected = qualityOverride != null ? qualityOverride : QUALITIES[quality];
         qualityOverride = null;
         if (retrying) retrying = false;
-        else retriesLeft = 1;
+        else {
+            retriesLeft = 1;
+            cloudRetries = 0;
+        }
         error = "";
         intendedPlay = autoPlay;
         player.pause();
@@ -1376,6 +1400,7 @@ public final class PlaybackService extends MediaSessionService {
                                 httpFactory.setDefaultRequestProperties(Collections.singletonMap("Authorization", resolved.authHeader));
                             }
                             ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(httpFactory)
+                                    .setLoadErrorHandlingPolicy(PATIENT_NETWORK)
                                     .createMediaSource(mediaItem(track).setUri(Uri.parse(resolved.url)).build());
                             loading = false;
                             player.setPlayWhenReady(intendedPlay);
@@ -1386,6 +1411,11 @@ public final class PlaybackService extends MediaSessionService {
                     } catch (Exception problem) {
                         main.post(() -> {
                             if (version != generation) return;
+                            // No signal right now (subway): wait and try again instead of stopping.
+                            if (!(problem instanceof MediaServerClient.AuthRequiredException)
+                                    && !String.valueOf(problem.getMessage()).contains("授权")
+                                    && !String.valueOf(problem.getMessage()).contains("HTTP 4")
+                                    && retryCloud(position, intendedPlay)) return;
                             loading = false;
                             player.stop();
                             player.clearMediaItems();
@@ -2265,6 +2295,10 @@ public final class PlaybackService extends MediaSessionService {
             });
             return true;
         }
+        if (isCloud(track) && (stream || problem.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED)) {
+            // Signal lost for longer than the player's own retries, or the signed link expired.
+            return retryCloud(Math.max(0, player.getCurrentPosition()), player.getPlayWhenReady() || intendedPlay);
+        }
         if (!track.needsTidal() || retriesLeft <= 0) return false;
         // An omitted response tier can still be retried at a lower setting after a decode error.
         boolean hiRes = "HI_RES_LOSSLESS".equals(actualQuality) || actualQuality.isEmpty() && quality == 3;
@@ -2278,6 +2312,73 @@ public final class PlaybackService extends MediaSessionService {
             if (version == generation && !PureLocal.on(this)) playAt(index, position, true);
         });
         return true;
+    }
+
+    private boolean isCloud(TidalClient.Track track) {
+        return track != null && track.isWebdav() && MediaServerClient.isMediaServerStreamUrl(this, track.webdavUrl);
+    }
+
+    /**
+     * Weak or lost signal on a cloud song: keep the song and reconnect from the same position after
+     * a growing pause (2 s up to 15 s, about 2.5 minutes in all) instead of stopping playback.
+     */
+    private boolean retryCloud(long position, boolean play) {
+        if (cloudRetries >= CLOUD_RETRY_LIMIT) return false;
+        long delay = Math.min(15_000L, 2_000L << Math.min(cloudRetries, 3));
+        cloudRetries++;
+        loading = true;
+        error = "";
+        int version = generation;
+        int at = index;
+        main.postDelayed(() -> {
+            if (version != generation || index != at || PureLocal.on(this)) return;
+            retrying = true;
+            playAt(at, position, play);
+        }, delay);
+        changed();
+        return true;
+    }
+
+    /** Keep reading through short drop-outs: the player retries the same request for ~2.5 minutes. */
+    private static final LoadErrorHandlingPolicy PATIENT_NETWORK = new DefaultLoadErrorHandlingPolicy(30) {
+        @Override public long getRetryDelayMsFor(LoadErrorHandlingPolicy.LoadErrorInfo info) {
+            long base = super.getRetryDelayMsFor(info);
+            if (base == C.TIME_UNSET) return C.TIME_UNSET;
+            if (info.exception instanceof HttpDataSource.InvalidResponseCodeException) {
+                int code = ((HttpDataSource.InvalidResponseCodeException) info.exception).responseCode;
+                // An expired signed link: fail fast so recover() resolves a fresh one.
+                if (code >= 400 && code < 500) return C.TIME_UNSET;
+            }
+            return Math.min(1_000L * info.errorCount, 5_000L);
+        }
+    };
+
+    /** While a cloud song plays, fetch the next two songs of the queue to the device. */
+    private final Runnable prefetchQueue = new Runnable() {
+        @Override public void run() {
+            prefetchUpcoming();
+            if (player != null && player.isPlaying()) main.postDelayed(this, PREFETCH_CHECK_MS);
+        }
+    };
+
+    private void prefetchUpcoming() {
+        TidalClient.Track current = current();
+        if (player == null || current == null || loading || PureLocal.on(this) || index < 0) return;
+        // Let the playing song get well ahead first: on a weak signal the downloads would compete.
+        boolean settled = !isCloud(current)
+                || CloudOfflineCache.cachedAudioFile(this, current) != null
+                || player.getTotalBufferedDuration() >= PREFETCH_AFTER_BUFFERED_MS
+                || (player.getDuration() > 0 && player.getBufferedPosition() >= player.getDuration() - 1_000);
+        if (!settled) return;
+        List<TidalClient.Track> upcoming = new ArrayList<>();
+        int at = index;
+        for (int n = 0; n < 2; n++) {
+            at = at + 1 < queue.size() ? at + 1 : repeat == Player.REPEAT_MODE_ALL && !queue.isEmpty() ? 0 : -1;
+            if (at < 0 || at == index) break;
+            TidalClient.Track next = queue.get(at);
+            if (isCloud(next)) upcoming.add(next);
+        }
+        if (!upcoming.isEmpty()) CloudOfflineCache.prefetchAsync(this, upcoming);
     }
 
     private static boolean undecodable(int code) {
@@ -2482,6 +2583,7 @@ public final class PlaybackService extends MediaSessionService {
         saveProgress();
         ListeningLog.get(this).record(listening.finish());
         main.removeCallbacks(saveCheckpoint);
+        main.removeCallbacks(prefetchQueue);
         cancelResolve();
         nextGeneration++;
         if (nextLookup != null) nextLookup.cancel(true);

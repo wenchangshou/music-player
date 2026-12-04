@@ -154,7 +154,8 @@
       updateGuideControls();
       toast(force ? "正在使用 AI 重新翻译歌词…" : "正在使用 AI 逐行翻译歌词，请稍候…", "i-sparkles");
       try {
-        const res = await call("library", {
+        // Players have no translation of their own; the server translates (and caches) any lyrics.
+        const res = await (central ? callCloud : call)("library", {
           action: "lyrics-translate",
           id: track.id,
           lyrics: currentRawLyricsText,
@@ -216,13 +217,13 @@
       guideBusy = true;
       updateGuideControls();
       try {
-        const reply = await call("library", { action: "listening-guide", id: track.id, generate: true });
+        const reply = await trackCall(track, "library", { action: "listening-guide", id: track.id, generate: true });
         if (!reply.job) throw new Error("播放器未返回生成任务");
         const deadline = Date.now() + 120000;
         while (revision === lyricsRequest && Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 1500));
           if (revision !== lyricsRequest) return;
-          const result = await call("library", { action: "listening-guide", id: track.id, job: reply.job });
+          const result = await trackCall(track, "library", { action: "listening-guide", id: track.id, job: reply.job });
           if (result.pending) continue;
           if (revision !== lyricsRequest) return;
           if (!result.lyrics) throw new Error("未返回聆听指南");
@@ -320,9 +321,7 @@
 
     try {
       // A cloud library song playing on a device: its lyrics are on this server already.
-      const res = central && track.cloudId && !guideMode
-        ? await callCloud("library", { action: "lyrics", id: track.cloudId })
-        : await call("library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
+      const res = await trackCall(track, "library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
       if (revision !== lyricsRequest) return;
       guideAvailable = guideMode && res.canGenerate === true;
       const lrcText = res.subtitles || res.lyrics || "";

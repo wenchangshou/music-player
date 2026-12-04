@@ -669,15 +669,17 @@
     if (lastState?.repeat === 2) return;
     const nxt = lastState.nextTrack;
     const nxtId = nxt.id;
-    const warmKey = `${nxtId}:${webStreamQuality}`;
     if (nxtId === loadedWebTrackId) return;
     const live = getWebAudioProgress();
     const cur = live ? live.pos : 0;
     const dur = live ? live.dur : 0;
     const rem = dur > 0 ? (dur - cur) : 999;
+    // Cloud-drive (302) links stay cached on the server for 3 min, so re-warm every 150 s;
+    // that keeps "next" instant instead of waiting 1–3 s for the drive to sign a new link.
+    const warmKey = `${nxtId}:${webStreamQuality}:${Math.floor(cur / 150)}`;
 
-    // 1. Pre-warm server disk cache when 25s left or after 20s playback
-    if (warmKey !== warmedNextTrackKey && (cur > 20 || rem < 25)) {
+    // 1. Pre-warm the next track on the server shortly after this one starts
+    if (warmKey !== warmedNextTrackKey && (cur > 3 || rem < 25)) {
       warmedNextTrackKey = warmKey;
       fetchJson("/api/control", {
         method: "POST",

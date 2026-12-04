@@ -19,7 +19,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -50,6 +52,17 @@ final class CloudOfflineCache {
             .readTimeout(90, java.util.concurrent.TimeUnit.SECONDS)
             .build();
     private static final AtomicBoolean BUSY = new AtomicBoolean(false);
+
+    /** Songs fetched ahead of the play queue (weak signal on the subway); oldest are dropped. */
+    private static final String KEY_AUTO = "auto_prefetched";
+    private static final int AUTO_KEEP = 12;
+    private static final Object AUTO_LOCK = new Object();
+    private static final Set<Long> PREFETCHING = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final ExecutorService PREFETCH = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "cloud-queue-prefetch");
+        t.setPriority(Thread.MIN_PRIORITY);
+        return t;
+    });
 
     static final class Stats {
         final int cachedCount;
@@ -335,6 +348,7 @@ final class CloudOfflineCache {
                         continue;
                     }
                     if (cachedAudioFile(appCtx, t) != null) {
+                        forgetAuto(appCtx, t.id); // cached on purpose now: keep it
                         skipped++;
                         continue;
                     }
@@ -346,48 +360,8 @@ final class CloudOfflineCache {
                         });
                     }
                     try {
-                        MediaServerClient.ResolvedStream resolved = MediaServerClient.resolvePlaybackStream(appCtx, t.webdavUrl, true);
-                        Request.Builder rb = new Request.Builder()
-                                .url(resolved.url)
-                                .header("User-Agent", resolved.userAgent);
-                        if (resolved.authHeader != null && !resolved.authHeader.isEmpty()) {
-                            rb.header("Authorization", resolved.authHeader);
-                        }
-                        File dst = new File(dir, safeStem(t.id) + "." + audioExtension(t));
-                        File tmp = new File(dir, dst.getName() + ".tmp");
-                        try (Response resp = HTTP.newCall(rb.build()).execute()) {
-                            if (!resp.isSuccessful() || resp.body() == null) {
-                                throw new IOException("HTTP " + resp.code());
-                            }
-                            try (InputStream in = resp.body().byteStream();
-                                 FileOutputStream out = new FileOutputStream(tmp)) {
-                                byte[] buf = new byte[65536];
-                                int n;
-                                while ((n = in.read(buf)) >= 0) {
-                                    if (n > 0) out.write(buf, 0, n);
-                                }
-                            }
-                        }
-                        if (tmp.length() < 4096) {
-                            tmp.delete();
-                            throw new IOException("音频文件过小");
-                        }
-                        if (dst.exists()) dst.delete();
-                        if (!tmp.renameTo(dst)) {
-                            tmp.delete();
-                            throw new IOException("保存缓存文件失败");
-                        }
-                        // Also cache companion lyrics quietly if available
-                        try {
-                            org.json.JSONObject lrcObj = WebDavClient.lyrics(appCtx, t);
-                            String lrcText = lrcObj == null ? "" : lrcObj.optString("subtitles", lrcObj.optString("lyrics", "")).trim();
-                            if (!lrcText.isEmpty()) {
-                                File lrcDst = new File(dir, safeStem(t.id) + ".lrc");
-                                try (FileOutputStream lw = new FileOutputStream(lrcDst)) {
-                                    lw.write(lrcText.getBytes(StandardCharsets.UTF_8));
-                                }
-                            }
-                        } catch (Exception ignored) {}
+                        downloadOne(appCtx, t, true);
+                        forgetAuto(appCtx, t.id);
                         ok++;
                     } catch (Exception err) {
                         failed++;
@@ -410,6 +384,152 @@ final class CloudOfflineCache {
                 });
             }
         });
+    }
+
+    /**
+     * Fetch the whole file of the next songs in the play queue while this one plays, so a weak or
+     * lost signal (subway tunnels) does not stop playback at the next song. Runs one download at a
+     * time at low priority; an interrupted download resumes where it stopped on the next try.
+     */
+    static void prefetchAsync(Context context, List<TidalClient.Track> tracks) {
+        if (context == null || tracks == null || tracks.isEmpty()) return;
+        Context appCtx = context.getApplicationContext();
+        if (!MediaServerClient.canDownload(appCtx)) return;
+        for (TidalClient.Track t : tracks) {
+            if (t == null || !t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl)) continue;
+            if (cachedAudioFile(appCtx, t) != null || !PREFETCHING.add(t.id)) continue;
+            PREFETCH.submit(() -> {
+                try {
+                    downloadOne(appCtx, t, true);
+                    rememberAuto(appCtx, t.id);
+                } catch (Exception ignored) {
+                    // Retried on the next check while the queue still holds the song.
+                } finally {
+                    PREFETCHING.remove(t.id);
+                }
+            });
+        }
+    }
+
+    /** Download one cloud song (and its lyrics) into the cache, resuming a partial .tmp file. */
+    private static void downloadOne(Context appCtx, TidalClient.Track t, boolean forDownload) throws IOException {
+        File dir = cacheDir(appCtx);
+        File dst = new File(dir, safeStem(t.id) + "." + audioExtension(t));
+        File tmp = new File(dir, dst.getName() + ".tmp");
+        IOException last = null;
+        for (int attempt = 0; attempt < 6; attempt++) {
+            if (attempt > 0) {
+                try {
+                    Thread.sleep(Math.min(20_000L, 2_000L << attempt));
+                } catch (InterruptedException stop) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("已取消");
+                }
+            }
+            try {
+                MediaServerClient.ResolvedStream resolved = MediaServerClient.resolvePlaybackStream(appCtx, t.webdavUrl, forDownload);
+                long have = tmp.isFile() ? tmp.length() : 0L;
+                Request.Builder rb = new Request.Builder()
+                        .url(resolved.url)
+                        .header("User-Agent", resolved.userAgent);
+                if (resolved.authHeader != null && !resolved.authHeader.isEmpty()) {
+                    rb.header("Authorization", resolved.authHeader);
+                }
+                if (have > 0) rb.header("Range", "bytes=" + have + "-");
+                try (Response resp = HTTP.newCall(rb.build()).execute()) {
+                    if (resp.code() == 416 && have > 0) {
+                        // Already complete on a previous try.
+                    } else {
+                        if (!resp.isSuccessful() || resp.body() == null) {
+                            throw new IOException("HTTP " + resp.code());
+                        }
+                        boolean append = have > 0 && resp.code() == 206;
+                        try (InputStream in = resp.body().byteStream();
+                             FileOutputStream out = new FileOutputStream(tmp, append)) {
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = in.read(buf)) >= 0) {
+                                if (n > 0) out.write(buf, 0, n);
+                            }
+                        }
+                    }
+                }
+                last = null;
+                break;
+            } catch (MediaServerClient.AuthRequiredException auth) {
+                throw auth;
+            } catch (IOException err) {
+                last = err;
+            }
+        }
+        if (last != null) throw last;
+        if (tmp.length() < 4096) {
+            tmp.delete();
+            throw new IOException("音频文件过小");
+        }
+        if (dst.exists()) dst.delete();
+        if (!tmp.renameTo(dst)) {
+            tmp.delete();
+            throw new IOException("保存缓存文件失败");
+        }
+        // Also cache companion lyrics quietly if available
+        try {
+            org.json.JSONObject lrcObj = WebDavClient.lyrics(appCtx, t);
+            String lrcText = lrcObj == null ? "" : lrcObj.optString("subtitles", lrcObj.optString("lyrics", "")).trim();
+            if (!lrcText.isEmpty()) {
+                File lrcDst = new File(dir, safeStem(t.id) + ".lrc");
+                try (FileOutputStream lw = new FileOutputStream(lrcDst)) {
+                    lw.write(lrcText.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+        } catch (Exception ignored) {}
+        long limit = maxBytes(appCtx);
+        if (limit > 0L) evictIfNeeded(appCtx, limit);
+    }
+
+    private static List<Long> autoIds(SharedPreferences prefs) {
+        List<Long> ids = new ArrayList<>();
+        for (String part : prefs.getString(KEY_AUTO, "").split(",")) {
+            try {
+                if (!part.isEmpty()) ids.add(Long.parseLong(part));
+            } catch (NumberFormatException ignored) {}
+        }
+        return ids;
+    }
+
+    private static void saveAutoIds(SharedPreferences prefs, List<Long> ids) {
+        StringBuilder out = new StringBuilder();
+        for (Long id : ids) {
+            if (out.length() > 0) out.append(',');
+            out.append(id);
+        }
+        prefs.edit().putString(KEY_AUTO, out.toString()).apply();
+    }
+
+    /** Remember a queue prefetch; drop the oldest ones beyond {@link #AUTO_KEEP}. */
+    private static void rememberAuto(Context appCtx, long id) {
+        synchronized (AUTO_LOCK) {
+            SharedPreferences prefs = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            List<Long> ids = autoIds(prefs);
+            ids.remove(Long.valueOf(id));
+            ids.add(id);
+            File dir = cacheDir(appCtx);
+            while (ids.size() > AUTO_KEEP) {
+                String stem = safeStem(ids.remove(0));
+                File[] old = dir.listFiles((d, name) -> name.startsWith(stem + "."));
+                if (old != null) for (File f : old) f.delete();
+            }
+            saveAutoIds(prefs, ids);
+        }
+    }
+
+    /** A song the user cached on purpose is no longer a disposable prefetch. */
+    private static void forgetAuto(Context appCtx, long id) {
+        synchronized (AUTO_LOCK) {
+            SharedPreferences prefs = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            List<Long> ids = autoIds(prefs);
+            if (ids.remove(Long.valueOf(id))) saveAutoIds(prefs, ids);
+        }
     }
 
     /**

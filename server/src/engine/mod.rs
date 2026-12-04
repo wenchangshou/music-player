@@ -695,7 +695,18 @@ impl Engine {
             "web-users" => return self.web_users(body, username),
             "sources" => return self.handle_sources(body),
             "library-scan" => return Ok(self.store.start_scan(&util::s(body, "sourceId"))),
-            "library" => return self.handle_library(body, skey, username),
+            "library" => {
+                let act = util::s(body, "action");
+                if act == "listening-guide" && !util::b(body, "generate") && !util::b(body, "job") {
+                    // Tell the page whether it may offer "generate" (players report the same field).
+                    let mut res = self.handle_library(body, skey, username)?;
+                    if let Some(m) = res.as_object_mut() {
+                        m.insert("canGenerate".into(), json!(is_admin || perm("allowAi")));
+                    }
+                    return Ok(res);
+                }
+                return self.handle_library(body, skey, username);
+            }
             "queue" => return Ok(self.queue_page(body, skey)),
             "files" => return Ok(self.store.list_roots_for_explorer()),
             "file-ops" => {
@@ -967,7 +978,9 @@ impl Engine {
                     let tid = util::i(body, "id", 0);
                     let q = util::py_int(body.get("quality").unwrap_or(&json!(ps.quality)), 0);
                     if tid < 0 {
-                        self.cache.warm_track_async(tid, q);
+                        let ua = util::st(body, "_ua");
+                        let https = body.get("_https").and_then(Value::as_bool).unwrap_or(false);
+                        self.cache.warm_track_async(tid, q, ua, https);
                     }
                     return Ok(Some(json!({"ok": true})));
                 }

@@ -426,6 +426,17 @@
     return tagCloudTracks(res && res.result !== undefined && res.ok !== undefined ? res.result : res);
   }
 
+  // A cloud-library song playing on a remote device: its lyrics, listening guide and AI work
+  // live on this server; the device only keeps a synced copy of the catalogue.
+  function onServerFor(track) {
+    return Boolean(central && track && (track.cloudId || track.fromCloud));
+  }
+
+  function trackCall(track, op, fields = {}) {
+    if (onServerFor(track)) return callCloud(op, { ...fields, id: track.cloudId || track.id });
+    return call(op, fields);
+  }
+
   async function call(op, fields = {}) {
     if (op === "library" && cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) {
       return callCloud(op, fields);

@@ -893,6 +893,16 @@ fn post(st: &AppState, r: &Req) -> Reply {
                 return res(eng.relay.target_device_for_user(&s.username, dev).and_then(|d| eng.relay.control(&d, &body)));
             }
             let skey = session_key(r, &s);
+            if util::st(&body, "op") == "warm-next" {
+                // The stream request that follows carries this browser's UA; resolve the
+                // direct-302 link under the same cache key so it is a hit.
+                let mut warm = body.clone();
+                if let Some(m) = warm.as_object_mut() {
+                    m.insert("_ua".into(), json!(r.h("user-agent")));
+                    m.insert("_https".into(), json!(r.h("x-forwarded-proto").eq_ignore_ascii_case("https")));
+                }
+                return res(eng.handle_control(&warm, &skey, &s.username, s.is_admin, Some(&s.permissions)));
+            }
             return res(eng.handle_control(&body, &skey, &s.username, s.is_admin, Some(&s.permissions)));
         }
         "/auth/tidal/start" => return st.tidal.start().map(|v| r.json(200, &v)).unwrap_or_else(tidal_err),

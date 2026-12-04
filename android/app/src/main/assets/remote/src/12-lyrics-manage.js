@@ -33,7 +33,7 @@
     $("btnLyricsSave").hidden = true;
     if ($("lyricsSearchForm")) $("lyricsSearchForm").hidden = false;
     try {
-      const res = await call("library", {
+      const res = await trackCall(track, "library", {
         action: "lyrics-candidates",
         id: track.id,
         title: t,
@@ -99,7 +99,7 @@
     const song = lyricsSong;
     $("lyricsModalLead").textContent = `正在读取「${item.title}」（${item.source}）的歌词…`;
     try {
-      const words = await call("library", { action: "lyrics-preview", source: item.source, track: item.id });
+      const words = await trackCall(song, "library", { action: "lyrics-preview", source: item.source, track: item.id });
       if (lyricsSong !== song) return;
       const synced = String(words.synced || words.subtitles || "").trim();
       const plain = String(words.plain || words.lyrics || "").trim();
@@ -138,7 +138,7 @@
     if (!lyricsSong || !lyricsChoice) return;
     const song = lyricsSong;
     try {
-      await call("library", {
+      await trackCall(song, "library", {
         action: "lyrics-save",
         id: song.id,
         source: lyricsChoice.item.source,

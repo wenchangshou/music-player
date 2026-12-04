@@ -324,7 +324,10 @@ impl AudioCache {
     }
 
     /// Pre-fetch (and for q0, pre-transcode) the next queued track while the pipe is idle.
-    pub fn warm_track_async(self: &Arc<Self>, tid: i64, quality: i64) -> bool {
+    /// WebDAV tracks served by direct 302 only need their CDN link resolved; that is done at
+    /// once (not after the pipe goes idle) with the player's own User-Agent / scheme, because
+    /// the redirect cache is keyed by both and some drives bind the signed link to the UA.
+    pub fn warm_track_async(self: &Arc<Self>, tid: i64, quality: i64, client_ua: String, https: bool) -> bool {
         if !self.warm_inflight.lock().insert(tid) {
             return false;
         }
@@ -333,6 +336,21 @@ impl AudioCache {
             .name(format!("warm-next-{tid}"))
             .spawn(move || {
                 let _ = (|| -> Option<()> {
+                    if let Some(rec) = me.store.get_track_record(tid) {
+                        let ext = probe::ext_of(&rec.file_name);
+                        if rec.source_kind == "webdav"
+                            && !probe::TRANSCODE_FLAC_EXTENSIONS.contains(&ext.as_str())
+                            && (quality == 3 || (quality == 0 && !Self::is_hi_res_or_heavy(&rec, &ext)))
+                        {
+                            let drv = me.store.get_driver(&rec.source_id).ok()?;
+                            if drv.resolve_direct_redirect(&rec.rel_path, &client_ua, https).is_some() {
+                                if rec.tags_enriched == 0 {
+                                    me.store.trigger_enrich_tracks(&[tid]);
+                                }
+                                return Some(());
+                            }
+                        }
+                    }
                     for _ in 0..90 {
                         if me.store.active_streams.load(Ordering::SeqCst) == 0 {
                             break;
@@ -348,16 +366,6 @@ impl AudioCache {
                     let raw_file: Option<PathBuf> = if rec.source_kind == "local" {
                         drv.local_path(&rec.rel_path)
                     } else {
-                        if rec.source_kind == "webdav"
-                            && !probe::TRANSCODE_FLAC_EXTENSIONS.contains(&ext.as_str())
-                            && (quality == 3 || (quality == 0 && !Self::is_hi_res_or_heavy(&rec, &ext)))
-                            && drv.resolve_direct_redirect(&rec.rel_path, "", false).is_some()
-                        {
-                            if rec.tags_enriched == 0 {
-                                me.store.trigger_enrich_tracks(&[tid]);
-                            }
-                            return Some(());
-                        }
                         match me.ensure_raw_download(tid, &rec) {
                             Cached::Ready(p) => Some(p),
                             Cached::Job(j) => {

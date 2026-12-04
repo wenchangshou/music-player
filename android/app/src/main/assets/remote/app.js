@@ -714,6 +714,17 @@
     return tagCloudTracks(res && res.result !== undefined && res.ok !== undefined ? res.result : res);
   }
 
+  // A cloud-library song playing on a remote device: its lyrics, listening guide and AI work
+  // live on this server; the device only keeps a synced copy of the catalogue.
+  function onServerFor(track) {
+    return Boolean(central && track && (track.cloudId || track.fromCloud));
+  }
+
+  function trackCall(track, op, fields = {}) {
+    if (onServerFor(track)) return callCloud(op, { ...fields, id: track.cloudId || track.id });
+    return call(op, fields);
+  }
+
   async function call(op, fields = {}) {
     if (op === "library" && (
       (cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) ||
@@ -1952,7 +1963,8 @@
       updateGuideControls();
       toast(force ? "正在使用 AI 重新翻译歌词…" : "正在使用 AI 逐行翻译歌词，请稍候…", "i-sparkles");
       try {
-        const res = await call("library", {
+        // Players have no translation of their own; the server translates (and caches) any lyrics.
+        const res = await (central ? callCloud : call)("library", {
           action: "lyrics-translate",
           id: track.id,
           lyrics: currentRawLyricsText,
@@ -2014,13 +2026,13 @@
       guideBusy = true;
       updateGuideControls();
       try {
-        const reply = await call("library", { action: "listening-guide", id: track.id, generate: true });
+        const reply = await trackCall(track, "library", { action: "listening-guide", id: track.id, generate: true });
         if (!reply.job) throw new Error("播放器未返回生成任务");
         const deadline = Date.now() + 120000;
         while (revision === lyricsRequest && Date.now() < deadline) {
           await new Promise(resolve => setTimeout(resolve, 1500));
           if (revision !== lyricsRequest) return;
-          const result = await call("library", { action: "listening-guide", id: track.id, job: reply.job });
+          const result = await trackCall(track, "library", { action: "listening-guide", id: track.id, job: reply.job });
           if (result.pending) continue;
           if (revision !== lyricsRequest) return;
           if (!result.lyrics) throw new Error("未返回聆听指南");
@@ -2118,9 +2130,7 @@
 
     try {
       // A cloud library song playing on a device: its lyrics are on this server already.
-      const res = central && track.cloudId && !guideMode
-        ? await callCloud("library", { action: "lyrics", id: track.cloudId })
-        : await call("library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
+      const res = await trackCall(track, "library", { action: guideMode ? "listening-guide" : "lyrics", id: track.id });
       if (revision !== lyricsRequest) return;
       guideAvailable = guideMode && res.canGenerate === true;
       const lrcText = res.subtitles || res.lyrics || "";
@@ -7598,7 +7608,7 @@
     $("btnLyricsSave").hidden = true;
     if ($("lyricsSearchForm")) $("lyricsSearchForm").hidden = false;
     try {
-      const res = await call("library", {
+      const res = await trackCall(track, "library", {
         action: "lyrics-candidates",
         id: track.id,
         title: t,
@@ -7664,7 +7674,7 @@
     const song = lyricsSong;
     $("lyricsModalLead").textContent = `正在读取「${item.title}」（${item.source}）的歌词…`;
     try {
-      const words = await call("library", { action: "lyrics-preview", source: item.source, track: item.id });
+      const words = await trackCall(song, "library", { action: "lyrics-preview", source: item.source, track: item.id });
       if (lyricsSong !== song) return;
       const synced = String(words.synced || words.subtitles || "").trim();
       const plain = String(words.plain || words.lyrics || "").trim();
@@ -7703,7 +7713,7 @@
     if (!lyricsSong || !lyricsChoice) return;
     const song = lyricsSong;
     try {
-      await call("library", {
+      await trackCall(song, "library", {
         action: "lyrics-save",
         id: song.id,
         source: lyricsChoice.item.source,

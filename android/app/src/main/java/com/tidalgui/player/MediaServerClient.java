@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
 import android.widget.Button;
@@ -990,6 +991,23 @@ final class MediaServerClient {
                 });
             }
         });
+    }
+
+    private static final Object ON_DEMAND_SYNC_LOCK = new Object();
+    private static long lastOnDemandSyncMs = 0L;
+
+    /**
+     * A remote controller asked for a cloud song this device has not synced yet (the library
+     * grew on the server). Pull the incremental changes once; callers then look the song up
+     * again. Several misses in a row share one sync.
+     */
+    static void syncForMissingTrack(Context context, LocalLibrary target) throws Exception {
+        synchronized (ON_DEMAND_SYNC_LOCK) {
+            long now = SystemClock.elapsedRealtime();
+            if (lastOnDemandSyncMs != 0L && now - lastOnDemandSyncMs < 5000L) return;
+            performSync(context, target, false);
+            lastOnDemandSyncMs = SystemClock.elapsedRealtime();
+        }
     }
 
     static int performSync(Context context, LocalLibrary target, boolean forceFull) throws Exception {

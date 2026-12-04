@@ -769,7 +769,23 @@ final class RemoteLibrary {
     private static TidalClient.Track cloudTrack(PlaybackService player, long id) throws IOException {
         LocalLibrary cloud = player.mediaServerLibrary;
         if (cloud == null) throw new IOException("此设备未登录云端曲库");
-        return cloud.track(id);
+        try {
+            return cloud.track(id);
+        } catch (IOException notSynced) {
+            // The server library may have grown since this device last synced.
+            try {
+                MediaServerClient.syncForMissingTrack(player, cloud);
+            } catch (IOException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IOException("同步云端曲库失败：" + e.getMessage(), e);
+            }
+            try {
+                return cloud.track(id);
+            } catch (IOException stillMissing) {
+                throw new IOException("云端曲库里找不到这首歌");
+            }
+        }
     }
 
         private static Map<Long, TidalClient.Track> knownTracks(PlaybackService player, Dispatcher main) throws Exception {
