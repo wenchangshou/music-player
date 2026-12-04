@@ -152,10 +152,52 @@ final class SettingsScreens {
         }
     }
 
+    void directOutputPanel() {
+        DirectOutput direct = ui.playback == null ? null : ui.playback.directOutput;
+        DirectOutput.Status st = direct != null ? direct.status() : null;
+        boolean on = direct != null ? direct.isEnabled() : DirectOutput.isEnabled(ui);
+        String subtitle = st != null
+                ? st.headline + " · " + st.detail
+                : "接入支持 Android 14+ Bit-Perfect 的 USB DAC 时绕过系统 48 kHz 重采样，并自动旁路 PEQ。";
+        LinearLayout box = ui.panel("输出直通（USB DAC）", subtitle);
+        toggle(box, "USB DAC 源码直通 (Bit-Perfect)", on, (view, enabled) -> {
+            if (ui.playback == null) {
+                ui.toast("播放服务尚未就绪");
+                return;
+            }
+            ui.playback.setDirectOutput(enabled);
+            DirectOutput.Status next = ui.playback.directOutput.status();
+            ui.toast(enabled ? ("已开启源码直通 · " + next.headline) : "已关闭源码直通（恢复常规音轨与 PEQ）");
+            ui.render();
+        }).setEnabled(ui.playback != null);
+        if (st != null && st.usbConnected && !st.supportedRates.isEmpty()) {
+            box.addView(ui.text("已连接：" + st.deviceName + " · 支持直通采样率：" + st.supportedRates, 13, MUTED, false));
+        }
+        box.addView(ui.toolbar(ui.secondary("检测 USB DAC 能力", this::showDirectOutputDiagnostics)));
+        box.addView(ui.text("开启后会自动旁路 10 段 PEQ、锁定 1× 播放速度与满幅数字输出，避免 Android AudioFlinger 混音重采样。", 13, MUTED, false));
+    }
+
+    void showDirectOutputDiagnostics() {
+        String report = (ui.playback != null && ui.playback.directOutput != null)
+                ? ui.playback.directOutput.diagnosticReport()
+                : "播放服务尚未启动，请稍后再试。";
+        android.widget.ScrollView scroll = new android.widget.ScrollView(ui);
+        TextView tv = ui.text(report, 13, INK, false);
+        tv.setTextIsSelectable(true);
+        tv.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(12));
+        scroll.addView(tv);
+        new AlertDialog.Builder(ui)
+                .setTitle("USB DAC 与输出能力检测")
+                .setView(scroll)
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
     void settings() {
         accountPanel();
         pureLocalPanel();
         themePanel();
+        directOutputPanel();
         LinearLayout lan = ui.panel("局域网遥控", lanStatus());
         lanRemoteControls(lan, false);
         lan.addView(ui.menuRow("设备与连接", "管理播放器账号、配对与文件权限", () -> ui.open(Page.CONNECTIONS)));

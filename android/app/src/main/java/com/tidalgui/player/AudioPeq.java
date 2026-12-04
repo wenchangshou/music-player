@@ -100,6 +100,7 @@ final class AudioPeq {
     }
 
     static String shortLabel(Context ctx) {
+        if (DirectOutput.shouldBypassDsp(ctx)) return "直通";
         if (!isEnabled(ctx)) return "EQ";
         String id = presetId(ctx);
         for (Preset p : BUILTIN_PRESETS) {
@@ -114,15 +115,16 @@ final class AudioPeq {
 
     static void attachSession(Context ctx, int audioSessionId) {
         if (ctx == null || audioSessionId <= 0) return;
+        boolean bypass = DirectOutput.shouldBypassDsp(ctx);
         synchronized (LOCK) {
-            if (dsp != null && activeSessionId != audioSessionId) {
+            if (dsp != null && (activeSessionId != audioSessionId || bypass)) {
                 try {
                     dsp.release();
                 } catch (Throwable ignored) {}
                 dsp = null;
             }
             activeSessionId = audioSessionId;
-            if (dsp == null && isEnabled(ctx)) {
+            if (!bypass && dsp == null && isEnabled(ctx)) {
                 try {
                     dsp = new Equalizer(0, audioSessionId);
                 } catch (Throwable ignored) {
@@ -135,7 +137,8 @@ final class AudioPeq {
 
     static void applyCurrent(Context ctx) {
         if (ctx == null) return;
-        boolean enabled = isEnabled(ctx);
+        boolean bypass = DirectOutput.shouldBypassDsp(ctx);
+        boolean enabled = !bypass && isEnabled(ctx);
         float preamp = preampDb(ctx);
         float[] g = gains(ctx);
         synchronized (LOCK) {
@@ -144,6 +147,13 @@ final class AudioPeq {
                     try {
                         dsp.setEnabled(false);
                     } catch (Throwable ignored) {}
+                    if (bypass) {
+                        // Release session effect completely so AudioFlinger allows Bit-Perfect output.
+                        try {
+                            dsp.release();
+                        } catch (Throwable ignored) {}
+                        dsp = null;
+                    }
                 }
                 return;
             }
@@ -212,6 +222,15 @@ final class AudioPeq {
         int pad = ui.dp(16);
         root.setPadding(pad, ui.dp(10), pad, ui.dp(8));
         scroll.addView(root);
+
+        if (DirectOutput.shouldBypassDsp(appCtx)) {
+            TextView bypassBanner = new TextView(ui);
+            bypassBanner.setText("⚡ 当前已开启 USB DAC 源码直通，PEQ 自动旁路以确保零重采样；关闭直通后自动恢复。");
+            bypassBanner.setTextSize(12);
+            bypassBanner.setTextColor(ListeningRoomColors.GOLD);
+            bypassBanner.setPadding(0, 0, 0, ui.dp(8));
+            root.addView(bypassBanner);
+        }
 
         CheckBox enableCb = new CheckBox(ui);
         enableCb.setText("启用 10 段参数均衡器 (DSP 硬件级)");

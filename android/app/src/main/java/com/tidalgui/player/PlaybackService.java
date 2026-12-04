@@ -15,6 +15,7 @@ import androidx.media3.common.ForwardingPlayer;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
+import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.util.UnstableApi;
@@ -23,6 +24,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.exoplayer.audio.ForwardingAudioSink;
 import androidx.media3.exoplayer.audio.TeeAudioProcessor;
 import androidx.media3.exoplayer.dash.DashMediaSource;
 import androidx.media3.exoplayer.dash.manifest.DashManifest;
@@ -118,6 +120,7 @@ public final class PlaybackService extends MediaSessionService {
     ExoPlayer player;
     /** PCM copied out of the renderer, so the spectrum does not depend on the system effect. */
     final SpectrumTap spectrumTap = new SpectrumTap();
+    DirectOutput directOutput;
     TidalClient client;
     LocalLibrary localLibrary;
     LocalLibrary mediaServerLibrary;
@@ -221,16 +224,31 @@ public final class PlaybackService extends MediaSessionService {
         restoreState();
         if (client == null && !PureLocal.on(this)) retainNonTidalState();
 
+        directOutput = new DirectOutput(this, () -> main.post(this::onDirectOutputChanged));
+
         player = new ExoPlayer.Builder(this, new DefaultRenderersFactory(this) {
             @Override protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput,
                     boolean enableAudioTrackPlaybackParams) {
-                return new DefaultAudioSink.Builder(context)
-                        .setEnableFloatOutput(enableFloatOutput)
+                boolean useFloat = enableFloatOutput && !DirectOutput.isEnabled(context);
+                DefaultAudioSink delegate = new DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(useFloat)
                         .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                         .setAudioProcessors(new AudioProcessor[] {new TeeAudioProcessor(spectrumTap)})
                         .build();
+                return new ForwardingAudioSink(delegate) {
+                    @Override public void configure(Format inputFormat, int specifiedBufferSize,
+                            int[] outputChannels) throws ConfigurationException {
+                        if (directOutput != null) {
+                            directOutput.prepareForFormat(inputFormat);
+                        }
+                        super.configure(inputFormat, specifiedBufferSize, outputChannels);
+                    }
+                };
             }
         }).build();
+        if (directOutput.isEnabled()) {
+            player.setPreferredAudioDevice(directOutput.connectedUsbDevice());
+        }
         player.addAnalyticsListener(new androidx.media3.exoplayer.analytics.AnalyticsListener() {
             @Override public void onAudioTrackInitialized(EventTime time,
                     androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig config) {
@@ -834,6 +852,48 @@ public final class PlaybackService extends MediaSessionService {
         gapless = enabled;
         settings.edit().putBoolean("gapless", enabled).apply();
         prepareNext();
+    }
+
+    void setDirectOutput(boolean enabled) {
+        if (directOutput == null) return;
+        directOutput.setEnabled(enabled);
+        AudioPeq.applyCurrent(this);
+        if (player != null) {
+            if (enabled) {
+                if (player.getVolume() != 1f) player.setVolume(1f);
+                if (!PlaybackParameters.DEFAULT.equals(player.getPlaybackParameters())) {
+                    player.setPlaybackParameters(PlaybackParameters.DEFAULT);
+                }
+            }
+            player.setPreferredAudioDevice(enabled ? directOutput.connectedUsbDevice() : null);
+            rebindAudioTrackForDirectOutput();
+        }
+        changed();
+    }
+
+    private void onDirectOutputChanged() {
+        if (player != null && directOutput != null) {
+            player.setPreferredAudioDevice(directOutput.isEnabled() ? directOutput.connectedUsbDevice() : null);
+        }
+        changed();
+    }
+
+    /** Re-opens ExoPlayer's AudioTrack at the current position so Bit-Perfect mixer attributes take effect immediately. */
+    private void rebindAudioTrackForDirectOutput() {
+        if (player == null || loading || current() == null) return;
+        int state = player.getPlaybackState();
+        if (state != Player.STATE_READY && state != Player.STATE_BUFFERING) return;
+        if (!player.isCurrentMediaItemSeekable()) return;
+        Format curFmt = playingAudioFormat();
+        if (curFmt != null && directOutput != null) {
+            directOutput.prepareForFormat(curFmt);
+        }
+        long pos = Math.max(0L, player.getCurrentPosition());
+        boolean wasPlaying = player.getPlayWhenReady();
+        player.stop();
+        player.prepare();
+        if (pos > 0) player.seekTo(pos);
+        player.setPlayWhenReady(wasPlaying);
     }
 
     // ───────────── sleep timer ─────────────
@@ -2041,7 +2101,11 @@ public final class PlaybackService extends MediaSessionService {
                 .put("loginError", remoteLoginError)
                 .put("audioSummary", loading || cur == null ? "" : playingAudioSpec().summary())
                 .put("actualQuality", loading ? "" : actualQuality)
-                .put("resolution", loading ? "" : resolution.replaceFirst("^ · ", ""));
+                .put("resolution", loading ? "" : resolution.replaceFirst("^ · ", ""))
+                .put("outputSampleRate", outputConfig == null ? 0 : outputConfig.sampleRate);
+        if (directOutput != null) {
+            state.put("directOutput", directOutput.status().toJson());
+        }
         if (remoteChallenge != null) {
             state.put("login", new JSONObject().put("code", remoteChallenge.userCode)
                     .put("url", remoteChallenge.verification.toString())
@@ -2413,6 +2477,7 @@ public final class PlaybackService extends MediaSessionService {
         removeSession(session);
         session.release();
         AudioPeq.release();
+        if (directOutput != null) directOutput.release();
         player.release();
         super.onDestroy();
     }

@@ -3046,13 +3046,35 @@
     const ctxRate = (typeof peqAudioCtx !== "undefined" && peqAudioCtx && peqAudioCtx.sampleRate)
       ? `${(peqAudioCtx.sampleRate / 1000).toFixed(peqAudioCtx.sampleRate % 1000 === 0 ? 0 : 1)} kHz`
       : "";
-    nodes.push({
-      cls: grade,
-      title: webPlayerMode ? "Web 播放端输出（Browser Audio）" : "远端播放器输出",
-      detail: [
-        webPlayerMode ? (ctxRate ? `WebAudio 引擎 · 输出采样率 ${ctxRate}` : "原生 HTML5 无损音频管线") : "设备原生硬解输出",
+    const remoteDirect = !webPlayerMode && state.directOutput && typeof state.directOutput === "object" ? state.directOutput : null;
+    const remoteOutRate = Number(state.outputSampleRate || 0);
+    const remoteOutRateLabel = remoteOutRate >= 1000
+      ? `${(remoteOutRate / 1000).toFixed(remoteOutRate % 1000 === 0 ? 0 : 1)} kHz`
+      : "";
+    let outTitle = webPlayerMode ? "Web 播放端输出（Browser Audio）" : "远端播放器输出";
+    let outDetailParts;
+    if (webPlayerMode) {
+      outDetailParts = [
+        ctxRate ? `WebAudio 引擎 · 输出采样率 ${ctxRate}` : "原生 HTML5 无损音频管线",
         state.playing ? "正在播放" : "已暂停"
-      ].join(" · ")
+      ];
+    } else if (remoteDirect && remoteDirect.active) {
+      outTitle = `USB DAC 源码直通（${remoteDirect.deviceName || "USB DAC"}）`;
+      outDetailParts = [
+        remoteDirect.detail || "Bit-Perfect 源码直通 · 已绕过 Android SRC",
+        state.playing ? "正在播放" : "已暂停"
+      ];
+    } else {
+      outDetailParts = [
+        remoteDirect && remoteDirect.enabled ? `直通状态：${remoteDirect.headline}` : "设备原生硬解输出",
+        remoteOutRateLabel ? `音轨采样率 ${remoteOutRateLabel}` : "",
+        state.playing ? "正在播放" : "已暂停"
+      ];
+    }
+    nodes.push({
+      cls: remoteDirect && remoteDirect.active ? "lossless" : grade,
+      title: outTitle,
+      detail: outDetailParts.filter(Boolean).join(" · ")
     });
 
     const host = $("spNodes");
@@ -14434,15 +14456,17 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
     if (lastState?.repeat === 2) return;
     const nxt = lastState.nextTrack;
     const nxtId = nxt.id;
-    const warmKey = `${nxtId}:${webStreamQuality}`;
     if (nxtId === loadedWebTrackId) return;
     const live = getWebAudioProgress();
     const cur = live ? live.pos : 0;
     const dur = live ? live.dur : 0;
     const rem = dur > 0 ? (dur - cur) : 999;
+    // Cloud-drive (302) links stay cached on the server for 3 min, so re-warm every 150 s;
+    // that keeps "next" instant instead of waiting 1–3 s for the drive to sign a new link.
+    const warmKey = `${nxtId}:${webStreamQuality}:${Math.floor(cur / 150)}`;
 
-    // 1. Pre-warm server disk cache when 25s left or after 20s playback
-    if (warmKey !== warmedNextTrackKey && (cur > 20 || rem < 25)) {
+    // 1. Pre-warm the next track on the server shortly after this one starts
+    if (warmKey !== warmedNextTrackKey && (cur > 3 || rem < 25)) {
       warmedNextTrackKey = warmKey;
       fetchJson("/api/control", {
         method: "POST",

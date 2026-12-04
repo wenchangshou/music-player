@@ -604,10 +604,11 @@ final class NowPlayingScreen {
         } else {
             PlaybackService service = ui.playback;
             TidalClient.Track track = service == null ? null : service.current();
+            long directRev = (service != null && service.directOutput != null) ? service.directOutput.revision() : 0L;
             key = track == null ? "empty" : track.id + ":" + service.actualQuality + ":" + service.sourceFormat + ":"
                     + service.sourceSampleRate + ":" + service.sourceBitDepth + ":" + service.sourceBitrate + ":"
                     + service.loading + ":" + selectedQualityName() + ":" + System.identityHashCode(service.playingAudioFormat())
-                    + ":" + System.identityHashCode(service.outputConfig);
+                    + ":" + System.identityHashCode(service.outputConfig) + ":" + directRev + ":" + AudioPeq.isEnabled(ui);
         }
         if (key.equals(infoKey)) return;
         infoKey = key;
@@ -792,12 +793,42 @@ final class NowPlayingScreen {
                     : "当前没有可用的 Max（HiRes FLAC）会话。请在「音源 → 登录 TIDAL」用设备链接登录。", false);
         }
 
-        infoSection(body, "输出");
+        infoSection(body, "输出与信号路径");
         androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig output = service.outputConfig;
+        DirectOutput.Status direct = service.directOutput == null ? null : service.directOutput.status();
         float speed = service.player.getPlaybackParameters().speed;
-        audioInfoRow(body, "输出设备", audioDevice(), "音轨采样率", output == null ? "未知" : audioRate(output.sampleRate));
-        audioInfoRow(body, "输出模式", output == null ? "未知" : output.offload ? "硬件卸载" : "Android 音轨",
+        String outDevice = (direct != null && direct.active && !direct.deviceName.isEmpty())
+                ? direct.deviceName : audioDevice();
+        String outRateLabel = output == null ? "未知" : audioRate(output.sampleRate);
+        if (direct != null && direct.active && direct.activeSampleRate > 0) {
+            outRateLabel = DirectOutput.formatRate(direct.activeSampleRate)
+                    + (direct.activeBitDepth > 0 ? " / " + direct.activeBitDepth + "bit" : "");
+        } else if (output != null && spec.sampleRate > 0 && output.sampleRate > 0 && output.sampleRate != spec.sampleRate) {
+            outRateLabel = audioRate(output.sampleRate) + " (SRC)";
+        }
+        String outMode = (direct != null && direct.active) ? "Bit-Perfect 直通"
+                : output == null ? "未知" : output.offload ? "硬件卸载" : "Android 音轨";
+        String dspLabel = DirectOutput.shouldBypassDsp(ui) ? "已旁路 (直通)"
+                : AudioPeq.isEnabled(ui) ? AudioPeq.shortLabel(ui) : "关闭";
+        audioInfoRow(body, "输出设备", outDevice, "音轨采样率", outRateLabel);
+        audioInfoRow(body, "输出模式", outMode, "音效 / DSP", dspLabel);
+        audioInfoRow(body, "直通状态", direct == null ? "未开启" : direct.headline,
                 "播放速度", speed == 1f ? "1×" : speed + "×");
+        if (direct != null && !direct.detail.isEmpty()) {
+            infoLine(body, direct.detail, false);
+        }
+        if (service.directOutput != null) {
+            boolean directOn = service.directOutput.isEnabled();
+            body.addView(ui.toolbar(
+                    ui.secondary(directOn ? "关闭 USB DAC 直通" : "开启 USB DAC 直通", () -> {
+                        service.setDirectOutput(!directOn);
+                        DirectOutput.Status next = service.directOutput.status();
+                        ui.toast(!directOn ? ("已开启源码直通 · " + next.headline) : "已关闭源码直通");
+                        refreshInfo();
+                    }),
+                    ui.secondary("检测 DAC 能力", ui.settingsScreens::showDirectOutputDiagnostics)
+            ));
+        }
 
         infoSection(body, "文件");
         sourceRows(body, sourceName, track.isLocal() ? LocalMusicFiles.displayPath(track.localUri)
@@ -1035,9 +1066,14 @@ final class NowPlayingScreen {
         String detail = spec.detail();
         ui.playerSpecFormat.setText(detail.isEmpty() && badge == null ? "音频格式待确认" : detail);
         int channels = input == null ? 0 : input.channelCount;
-        String engine = ui.playback.outputConfig != null && ui.playback.outputConfig.offload
+        DirectOutput.Status direct = ui.playback.directOutput == null ? null : ui.playback.directOutput.status();
+        boolean bitPerfect = direct != null && direct.active;
+        String engine = bitPerfect
+                ? "Bit-Perfect 直通"
+                : ui.playback.outputConfig != null && ui.playback.outputConfig.offload
                 ? "硬件卸载" : channels == 2 ? "立体声" : channels > 0 ? channels + " 声道" : "";
         ui.playerSpecEngine.setText(engine);
+        ui.playerSpecEngine.setTextColor(bitPerfect ? GOLD : MUTED);
         ui.playerSpecEngine.setVisibility(engine.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
