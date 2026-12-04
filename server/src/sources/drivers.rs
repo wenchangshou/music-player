@@ -43,6 +43,19 @@ pub trait Driver: Send + Sync {
     fn upload_file(&self, rel_path: &str, local: &Path, content_type: &str, progress: Progress, max_bps: u64) -> Result<()>;
     fn file_size(&self, rel_path: &str) -> i64;
     fn delete_file(&self, rel_path: &str) -> bool;
+    fn rename_entry(&self, _from_rel: &str, _to_rel: &str, _is_dir: bool) -> Result<()> {
+        bail!("当前存储源暂不支持重命名或移动操作")
+    }
+    fn delete_entry(&self, rel_path: &str, is_dir: bool) -> Result<()> {
+        if is_dir {
+            bail!("当前存储源暂不支持删除目录")
+        }
+        if self.delete_file(rel_path) {
+            Ok(())
+        } else {
+            bail!("删除文件失败")
+        }
+    }
     fn open_stream(&self, rel_path: &str, range: Option<&str>, known_size: i64) -> Result<StreamResp>;
     /// A browser-reachable cloud CDN URL for this file, when the source can hand one out.
     fn resolve_direct_redirect(&self, _rel_path: &str, _client_ua: &str, _require_https: bool) -> Option<String> {
@@ -100,11 +113,11 @@ pub fn normalize_rel_path(path: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-fn dirname(p: &str) -> &str {
+pub fn dirname(p: &str) -> &str {
     p.rfind('/').map(|i| &p[..i]).unwrap_or("")
 }
 
-fn basename(p: &str) -> &str {
+pub fn basename(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
 }
 
@@ -646,6 +659,51 @@ impl Driver for WebDavDriver {
             .unwrap_or(false)
     }
 
+    fn rename_entry(&self, from_rel: &str, to_rel: &str, is_dir: bool) -> Result<()> {
+        let from_clean = normalize_rel_path(from_rel)?;
+        let to_clean = normalize_rel_path(to_rel)?;
+        if from_clean.is_empty() || to_clean.is_empty() {
+            bail!("源路径与目标路径不能为空");
+        }
+        if from_clean == to_clean {
+            return Ok(());
+        }
+        let parent = dirname(&to_clean).to_string();
+        if !parent.is_empty() {
+            let _ = self.ensure_dir(&parent);
+        }
+        let src_url = self.build_url(&from_clean, is_dir)?;
+        let dst_url = self.build_url(&to_clean, is_dir)?;
+        let move_method = Method::from_bytes(b"MOVE")?;
+        let resp = self
+            .req(&self.client, move_method, &src_url)
+            .header("Destination", dst_url)
+            .header("Overwrite", "F")
+            .timeout(Duration::from_secs(45))
+            .send()?;
+        match resp.status().as_u16() {
+            200 | 201 | 204 => Ok(()),
+            412 => bail!("目标位置已存在同名文件或目录"),
+            s => bail!("WebDAV 移动/重命名失败 (HTTP {s})"),
+        }
+    }
+
+    fn delete_entry(&self, rel: &str, is_dir: bool) -> Result<()> {
+        let clean = normalize_rel_path(rel)?;
+        if clean.is_empty() {
+            bail!("禁止删除存储根目录");
+        }
+        let url = self.build_url(&clean, is_dir)?;
+        let resp = self
+            .req(&self.client, Method::DELETE, &url)
+            .timeout(Duration::from_secs(45))
+            .send()?;
+        match resp.status().as_u16() {
+            200 | 202 | 204 | 404 => Ok(()),
+            s => bail!("WebDAV 删除失败 (HTTP {s})"),
+        }
+    }
+
     fn resolve_direct_redirect(&self, rel: &str, client_ua: &str, require_https: bool) -> Option<String> {
         if !self.direct_302 || self.is_baidu_path {
             return None;
@@ -905,6 +963,47 @@ impl Driver for LocalDriver {
         }
     }
 
+    fn rename_entry(&self, from_rel: &str, to_rel: &str, _is_dir: bool) -> Result<()> {
+        let from_clean = normalize_rel_path(from_rel)?;
+        let to_clean = normalize_rel_path(to_rel)?;
+        if from_clean.is_empty() || to_clean.is_empty() {
+            bail!("源路径与目标路径不能为空");
+        }
+        if from_clean == to_clean {
+            return Ok(());
+        }
+        let src = self.target(&from_clean)?;
+        let dst = self.target(&to_clean)?;
+        if !src.exists() {
+            bail!("源文件或目录不存在");
+        }
+        if dst.exists() {
+            bail!("目标位置已存在同名文件或目录");
+        }
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::rename(&src, &dst)?;
+        Ok(())
+    }
+
+    fn delete_entry(&self, rel: &str, is_dir: bool) -> Result<()> {
+        let clean = normalize_rel_path(rel)?;
+        if clean.is_empty() {
+            bail!("禁止删除存储根目录");
+        }
+        let target = self.target(&clean)?;
+        if !target.exists() {
+            return Ok(());
+        }
+        if is_dir || target.is_dir() {
+            std::fs::remove_dir_all(&target)?;
+        } else {
+            std::fs::remove_file(&target)?;
+        }
+        Ok(())
+    }
+
     fn open_stream(&self, rel: &str, range: Option<&str>, _known: i64) -> Result<StreamResp> {
         let f = std::fs::File::open(self.target(rel)?)?;
         let total = f.metadata()?.len() as i64;
@@ -1033,6 +1132,15 @@ mod smbc {
         pub fn unlink(&self, url: &str) -> c_int {
             let c = CString::new(url).unwrap_or_default();
             unsafe { self.sym::<unsafe extern "C" fn(*const c_char) -> c_int>(b"smbc_unlink\0")(c.as_ptr()) }
+        }
+        pub fn rmdir(&self, url: &str) -> c_int {
+            let c = CString::new(url).unwrap_or_default();
+            unsafe { self.sym::<unsafe extern "C" fn(*const c_char) -> c_int>(b"smbc_rmdir\0")(c.as_ptr()) }
+        }
+        pub fn rename(&self, old_url: &str, new_url: &str) -> c_int {
+            let c1 = CString::new(old_url).unwrap_or_default();
+            let c2 = CString::new(new_url).unwrap_or_default();
+            unsafe { self.sym::<unsafe extern "C" fn(*const c_char, *const c_char) -> c_int>(b"smbc_rename\0")(c1.as_ptr(), c2.as_ptr()) }
         }
     }
 
@@ -1306,6 +1414,44 @@ impl Driver for SmbDriver {
         let (Ok(lib), Ok(url)) = (self.lib(), self.url(rel)) else { return false };
         let _g = lib.lock.lock();
         lib.unlink(&url) == 0
+    }
+
+    fn rename_entry(&self, from_rel: &str, to_rel: &str, _is_dir: bool) -> Result<()> {
+        let from_clean = normalize_rel_path(from_rel)?;
+        let to_clean = normalize_rel_path(to_rel)?;
+        if from_clean.is_empty() || to_clean.is_empty() {
+            bail!("源路径与目标路径不能为空");
+        }
+        if from_clean == to_clean {
+            return Ok(());
+        }
+        let parent = dirname(&to_clean).to_string();
+        if !parent.is_empty() {
+            let _ = self.ensure_dir(&parent);
+        }
+        let lib = self.lib()?;
+        let u1 = self.url(&from_clean)?;
+        let u2 = self.url(&to_clean)?;
+        let _g = lib.lock.lock();
+        if lib.rename(&u1, &u2) != 0 {
+            bail!("SMB 移动/重命名失败");
+        }
+        Ok(())
+    }
+
+    fn delete_entry(&self, rel: &str, is_dir: bool) -> Result<()> {
+        let clean = normalize_rel_path(rel)?;
+        if clean.is_empty() {
+            bail!("禁止删除存储根目录");
+        }
+        let lib = self.lib()?;
+        let url = self.url(&clean)?;
+        let _g = lib.lock.lock();
+        let rc = if is_dir { lib.rmdir(&url) } else { lib.unlink(&url) };
+        if rc != 0 {
+            bail!(if is_dir { "SMB 删除目录失败（目录需为空）" } else { "SMB 删除文件失败" });
+        }
+        Ok(())
     }
 
     fn open_stream(&self, rel: &str, range: Option<&str>, known_size: i64) -> Result<StreamResp> {

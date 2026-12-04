@@ -3,7 +3,7 @@
 //! cover caching, lyrics, playlists, favorites, play history and listening statistics.
 //! Persists to `web_player.sqlite3`; the in-memory `LibraryMirror` serves browsing queries.
 
-use super::drivers::{build_driver, normalize_rel_path, resize_cover_jpeg, DirEntry, Driver};
+use super::drivers::{basename, build_driver, dirname, normalize_rel_path, resize_cover_jpeg, DirEntry, Driver};
 use crate::mirror::{self, album_artwork_token, to_remote_track, ArtLookup, LibraryMirror};
 use crate::probe;
 use crate::util::{self, ApiError, ApiResult};
@@ -655,7 +655,10 @@ impl Store {
         let mut audio_items: Vec<Item> = Vec::new();
         let mut visited: HashSet<String> = HashSet::new();
         let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::from([String::new()]);
-        let workers = 4usize;
+        // Cloud providers can reject bursts even when only directory listings
+        // are requested. Respect the source's rate-limited setting here too.
+        let workers = if src.rate_limited { 1usize } else { 4usize };
+        let rate_limited = src.rate_limited;
         let walk = (|| -> anyhow::Result<()> {
             while !pending.is_empty() {
                 let mut batch = Vec::new();
@@ -676,16 +679,27 @@ impl Store {
                         .into_iter()
                         .map(|chunk| {
                             let drv = drv.clone();
-                            s.spawn(move || chunk.into_iter().map(|d| { let r = drv.list_dir(&d); (d, r) }).collect::<Vec<_>>())
+                            s.spawn(move || chunk.into_iter().map(|d| {
+                                if rate_limited {
+                                    std::thread::sleep(std::time::Duration::from_millis(500));
+                                }
+                                let r = drv.list_dir(&d);
+                                (d, r)
+                            }).collect::<Vec<_>>())
                         })
                         .collect();
-                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-                });
+                    let mut results = Vec::new();
+                    for handle in handles {
+                        results.extend(handle.join().map_err(|_| anyhow::anyhow!("目录扫描线程异常"))?);
+                    }
+                    Ok::<_, anyhow::Error>(results)
+                })?;
                 for (dir, res) in results {
                     let entries = match res {
                         Ok(e) => e,
-                        Err(e) if dir.is_empty() => return Err(e),
-                        Err(_) => continue,
+                        // Never replace a complete index with a partial walk:
+                        // a transient failure must leave the prior index intact.
+                        Err(e) => return Err(anyhow::anyhow!("目录读取失败 ({dir}): {e}")),
                     };
                     let mut files_by_lower: HashMap<String, String> = HashMap::new();
                     let mut images: Vec<String> = Vec::new();
@@ -1691,8 +1705,12 @@ impl Store {
                 json!({
                     "id": s["id"],
                     "name": format!("[{} · {}] {}", util::s(s, "kind").to_uppercase(), if classical { "古典馆" } else { "标准库" }, util::s(s, "name")),
+                    "rawName": s["name"],
                     "classical": classical,
+                    "libraryType": s["libraryType"],
                     "kind": s["kind"],
+                    "trackCount": s["trackCount"],
+                    "lastError": s["lastError"],
                 })
             })
             .collect();
@@ -1739,26 +1757,332 @@ impl Store {
             return Ok(json!({"text": String::from_utf8_lossy(&raw[..raw.len().min(262_144)])}));
         }
         let entries = drv.list_dir(&rel).map_err(|e| ApiError::new(502, e.to_string()))?;
-        let track_map: HashMap<String, i64> = {
+        let track_map: HashMap<String, (i64, Map<String, Value>)> = {
             let db = self.read_db();
             let pat = if rel.is_empty() { "%".to_string() } else { format!("{rel}/%") };
-            db.prepare("SELECT id, rel_path FROM source_tracks WHERE source_id = ? AND rel_path LIKE ?")
-                .and_then(|mut s| s.query_map(params![source_id, pat], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(0)?))).map(|it| it.flatten().collect()))
+            db.prepare("SELECT id, rel_path, meta_json FROM source_tracks WHERE source_id = ? AND rel_path LIKE ?")
+                .and_then(|mut s| {
+                    s.query_map(params![source_id, pat], |r| {
+                        Ok((r.get::<_, String>(1)?, (r.get::<_, i64>(0)?, parse_meta(&r.get::<_, String>(2)?))))
+                    })
+                    .map(|it| it.flatten().collect())
+                })
                 .unwrap_or_default()
         };
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let mut audio_count = 0usize;
+        let mut image_count = 0usize;
+        let mut attachment_count = 0usize;
+        let mut other_count = 0usize;
+        let mut indexed_count = 0usize;
+        let mut total_bytes = 0i64;
+        let mut cover_file = String::new();
+
         for e in entries {
             if e.is_dir {
-                dirs.push(json!({"name": e.name, "id": e.rel_path}));
-            } else if probe::is_audio_filename(&e.name) {
-                let tid = track_map.get(&e.rel_path).copied().unwrap_or_else(|| stable_track_id(&format!("{source_id}:{}", e.rel_path)));
-                files.push(json!({"id": tid, "name": e.name, "size": e.size}));
-            } else if [".jpg", ".jpeg", ".png", ".webp", ".lrc", ".txt", ".cue", ".log"].contains(&probe::ext_of(&e.name).as_str()) {
-                files.push(json!({"name": e.name, "attachment": true, "size": e.size}));
+                dirs.push(json!({
+                    "name": e.name,
+                    "id": e.rel_path,
+                    "relPath": e.rel_path,
+                    "mtime": e.mtime,
+                }));
+                continue;
+            }
+            total_bytes += e.size.max(0);
+            let ext = probe::ext_of(&e.name);
+            let is_audio = probe::is_audio_filename(&e.name);
+            let is_image = IMAGE_EXTS.contains(&ext.as_str());
+            let is_lyrics = ext == ".lrc" || ext == ".srt" || ext == ".vtt";
+            let is_cue = ext == ".cue";
+            let is_text = [".txt", ".log", ".md", ".json", ".nfo", ".info"].contains(&ext.as_str());
+
+            if is_audio {
+                audio_count += 1;
+                if let Some((tid, meta)) = track_map.get(&e.rel_path) {
+                    indexed_count += 1;
+                    files.push(json!({
+                        "id": tid,
+                        "name": e.name,
+                        "relPath": e.rel_path,
+                        "size": e.size,
+                        "mtime": e.mtime,
+                        "ext": ext,
+                        "kind": "audio",
+                        "attachment": false,
+                        "indexed": true,
+                        "title": meta.get("title").and_then(Value::as_str).unwrap_or(""),
+                        "artist": meta.get("artist").and_then(Value::as_str).unwrap_or(""),
+                        "album": meta.get("album").and_then(Value::as_str).unwrap_or(""),
+                        "audioBadge": meta.get("audioBadge").and_then(Value::as_str).unwrap_or(""),
+                        "audioSummary": meta.get("audioSummary").and_then(Value::as_str).unwrap_or(""),
+                        "duration": meta.get("duration").and_then(Value::as_i64).unwrap_or(0),
+                    }));
+                } else {
+                    let tid = stable_track_id(&format!("{source_id}:{}", e.rel_path));
+                    files.push(json!({
+                        "id": tid,
+                        "name": e.name,
+                        "relPath": e.rel_path,
+                        "size": e.size,
+                        "mtime": e.mtime,
+                        "ext": ext,
+                        "kind": "audio",
+                        "attachment": false,
+                        "indexed": false,
+                    }));
+                }
+            } else if is_image {
+                image_count += 1;
+                attachment_count += 1;
+                let low = e.name.to_lowercase();
+                if cover_file.is_empty() || low.starts_with("cover.") || low.starts_with("folder.") || low.starts_with("front.") {
+                    cover_file = e.name.clone();
+                }
+                files.push(json!({
+                    "name": e.name,
+                    "relPath": e.rel_path,
+                    "size": e.size,
+                    "mtime": e.mtime,
+                    "ext": ext,
+                    "kind": "image",
+                    "attachment": true,
+                }));
+            } else if is_lyrics || is_cue || is_text {
+                attachment_count += 1;
+                let kind = if is_lyrics { "lyrics" } else if is_cue { "cue" } else { "text" };
+                files.push(json!({
+                    "name": e.name,
+                    "relPath": e.rel_path,
+                    "size": e.size,
+                    "mtime": e.mtime,
+                    "ext": ext,
+                    "kind": kind,
+                    "attachment": true,
+                    "editable": true,
+                }));
+            } else {
+                other_count += 1;
+                files.push(json!({
+                    "name": e.name,
+                    "relPath": e.rel_path,
+                    "size": e.size,
+                    "mtime": e.mtime,
+                    "ext": ext,
+                    "kind": "other",
+                    "attachment": true,
+                    "editable": false,
+                }));
             }
         }
-        Ok(json!({"directories": dirs, "files": files}))
+        Ok(json!({
+            "directories": dirs,
+            "files": files,
+            "summary": {
+                "dirCount": dirs.len(),
+                "audioCount": audio_count,
+                "imageCount": image_count,
+                "attachmentCount": attachment_count,
+                "otherCount": other_count,
+                "indexedCount": indexed_count,
+                "totalBytes": total_bytes,
+                "coverFile": cover_file,
+            },
+            "capabilities": {
+                "canWrite": true,
+                "canMkdir": true,
+                "canRename": true,
+                "canMove": true,
+                "canDelete": true,
+                "canEditText": true,
+            }
+        }))
+    }
+
+    fn rewrite_indexed_paths(&self, source_id: &str, from_rel: &str, to_rel: &str, is_dir: bool) -> usize {
+        let mut changed = 0usize;
+        let db = self.db();
+        if is_dir {
+            let prefix = format!("{from_rel}/");
+            let new_prefix = format!("{to_rel}/");
+            let rows: Vec<(i64, String, String, String)> = db
+                .prepare("SELECT id, rel_path, cover_rel_path, lrc_rel_path FROM source_tracks WHERE source_id = ? AND rel_path LIKE ?")
+                .and_then(|mut s| {
+                    s.query_map(params![source_id, format!("{prefix}%")], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+            for (tid, rp, cp, lp) in rows {
+                let nrp = rp.strip_prefix(&prefix).map(|rest| format!("{new_prefix}{rest}")).unwrap_or(rp);
+                let ncp = cp.strip_prefix(&prefix).map(|rest| format!("{new_prefix}{rest}")).unwrap_or(cp);
+                let nlp = lp.strip_prefix(&prefix).map(|rest| format!("{new_prefix}{rest}")).unwrap_or(lp);
+                let _ = db.execute(
+                    "UPDATE source_tracks SET rel_path = ?, cover_rel_path = ?, lrc_rel_path = ? WHERE id = ?",
+                    params![nrp, ncp, nlp, tid],
+                );
+                changed += 1;
+            }
+        } else {
+            let new_name = basename(to_rel).to_string();
+            let n = db
+                .execute(
+                    "UPDATE source_tracks SET rel_path = ?, file_name = ? WHERE source_id = ? AND rel_path = ?",
+                    params![to_rel, new_name, source_id, from_rel],
+                )
+                .unwrap_or(0);
+            changed += n;
+            let _ = db.execute(
+                "UPDATE source_tracks SET cover_rel_path = ? WHERE source_id = ? AND cover_rel_path = ?",
+                params![to_rel, source_id, from_rel],
+            );
+            let _ = db.execute(
+                "UPDATE source_tracks SET lrc_rel_path = ? WHERE source_id = ? AND lrc_rel_path = ?",
+                params![to_rel, source_id, from_rel],
+            );
+        }
+        changed
+    }
+
+    fn delete_indexed_paths(&self, source_id: &str, rel: &str, is_dir: bool) -> usize {
+        let db = self.db();
+        if is_dir {
+            let prefix = format!("{rel}/%");
+            db.execute("DELETE FROM source_tracks WHERE source_id = ? AND (rel_path = ? OR rel_path LIKE ?)", params![source_id, rel, prefix])
+                .unwrap_or(0)
+        } else {
+            let n = db.execute("DELETE FROM source_tracks WHERE source_id = ? AND rel_path = ?", params![source_id, rel]).unwrap_or(0);
+            let _ = db.execute("UPDATE source_tracks SET cover_rel_path = '' WHERE source_id = ? AND cover_rel_path = ?", params![source_id, rel]);
+            let _ = db.execute("UPDATE source_tracks SET lrc_rel_path = '' WHERE source_id = ? AND lrc_rel_path = ?", params![source_id, rel]);
+            n
+        }
+    }
+
+    pub fn file_ops(&self, body: &Value) -> ApiResult<Value> {
+        let source_id = util::st(body, "root");
+        if source_id.is_empty() {
+            return util::fail(400, "缺少存储源 root");
+        }
+        let drv = self.get_driver(&source_id)?;
+        let action = util::st(body, "action").to_lowercase();
+        match action.as_str() {
+            "list-dirs" => {
+                let rel = normalize_rel_path(&util::s(body, "path")).map_err(|e| ApiError::bad(e.to_string()))?;
+                let entries = drv.list_dir(&rel).map_err(|e| ApiError::new(502, e.to_string()))?;
+                let dirs: Vec<Value> = entries
+                    .into_iter()
+                    .filter(|e| e.is_dir)
+                    .map(|e| json!({"name": e.name, "id": e.rel_path, "relPath": e.rel_path}))
+                    .collect();
+                Ok(json!({"ok": true, "path": rel, "directories": dirs}))
+            }
+            "mkdir" => {
+                let parent = normalize_rel_path(&util::s(body, "path")).map_err(|e| ApiError::bad(e.to_string()))?;
+                let name = util::st(body, "name");
+                if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                    return util::fail(400, "文件夹名称不合法");
+                }
+                let target = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+                drv.ensure_dir(&target).map_err(|e| ApiError::new(502, e.to_string()))?;
+                Ok(json!({"ok": true, "path": target}))
+            }
+            "rename" => {
+                let from_rel = normalize_rel_path(&util::s(body, "from")).map_err(|e| ApiError::bad(e.to_string()))?;
+                let new_name = util::st(body, "newName");
+                let is_dir = util::b(body, "isDir");
+                if from_rel.is_empty() || new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') || new_name == "." || new_name == ".." {
+                    return util::fail(400, "重命名参数不合法");
+                }
+                let parent = dirname(&from_rel);
+                let to_rel = if parent.is_empty() { new_name } else { format!("{parent}/{new_name}") };
+                drv.rename_entry(&from_rel, &to_rel, is_dir).map_err(|e| ApiError::new(502, e.to_string()))?;
+                let db_updated = self.rewrite_indexed_paths(&source_id, &from_rel, &to_rel, is_dir);
+                if db_updated > 0 {
+                    self.sync_mirror_from_db();
+                }
+                Ok(json!({"ok": true, "from": from_rel, "to": to_rel, "indexedUpdated": db_updated}))
+            }
+            "move" => {
+                let target_dir = normalize_rel_path(&util::s(body, "targetDir")).map_err(|e| ApiError::bad(e.to_string()))?;
+                let items = util::as_arr(body.get("items"));
+                if items.is_empty() {
+                    return util::fail(400, "请选择要移动的文件或目录");
+                }
+                let mut moved = 0usize;
+                let mut db_updated = 0usize;
+                let mut errors: Vec<String> = Vec::new();
+                for it in items {
+                    let from_rel = match normalize_rel_path(&util::s(it, "relPath")) {
+                        Ok(p) if !p.is_empty() => p,
+                        _ => continue,
+                    };
+                    let is_dir = util::b(it, "isDir");
+                    let name = basename(&from_rel).to_string();
+                    let to_rel = if target_dir.is_empty() { name.clone() } else { format!("{target_dir}/{name}") };
+                    if is_dir && (to_rel == from_rel || to_rel.starts_with(&format!("{from_rel}/"))) {
+                        errors.push(format!("无法将目录「{name}」移动到自身或其子目录内"));
+                        continue;
+                    }
+                    if to_rel == from_rel {
+                        continue;
+                    }
+                    match drv.rename_entry(&from_rel, &to_rel, is_dir) {
+                        Ok(()) => {
+                            moved += 1;
+                            db_updated += self.rewrite_indexed_paths(&source_id, &from_rel, &to_rel, is_dir);
+                        }
+                        Err(e) => errors.push(format!("{name}: {e}")),
+                    }
+                }
+                if db_updated > 0 {
+                    self.sync_mirror_from_db();
+                }
+                Ok(json!({"ok": errors.is_empty() || moved > 0, "moved": moved, "indexedUpdated": db_updated, "errors": errors}))
+            }
+            "delete" => {
+                let items = util::as_arr(body.get("items"));
+                if items.is_empty() {
+                    return util::fail(400, "请选择要删除的文件或目录");
+                }
+                let mut deleted = 0usize;
+                let mut db_removed = 0usize;
+                let mut errors: Vec<String> = Vec::new();
+                for it in items {
+                    let rel = match normalize_rel_path(&util::s(it, "relPath")) {
+                        Ok(p) if !p.is_empty() => p,
+                        _ => continue,
+                    };
+                    let is_dir = util::b(it, "isDir");
+                    match drv.delete_entry(&rel, is_dir) {
+                        Ok(()) => {
+                            deleted += 1;
+                            db_removed += self.delete_indexed_paths(&source_id, &rel, is_dir);
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", basename(&rel))),
+                    }
+                }
+                if db_removed > 0 {
+                    self.sync_mirror_from_db();
+                }
+                Ok(json!({"ok": errors.is_empty() || deleted > 0, "deleted": deleted, "indexedRemoved": db_removed, "errors": errors}))
+            }
+            "write-text" => {
+                let rel = normalize_rel_path(&util::s(body, "relPath")).map_err(|e| ApiError::bad(e.to_string()))?;
+                if rel.is_empty() {
+                    return util::fail(400, "缺少目标文件路径");
+                }
+                let ext = probe::ext_of(&rel);
+                if ![".lrc", ".txt", ".cue", ".log", ".md", ".json", ".srt", ".vtt", ".nfo"].contains(&ext.as_str()) {
+                    return util::fail(400, "仅允许在线编辑歌词或纯文本文件");
+                }
+                let text = util::s(body, "text");
+                if text.len() > 2 * 1024 * 1024 {
+                    return util::fail(400, "文本内容过大（上限 2MB）");
+                }
+                drv.write_text(&rel, &text).map_err(|e| ApiError::new(502, e.to_string()))?;
+                Ok(json!({"ok": true, "relPath": rel, "bytes": text.len()}))
+            }
+            other => util::fail(400, format!("未知文件操作: {other}")),
+        }
     }
 
     /// All enabled tracks (id, record) for admin listings.
@@ -1776,11 +2100,49 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::drivers::LocalDriver;
 
     #[test]
     fn stable_ids_match_python() {
         // python3 -c "import network_sources as n; print(n.stable_track_id('src_x:a/b.flac'))"
         let id = stable_track_id("src_x:a/b.flac");
         assert!(id < 0 && id > -(1i64 << 53));
+    }
+
+    #[test]
+    fn local_driver_file_ops_roundtrip() {
+        let base = std::env::temp_dir().join(format!("lr_fm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let drv = LocalDriver::new(&json!({"path": base.to_string_lossy()})).unwrap();
+
+        drv.ensure_dir("AlbumA").unwrap();
+        drv.write_text("AlbumA/lyrics.lrc", "[00:01.00]Hello").unwrap();
+        assert_eq!(
+            String::from_utf8(drv.read_bytes("AlbumA/lyrics.lrc", 1024).unwrap()).unwrap(),
+            "[00:01.00]Hello"
+        );
+
+        drv.rename_entry("AlbumA/lyrics.lrc", "AlbumA/song.lrc", false).unwrap();
+        assert!(base.join("AlbumA/song.lrc").exists());
+        assert!(!base.join("AlbumA/lyrics.lrc").exists());
+
+        drv.ensure_dir("AlbumB").unwrap();
+        drv.rename_entry("AlbumA/song.lrc", "AlbumB/song.lrc", false).unwrap();
+        assert!(base.join("AlbumB/song.lrc").exists());
+
+        drv.rename_entry("AlbumB", "AlbumC", true).unwrap();
+        assert!(base.join("AlbumC/song.lrc").exists());
+
+        drv.delete_entry("AlbumC/song.lrc", false).unwrap();
+        assert!(!base.join("AlbumC/song.lrc").exists());
+
+        drv.delete_entry("AlbumC", true).unwrap();
+        assert!(!base.join("AlbumC").exists());
+
+        // Root deletion must be rejected
+        assert!(drv.delete_entry("", true).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

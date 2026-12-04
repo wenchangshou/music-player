@@ -2,8 +2,8 @@
   <div>
     <div class="page-header">
       <div>
-        <h2>音源与存储管理</h2>
-        <p>挂载 WebDAV（OpenList / AList / CloudDrive2）、Samba / SMB 共享或本地目录，管理索引扫描与文件浏览。</p>
+        <h2>音源与文件管理</h2>
+        <p>挂载 WebDAV（OpenList / AList / CloudDrive2）、Samba / SMB 共享或本地目录，统一浏览、检索、试听、编辑歌词并整理文件。</p>
       </div>
       <n-space>
         <n-button secondary @click="scanSource('')">
@@ -17,129 +17,95 @@
       </n-space>
     </div>
 
-    <!-- Sources Grid -->
-    <n-card title="已配置存储源" size="small" style="margin-bottom: 16px">
-      <template #header-extra>
-        <n-tag size="small" round :bordered="false">
-          <template v-if="enabledCount < sources.length">
-            已启用 {{ enabledCount }} / 共 {{ sources.length }} 个音源
-          </template>
-          <template v-else>{{ sources.length }} 个音源</template>
-        </n-tag>
-      </template>
-
-      <n-empty v-if="!sources.length" description="尚未配置任何存储源，点击右上角添加" style="padding: 28px 0" />
-
-      <div v-else class="source-list">
-        <div v-for="s in sources" :key="s.id" class="source-row" :class="{ disabled: !s.enabled }">
-          <div class="source-info">
-            <n-space align="center" :size="6" wrap>
-              <strong style="font-size: 14.5px">{{ s.name }}</strong>
-              <n-tag v-if="!s.enabled" size="tiny" type="default" :bordered="false">⏸ 已禁用</n-tag>
-              <n-tag size="tiny" type="info" :bordered="false">{{ s.kind.toUpperCase() }}</n-tag>
-              <n-tag size="tiny" :type="s.libraryType === 'classical' ? 'warning' : 'default'" :bordered="false">
-                {{ s.libraryType === "classical" ? "🎻 古典音乐馆" : "🎵 本地曲库" }}
-              </n-tag>
-              <n-tag v-if="s.kind === 'webdav' && s.config.direct302 !== false" size="tiny" type="success" :bordered="false">
-                ⚡ 302 直连
-              </n-tag>
-              <n-tag v-if="s.rateLimited" size="tiny" type="warning" :bordered="false">🛡️ 防风控</n-tag>
-            </n-space>
-            <div class="source-path mono">
-              {{ formatSourceLocation(s) }} · {{ s.trackCount.toLocaleString() }} 首曲目
-              <span v-if="s.lastScanAt"> · 上次扫描 {{ fmtTimeAgo(s.lastScanAt) }}</span>
-            </div>
-            <div v-if="s.lastError" style="color: #ef4444; font-size: 12px; margin-top: 3px">
-              最近错误：{{ s.lastError }}
-            </div>
-          </div>
-
-          <n-space :size="6" align="center">
-            <n-button
-              size="small"
-              secondary
-              :type="s.enabled ? 'warning' : 'success'"
-              :loading="togglingId === s.id"
-              @click="toggleSourceEnabled(s)"
-            >
-              {{ s.enabled ? "禁用" : "启用" }}
-            </n-button>
-            <n-button size="small" secondary :disabled="!s.enabled" @click="scanSource(s.id)">扫描</n-button>
-            <n-button size="small" secondary type="info" :disabled="!s.enabled" @click="browseDir(s.id, '')">浏览目录</n-button>
-            <n-button size="small" secondary @click="openEditor(s)">编辑</n-button>
-            <n-button size="small" secondary type="error" @click="confirmDelete(s)">删除</n-button>
+    <n-tabs v-model:value="activeTab" type="line" size="large" animated class="sources-tabs">
+      <n-tab-pane name="files" display-directive="show">
+        <template #tab>
+          <n-space align="center" :size="6">
+            <n-icon :size="16"><FolderOpenOutline /></n-icon>
+            <span>文件管理</span>
           </n-space>
-        </div>
-      </div>
-    </n-card>
+        </template>
 
-    <!-- Built-in Storage File Explorer -->
-    <n-card title="存储目录浏览器" size="small">
-      <template #header-extra>
-        <n-space>
-          <n-button v-if="explorerPath" size="tiny" secondary @click="goUp">↑ 上一级</n-button>
-          <n-button size="tiny" quaternary @click="refreshExplorer">刷新</n-button>
-        </n-space>
-      </template>
+        <FileManagerPanel
+          ref="fileManagerRef"
+          :initial-root="selectedExplorerRoot"
+          @scan-source="scanSource"
+        />
+      </n-tab-pane>
 
-      <div class="explorer-layout">
-        <div class="explorer-roots">
-          <div
-            v-for="r in explorerRoots"
-            :key="r.id"
-            class="root-btn"
-            :class="{ active: r.id === explorerRoot }"
-            @click="browseDir(r.id, '')"
-          >
-            📁 {{ r.name }}
-          </div>
-          <div v-if="!explorerRoots.length" style="opacity: 0.6; font-size: 12.5px; padding: 12px">暂无可用存储目录</div>
-        </div>
+      <n-tab-pane name="sources" display-directive="show">
+        <template #tab>
+          <n-space align="center" :size="6">
+            <n-icon :size="16"><ServerOutline /></n-icon>
+            <span>存储源配置</span>
+            <n-tag size="tiny" round :bordered="false">
+              <template v-if="enabledCount < sources.length">
+                {{ enabledCount }}/{{ sources.length }}
+              </template>
+              <template v-else>{{ sources.length }}</template>
+            </n-tag>
+          </n-space>
+        </template>
 
-        <div class="explorer-content">
-          <n-breadcrumb style="margin-bottom: 10px">
-            <n-breadcrumb-item @click="browseDir(explorerRoot, '')">
-              {{ currentRootName }}
-            </n-breadcrumb-item>
-            <n-breadcrumb-item v-for="c in crumbs" :key="c.path" @click="browseDir(explorerRoot, c.path)">
-              {{ c.label }}
-            </n-breadcrumb-item>
-          </n-breadcrumb>
+        <n-card size="small">
+          <template #header>已配置存储源</template>
+          <template #header-extra>
+            <n-tag size="small" round :bordered="false">
+              <template v-if="enabledCount < sources.length">
+                已启用 {{ enabledCount }} / 共 {{ sources.length }} 个音源
+              </template>
+              <template v-else>{{ sources.length }} 个音源</template>
+            </n-tag>
+          </template>
 
-          <n-spin :show="explorerLoading">
-            <n-empty
-              v-if="!explorerLoading && !dirFolders.length && !dirAudio.length && !dirAttachments.length"
-              description="当前目录为空"
-              style="padding: 28px 0"
-            />
-            <div v-else class="file-list">
-              <div
-                v-for="d in dirFolders"
-                :key="d.id"
-                class="file-item clickable"
-                @click="browseDir(explorerRoot, d.id)"
-              >
-                <span>📁 {{ d.name }}</span>
-                <span class="file-meta">目录 →</span>
+          <n-empty v-if="!sources.length" description="尚未配置任何存储源，点击右上角添加" style="padding: 36px 0" />
+
+          <div v-else class="source-list">
+            <div v-for="s in sources" :key="s.id" class="source-row" :class="{ disabled: !s.enabled }">
+              <div class="source-info">
+                <n-space align="center" :size="6" wrap>
+                  <strong style="font-size: 14.5px">{{ s.name }}</strong>
+                  <n-tag v-if="!s.enabled" size="tiny" type="default" :bordered="false">⏸ 已禁用</n-tag>
+                  <n-tag size="tiny" type="info" :bordered="false">{{ s.kind.toUpperCase() }}</n-tag>
+                  <n-tag size="tiny" :type="s.libraryType === 'classical' ? 'warning' : 'default'" :bordered="false">
+                    {{ s.libraryType === "classical" ? "🎻 古典音乐馆" : "🎵 本地曲库" }}
+                  </n-tag>
+                  <n-tag v-if="s.kind === 'webdav' && s.config.direct302 !== false" size="tiny" type="success" :bordered="false">
+                    ⚡ 302 直连
+                  </n-tag>
+                  <n-tag v-if="s.rateLimited" size="tiny" type="warning" :bordered="false">🛡️ 防风控</n-tag>
+                </n-space>
+                <div class="source-path mono">
+                  {{ formatSourceLocation(s) }} · {{ s.trackCount.toLocaleString() }} 首曲目
+                  <span v-if="s.lastScanAt"> · 上次扫描 {{ fmtTimeAgo(s.lastScanAt) }}</span>
+                </div>
+                <div v-if="s.lastError" style="color: #ef4444; font-size: 12px; margin-top: 3px">
+                  最近错误：{{ s.lastError }}
+                </div>
               </div>
-              <div v-for="f in dirAudio" :key="f.name" class="file-item">
-                <span>🎵 {{ f.name }}</span>
-                <span class="file-meta">{{ f.size ? fmtBytes(f.size) : "" }}</span>
-              </div>
-              <div
-                v-for="a in dirAttachments"
-                :key="a.name"
-                class="file-item clickable"
-                @click="previewAttachment(a.name)"
-              >
-                <span>📄 {{ a.name }}</span>
-                <n-button text type="primary" size="tiny">预览</n-button>
-              </div>
+
+              <n-space :size="6" align="center">
+                <n-button
+                  size="small"
+                  secondary
+                  :type="s.enabled ? 'warning' : 'success'"
+                  :loading="togglingId === s.id"
+                  @click="toggleSourceEnabled(s)"
+                >
+                  {{ s.enabled ? "禁用" : "启用" }}
+                </n-button>
+                <n-button size="small" secondary :disabled="!s.enabled" @click="scanSource(s.id)">扫描</n-button>
+                <n-button size="small" secondary type="info" :disabled="!s.enabled" @click="openInFileManager(s.id)">
+                  管理文件
+                </n-button>
+                <n-button size="small" secondary @click="openEditor(s)">编辑</n-button>
+                <n-button size="small" secondary type="error" @click="confirmDelete(s)">删除</n-button>
+              </n-space>
             </div>
-          </n-spin>
-        </div>
-      </div>
-    </n-card>
+          </div>
+        </n-card>
+      </n-tab-pane>
+    </n-tabs>
 
     <!-- Add / Edit Source Drawer -->
     <n-drawer v-model:show="editorOpen" :width="520" placement="right">
@@ -261,26 +227,14 @@
         </template>
       </n-drawer-content>
     </n-drawer>
-
-    <!-- Attachment Preview Modal -->
-    <n-modal v-model:show="previewOpen" preset="card" :title="previewTitle" style="width: 680px; max-width: 94vw">
-      <img
-        v-if="previewImage"
-        :src="previewImage"
-        alt="Preview"
-        style="max-width: 100%; max-height: 68vh; display: block; margin: 0 auto; border-radius: 8px"
-      />
-      <pre v-else class="preview-pre">{{ previewText }}</pre>
-    </n-modal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
+import { useRoute } from "vue-router";
 import {
   NAlert,
-  NBreadcrumb,
-  NBreadcrumbItem,
   NButton,
   NCard,
   NCheckbox,
@@ -294,23 +248,29 @@ import {
   NIcon,
   NInput,
   NInputNumber,
-  NModal,
   NSelect,
   NSpace,
-  NSpin,
+  NTabPane,
+  NTabs,
   NTag,
   useDialog,
   useMessage,
 } from "naive-ui";
-import { AddOutline, RefreshOutline } from "@vicons/ionicons5";
+import { AddOutline, FolderOpenOutline, RefreshOutline, ServerOutline } from "@vicons/ionicons5";
 import { callControl } from "../api/client";
+import FileManagerPanel from "../components/FileManagerPanel.vue";
 import { useAdminStore } from "../stores/admin";
 import type { ScanStatus, SourceItem } from "../types/api";
-import { fmtBytes, fmtTimeAgo } from "../utils/format";
+import { fmtTimeAgo } from "../utils/format";
 
+const route = useRoute();
 const store = useAdminStore();
 const message = useMessage();
 const dialog = useDialog();
+
+const activeTab = ref<"files" | "sources">(route.query.tab === "sources" ? "sources" : "files");
+const selectedExplorerRoot = ref("");
+const fileManagerRef = ref<InstanceType<typeof FileManagerPanel> | null>(null);
 
 const sources = computed(() => store.overview?.sources ?? []);
 const enabledCount = computed(() => sources.value.filter((s) => s.enabled).length);
@@ -343,55 +303,17 @@ const form = reactive({
   localPath: "",
 });
 
-// Explorer state
-interface ExplorerRoot {
-  id: string;
-  name: string;
-}
-interface DirEntry {
-  id: string;
-  name: string;
-}
-interface FileEntry {
-  id?: number;
-  name: string;
-  size?: number;
-  attachment?: boolean;
-}
-
-const explorerRoots = ref<ExplorerRoot[]>([]);
-const explorerRoot = ref("");
-const explorerPath = ref("");
-const explorerLoading = ref(false);
-const dirFolders = ref<DirEntry[]>([]);
-const dirAudio = ref<FileEntry[]>([]);
-const dirAttachments = ref<FileEntry[]>([]);
-
-// Preview modal
-const previewOpen = ref(false);
-const previewTitle = ref("");
-const previewImage = ref("");
-const previewText = ref("");
-
-const currentRootName = computed(() => {
-  const found = explorerRoots.value.find((r) => r.id === explorerRoot.value);
-  return found?.name || explorerRoot.value || "未选择";
-});
-
-const crumbs = computed(() => {
-  const parts = (explorerPath.value || "").split("/").filter(Boolean);
-  let acc = "";
-  return parts.map((p) => {
-    acc = acc ? `${acc}/${p}` : p;
-    return { label: p, path: acc };
-  });
-});
-
 function formatSourceLocation(s: SourceItem): string {
   const c = s.config || {};
   if (s.kind === "webdav") return `${c.url || ""}${c.subpath || ""}`;
   if (s.kind === "smb") return `smb://${c.host || ""}:${c.port || 445}/${c.share || ""}${c.subpath ? "/" + c.subpath : ""}`;
   return c.path || "";
+}
+
+function openInFileManager(sourceId: string) {
+  selectedExplorerRoot.value = sourceId;
+  activeTab.value = "files";
+  fileManagerRef.value?.openSource(sourceId, "");
 }
 
 function openEditor(src: SourceItem | null) {
@@ -486,7 +408,7 @@ async function saveSource() {
     message.success("存储源已保存并开始后台扫描");
     store.watchScan(res.scan);
     await store.refreshOverview();
-    await loadExplorerRoots();
+    await fileManagerRef.value?.reloadRoots();
   } catch (err) {
     testResult.value = {
       ok: false,
@@ -504,7 +426,7 @@ async function toggleSourceEnabled(s: SourceItem) {
     await callControl("sources", { action: "set-enabled", id: s.id, enabled: nextEnabled });
     message.success(nextEnabled ? `已启用音源「${s.name}」` : `已禁用音源「${s.name}」（配置与索引已保留）`);
     await store.refreshOverview();
-    await loadExplorerRoots();
+    await fileManagerRef.value?.reloadRoots();
   } catch (err) {
     message.error(err instanceof Error ? err.message : "切换状态失败");
   } finally {
@@ -533,7 +455,7 @@ function confirmDelete(s: SourceItem) {
         await callControl("sources", { action: "delete", id: s.id });
         message.success(`已删除音源「${s.name}」`);
         await store.refreshOverview();
-        await loadExplorerRoots();
+        await fileManagerRef.value?.reloadRoots();
       } catch (err) {
         message.error(err instanceof Error ? err.message : "删除失败");
       }
@@ -541,74 +463,15 @@ function confirmDelete(s: SourceItem) {
   });
 }
 
-async function loadExplorerRoots() {
-  try {
-    const res = await callControl<{ folders?: ExplorerRoot[] }>("files", {});
-    explorerRoots.value = res.folders || [];
-    if ((!explorerRoot.value || !explorerRoots.value.some((r) => r.id === explorerRoot.value)) && explorerRoots.value[0]) {
-      await browseDir(explorerRoots.value[0].id, "");
-    }
-  } catch {
-    explorerRoots.value = [];
-  }
-}
-
-async function browseDir(rootId: string, path: string) {
-  if (!rootId) return;
-  explorerRoot.value = rootId;
-  explorerPath.value = path || "";
-  explorerLoading.value = true;
-  try {
-    const res = await callControl<{ directories?: DirEntry[]; files?: FileEntry[] }>("file-directory", {
-      root: rootId,
-      path: explorerPath.value,
-    });
-    dirFolders.value = res.directories || [];
-    const allFiles = res.files || [];
-    dirAudio.value = allFiles.filter((f) => !f.attachment);
-    dirAttachments.value = allFiles.filter((f) => f.attachment);
-  } catch (err) {
-    message.error(`读取目录失败：${err instanceof Error ? err.message : "未知错误"}`);
-  } finally {
-    explorerLoading.value = false;
-  }
-}
-
-function goUp() {
-  const parts = explorerPath.value.split("/").filter(Boolean);
-  parts.pop();
-  browseDir(explorerRoot.value, parts.join("/"));
-}
-
-function refreshExplorer() {
-  if (explorerRoot.value) browseDir(explorerRoot.value, explorerPath.value);
-  else loadExplorerRoots();
-}
-
-async function previewAttachment(name: string) {
-  try {
-    const res = await callControl<{ image?: string; text?: string }>("file-directory", {
-      root: explorerRoot.value,
-      path: explorerPath.value,
-      preview: "attachment",
-      name,
-    });
-    previewTitle.value = name;
-    previewImage.value = res.image ? `data:image/jpeg;base64,${res.image}` : "";
-    previewText.value = res.text || "";
-    previewOpen.value = true;
-  } catch (err) {
-    message.error(err instanceof Error ? err.message : "预览失败");
-  }
-}
-
 onMounted(async () => {
   await store.refreshOverview();
-  await loadExplorerRoots();
 });
 </script>
 
 <style scoped>
+.sources-tabs :deep(.n-tabs-nav) {
+  margin-bottom: 14px;
+}
 .source-list {
   display: flex;
   flex-direction: column;
@@ -639,74 +502,5 @@ onMounted(async () => {
   opacity: 0.68;
   margin-top: 5px;
   word-break: break-all;
-}
-.explorer-layout {
-  display: grid;
-  grid-template-columns: 240px minmax(0, 1fr);
-  gap: 16px;
-}
-.explorer-roots {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.root-btn {
-  padding: 9px 11px;
-  border-radius: 8px;
-  font-size: 13px;
-  cursor: pointer;
-  border: 1px solid rgba(128, 128, 128, 0.14);
-  transition: background 0.15s ease, border-color 0.15s ease;
-}
-.root-btn:hover {
-  background: rgba(128, 128, 128, 0.1);
-}
-.root-btn.active {
-  background: rgba(229, 184, 105, 0.14);
-  border-color: rgba(229, 184, 105, 0.4);
-  color: #e5b869;
-  font-weight: 600;
-}
-.file-list {
-  display: flex;
-  flex-direction: column;
-}
-.file-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 10px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.12);
-  font-size: 13px;
-}
-.file-item.clickable {
-  cursor: pointer;
-  border-radius: 6px;
-}
-.file-item.clickable:hover {
-  background: rgba(128, 128, 128, 0.08);
-}
-.file-meta {
-  font-size: 12px;
-  opacity: 0.65;
-  flex-shrink: 0;
-}
-.preview-pre {
-  margin: 0;
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 65vh;
-  overflow: auto;
-  font-size: 12.5px;
-  line-height: 1.6;
-  padding: 12px;
-  border-radius: 8px;
-  background: rgba(0, 0, 0, 0.25);
-}
-@media (max-width: 820px) {
-  .explorer-layout {
-    grid-template-columns: 1fr;
-  }
 }
 </style>

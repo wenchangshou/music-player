@@ -26,7 +26,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const DEFAULT_SESSION_KEY: &str = "__default__";
 static CLIENT_ID_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z0-9_.:-]{4,80}$"));
-const ADMIN_ONLY_OPS: &[&str] = &["web-users", "sources", "library-scan", "central-relay", "mcp-config", "files", "file-directory"];
+const ADMIN_ONLY_OPS: &[&str] = &["web-users", "sources", "library-scan", "central-relay", "mcp-config", "files", "file-directory", "file-ops"];
 const ADMIN_ONLY_LIBRARY: &[&str] = &["genre-update", "lyrics-fill", "lyrics-stop", "lyrics-save"];
 
 #[derive(Debug, Clone)]
@@ -698,6 +698,14 @@ impl Engine {
             "library" => return self.handle_library(body, skey, username),
             "queue" => return Ok(self.queue_page(body, skey)),
             "files" => return Ok(self.store.list_roots_for_explorer()),
+            "file-ops" => {
+                let res = self.store.file_ops(body)?;
+                let act = util::st(body, "action");
+                if ["mkdir", "rename", "move", "delete", "write-text"].contains(&act.as_str()) {
+                    self.logs.add("INFO", "files", &format!("文件管理操作 ({act}) root={}", util::s(body, "root")), username);
+                }
+                return Ok(res);
+            }
             "file-directory" => {
                 return self.store.browse_directory(&util::s(body, "root"), &util::s(body, "path"), &util::s(body, "preview"), &util::s(body, "name"), util::i(body, "id", 0))
             }
