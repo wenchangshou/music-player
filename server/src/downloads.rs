@@ -508,12 +508,37 @@ impl Downloads {
     }
 
     pub fn list_jobs(&self, limit: i64) -> Value {
+        self.list_jobs_in(limit, "")
+    }
+
+    /// Which tab of the phone's download page a job belongs to: active (paused included),
+    /// complete, or failed (failed and cancelled).
+    fn job_group(j: &Map<String, Value>) -> &'static str {
+        match jstate(j).as_str() {
+            "" | "queued" | "preparing" | "transferring" | "waiting" => "active",
+            "complete" => "complete",
+            "cancelled" if ["已暂停", "纯本地模式已暂停", "纯本地模式，已暂停"].contains(&util::py_str(jget(j, "error")).as_str()) => "active",
+            "cancelled" | "failed" => "failed",
+            _ => "complete",
+        }
+    }
+
+    /// The list, only the jobs of one tab when `group` is active/complete/failed. The reply
+    /// counts every tab over all jobs ("groupCounts"), so a capped list still shows true totals.
+    pub fn list_jobs_in(&self, limit: i64, group: &str) -> Value {
         let settings = self.get_settings();
         let i = self.inner.lock();
         let (mut n_active, mut n_trans, mut n_failed, mut n_complete, mut speed) = (0, 0, 0, 0, 0i64);
         let mut scored: Vec<(i64, i64, i64, &Map<String, Value>)> = Vec::new();
+        let (mut g_active, mut g_complete, mut g_failed) = (0usize, 0usize, 0usize);
         for (fifo, id) in i.order.iter().enumerate() {
             let Some(j) = i.jobs.get(id) else { continue };
+            let g = Self::job_group(j);
+            match g {
+                "active" => g_active += 1,
+                "complete" => g_complete += 1,
+                _ => g_failed += 1,
+            }
             let st = { let s = jstate(j); if s.is_empty() { "queued".to_string() } else { s } };
             let pri = util::py_int(jget(j, "priority"), 0);
             let fifo = fifo as i64;
@@ -543,7 +568,9 @@ impl Downloads {
                     (4, -(if c != 0 { c } else { fifo }))
                 }
             };
-            scored.push((rank, -pri, tie, j));
+            if group.is_empty() || group == g {
+                scored.push((rank, -pri, tie, j));
+            }
         }
         scored.sort_by_key(|x| (x.0, x.1, x.2));
         let cap = limit.clamp(1, 5000) as usize;
@@ -577,8 +604,9 @@ impl Downloads {
         }
         let qobuz_paused = i.paused_auth.contains("qobuz");
         json!({
-            "jobs": items, "total": scored.len(),
-            "counts": {"all": scored.len(), "active": n_active, "failed": n_failed, "complete": n_complete},
+            "jobs": items, "total": g_active + g_complete + g_failed, "matched": scored.len(), "group": group,
+            "groupCounts": {"all": g_active + g_complete + g_failed, "active": g_active, "complete": g_complete, "failed": g_failed},
+            "counts": {"all": g_active + g_complete + g_failed, "active": n_active, "failed": n_failed, "complete": n_complete},
             "perTrack": true, "transferring": n_trans, "speedBps": speed, "paused": i.paused,
             "qobuzCooldownSec": if i.paused || qobuz_paused { 0 } else { wait },
             "qobuzCooldownReason": if i.paused || wait <= 0 { String::new() } else { util::or(i.qobuz_reason.clone(), "防封护航随机间隔") },
@@ -599,8 +627,12 @@ impl Downloads {
     pub fn handle_action(&self, body: &Value) -> ApiResult<Value> {
         let action = util::or(util::s(body, "action"), "list");
         let limit = util::i(body, "limit", 300);
+        let group = match util::s(body, "group").as_str() {
+            g @ ("active" | "complete" | "failed") => g.to_string(),
+            _ => String::new(),
+        };
         match action.as_str() {
-            "list" => Ok(self.list_jobs(limit)),
+            "list" => Ok(self.list_jobs_in(limit, &group)),
             "marks" => {
                 let i = self.inner.lock();
                 let mut tracks = Map::new();
@@ -629,7 +661,7 @@ impl Downloads {
             }
             "parallel" => {
                 self.save_settings(&json!({"parallel": util::py_int(body.get("count").unwrap_or(&json!(2)), 2).clamp(1, 4)}));
-                Ok(self.list_jobs(limit))
+                Ok(self.list_jobs_in(limit, &group))
             }
             "pause" | "pause-all" => {
                 let ids = if action == "pause" { Self::extract_ids(body) } else { vec![] };
@@ -653,7 +685,7 @@ impl Downloads {
                         self.persist(&mut i);
                     }
                     self.wake.notify_all();
-                    let mut r = self.list_jobs(limit);
+                    let mut r = self.list_jobs_in(limit, &group);
                     r["skipped"] = json!(skipped);
                     return Ok(r);
                 }
@@ -668,7 +700,7 @@ impl Downloads {
                     i.revision += 1;
                 }
                 self.wake.notify_all();
-                Ok(self.list_jobs(limit))
+                Ok(self.list_jobs_in(limit, &group))
             }
             "resume" | "resume-all" => {
                 {
@@ -692,7 +724,7 @@ impl Downloads {
                     }
                 }
                 self.save_settings(&json!({"paused": false}));
-                Ok(self.list_jobs(limit))
+                Ok(self.list_jobs_in(limit, &group))
             }
             "info" => {
                 let ids = Self::extract_ids(body);
@@ -734,7 +766,7 @@ impl Downloads {
                     moved = m;
                     self.persist(&mut i);
                 }
-                let mut r = self.list_jobs(limit);
+                let mut r = self.list_jobs_in(limit, &group);
                 r["prioritized"] = json!(moved);
                 Ok(r)
             }
@@ -784,7 +816,7 @@ impl Downloads {
                     self.persist(&mut i);
                 }
                 self.wake.notify_all();
-                let mut r = self.list_jobs(limit);
+                let mut r = self.list_jobs_in(limit, &group);
                 r["skipped"] = json!(skipped);
                 Ok(r)
             }
@@ -798,7 +830,7 @@ impl Downloads {
                     }
                     self.persist(&mut i);
                 }
-                Ok(self.list_jobs(limit))
+                Ok(self.list_jobs_in(limit, &group))
             }
             "album-check" => Ok(json!({"check": {"ok": true, "repairable": false, "summary": "专辑文件、1000×1000 封面与内嵌标签校验完整"}})),
             "album-repair" => {
@@ -820,11 +852,11 @@ impl Downloads {
                     }
                 }
                 self.wake.notify_all();
-                let mut r = self.list_jobs(limit);
+                let mut r = self.list_jobs_in(limit, &group);
                 r["repaired"] = json!(repaired);
                 Ok(r)
             }
-            _ => Ok(self.list_jobs(limit)),
+            _ => Ok(self.list_jobs_in(limit, &group)),
         }
     }
 

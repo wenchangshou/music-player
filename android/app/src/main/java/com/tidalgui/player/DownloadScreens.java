@@ -541,9 +541,25 @@ final class DownloadScreens {
         }
     }
 
+    /** The "group" a remote download list is asked for, by tab (全部, 进行中, 已完成, 失败和取消). */
+    private static final String[] REMOTE_GROUPS = {"", "active", "complete", "failed"};
+
+    /** Tab totals the remote device counted over all its downloads, or null from an older device. */
+    private int[] remoteCounts() {
+        JSONObject list = ui.visibleRemoteDownloads ? ui.remoteDownloadList : null;
+        JSONObject c = list == null ? null : list.optJSONObject("groupCounts");
+        if (c == null) return null;
+        return new int[] {c.optInt("all"), c.optInt("active"), c.optInt("complete"), c.optInt("failed")};
+    }
+
     void remoteDownloadsArrived(JSONObject result) {
         ui.remoteDownloadList = result;
         if (ui.page != Page.DOWNLOADS || ui.isDestroyed() || !ui.visibleRemoteDownloads) return;
+        if (result != null && result.has("groupCounts")
+                && !REMOTE_GROUPS[downloadFilter].equals(result.optString("group"))) {
+            // A reply for another tab (or to an action): fetch this tab's own rows.
+            ui.handler.post(this::refreshDownloads);
+        }
         if (remoteParallelRow != null) {
             String label = remoteParallelLabel();
             if (!TextUtils.equals(remoteParallelRow.getText(), label)) remoteParallelRow.setText(label);
@@ -993,7 +1009,7 @@ final class DownloadScreens {
             downloadRefreshPending = true;
             try {
                 ui.devices.query(new JSONObject().put("op", "downloads").put("action", "list")
-                        .put("limit", ui.remoteDownloadLimit), (result, error) -> {
+                        .put("limit", ui.remoteDownloadLimit).put("group", REMOTE_GROUPS[downloadFilter]), (result, error) -> {
                     downloadRefreshPending = false;
                     if (error.isEmpty()) remoteDownloadsArrived(result);
                 });
@@ -1074,6 +1090,12 @@ final class DownloadScreens {
                 sized++;
             }
             if (job.state == DownloadTasks.State.TRANSFERRING && job.speedBps > 0) srvSpeed += job.speedBps;
+        }
+        int[] remote = remoteCounts();
+        if (remote != null) {
+            // The list may hold only one tab, or be capped: count from the remote device's totals.
+            running = Math.max(running, Math.min(remote[1] - paused, ui.remoteDownloadList.optInt("transferring")));
+            queued = Math.max(queued, remote[1] - running - paused);
         }
         if (srvSpeed <= 0 && ui.visibleRemoteDownloads && ui.remoteDownloadList != null) {
             srvSpeed = ui.remoteDownloadList.optLong("speedBps");
@@ -1206,8 +1228,7 @@ final class DownloadScreens {
 
     /** 1 进行中 (and paused), 2 已完成, 3 失败和取消. */
     int downloadGroup(DownloadTasks.Job job) {
-        if (job.active() || DownloadTasks.paused(job)) return 1;
-        return job.state == DownloadTasks.State.COMPLETE ? 2 : 3;
+        return DownloadTasks.group(job);
     }
 
     /** An album's downloads, or one song on its own, placed in a section of the list. */
@@ -1237,7 +1258,8 @@ final class DownloadScreens {
         StringBuilder signature = new StringBuilder().append(expandedDownloads).append(':').append(downloadFilter)
                 .append(':').append(ui.selectingDownloads).append(':').append(ui.selectedDownloads)
                 .append(':').append(remoteQueuePaused())
-                .append(':').append(ui.visibleRemoteDownloads && ui.remoteDownloadList != null ? ui.remoteDownloadList.optInt("total") : 0);
+                .append(':').append(ui.visibleRemoteDownloads && ui.remoteDownloadList != null ? ui.remoteDownloadList.optInt("total") : 0)
+                .append(':').append(java.util.Arrays.toString(remoteCounts()));
         for (DownloadTasks.Job job : jobs) {
             signature.append('|').append(job.id).append(':').append(job.state).append(':').append(job.stage).append(':').append(job.error)
                     .append(':').append(job.resolution).append(':').append(job.priority).append(':').append(albumChecks.size());
@@ -1255,6 +1277,8 @@ final class DownloadScreens {
         int[] counts = new int[4];
         counts[0] = jobs.size();
         for (DownloadTasks.Job job : jobs) counts[downloadGroup(job)]++;
+        int[] remote = remoteCounts();
+        if (remote != null) counts = remote;
         String[] labels = {"全部", "进行中", "已完成", "失败和取消"};
         LinearLayout filter = ui.row();
         filter.setPadding(0, ui.dp(2), 0, ui.dp(12));
@@ -1297,7 +1321,8 @@ final class DownloadScreens {
         } else {
             showSections(jobs, labels);
         }
-        int total = ui.visibleRemoteDownloads && ui.remoteDownloadList != null ? ui.remoteDownloadList.optInt("total", jobs.size()) : 0;
+        int total = ui.visibleRemoteDownloads && ui.remoteDownloadList != null
+                ? ui.remoteDownloadList.optInt("matched", ui.remoteDownloadList.optInt("total", jobs.size())) : 0;
         if (total > jobs.size() && ui.remoteDownloadLimit < RemoteTidal.MAX_LIST) {
             downloadRows.addView(ui.menuRow("显示更多", "已显示最近 " + jobs.size() + " 项，共 " + total + " 项", () -> {
                 ui.remoteDownloadLimit = Math.min(RemoteTidal.MAX_LIST, ui.remoteDownloadLimit + 300);

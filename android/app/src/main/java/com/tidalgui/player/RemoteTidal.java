@@ -342,6 +342,7 @@ final class RemoteTidal {
         DownloadTasks tasks = DownloadTasks.get(playback);
         String action = command.optString("action", "list");
         int limit = Math.max(1, Math.min(MAX_LIST, command.optInt("limit", 300)));
+        String group = command.optString("group");
         // One task ("id") or, from multi-select, several ("ids").
         List<String> ids = new ArrayList<>();
         JSONArray many = command.optJSONArray("ids");
@@ -363,7 +364,7 @@ final class RemoteTidal {
             case "prioritize":
                 if (ids.size() != 1 && command.optString("batch").isEmpty()) throw new IOException("请选择歌曲或专辑");
                 int prioritized = tasks.prioritize(ids.isEmpty() ? "" : ids.get(0), command.optString("batch"));
-                return list(tasks, limit).put("prioritized", prioritized);
+                return list(tasks, limit, group).put("prioritized", prioritized);
             case "pause":
                 for (String id : ids) tasks.pause(id);
                 break;
@@ -428,7 +429,7 @@ final class RemoteTidal {
                 if (ids.isEmpty() || ids.size() > 100) throw new IOException("每次可处理 1–100 首");
                 Sources sources = new Sources(playback, main);
                 DownloadFallback.Result result = DownloadFallback.replaceAll(tasks, ids, sources.tidal(), sources.netease());
-                return list(tasks, limit).put("fallback", result.json(
+                return list(tasks, limit, group).put("fallback", result.json(
                         ids.size() == 1 && tasks.job(ids.get(0)) != null ? DownloadTasks.otherSource(tasks.job(ids.get(0)).source) : "另一音源"));
             }
             case "pause-all":
@@ -446,12 +447,12 @@ final class RemoteTidal {
                 String batch = command.optString("batch");
                 if (batch.isEmpty()) throw new IOException("请选择专辑");
                 int repaired = tasks.repairAlbum(batch, new Sources(playback, main));
-                return list(tasks, limit).put("repaired", repaired);
+                return list(tasks, limit, group).put("repaired", repaired);
             }
             default:
                 throw new IOException("无效的下载操作");
         }
-        return list(tasks, limit).put("skipped", skipped);
+        return list(tasks, limit, group).put("skipped", skipped);
     }
 
     /** This device's TIDAL and 网易云 download sources, connected on first use. */
@@ -502,9 +503,29 @@ final class RemoteTidal {
     }
 
     static JSONObject list(DownloadTasks tasks, int limit) throws Exception {
+        return list(tasks, limit, "");
+    }
+
+    /**
+     * Unfinished downloads first, then the rest newest first; only one tab's jobs when
+     * {@code group} is active, complete or failed. "groupCounts" counts every tab over all jobs,
+     * so the tabs show true totals even when the list itself is capped.
+     */
+    static JSONObject list(DownloadTasks tasks, int limit, String group) throws Exception {
         JSONArray jobs = new JSONArray();
         List<DownloadTasks.Job> all = tasks.snapshot();
+        int[] counts = new int[4];
+        int want = "active".equals(group) ? 1 : "complete".equals(group) ? 2 : "failed".equals(group) ? 3 : 0;
+        List<DownloadTasks.Job> matched = new ArrayList<>();
         for (DownloadTasks.Job job : all) {
+            int g = DownloadTasks.group(job);
+            counts[g]++;
+            if (want == 0 || want == g) matched.add(job);
+        }
+        // Stable: keeps newest first within each part.
+        java.util.Collections.sort(matched, (a, b) -> Integer.compare(
+                DownloadTasks.group(a) == 1 ? 0 : 1, DownloadTasks.group(b) == 1 ? 0 : 1));
+        for (DownloadTasks.Job job : matched) {
             if (jobs.length() >= limit) break;
             jobs.put(new JSONObject().put("id", job.id).put("track", job.track).put("title", job.title)
                     .put("artist", job.artist).put("album", job.albumTitle).put("version", job.version).put("source", job.source)
@@ -517,7 +538,11 @@ final class RemoteTidal {
                     .put("canLower", DownloadTasks.lowerQuality(job.quality) >= 0)
                     .put("quality", qualityName(job.quality)));
         }
-        return new JSONObject().put("jobs", jobs).put("total", all.size()).put("parallel", tasks.parallel())
+        return new JSONObject().put("jobs", jobs).put("total", all.size()).put("matched", matched.size())
+                .put("group", want == 0 ? "" : group)
+                .put("groupCounts", new JSONObject().put("all", all.size()).put("active", counts[1])
+                        .put("complete", counts[2]).put("failed", counts[3]))
+                .put("parallel", tasks.parallel())
                 .put("maxParallel", DownloadTasks.MAX_PARALLEL).put("revision", tasks.revision())
                 .put("perTrack", true);
     }

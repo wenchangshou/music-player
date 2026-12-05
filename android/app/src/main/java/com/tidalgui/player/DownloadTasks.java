@@ -1511,6 +1511,12 @@ final class DownloadTasks {
     static final String PAUSED = "已暂停";
 
     /** Paused by the user or by pure local mode: not a failure, continues with 「全部继续」. */
+    /** The downloads page tab of a job: 1 进行中 (paused included), 2 已完成, 3 失败和取消. */
+    static int group(Job job) {
+        if (job.active() || paused(job)) return 1;
+        return job.state == State.COMPLETE ? 2 : 3;
+    }
+
     static boolean paused(Job job) {
         return job.state == State.CANCELLED && (PAUSED.equals(job.error) || HELD.equals(job.error));
     }
