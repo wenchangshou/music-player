@@ -392,7 +392,11 @@ async function handleLogout() {
 .sider-menu-wrap {
   flex: 1 1 0%;
   min-height: 0;
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-bottom: 6px;
 }
 .sider-brand {
   display: flex;
