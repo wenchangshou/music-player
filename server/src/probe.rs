@@ -561,6 +561,27 @@ pub fn parse_id3_header(data: &[u8]) -> Map<String, Value> {
     out
 }
 
+/// Where a DSF file keeps its ID3v2 tag (at the end of the file), from the 'DSD ' chunk.
+pub fn dsf_metadata_offset(header: &[u8], file_size: i64) -> Option<u64> {
+    if header.len() < 28 || &header[..4] != b"DSD " {
+        return None;
+    }
+    let p = u64::from_le_bytes(header[20..28].try_into().ok()?);
+    if p < 92 || (file_size > 0 && p >= file_size as u64) {
+        return None;
+    }
+    Some(p)
+}
+
+/// Adds the tags of a DSF file's trailing ID3v2 block to what its header gave. "dsfTags"
+/// records that the tail was read, so files probed before this existed can be found again.
+pub fn merge_dsf_tail(probed: &mut Map<String, Value>, tail: &[u8]) {
+    for (k, v) in parse_id3_header(tail) {
+        probed.entry(k).or_insert(v);
+    }
+    probed.insert("dsfTags".into(), json!(1));
+}
+
 /// Parse Sony DSF ('DSD ' + 'fmt ') header.
 pub fn parse_dsf_header(data: &[u8]) -> Map<String, Value> {
     let mut out = Map::new();
@@ -962,5 +983,32 @@ mod tests {
         assert_eq!(m["year"], "1999");
         assert_eq!(ext_of("a.b.FLAC"), ".flac");
         assert_eq!(ext_of(".hidden"), "");
+    }
+
+    #[test]
+    fn dsf_tags_at_end_of_file() {
+        let mut head = vec![0u8; 92];
+        head[..4].copy_from_slice(b"DSD ");
+        head[4..12].copy_from_slice(&28u64.to_le_bytes());
+        head[20..28].copy_from_slice(&5000u64.to_le_bytes());
+        head[28..32].copy_from_slice(b"fmt ");
+        assert_eq!(dsf_metadata_offset(&head, 6000), Some(5000));
+        assert_eq!(dsf_metadata_offset(&head, 4000), None);
+        // ID3v2.3 with one TIT2 frame
+        let text = "Clair de lune".as_bytes();
+        let mut frame = b"TIT2".to_vec();
+        frame.extend_from_slice(&((text.len() + 1) as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0]);
+        frame.extend_from_slice(text);
+        let mut tag = b"ID3\x03\x00\x00".to_vec();
+        let n = frame.len() as u32;
+        tag.extend_from_slice(&[((n >> 21) & 0x7f) as u8, ((n >> 14) & 0x7f) as u8, ((n >> 7) & 0x7f) as u8, (n & 0x7f) as u8]);
+        tag.extend_from_slice(&frame);
+        let mut probed = Map::new();
+        probed.insert("audioFormat".into(), json!("DSD64"));
+        merge_dsf_tail(&mut probed, &tag);
+        assert_eq!(probed["title"], "Clair de lune");
+        assert_eq!(probed["audioFormat"], "DSD64");
+        assert_eq!(probed["dsfTags"], 1);
     }
 }

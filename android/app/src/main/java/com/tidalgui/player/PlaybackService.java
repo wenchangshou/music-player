@@ -264,6 +264,9 @@ public final class PlaybackService extends MediaSessionService {
                 };
             }
         })
+                // DSF/DFF are decoded on the phone (local files, offline cache, cloud links).
+                .setMediaSourceFactory(new androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                        this, DsdExtractor.FACTORY))
                 // A few minutes of audio in memory to ride out tunnels and weak signal. Bytes
                 // bound it (heap is 128 MB on some players); queue prefetch covers the rest on disk.
                 .setLoadControl(new DefaultLoadControl.Builder()
@@ -1430,7 +1433,7 @@ public final class PlaybackService extends MediaSessionService {
                             if (resolved.authHeader != null && !resolved.authHeader.isEmpty()) {
                                 httpFactory.setDefaultRequestProperties(Collections.singletonMap("Authorization", resolved.authHeader));
                             }
-                            ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(httpFactory)
+                            ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(httpFactory, DsdExtractor.FACTORY)
                                     .setLoadErrorHandlingPolicy(PATIENT_NETWORK)
                                     .createMediaSource(mediaItem(track).setUri(Uri.parse(resolved.url)).build());
                             loading = false;
@@ -1467,7 +1470,7 @@ public final class PlaybackService extends MediaSessionService {
             if (track.webdavAuth != null && !track.webdavAuth.isEmpty()) {
                 httpFactory.setDefaultRequestProperties(Collections.singletonMap("Authorization", track.webdavAuth));
             }
-            ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(httpFactory)
+            ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(httpFactory, DsdExtractor.FACTORY)
                     .createMediaSource(mediaItem(track).setUri(Uri.parse(streamUrl)).build());
             loading = false;
             player.setPlayWhenReady(intendedPlay);
@@ -1488,7 +1491,7 @@ public final class PlaybackService extends MediaSessionService {
             }
             if (smbServer != null) {
                 SmbDataSource.Factory smbFactory = new SmbDataSource.Factory(smbServer.createContext());
-                ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(smbFactory)
+                ProgressiveMediaSource mediaSource = new ProgressiveMediaSource.Factory(smbFactory, DsdExtractor.FACTORY)
                         .createMediaSource(mediaItem(track).setUri(Uri.parse(track.smbUrl)).build());
                 loading = false;
                 player.setPlayWhenReady(intendedPlay);

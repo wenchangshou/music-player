@@ -1150,7 +1150,9 @@ pub fn handle_local_stream(store: &Arc<Store>, cache: &Arc<AudioCache>, tid: i64
         }
         return stream_transcoded(store, cache, drv, &rec, ctx, "q0", "audio/flac", ".flac");
     }
-    if !raw_override && probe::TRANSCODE_FLAC_EXTENSIONS.contains(&ext.as_str()) {
+    // The Android app decodes DSF/DFF itself ("dsd=1"): send the original, by 302 when possible.
+    let client_dsd = ctx.q("dsd") == "1" && (ext == ".dsf" || ext == ".dff");
+    if !raw_override && !client_dsd && probe::TRANSCODE_FLAC_EXTENSIONS.contains(&ext.as_str()) {
         let p = cache.transcoded_cache_path(tid, "remux", ".flac");
         if nonempty_file(&p) {
             return serve_local_file_range(&p, "audio/flac", ctx, "HIT-REMUX");

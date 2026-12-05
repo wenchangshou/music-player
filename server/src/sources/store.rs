@@ -252,6 +252,7 @@ impl Store {
         });
         store.sync_mirror_from_db();
         store.spawn_artwork_warmer();
+        store.spawn_dsf_tag_backfill();
         Ok(store)
     }
 
@@ -827,7 +828,7 @@ impl Store {
                             chunk
                                 .into_iter()
                                 .map(|(idx, rel, name, size)| {
-                                    let r = drv.read_range(&rel, 0, 65536).ok().map(|h| probe::probe_header_bytes(&h, &name, size));
+                                    let r = probe_source_file(&*drv, &rel, &name, size);
                                     let c = done.fetch_add(1, Ordering::SeqCst) + 1;
                                     self.status_update(&[("processed", json!(c)), ("message", json!(format!("正在读取音频标签… {c} / {n}")))]);
                                     (idx, r)
@@ -1390,6 +1391,45 @@ impl Store {
         }
     }
 
+    /// DSF files probed before their trailing ID3 tags were read: read them once, slowly, in the
+    /// background, so titles, artists and albums come from the tags instead of file names.
+    fn spawn_dsf_tag_backfill(self: &Arc<Self>) {
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("dsf-tags".into()).spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            let ids: Vec<i64> = {
+                let db = me.read_db();
+                db.prepare("SELECT id FROM source_tracks WHERE lower(file_name) LIKE '%.dsf' AND meta_json NOT LIKE '%\"dsfTags\"%'")
+                    .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
+                    .unwrap_or_default()
+            };
+            let mut updated = 0usize;
+            for tid in ids {
+                let Some(rec) = me.get_track_record(tid) else { continue };
+                // Rate-limited drives: never compete with someone listening.
+                let mut waited = 0;
+                while rec.rate_limited && me.active_streams.load(Ordering::SeqCst) > 0 && waited < 600 {
+                    std::thread::sleep(Duration::from_secs(5));
+                    waited += 5;
+                }
+                let Ok(drv) = me.get_driver(&rec.source_id) else { continue };
+                if let Some(p) = probe_source_file(&*drv, &rec.rel_path, &rec.file_name, rec.file_size) {
+                    if !p.is_empty() {
+                        me.apply_probe(&rec, &p);
+                        updated += 1;
+                        if updated % 50 == 0 {
+                            me.sync_mirror_from_db();
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(if rec.rate_limited { 1500 } else { 200 }));
+            }
+            if updated % 50 != 0 {
+                me.sync_mirror_from_db();
+            }
+        });
+    }
+
     /// Enrich tags from stream header bytes already fetched (zero extra network IO).
     pub fn enrich_from_header_bytes(&self, track_id: i64, header: &[u8]) -> bool {
         if header.len() < 32 {
@@ -1397,6 +1437,10 @@ impl Store {
         }
         let Some(rec) = self.get_track_record(track_id) else { return false };
         if rec.tags_enriched == 1 {
+            return false;
+        }
+        // DSF tags sit at the end of the file: leave it to trigger_enrich_tracks, which reads them.
+        if probe::dsf_metadata_offset(header, rec.file_size).is_some() {
             return false;
         }
         let probed = probe::probe_header_bytes(&header[..header.len().min(65536)], &rec.file_name, rec.file_size);
@@ -1455,8 +1499,7 @@ impl Store {
                         return Some(());
                     }
                     let drv = me.get_driver(&rec.source_id).ok()?;
-                    let header = drv.read_range(&rec.rel_path, 0, 65536).ok()?;
-                    let probed = probe::probe_header_bytes(&header, &rec.file_name, rec.file_size);
+                    let probed = probe_source_file(&*drv, &rec.rel_path, &rec.file_name, rec.file_size)?;
                     if !probed.is_empty() {
                         me.apply_probe(&rec, &probed);
                         updated = true;
@@ -2095,6 +2138,28 @@ impl Store {
             .and_then(|mut s| s.query_map([], record_from_row).map(|it| it.flatten().collect()))
             .unwrap_or_default()
     }
+}
+
+/// Tags and audio spec of a file in a source: its first 64 KB, and for DSF also the ID3 tag
+/// the header points to at the end of the file.
+fn probe_source_file(drv: &dyn Driver, rel: &str, name: &str, size: i64) -> Option<Map<String, Value>> {
+    let head = drv.read_range(rel, 0, 65536).ok()?;
+    let mut probed = probe::probe_header_bytes(&head, name, size);
+    if head.starts_with(b"DSD ") {
+        match probe::dsf_metadata_offset(&head, size) {
+            Some(at) => {
+                let len = if size > 0 { ((size as u64 - at) as usize).min(512 * 1024) } else { 256 * 1024 };
+                match drv.read_range(rel, at, len) {
+                    Ok(tail) => probe::merge_dsf_tail(&mut probed, &tail),
+                    Err(_) => return Some(probed), // try the tail again next time
+                }
+            }
+            None => {
+                probed.insert("dsfTags".into(), json!(1));
+            }
+        }
+    }
+    Some(probed)
 }
 
 #[cfg(test)]

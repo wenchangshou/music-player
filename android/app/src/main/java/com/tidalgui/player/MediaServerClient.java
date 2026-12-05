@@ -670,6 +670,8 @@ final class MediaServerClient {
         if (!url.contains("cid=")) {
             url += (url.contains("?") ? "&cid=" : "?cid=") + Uri.encode(clientId(context));
         }
+        // This app decodes DSF/DFF itself: the server may send the original file (302 to the drive).
+        if (!url.contains("dsd=")) url += "&dsd=1";
         return url;
     }
 
