@@ -36,6 +36,7 @@ import okhttp3.Response;
  * local file with zero network usage (works offline on flights / trains) and {@link WebDavClient}
  * reads the companion cached {@code .lrc} lyrics file.
  */
+@androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class CloudOfflineCache {
 
     private static final String DIR_NAME = "cloud_offline_cache";
@@ -137,6 +138,61 @@ final class CloudOfflineCache {
         } catch (Throwable ignored) {
             return true;
         }
+    }
+
+    /** Whether any network that can reach the internet is up right now (not whether it is fast). */
+    static boolean isOnline(Context context) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getApplicationContext()
+                    .getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return true;
+            Network net = cm.getActiveNetwork();
+            if (net == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    /** Ids (absolute value, as in the file names) of every song whose audio is fully cached. */
+    static Set<Long> cachedIds(Context context) {
+        Set<Long> ids = new java.util.HashSet<>();
+        if (context == null) return ids;
+        File[] files = cacheDir(context).listFiles();
+        if (files == null) return ids;
+        for (File f : files) {
+            String name = f.getName();
+            if (!f.isFile() || !name.startsWith("t_") || name.endsWith(".tmp") || name.endsWith(".lrc")
+                    || f.length() <= 4096) continue;
+            int dot = name.indexOf('.');
+            if (dot <= 2) continue;
+            try {
+                ids.add(Long.parseLong(name.substring(2, dot)));
+            } catch (NumberFormatException ignored) {
+                // Not one of ours.
+            }
+        }
+        return ids;
+    }
+
+    private static volatile Set<Long> recentIds;
+    private static volatile long recentIdsAt;
+
+    /** {@link #cachedIds}, re-read at most every few seconds: for marking rows while a list draws. */
+    static boolean isCachedRecently(Context context, TidalClient.Track track) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        Set<Long> ids = recentIds;
+        if (ids == null || now - recentIdsAt > 3_000) {
+            ids = cachedIds(context);
+            recentIds = ids;
+            recentIdsAt = now;
+        }
+        return isCachedId(ids, track);
+    }
+
+    static boolean isCachedId(Set<Long> ids, TidalClient.Track track) {
+        return ids != null && track != null && ids.contains(Math.abs(track.id));
     }
 
     static int evictIfNeeded(Context context, long limitBytes) {
@@ -392,16 +448,27 @@ final class CloudOfflineCache {
      * time at low priority; an interrupted download resumes where it stopped on the next try.
      */
     static void prefetchAsync(Context context, List<TidalClient.Track> tracks) {
+        prefetchAsync(context, tracks, true);
+    }
+
+    /** As above; without {@code audio} only the guide and the lyrics translation are fetched. */
+    static void prefetchAsync(Context context, List<TidalClient.Track> tracks, boolean withAudio) {
         if (context == null || tracks == null || tracks.isEmpty()) return;
         Context appCtx = context.getApplicationContext();
-        if (!MediaServerClient.canDownload(appCtx)) return;
+        PlaybackService playback = context instanceof PlaybackService ? (PlaybackService) context : null;
+        boolean audio = withAudio && MediaServerClient.canDownload(appCtx);
         for (TidalClient.Track t : tracks) {
             if (t == null || !t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl)) continue;
-            if (cachedAudioFile(appCtx, t) != null || !PREFETCHING.add(t.id)) continue;
+            boolean need = audio && cachedAudioFile(appCtx, t) == null;
+            boolean extras = !EXTRAS_DONE.contains(t.id);
+            if (!need && !extras || !PREFETCHING.add(t.id)) continue;
             PREFETCH.submit(() -> {
                 try {
-                    downloadOne(appCtx, t, true);
-                    rememberAuto(appCtx, t.id);
+                    if (need) {
+                        downloadOne(appCtx, t, true);
+                        rememberAuto(appCtx, t.id);
+                    }
+                    if (extras) prefetchExtras(appCtx, playback, t);
                 } catch (Exception ignored) {
                     // Retried on the next check while the queue still holds the song.
                 } finally {
@@ -409,6 +476,41 @@ final class CloudOfflineCache {
                 }
             });
         }
+    }
+
+    /** Songs whose guide and translation were already looked for in this run of the app. */
+    private static final Set<Long> EXTRAS_DONE = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+    /**
+     * Keep the listening guide and the lyrics translation on the phone too, so they still show
+     * without a signal. Only takes what already exists (the server's saved guide, NetEase or the
+     * translation the lyrics page would fetch anyway); never writes a new guide with the AI.
+     */
+    private static void prefetchExtras(Context appCtx, PlaybackService playback, TidalClient.Track t) {
+        boolean complete = true;
+        if (ListeningGuide.cached(appCtx, t) == null) {
+            try {
+                org.json.JSONObject res = MediaServerClient.library(appCtx,
+                        new org.json.JSONObject().put("action", "listening-guide").put("id", t.id));
+                String guide = res.optString("subtitles", res.optString("lyrics", "")).trim();
+                if (!guide.isEmpty()) AiNotes.write(appCtx, ListeningGuide.key(t), guide);
+            } catch (Exception unavailable) {
+                complete = false;
+            }
+        }
+        String lrc = cachedLyricsText(appCtx, t);
+        if (lrc == null) {
+            try {
+                org.json.JSONObject words = WebDavClient.lyrics(appCtx, t);
+                lrc = words.optString("subtitles", "");
+            } catch (Exception unavailable) {
+                lrc = null;
+            }
+        }
+        if (playback != null && lrc != null && !lrc.isEmpty() && LyricTranslation.wanted(appCtx, t, lrc)) {
+            if (LyricTranslation.translate(playback, t, lrc) == null && LyricTranslation.wanted(appCtx, t, lrc)) complete = false;
+        }
+        if (complete) EXTRAS_DONE.add(t.id);
     }
 
     /** Download one cloud song (and its lyrics) into the cache, resuming a partial .tmp file. */

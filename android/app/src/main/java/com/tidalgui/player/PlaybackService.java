@@ -159,6 +159,14 @@ public final class PlaybackService extends MediaSessionService {
     int sourceBitrate;
     androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig outputConfig;
     String error = "";
+    /** Weak-signal state of a cloud song (reconnecting, waiting for a network), shown in the player. */
+    String netStatus = "";
+    /** The current cloud song plays from the file cached on the phone, without any network. */
+    boolean playingCached;
+    private Runnable cloudRetryTask;
+    private boolean waitingForNetwork;
+    private long waitPosition;
+    private boolean waitPlay;
     Runnable listener;
     /** Shows a short message in the app while it is open (set by the activity, null otherwise). */
     java.util.function.Consumer<String> notice;
@@ -287,7 +295,11 @@ public final class PlaybackService extends MediaSessionService {
         player.addListener(new Player.Listener() {
             @Override public void onPlaybackStateChanged(int state) {
                 if (state == Player.STATE_ENDED) advance();
-                if (state == Player.STATE_READY) cloudRetries = 0;
+                if (state == Player.STATE_READY && (cloudRetries > 0 || !netStatus.isEmpty())) {
+                    cloudRetries = 0;
+                    netStatus = "";
+                    changed();
+                }
             }
 
             @Override public void onPlayerError(PlaybackException problem) {
@@ -380,6 +392,7 @@ public final class PlaybackService extends MediaSessionService {
         networkUp = new android.net.ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(android.net.Network network) {
                 main.post(() -> {
+                    networkBack();
                     if (relay != null) relay.networkAvailable();
                     if (remoteRequested && remote == null) {
                         remoteRetryMs = 5000;
@@ -1159,6 +1172,15 @@ public final class PlaybackService extends MediaSessionService {
 
     private void playbackIntent(boolean play) {
         if (PureLocal.on(this) && player.getMediaItemCount() > 0 && !localMediaLoaded()) discardStream();
+        if (waitingForNetwork) {
+            // Still offline: pressing play tries again right away, pausing just stays put.
+            waitPlay = play;
+            if (play) {
+                waitingForNetwork = false;
+                playAt(Math.max(0, index), waitPosition, true);
+            } else changed();
+            return;
+        }
         if (loading) {
             intendedPlay = play;
             if (!play) player.pause();
@@ -1358,6 +1380,13 @@ public final class PlaybackService extends MediaSessionService {
         else {
             retriesLeft = 1;
             cloudRetries = 0;
+            netStatus = "";
+        }
+        waitingForNetwork = false;
+        playingCached = false;
+        if (cloudRetryTask != null) {
+            main.removeCallbacks(cloudRetryTask);
+            cloudRetryTask = null;
         }
         error = "";
         intendedPlay = autoPlay;
@@ -1379,6 +1408,8 @@ public final class PlaybackService extends MediaSessionService {
             if (MediaServerClient.isMediaServerStreamUrl(this, track.webdavUrl)) {
                 java.io.File offlineFile = CloudOfflineCache.cachedAudioFile(this, track);
                 if (offlineFile != null) {
+                    playingCached = true;
+                    netStatus = "";
                     player.setWakeMode(C.WAKE_MODE_LOCAL);
                     player.setMediaItem(mediaItem(track).setUri(Uri.fromFile(offlineFile)).build(), position);
                     loading = false;
@@ -2323,20 +2354,68 @@ public final class PlaybackService extends MediaSessionService {
      * a growing pause (2 s up to 15 s, about 2.5 minutes in all) instead of stopping playback.
      */
     private boolean retryCloud(long position, boolean play) {
-        if (cloudRetries >= CLOUD_RETRY_LIMIT) return false;
+        if (cloudRetries >= CLOUD_RETRY_LIMIT) {
+            if (CloudOfflineCache.isOnline(this)) return false;
+            // No network at all for minutes (a long tunnel, flight mode): keep the song and its
+            // place, and carry on by itself as soon as a network comes back.
+            waitingForNetwork = true;
+            waitPosition = position;
+            waitPlay = play;
+            loading = false;
+            error = "";
+            player.pause();
+            netStatus = "网络已断开 · 恢复后将从 " + UiKit.formatTime(position) + " 自动继续";
+            changed();
+            return true;
+        }
         long delay = Math.min(15_000L, 2_000L << Math.min(cloudRetries, 3));
         cloudRetries++;
         loading = true;
+        intendedPlay = play;
         error = "";
+        netStatus = (CloudOfflineCache.isOnline(this) ? "信号弱" : "网络中断") + " · 正在重连（第 "
+                + cloudRetries + "/" + CLOUD_RETRY_LIMIT + " 次）";
         int version = generation;
         int at = index;
-        main.postDelayed(() -> {
+        if (cloudRetryTask != null) main.removeCallbacks(cloudRetryTask);
+        cloudRetryTask = () -> {
+            cloudRetryTask = null;
             if (version != generation || index != at || PureLocal.on(this)) return;
             retrying = true;
-            playAt(at, position, play);
-        }, delay);
+            playAt(at, position, intendedPlay);
+        };
+        main.postDelayed(cloudRetryTask, delay);
         changed();
         return true;
+    }
+
+    /** A network came up: reconnect a waiting cloud song now instead of after the back-off pause. */
+    private void networkBack() {
+        if (PureLocal.on(this) || player == null) return;
+        if (cloudRetryTask != null) {
+            Runnable task = cloudRetryTask;
+            main.removeCallbacks(task);
+            // A moment for the new network to finish routing before the request goes out.
+            main.postDelayed(task, 1_500);
+            netStatus = "网络已恢复 · 正在重连…";
+            changed();
+        } else if (waitingForNetwork && index >= 0 && index < queue.size()) {
+            waitingForNetwork = false;
+            cloudRetries = 0;
+            netStatus = "网络已恢复 · 正在继续播放…";
+            int at = index;
+            int version = generation;
+            long position = waitPosition;
+            // Loading from here, so play/pause taps in the meantime only change what happens next.
+            loading = true;
+            intendedPlay = waitPlay;
+            changed();
+            main.postDelayed(() -> {
+                if (version != generation || index != at || PureLocal.on(this)) return;
+                retrying = true;
+                playAt(at, position, intendedPlay);
+            }, 1_500);
+        }
     }
 
     /** Keep reading through short drop-outs: the player retries the same request for ~2.5 minutes. */
@@ -2370,6 +2449,8 @@ public final class PlaybackService extends MediaSessionService {
                 || player.getTotalBufferedDuration() >= PREFETCH_AFTER_BUFFERED_MS
                 || (player.getDuration() > 0 && player.getBufferedPosition() >= player.getDuration() - 1_000);
         if (!settled) return;
+        // The playing song's guide and translation too, in case the signal drops while it plays.
+        if (isCloud(current)) CloudOfflineCache.prefetchAsync(this, Collections.singletonList(current), false);
         List<TidalClient.Track> upcoming = new ArrayList<>();
         int at = index;
         for (int n = 0; n < 2; n++) {

@@ -50,13 +50,29 @@ final class LocalLibraryScreens {
     String filterCountry = "";
     String filterArtist = "";
     String filterDecade = "";
+    /** Cloud library: show only songs cached on the phone. Null follows the network (on when offline). */
+    Boolean filterCachedChoice;
+    /** Cached song ids while only cached songs are shown (read once per list, not per song); else null. */
+    private java.util.Set<Long> cachedIdsForFilter;
+
+    /** Whether the cloud library shows only the songs that play without a network. */
+    boolean cachedOnly() {
+        if (PureLocal.on(ui) || !MediaServerClient.isActive(ui)) return false;
+        return filterCachedChoice != null ? filterCachedChoice : !CloudOfflineCache.isOnline(ui);
+    }
 
     boolean hasFacetFilters() {
         return !filterGenre.isEmpty() || !filterCountry.isEmpty()
-                || !filterArtist.isEmpty() || !filterDecade.isEmpty();
+                || !filterArtist.isEmpty() || !filterDecade.isEmpty() || cachedOnly();
+    }
+
+    /** Part of the list cache key: the filter, and how many songs are cached while it is on. */
+    private String cachedFilterKey() {
+        return cachedOnly() ? "cached:" + CloudOfflineCache.totalCacheStats(ui).cachedCount : "";
     }
 
     private boolean matchesFacetFilters(TidalClient.Track t) {
+        if (cachedIdsForFilter != null && !CloudOfflineCache.isCachedId(cachedIdsForFilter, t)) return false;
         if (!filterGenre.isEmpty()) {
             String g = LocalLibrary.trackGenre(t);
             if ("__empty__".equals(filterGenre)) {
@@ -87,6 +103,13 @@ final class LocalLibraryScreens {
         strip.setGravity(Gravity.CENTER_VERTICAL);
         strip.setPadding(0, ui.dp(2), 0, ui.dp(8));
 
+        if (!PureLocal.on(ui) && MediaServerClient.isActive(ui)) {
+            boolean cachedOnly = cachedOnly();
+            strip.addView(facetChip("离线", cachedOnly ? "仅已缓存" : "全部", cachedOnly, () -> {
+                filterCachedChoice = !cachedOnly;
+                ui.render();
+            }));
+        }
         strip.addView(facetChip("流派", filterGenre.isEmpty() ? "全部" : ("__empty__".equals(filterGenre) ? "未分类" : filterGenre),
                 !filterGenre.isEmpty(), () -> openFacetPicker(library, "genre", "筛选流派", filterGenre)));
         strip.addView(facetChip("地区", filterCountry.isEmpty() ? "全部" : filterCountry,
@@ -101,6 +124,7 @@ final class LocalLibraryScreens {
                 filterCountry = "";
                 filterArtist = "";
                 filterDecade = "";
+                filterCachedChoice = CloudOfflineCache.isOnline(ui) ? null : Boolean.FALSE;
                 ui.render();
             });
             clr.setTextSize(11.5f);
@@ -349,10 +373,11 @@ final class LocalLibraryScreens {
         } else if (ui.localTab == 0) {
             addFacetFilterStrip(library);
             int order = ui.localSort;
-            String fKey = filterGenre + "|" + filterCountry + "|" + filterArtist + "|" + filterDecade;
+            String fKey = filterGenre + "|" + filterCountry + "|" + filterArtist + "|" + filterDecade + "|" + cachedFilterKey();
             prepareTab(library, Arrays.asList("popular-songs", order, fKey), meta, () -> {
                 List<TidalClient.Track> tracks = library.searchPopular("");
                 if (hasFacetFilters()) {
+                    cachedIdsForFilter = cachedOnly() ? CloudOfflineCache.cachedIds(ui) : null;
                     tracks.removeIf(t -> !matchesFacetFilters(t));
                 }
                 sortLocal(tracks, order);
@@ -366,11 +391,12 @@ final class LocalLibraryScreens {
         } else {
             int category = ui.localTab;
             if (category == 1) addFacetFilterStrip(library);
-            String fKey = category == 1 ? (filterGenre + "|" + filterCountry + "|" + filterArtist + "|" + filterDecade) : "";
+            String fKey = category == 1 ? (filterGenre + "|" + filterCountry + "|" + filterArtist + "|" + filterDecade + "|" + cachedFilterKey()) : "";
             prepareTab(library, Arrays.asList("popular-groups", category, fKey), meta, () -> {
                 List<LocalGroup> rawGroups;
                 if (category == 1 && hasFacetFilters()) {
                     List<TidalClient.Track> filtered = library.searchPopular("");
+                    cachedIdsForFilter = cachedOnly() ? CloudOfflineCache.cachedIds(ui) : null;
                     filtered.removeIf(t -> !matchesFacetFilters(t));
                     Map<String, LocalGroup> byAlb = new LinkedHashMap<>();
                     for (TidalClient.Track t : filtered) {

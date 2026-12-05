@@ -734,6 +734,31 @@ final class MediaServerClient {
         }
     }
 
+    /** A read-only cloud library call ({@code op: library}); returns the server's reply. */
+    static JSONObject library(Context context, JSONObject body) throws IOException {
+        String tok = token(context);
+        try {
+            body.put("op", "library");
+        } catch (Exception e) {
+            throw new IOException("构造云端请求失败", e);
+        }
+        Request.Builder rb = new Request.Builder()
+                .url(origin(context) + "/api/control")
+                .header("Accept", "application/json")
+                .header("X-Client-ID", clientId(context))
+                .post(RequestBody.create(body.toString(), JSON_TYPE));
+        if (!tok.isEmpty()) rb.header("Authorization", "Bearer " + tok);
+        try (Response resp = HTTP.newCall(rb.build()).execute()) {
+            String text = resp.body() != null ? resp.body().string() : "";
+            if (!resp.isSuccessful()) throw new IOException("云端返回 HTTP " + resp.code());
+            try {
+                return new JSONObject(text);
+            } catch (Exception broken) {
+                throw new IOException("云端返回无效数据", broken);
+            }
+        }
+    }
+
     static String saveLyrics(Context context, long trackId, String lrcText) throws IOException {
         if (lrcText == null || lrcText.trim().isEmpty()) {
             throw new IOException("歌词内容为空");

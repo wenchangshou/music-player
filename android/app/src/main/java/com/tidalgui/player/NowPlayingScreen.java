@@ -1234,6 +1234,7 @@ final class NowPlayingScreen {
                     : npInfo.classical && !npInfo.movement.isEmpty() ? npInfo.movement + " · " + npInfo.primaryTitle
                     : UiKit.displayTitle(current);
             String miniSub = !ui.playback.error.isEmpty() ? ui.playback.error
+                    : !ui.playback.netStatus.isEmpty() ? ui.playback.netStatus
                     : current == null ? "点击播放"
                     : npInfo.classical && !npInfo.performerLine.isEmpty() ? npInfo.performerLine : current.artist;
             ui.miniTitle.setText(miniHead);
@@ -1315,8 +1316,15 @@ final class NowPlayingScreen {
         ui.repeat.setContentDescription(ui.playback.repeat == Player.REPEAT_MODE_ONE ? "单曲循环"
                 : ui.playback.repeat == Player.REPEAT_MODE_ALL ? "队列循环" : "关闭循环");
         String loadingMessage = PureLocal.on(ui) ? "正在读取本机文件…" : "正在获取音频流…";
-        ui.message.setText(!ui.playback.error.isEmpty() ? ui.playback.error : ui.playback.loading ? loadingMessage
-                : ui.playback.player.getPlaybackState() == Player.STATE_BUFFERING ? "正在缓冲…" : "");
+        boolean cloud = current != null && current.isWebdav() && MediaServerClient.isMediaServerStreamUrl(ui, current.webdavUrl);
+        String buffering = cloud && !ui.playback.playingCached
+                ? (CloudOfflineCache.isOnline(ui) ? "信号弱 · 正在缓冲，会自动继续…" : "网络中断 · 等待信号，会自动继续…")
+                : "正在缓冲…";
+        ui.message.setText(!ui.playback.error.isEmpty() ? ui.playback.error
+                : !ui.playback.netStatus.isEmpty() ? ui.playback.netStatus
+                : ui.playback.loading ? loadingMessage
+                : ui.playback.player.getPlaybackState() == Player.STATE_BUFFERING ? buffering
+                : cloud && ui.playback.playingCached && !CloudOfflineCache.isOnline(ui) ? "无网络 · 正在播放手机里的离线缓存" : "");
         ui.message.setVisibility(ui.message.length() == 0 ? View.GONE : View.VISIBLE);
         updateOutputButton();
         updatePosition();

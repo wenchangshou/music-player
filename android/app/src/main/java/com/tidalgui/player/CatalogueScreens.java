@@ -611,7 +611,10 @@ final class CatalogueScreens {
                 : track.isQobuz() ? "Qobuz"
                 : track.isWebdav() ? (track.webdavUrl.contains("/api/stream/") ? "云媒体" : "WebDAV")
                 : track.isSmb() ? "SMB" : "TIDAL";
-        TextView sView = ui.text(sourceName, 8, MUTED, false);
+        boolean offline = track.isWebdav() && track.webdavUrl.contains("/api/stream/")
+                && CloudOfflineCache.isCachedRecently(ui, track);
+        if (offline) sourceName = "已缓存";
+        TextView sView = ui.text(sourceName, 8, offline ? ACCENT : MUTED, offline);
         sView.setPadding(ui.dp(3), ui.dp(1), ui.dp(3), ui.dp(1));
         sView.setBackground(ui.shape(ListeningRoomColors.CHIP_BG, 3));
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-2, -2);
