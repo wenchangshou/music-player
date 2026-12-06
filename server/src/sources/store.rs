@@ -64,6 +64,30 @@ fn apply_zh_overlay(meta: &mut Map<String, Value>, entries: &[(String, String, S
     }
 }
 
+/// Put a track's pre-translation names into `origNames`/`origCredit` so search finds both the
+/// Chinese and the original. Only fields still showing the translation count.
+fn add_original_names(meta: &mut Map<String, Value>, entries: &[(String, String, String)]) {
+    let current = |m: &Map<String, Value>, f: &str| m.get(f).map(util::py_str).unwrap_or_default().trim().to_string();
+    let mut names: Vec<&str> = Vec::new();
+    let mut by_field: HashMap<&str, &str> = HashMap::new();
+    for (field, original, value) in entries {
+        if current(meta, field) == value.trim() && !original.trim().is_empty() {
+            by_field.insert(field.as_str(), original.trim());
+            if !names.contains(&original.trim()) {
+                names.push(original.trim());
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let credit_field = if current(meta, "albumArtist").is_empty() { "artist" } else { "albumArtist" };
+    if let Some(o) = by_field.get(credit_field) {
+        meta.insert("origCredit".into(), json!(o));
+    }
+    meta.insert("origNames".into(), json!(names.join(" ")));
+}
+
 /// `json.dumps(list_of_ints)` (default separators).
 fn ids_json(ids: &[i64]) -> String {
     format!("[{}]", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))
@@ -912,9 +936,15 @@ impl Store {
         Ok(json!({"ok": true, "sourceId": source_id, "total": rows.len()}))
     }
 
+    /// Each translated track's pre-translation names (rolled-back changes excluded), for search.
+    pub fn zh_original_names(&self) -> HashMap<i64, String> {
+        let overlay = zh_overlay(&self.read_db(), None);
+        overlay.into_iter().map(|(t, e)| (t, e.into_iter().map(|(_, original, _)| original).collect::<Vec<_>>().join(" "))).collect()
+    }
+
     pub fn sync_mirror_from_db(&self) {
         let _g = self.mirror_sync_lock.lock();
-        let (rows, pl_rows): (Vec<(i64, i64, String, String, String)>, Vec<(String, String)>) = {
+        let (rows, pl_rows, zh): (Vec<(i64, i64, String, String, String)>, Vec<(String, String)>, _) = {
             let db = self.read_db();
             let rows = db
                 .prepare(
@@ -927,7 +957,7 @@ impl Store {
                 .prepare("SELECT name, ids_json FROM playlists ORDER BY updated_at DESC")
                 .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
                 .unwrap_or_default();
-            (rows, pl)
+            (rows, pl, zh_overlay(&db, None))
         };
         let mut raw_tracks = Vec::with_capacity(rows.len());
         let mut fav_ids = Vec::new();
@@ -935,6 +965,9 @@ impl Store {
             let mut meta = parse_meta(&mj);
             meta.insert("id".into(), json!(tid));
             meta.insert("classical".into(), json!((lt == "classical") as i64));
+            if let Some(entries) = zh.get(&tid) {
+                add_original_names(&mut meta, entries);
+            }
             if !lrc.is_empty() {
                 meta.insert("lyrics".into(), json!("synced"));
             }

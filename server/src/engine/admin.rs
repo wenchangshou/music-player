@@ -183,6 +183,7 @@ impl Engine {
             ("SELECT id, source_id, rel_path, file_name, file_size, lrc_rel_path, tags_enriched, favorite, meta_json FROM source_tracks WHERE source_id=? ORDER BY ord ASC", Some(sid_f.as_str()))
         };
         let (gl, cl) = (genre_f.to_lowercase(), country_f.to_lowercase());
+        let originals = if q.is_empty() { HashMap::new() } else { self.store.zh_original_names() };
         // Count every match but build JSON only for the requested page.
         let mut total = 0usize;
         let mut page: Vec<Value> = Vec::with_capacity(limit);
@@ -218,7 +219,8 @@ impl Engine {
             if !country_f.is_empty() && region.trim().to_lowercase() != cl {
                 return;
             }
-            if !q.is_empty() && !format!("{title} {artist} {album} {genre} {region} {composer} {work} {rel}").to_lowercase().contains(&q) {
+            let before = originals.get(&id).map(String::as_str).unwrap_or("");
+            if !q.is_empty() && !format!("{title} {artist} {album} {genre} {region} {composer} {work} {rel} {before}").to_lowercase().contains(&q) {
                 return;
             }
             total += 1;

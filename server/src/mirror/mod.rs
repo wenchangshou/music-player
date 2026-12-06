@@ -59,6 +59,10 @@ pub struct MTrack {
     pub ensemble: String,
     pub disc_subtitle: String,
     pub label: String,
+    /// Names the track had before translation (`zh_name_changes`). Search only, never shown.
+    pub orig_names: String,
+    /// The original album-artist credit (or artist when there is none), when it was translated.
+    pub orig_credit: String,
 }
 
 /// `_int_or`: ints pass, "3/12" strings parse their head, everything else is the default.
@@ -142,6 +146,8 @@ pub fn normalize_track(raw: &Value) -> Option<MTrack> {
         ensemble: clip_field(raw, "ensemble", 300),
         disc_subtitle,
         label: clip_field(raw, "label", 160),
+        orig_names: clip_field(raw, "origNames", 1200),
+        orig_credit: clip_field(raw, "origCredit", 300),
     };
     if t.country.is_empty() {
         t.country = infer_region(&t);
@@ -255,7 +261,7 @@ impl Entry {
             .iter()
             .map(|t| {
                 format!(
-                    "{} {} {} {} {} {} {} {} {} {} {}",
+                    "{} {} {} {} {} {} {} {} {} {} {} {}",
                     t.title,
                     t.artist,
                     t.album,
@@ -266,7 +272,8 @@ impl Entry {
                     decade_of_year(&t.year),
                     t.composer,
                     t.work,
-                    labels::search_aliases(&t.title, &t.artist, &t.album, &t.album_artist)
+                    labels::search_aliases(&t.title, &t.artist, &t.album, &t.album_artist),
+                    t.orig_names
                 )
                 .to_lowercase()
             })
@@ -882,6 +889,7 @@ impl LibraryMirror {
                         country_explicit: explicit.clone(),
                         country: explicit,
                         label: r.get::<_, Option<String>>(26)?.unwrap_or_default(),
+                        ..Default::default()
                     };
                     if t.country.is_empty() {
                         t.country = infer_region(&t);
@@ -1272,8 +1280,8 @@ impl LibraryMirror {
 
 fn standard_hay(t: &MTrack) -> String {
     format!(
-        "{} {} {} {} {} {} {} {}",
-        t.title, t.artist, t.album, t.album_artist, t.genre, t.country, t.year, decade_of_year(&t.year)
+        "{} {} {} {} {} {} {} {} {}",
+        t.title, t.artist, t.album, t.album_artist, t.genre, t.country, t.year, decade_of_year(&t.year), t.orig_names
     )
     .to_lowercase()
 }
@@ -1528,6 +1536,12 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
 // ------------------------------------------------------------------------------------------
 // Classical index
 // ------------------------------------------------------------------------------------------
+
+/// The distinct pre-translation names of some tracks, for search text.
+fn orig_names<'a>(tracks: impl Iterator<Item = &'a MTrack>) -> String {
+    let mut seen = HashSet::new();
+    tracks.filter(|t| !t.orig_names.is_empty() && seen.insert(t.orig_names.as_str())).map(|t| t.orig_names.as_str()).collect::<Vec<_>>().join(" ")
+}
 
 /// Deduplicate ghost copies and separate distinct recordings sharing an album title.
 fn cluster_classical_releases(raw: &[Arc<MTrack>]) -> (Vec<Arc<MTrack>>, HashMap<i64, String>) {
@@ -2129,7 +2143,8 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
         sources.sort();
         let sources = sources.into_iter().cloned().collect::<Vec<_>>().join(" ");
         let originals = perf_list.iter().flat_map(|p| p.credits.iter().map(|c| c.1.clone())).collect::<Vec<_>>().join(" ");
-        w.search_hay = format!("{} {} {} {} {}", w.composer, w.title, sources, w.performer_line, originals).to_lowercase();
+        let before = orig_names(perf_list.iter().flat_map(|p| p.tracks.iter().map(|(t, _)| t.as_ref())));
+        w.search_hay = format!("{} {} {} {} {} {}", w.composer, w.title, sources, w.performer_line, originals, before).to_lowercase();
         w.perf_list = perf_list;
         works_list.push(Arc::new(w));
     }
@@ -2204,7 +2219,8 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
         }
         let primary_era = album_eras_ordered.first().cloned().unwrap_or_default();
         let album_eras_set: HashSet<String> = album_eras_ordered.into_iter().collect();
-        let hay = format!("{} {} {} {} {}", a.title, a.composers.join(" "), a.performer_line, a.year, a.label).to_lowercase();
+        let before = orig_names(a.tracks.iter().map(|(t, _, _, _)| t.as_ref()));
+        let hay = format!("{} {} {} {} {} {}", a.title, a.composers.join(" "), a.performer_line, a.year, a.label, before).to_lowercase();
         let alb_creds = album_credits.remove(k).unwrap_or_default();
         albums.push(Arc::new(AlbumItem {
             key: k.clone(),

@@ -1424,6 +1424,19 @@ mod tests {
         let (rel, name): (String, String) = f.store.db().query_row("SELECT rel_path, file_name FROM source_tracks WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((rel.as_str(), name.as_str()), ("a/1.flac", "1.flac"));
 
+        // Search finds a translated track by its Chinese name and by the original one.
+        let found = |q: &str| -> Vec<i64> {
+            let r = f.store.mirror.query_local(crate::sources::store::DEVICE_ID, &json!({"query": q})).unwrap();
+            util::as_arr(r.get("tracks")).iter().map(|t| t["id"].as_i64().unwrap()).collect()
+        };
+        for q in ["酷玩乐队", "Coldplay", "降落伞", "parachutes", "黄色", "yellow"] {
+            assert!(found(q).contains(&1), "query {q}");
+        }
+        let artists = f.store.mirror.query_local(crate::sources::store::DEVICE_ID, &json!({})).unwrap()["facets"]["artists"].clone();
+        let coldplay = util::as_arr(Some(&artists)).iter().find(|a| a["value"] == "酷玩乐队").cloned().unwrap();
+        assert!(util::s(&coldplay, "search").contains("coldplay"), "artist picker finds the original name");
+        assert_eq!(meta(&f.store, 1).get("origNames"), None, "original names never reach the stored metadata");
+
         // Again: nothing left to translate or change.
         let calls = f.calls.load(Ordering::SeqCst);
         let again = run(&f, json!({"confirm": true, "fresh": true}));
@@ -1454,6 +1467,8 @@ mod tests {
         assert_eq!(meta(&f.store, 4)["title"], "你的手（人工）");
         assert_eq!(meta(&f.store, 4)["artist"], "Explosions in the Sky");
         assert_eq!(meta(&f.store, 6)["artist"], "谜", "the third job's change is not part of this rollback");
+        assert!(!found("降落伞").contains(&1), "rolled-back names are no longer searchable");
+        assert!(found("Parachutes").contains(&1));
         assert!(zh_overlay_count(&f.store) >= 1);
     }
 

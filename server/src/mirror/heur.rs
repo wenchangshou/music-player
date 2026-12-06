@@ -1745,6 +1745,7 @@ pub fn build_local_facets(tracks: &[std::sync::Arc<MTrack>]) -> Value {
     let mut artist_order: Vec<String> = Vec::new();
     let mut artist_tracks: HashMap<String, usize> = HashMap::new();
     let mut artist_meta: HashMap<String, (String, String)> = HashMap::new();
+    let mut artist_orig: HashMap<String, Vec<String>> = HashMap::new();
     let mut decades: HashMap<String, usize> = HashMap::new();
     for t in tracks {
         if is_classical(t) {
@@ -1763,10 +1764,20 @@ pub fn build_local_facets(tracks: &[std::sync::Arc<MTrack>]) -> Value {
         }
         let credit = if !t.album_artist.is_empty() { t.album_artist.trim() } else { t.artist.trim() };
         let mut seen = HashSet::new();
-        for name in split_artists(credit) {
+        let names = split_artists(credit);
+        let origs = if t.orig_credit.is_empty() { vec![] } else { split_artists(t.orig_credit.trim()) };
+        for (i, name) in names.iter().cloned().enumerate() {
             let nk = name_key(&name);
             if nk.is_empty() || !seen.insert(nk.clone()) {
                 continue;
+            }
+            // A credit translated as a whole splits the same way; otherwise every part gets the whole original.
+            let orig = if origs.len() == names.len() { origs[i].clone() } else { t.orig_credit.trim().to_string() };
+            if !orig.is_empty() {
+                let list = artist_orig.entry(nk.clone()).or_default();
+                if !list.contains(&orig) {
+                    list.push(orig);
+                }
             }
             if !artist_tracks.contains_key(&nk) {
                 artist_order.push(nk.clone());
@@ -1801,7 +1812,8 @@ pub fn build_local_facets(tracks: &[std::sync::Arc<MTrack>]) -> Value {
         .take(1000)
         .map(|k| {
             let (v, l) = &artist_meta[k];
-            json!({"value": v, "label": l, "search": format!("{v} {l}").to_lowercase(), "count": artist_tracks[k]})
+            let orig = artist_orig.get(k).map(|o| o.join(" ")).unwrap_or_default();
+            json!({"value": v, "label": l, "search": format!("{v} {l} {orig}").trim_end().to_lowercase(), "count": artist_tracks[k]})
         })
         .collect();
     let decades_out: Vec<Value> = ["2020s", "2010s", "2000s", "1990s", "1980s", "1970s", "1960s及以前"]
