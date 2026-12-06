@@ -377,14 +377,23 @@ pub fn read_reply(items: &[Item], reply: &str) -> Vec<Entry> {
         .enumerate()
         .map(|(i, it)| match got.get(&i) {
             None => Entry { value: String::new(), status: "failed".into(), reason: "AI 回复缺少此项".into(), attempts: 1 },
-            Some((zh, false)) => Entry { value: zh.clone(), status: "review".into(), reason: "AI 不确定译名".into(), attempts: 1 },
-            Some((zh, true)) if zh.trim() == it.text => Entry { value: it.text.clone(), status: "keep".into(), reason: "保留原文".into(), attempts: 1 },
-            Some((zh, true)) => match reject_reason(&it.text, it.class, zh) {
-                Some(r) => Entry { value: zh.trim().to_string(), status: "review".into(), reason: r, attempts: 1 },
-                None => Entry { value: zh.trim().to_string(), status: "ok".into(), reason: String::new(), attempts: 1 },
-            },
+            Some((zh, sure)) => judge(it, zh, *sure),
         })
         .collect()
+}
+
+/// The dictionary entry for a proposed name: used, kept as the original, or held for review.
+pub fn judge(it: &Item, zh: &str, sure: bool) -> Entry {
+    if !sure {
+        return Entry { value: zh.trim().to_string(), status: "review".into(), reason: "翻译方不确定译名".into(), attempts: 1 };
+    }
+    if zh.trim() == it.text {
+        return Entry { value: it.text.clone(), status: "keep".into(), reason: "保留原文".into(), attempts: 1 };
+    }
+    match reject_reason(&it.text, it.class, zh) {
+        Some(r) => Entry { value: zh.trim().to_string(), status: "review".into(), reason: r, attempts: 1 },
+        None => Entry { value: zh.trim().to_string(), status: "ok".into(), reason: String::new(), attempts: 1 },
+    }
 }
 
 // ─── Job runner ─────────────────────────────────────────────────────────────────────────────
@@ -730,14 +739,18 @@ impl ZhNames {
         if !util::b(body, "confirm") {
             return util::fail(400, "请先查看预览（服务、出站数据与预计费用），再确认启动");
         }
-        if !self.service()["configured"].as_bool().unwrap_or(false) {
+        // external: the names come from an outside translator (claim/submit); the job only writes them back.
+        let external = util::b(body, "external");
+        if !external && !self.service()["configured"].as_bool().unwrap_or(false) {
             return util::fail(503, "AI 大模型尚未配置，无法启动名称中文化任务");
         }
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(json!({"ok": true, "alreadyRunning": true, "job": self.status(&json!({}))["job"]}));
         }
         self.stop.store(false, Ordering::SeqCst);
-        let resume = self.latest_job_id().and_then(|id| self.job_row(&id)).filter(|j| util::s(j, "status") == "paused" && !util::b(body, "fresh"));
+        let resume = self.latest_job_id().and_then(|id| self.job_row(&id)).filter(|j| {
+            util::s(j, "status") == "paused" && !util::b(body, "fresh") && (util::s(&j["stats"], "mode") == "external") == external
+        });
         let id = match &resume {
             Some(j) => util::s(j, "id"),
             None => {
@@ -753,8 +766,8 @@ impl ZhNames {
                 )?;
                 let now = util::now_secs();
                 tx.execute(
-                    "INSERT INTO zh_name_jobs (id, status, phase, actor, created_at, updated_at) VALUES (?, 'running', 'snapshot', ?, ?, ?)",
-                    params![id, actor, now, now],
+                    "INSERT INTO zh_name_jobs (id, status, phase, actor, created_at, updated_at, stats_json) VALUES (?, 'running', 'snapshot', ?, ?, ?, ?)",
+                    params![id, actor, now, now, json!({"mode": if external { "external" } else { "ai" }}).to_string()],
                 )?;
                 {
                     let mut ins = tx.prepare("INSERT OR IGNORE INTO zh_name_job_tracks (job_id, track_id) VALUES (?, ?)")?;
@@ -830,10 +843,11 @@ impl ZhNames {
         self.count_outcomes(job, &mut stats);
         let bump = |stats: &mut Value, k: &str, n: i64| stats[k] = json!(stats[k].as_i64().unwrap_or(0) + n);
 
-        // Phase 2: translate the names the snapshot needs.
+        // Phase 2: translate the names the snapshot needs (unless an outside translator did).
+        let external = util::s(&stats, "mode") == "external";
         self.save_job(job, "running", "translate", &stats, "");
         let mut consecutive = 0usize;
-        for _round in 0..MAX_ATTEMPTS {
+        for _round in 0..if external { 0 } else { MAX_ATTEMPTS } {
             let rows = self.snapshot_rows(job, true);
             let mut dict = { let db = self.store.read_db(); load_dict(&db) };
             let items = self.collect_pending(&rows, &dict);
@@ -992,6 +1006,86 @@ impl ZhNames {
             stats[k] = json!(counts.get(k).copied().unwrap_or(0));
         }
         stats["fieldsChanged"] = json!(fields);
+    }
+
+    // ── Outside translator (e.g. a local Codex session over MCP) ──
+
+    /// Names that still need a translation, with context and the naming rules. Nothing is
+    /// reserved: a name leaves the list once a translation for it is submitted.
+    pub fn claim(&self, body: &Value) -> Value {
+        let limit = util::i(body, "limit", 60).clamp(1, 200) as usize;
+        let kind = util::s(body, "kind");
+        let rows = self.rows();
+        let dict = { let db = self.store.read_db(); load_dict(&db) };
+        let pending: Vec<Item> = self.collect_pending(&rows, &dict).into_iter().filter(|i| kind.is_empty() || i.kind == kind).collect();
+        let items: Vec<Value> = pending
+            .iter()
+            .take(limit)
+            .map(|it| {
+                let mut ctx = it.context.clone();
+                let g = Self::glossary(it, &dict);
+                if !g.is_empty() {
+                    ctx.insert("glossary".into(), Value::Object(g));
+                }
+                json!({"kind": it.kind, "original": it.text, "class": it.class.label(), "context": ctx})
+            })
+            .collect();
+        json!({
+            "ok": true,
+            "remaining": pending.len(),
+            "returned": items.len(),
+            "rules": SYSTEM_PROMPT,
+            "submit": "用 action=submit 交回，每项 {kind, original, zh, sure}：kind 与 original 原样照抄；zh 为简体中文名；与原文相同表示保留原文；拿不准写 sure=false。每个领取到的名称都要交回，否则会一直留在清单里。",
+            "items": items,
+        })
+    }
+
+    /// Translations from an outside translator, checked exactly like the AI's answers.
+    pub fn submit(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        let rows = util::as_arr(body.get("items"));
+        if rows.is_empty() {
+            return util::fail(400, "items 为空");
+        }
+        if rows.len() > 500 {
+            return util::fail(400, "每次最多提交 500 项");
+        }
+        let source = util::clip(&util::or(util::s(body, "source"), "external"), 32);
+        let (mut counts, mut rejected) = (HashMap::<String, i64>::new(), Vec::new());
+        let mut decided = Vec::new();
+        for r in rows {
+            let kind = util::st(r, "kind");
+            let original = util::py_str(r.get("original").unwrap_or(&Value::Null)).trim().to_string();
+            if !["title", "artist", "album"].contains(&kind.as_str()) {
+                rejected.push(json!({"kind": kind, "original": original, "reason": "kind 只能是 title、artist 或 album"}));
+                continue;
+            }
+            let class = classify(&original);
+            if !matches!(class, Class::Foreign | Class::Mixed) {
+                rejected.push(json!({"kind": kind, "original": original, "reason": format!("该原文不需要翻译（{}）", class.label())}));
+                continue;
+            }
+            let item = Item { kind: kind.clone(), text: original.clone(), class, context: Map::new() };
+            let sure = r.get("sure").map(util::truthy).unwrap_or(true);
+            let mut e = judge(&item, &util::st(r, "zh"), sure);
+            e.attempts = 0;
+            *counts.entry(e.status.clone()).or_default() += 1;
+            if e.status == "review" {
+                rejected.push(json!({"kind": kind, "original": original, "zh": e.value, "reason": e.reason, "status": "review"}));
+            }
+            decided.push((kind, original, e));
+        }
+        {
+            let db = self.store.db();
+            for (kind, original, e) in &decided {
+                save_entry(&db, kind, original, e, &source, "");
+            }
+        }
+        let c = |k: &str| counts.get(k).copied().unwrap_or(0);
+        self.logs.add("INFO", "library", &format!("名称中文化：外部翻译（{source}）提交 {} 项：采用 {}，保留原文 {}，待复核 {}", decided.len(), c("ok"), c("keep"), c("review")), actor);
+        let rows_all = self.rows();
+        let dict = { let db = self.store.read_db(); load_dict(&db) };
+        let remaining = self.collect_pending(&rows_all, &dict).len();
+        Ok(json!({"ok": true, "accepted": c("ok"), "kept": c("keep"), "review": c("review"), "rejected": rejected, "remaining": remaining}))
     }
 
     // ── Review list, manual decisions, rollback ──
@@ -1361,6 +1455,50 @@ mod tests {
         assert_eq!(meta(&f.store, 4)["artist"], "Explosions in the Sky");
         assert_eq!(meta(&f.store, 6)["artist"], "谜", "the third job's change is not part of this rollback");
         assert!(zh_overlay_count(&f.store) >= 1);
+    }
+
+    #[test]
+    fn outside_translator_claims_submits_and_applies() {
+        let f = fixture();
+        let claimed = f.names.claim(&json!({"limit": 200}));
+        let names: Vec<(String, String)> = util::as_arr(claimed.get("items")).iter().map(|i| (util::s(i, "kind"), util::s(i, "original"))).collect();
+        assert_eq!(claimed["remaining"], names.len());
+        assert!(names.contains(&("artist".into(), "Coldplay".into())));
+        assert!(!names.iter().any(|(_, o)| o == "夜曲" || o.contains("Ã")), "Chinese and garbled names are not handed out");
+        assert!(util::s(&claimed, "rules").contains("简体中文"));
+        // Single artists come first.
+        assert_eq!(names[0].0, "artist");
+
+        let submitted = f
+            .names
+            .submit(
+                &json!({"items": [
+                    {"kind": "artist", "original": "Coldplay", "zh": "酷玩乐队", "sure": true},
+                    {"kind": "title", "original": "Yellow", "zh": "黄色"},
+                    {"kind": "title", "original": "Yellow (Live)", "zh": "黄色"},
+                    {"kind": "album", "original": "Parachutes", "zh": "降落伞"},
+                    {"kind": "artist", "original": "Mystery", "zh": "神秘", "sure": false},
+                    {"kind": "title", "original": "夜曲", "zh": "夜曲"},
+                    {"kind": "song", "original": "x", "zh": "y"},
+                ]}),
+                "MCP",
+            )
+            .unwrap();
+        assert_eq!(submitted["accepted"], 3);
+        assert_eq!(submitted["review"], 2); // lost "现场版"; unsure
+        assert_eq!(util::as_arr(submitted.get("rejected")).len(), 4);
+        assert_eq!(submitted["remaining"], names.len() - 5);
+        assert_eq!(f.names.claim(&json!({"kind": "artist"}))["items"][0]["kind"], "artist");
+
+        // Write back without calling the AI; names not translated yet are listed as failed.
+        let before = f.calls.load(Ordering::SeqCst);
+        let job = run(&f, json!({"confirm": true, "external": true}));
+        assert_eq!(f.calls.load(Ordering::SeqCst), before, "external mode never calls the AI");
+        assert_eq!(job["stats"]["mode"], "external");
+        assert_eq!(meta(&f.store, 1)["title"], "黄色");
+        assert_eq!(meta(&f.store, 1)["album"], "降落伞");
+        assert_eq!(meta(&f.store, 2)["title"], "Yellow (Live)");
+        assert!(job["stats"]["failed"].as_i64().unwrap() >= 1);
     }
 
     fn zh_overlay_count(store: &Store) -> i64 {

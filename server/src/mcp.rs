@@ -360,6 +360,22 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
                 _ => Err(inv(format!("未知 central_relay_manage action: {act}"))),
             }
         }
+        "library_zh_names" => {
+            let z = &eng.zh_names;
+            let act = util::or(util::s(a, "action"), "status");
+            let job = json!({"jobId": util::s(a, "job_id")});
+            match act.as_str() {
+                "preview" => Ok(z.preview(&json!({}))?),
+                "claim" => Ok(z.claim(&json!({"limit": util::i(a, "limit", 60), "kind": util::s(a, "kind")}))),
+                "submit" => Ok(z.submit(&json!({"items": a.get("items").cloned().unwrap_or(json!([])), "source": "mcp"}), "MCP")?),
+                "apply" => Ok(z.start(&json!({"confirm": util::b(a, "confirm"), "external": true, "fresh": util::b(a, "fresh")}), "MCP")?),
+                "pause" => Ok(z.pause()),
+                "status" => Ok(z.status(&job)),
+                "issues" => Ok(z.issues(&json!({"status": util::or(util::s(a, "status"), "review"), "limit": util::i(a, "limit", 200)}))),
+                "rollback" => Ok(z.rollback(&json!({"jobId": util::s(a, "job_id"), "confirm": util::b(a, "confirm")}), "MCP")?),
+                _ => Err(inv(format!("未知 library_zh_names action: {act}"))),
+            }
+        }
         _ => Err(inv(format!("Unknown tool: {name}"))),
     }
 }

@@ -122,3 +122,23 @@ AI 的回复写入前还要经过以下校验（`reject_reason`），任何一�
 - 字段是别的值（文件标签改了，或人工改过）时，不动。
 
 `tag_seed_cache` 里保存的始终是文件标签的原始值。
+
+## 外部翻译（本地 Codex 经 MCP）
+
+使用 MCP 工具 `library_zh_names` 时，线上服务器不调用任何 AI。流程如下：
+
+1. `preview`：查看统计。
+2. `claim`：领取一批待翻译名称，返回 `items`、`remaining` 和译名规则 `rules`。每项包括类别 `kind`、原文 `original`、分类 `class`、参考信息 `context`，以及已定的艺人译名 `glossary`。
+3. 按 `rules` 翻译。
+4. `submit`：交回 `items: [{kind, original, zh, sure}]`。
+   - 服务器用和 AI 回复相同的规则校验：
+     - 通过的进词典；
+     - 不合格的或 `sure=false` 的进待复核清单；
+     - 不需要翻译的原文和非法的 `kind` 直接拒收；
+   - 拒收和待复核的项都在 `rejected` 里返回原因。
+   - 每个领取到的名称都要交回，否则它会一直留在清单里。
+5. 重复第 2 到 4 步，直到 `remaining` 为 0。
+6. `apply`（`confirm=true`）：启动 `external` 模式的写回任务。它只按词典写回，没有译名的名称记为失败；以后补交译名，再执行一次 `apply` 即可。
+7. `status`、`issues`、`rollback`（`job_id`、`confirm=true`）：与管理接口相同。
+
+所有操作在日志里记为 `MCP`。

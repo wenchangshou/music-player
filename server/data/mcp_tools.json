@@ -503,5 +503,92 @@
    "readOnlyHint": false,
    "destructiveHint": false
   }
+ },
+ {
+  "name": "library_zh_names",
+  "description": "线上曲库名称中文化（曲名、艺人、专辑艺人、专辑的展示名称；不改音频文件、文件名和内嵌标签）。外部翻译流程：preview 看统计 → claim 领取待翻译名称（附规则与参考信息）→ 按 rules 翻译 → submit 交回（服务器按规则校验，不合格进待复核）→ 反复 claim/submit 直到 remaining 为 0 → apply 写回曲库（需 confirm=true）→ status 看进度。issues 列出待复核/失败，rollback 按任务回滚（需 confirm=true）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "preview",
+      "claim",
+      "submit",
+      "apply",
+      "pause",
+      "status",
+      "issues",
+      "rollback"
+     ],
+     "description": "操作类型"
+    },
+    "limit": {
+     "type": "integer",
+     "description": "claim 每批数量（默认 60，最多 200）；issues 条数"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "artist",
+      "album",
+      "title"
+     ],
+     "description": "claim 时只领取某一类"
+    },
+    "items": {
+     "type": "array",
+     "description": "submit 的译名，每项 {kind, original, zh, sure}；kind、original 照抄 claim 返回的值",
+     "items": {
+      "type": "object",
+      "properties": {
+       "kind": {
+        "type": "string"
+       },
+       "original": {
+        "type": "string"
+       },
+       "zh": {
+        "type": "string"
+       },
+       "sure": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "kind",
+       "original",
+       "zh"
+      ]
+     }
+    },
+    "status": {
+     "type": "string",
+     "enum": [
+      "review",
+      "failed",
+      "all"
+     ],
+     "description": "issues 的清单类型"
+    },
+    "job_id": {
+     "type": "string",
+     "description": "status / rollback 的任务 ID"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "apply、rollback 必须为 true"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
  }
 ]
