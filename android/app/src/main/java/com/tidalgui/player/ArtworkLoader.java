@@ -193,6 +193,12 @@ final class ArtworkLoader {
                 }
             }
         }
+        byte[] dsdCover = dsdPicture(context, uri);
+        if (dsdCover != null) {
+            Bitmap bitmap = thumbnail(dsdCover, size);
+            if (file != null) saveThumbnail(file, bitmap);
+            return bitmap;
+        }
         android.media.MediaMetadataRetriever reader = new android.media.MediaMetadataRetriever();
         try {
             reader.setDataSource(context, uri);
@@ -205,6 +211,13 @@ final class ArtworkLoader {
         } finally {
             try { reader.release(); } catch (Exception ignored) {}
         }
+    }
+
+    /** The cover inside a DSF/DFF file's ID3 tag, which Android's retriever does not read. */
+    private static byte[] dsdPicture(Context context, Uri uri) {
+        if (!DsdTags.isDsdName(Uri.decode(uri.toString()))) return null;
+        DsdTags tags = DsdTags.read(context, uri, true);
+        return tags == null ? null : tags.cover;
     }
 
     /**
@@ -240,6 +253,8 @@ final class ArtworkLoader {
             byte[] encoded = previewJpeg(sidecar, size, limit);
             if (encoded != null) return encoded;
         }
+        byte[] dsdCover = dsdPicture(context, uri);
+        if (dsdCover != null) return previewJpeg(dsdCover, size, limit);
         android.media.MediaMetadataRetriever reader = new android.media.MediaMetadataRetriever();
         try {
             reader.setDataSource(context, uri);

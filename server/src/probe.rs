@@ -561,6 +561,54 @@ pub fn parse_id3_header(data: &[u8]) -> Map<String, Value> {
     out
 }
 
+/// The front cover (or else the first picture) in an ID3v2.3/2.4 tag: an MP3's head or a DSF's tail.
+pub fn extract_id3_picture(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 10 || &data[..3] != b"ID3" || !(3..=4).contains(&data[3]) {
+        return None;
+    }
+    let syncsafe = |b: &[u8]| ((b[0] as usize & 0x7f) << 21) | ((b[1] as usize & 0x7f) << 14) | ((b[2] as usize & 0x7f) << 7) | (b[3] as usize & 0x7f);
+    let v4 = data[3] == 4;
+    let end = data.len().min(10 + syncsafe(&data[6..10]));
+    let mut pos = 10usize;
+    if data[5] & 0x40 != 0 && pos + 4 <= end {
+        pos += if v4 { syncsafe(&data[pos..pos + 4]) } else { u32_be(data, pos)? as usize + 4 };
+    }
+    let mut found: Option<Vec<u8>> = None;
+    while pos + 10 <= end {
+        if data[pos] == 0 {
+            break;
+        }
+        let size = if v4 { syncsafe(&data[pos + 4..pos + 8]) } else { u32_be(data, pos + 4)? as usize };
+        let body_at = pos + 10;
+        if size == 0 || body_at + size > end {
+            break;
+        }
+        if &data[pos..pos + 4] == b"APIC" && size > 4 {
+            let body = &data[body_at..body_at + size];
+            let enc = body[0];
+            let mut off = 1 + body[1..].iter().position(|b| *b == 0)? + 1; // MIME type
+            let kind = *body.get(off)?;
+            off += 1;
+            if enc == 1 || enc == 2 {
+                while off + 1 < body.len() && !(body[off] == 0 && body[off + 1] == 0) {
+                    off += 2;
+                }
+                off += 2;
+            } else {
+                off += body[off..].iter().position(|b| *b == 0)? + 1;
+            }
+            if off < body.len() && (found.is_none() || kind == 3) {
+                found = Some(body[off..].to_vec());
+                if kind == 3 {
+                    break;
+                }
+            }
+        }
+        pos = body_at + size;
+    }
+    found
+}
+
 /// Where a DSF file keeps its ID3v2 tag (at the end of the file), from the 'DSD ' chunk.
 pub fn dsf_metadata_offset(header: &[u8], file_size: i64) -> Option<u64> {
     if header.len() < 28 || &header[..4] != b"DSD " {
@@ -1010,5 +1058,30 @@ mod tests {
         assert_eq!(probed["title"], "Clair de lune");
         assert_eq!(probed["audioFormat"], "DSD64");
         assert_eq!(probed["dsfTags"], 1);
+    }
+
+    #[test]
+    fn id3_front_cover() {
+        let picture = |kind: u8, image: &[u8]| {
+            let mut body = vec![0u8];
+            body.extend_from_slice(b"image/jpeg\0");
+            body.push(kind);
+            body.extend_from_slice(b"desc\0");
+            body.extend_from_slice(image);
+            let mut frame = b"APIC".to_vec();
+            frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&[0, 0]);
+            frame.extend_from_slice(&body);
+            frame
+        };
+        let mut frames = picture(4, b"back");
+        frames.extend(picture(3, b"front"));
+        let mut tag = b"ID3\x03\x00\x00".to_vec();
+        let n = frames.len() as u32;
+        tag.extend_from_slice(&[((n >> 21) & 0x7f) as u8, ((n >> 14) & 0x7f) as u8, ((n >> 7) & 0x7f) as u8, (n & 0x7f) as u8]);
+        tag.extend_from_slice(&frames);
+        assert_eq!(extract_id3_picture(&tag).as_deref(), Some(&b"front"[..]));
+        assert_eq!(extract_id3_picture(&tag[..tag.len() - 20]).as_deref(), Some(&b"back"[..]));
+        assert_eq!(extract_id3_picture(b"fLaC0000000000"), None);
     }
 }

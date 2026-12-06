@@ -1591,12 +1591,34 @@ impl Store {
                 }
             }
         }
-        if probe::ext_of(&rec.file_name) == ".flac" {
-            if let Ok(head) = drv.read_range(&rec.rel_path, 0, 524_288) {
-                if let Some(pic) = probe::extract_flac_picture(&head) {
-                    return resize_cover_jpeg(&pic, 540);
+        match probe::ext_of(&rec.file_name).as_str() {
+            ".flac" => {
+                if let Ok(head) = drv.read_range(&rec.rel_path, 0, 524_288) {
+                    if let Some(pic) = probe::extract_flac_picture(&head) {
+                        return resize_cover_jpeg(&pic, 540);
+                    }
                 }
             }
+            ".mp3" => {
+                if let Ok(head) = drv.read_range(&rec.rel_path, 0, 2 * 1024 * 1024) {
+                    if let Some(pic) = probe::extract_id3_picture(&head) {
+                        return resize_cover_jpeg(&pic, 540);
+                    }
+                }
+            }
+            ".dsf" => {
+                // The ID3 tag, with its cover, sits after the audio at the end of the file.
+                let head = drv.read_range(&rec.rel_path, 0, 92).ok()?;
+                let at = probe::dsf_metadata_offset(&head, rec.file_size)?;
+                let len = (rec.file_size as u64).saturating_sub(at).min(16 * 1024 * 1024) as usize;
+                if len > 10 {
+                    let tail = drv.read_range(&rec.rel_path, at, len).ok()?;
+                    if let Some(pic) = probe::extract_id3_picture(&tail) {
+                        return resize_cover_jpeg(&pic, 540);
+                    }
+                }
+            }
+            _ => {}
         }
         None
     }

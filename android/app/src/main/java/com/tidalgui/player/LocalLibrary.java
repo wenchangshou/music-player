@@ -2035,6 +2035,11 @@ final class LocalLibrary {
         String identity = DocumentsContract.isDocumentUri(context, uri)
                 ? uri.getAuthority() + ":" + DocumentsContract.getDocumentId(uri) : uri.toString();
         long id = localId(identity);
+        if (DsdTags.isDsdName(filename)) {
+            // Android's retriever does not read DSF/DFF; this app plays them with its own decoder.
+            DsdTags dsd = DsdTags.read(context, uri, false);
+            if (dsd != null) return dsdTrack(dsd, id, uri, root, filename);
+        }
         MediaMetadataRetriever metadata = new MediaMetadataRetriever();
         try {
             metadata.setDataSource(context, uri);
@@ -2074,6 +2079,27 @@ final class LocalLibrary {
         } finally {
             metadata.release();
         }
+    }
+
+    private static TidalClient.Track dsdTrack(DsdTags dsd, long id, Uri uri, Uri root, String filename) throws Exception {
+        JSONObject data = new JSONObject().put("id", id)
+                .put("local_uri", uri.toString()).put("local_root", root == null ? "" : root.toString())
+                .put("file_name", filename)
+                .put("album_artist", dsd.albumArtist)
+                .put("genre", dsd.genre)
+                .put("year", dsd.year)
+                .put("track_number", dsd.track)
+                .put("disc_number", dsd.disc)
+                .put("title", dsd.title.isEmpty() ? filename : dsd.title)
+                .put("duration", dsd.durationSeconds())
+                .put("mime", "audio/dsd")
+                .put("artist", new JSONObject().put("name", dsd.artist))
+                .put("album", new JSONObject().put("title", dsd.album))
+                .put("codec", "dsd").put("sampleRate", dsd.dsdRate).put("bitDepth", 1)
+                .put("lossless", true);
+        if (dsd.channels > 0) data.put("channels", dsd.channels);
+        copyNotes(data, dsd.notes);
+        return new TidalClient.Track(data);
     }
 
     /** Length in whole seconds, as TIDAL and NetEase songs give it; 0 when unknown. */
