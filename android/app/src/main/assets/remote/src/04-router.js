@@ -83,6 +83,21 @@
         if (typeof classicalWebState !== "undefined" && classicalWebState.tab && classicalWebState.tab !== "composers") {
           p.set("sub", classicalWebState.tab);
         }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.era) {
+          p.set("era", classicalWebState.era);
+        }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.form) {
+          p.set("form", classicalWebState.form);
+        }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.label) {
+          p.set("label", classicalWebState.label);
+        }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.hiRes) {
+          p.set("hires", "1");
+        }
+        if (typeof classicalWebState !== "undefined" && classicalWebState.multiOnly) {
+          p.set("multi", "1");
+        }
       } else {
         if (localSubCat && localSubCat !== "songs") p.set("sub", localSubCat);
         if (currentPlaylist) p.set("playlist", currentPlaylist);
@@ -159,6 +174,13 @@
       if (tab === "classical") {
         if (typeof classicalWebState !== "undefined" && ["composers", "albums", "works", "performers"].includes(sub)) {
           classicalWebState.tab = sub;
+        }
+        if (typeof classicalWebState !== "undefined") {
+          classicalWebState.era = params.get("era") || "";
+          classicalWebState.form = params.get("form") || "";
+          classicalWebState.label = params.get("label") || "";
+          classicalWebState.hiRes = params.get("hires") === "1";
+          classicalWebState.multiOnly = params.get("multi") === "1";
         }
       } else {
         localSubCat = sub || "songs";
@@ -335,7 +357,7 @@
         showView("library");
       } else if (target === "classical") {
         libraryTab = "classical";
-        classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "" };
+        classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "", era: "", form: "", label: "", hiRes: false, multiOnly: false, focusOpen: false };
         detailStack = [];
         currentCollection = null;
         $("librarySearchInput").value = "";

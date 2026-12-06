@@ -163,15 +163,73 @@
       });
       frag.appendChild(prevLi);
     }
+    const workKeyOf = item => {
+      if (!item) return "";
+      const w = String(item.workTitle || item.work || "").trim();
+      return w;
+    };
+
+    // Detect contiguous multi-movement / classical work runs for Roon-style queue grouping
+    const groupInfo = new Array(queue.length).fill(null);
+    let hasClassicalWork = false;
+    for (let i = 0; i < queue.length; ) {
+      const wName = workKeyOf(queue[i]);
+      if (!wName) {
+        i++;
+        continue;
+      }
+      let j = i + 1;
+      while (j < queue.length && workKeyOf(queue[j]) === wName) j++;
+      const runLen = j - i;
+      const isWorkGroup = runLen >= 2 || Boolean(queue[i].classical || queue[i].workTitle || queue[i].part || queue[i].movementLabel);
+      if (isWorkGroup) {
+        hasClassicalWork = true;
+        const activeInRun = currentIndex >= i && currentIndex < j;
+        for (let k = i; k < j; k++) {
+          groupInfo[k] = {
+            isHead: k === i,
+            workName: wName,
+            composer: (queue[i].composer || "").split(" · ")[0],
+            count: runLen,
+            active: activeInRun,
+            indented: runLen >= 2
+          };
+        }
+      }
+      i = j;
+    }
+
+    if (list === $("queueList") && $("btnNextWork")) {
+      $("btnNextWork").hidden = !hasClassicalWork || queue.length === 0;
+    }
+
     queue.forEach((item, index) => {
       const realIndex = queueOffset + index;
+      const gi = groupInfo[index];
+      if (gi && gi.isHead) {
+        const headLi = document.createElement("li");
+        headLi.className = "queue-work-group-head" + (gi.active ? " active" : "");
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "queue-work-group-title";
+        titleSpan.textContent = gi.workName;
+        titleSpan.title = gi.composer ? `${gi.composer} · ${gi.workName}` : gi.workName;
+        const metaSpan = document.createElement("span");
+        metaSpan.className = "queue-work-group-meta";
+        metaSpan.textContent = [gi.composer, gi.count > 1 ? `${gi.count} 乐章` : ""].filter(Boolean).join(" · ");
+        headLi.append(titleSpan, metaSpan);
+        frag.appendChild(headLi);
+      }
+
       const li = document.createElement("li");
-      li.className = `track-row ${index === currentIndex ? "active" : ""}`;
+      li.className = `track-row ${index === currentIndex ? "active" : ""}${gi && gi.indented ? " queue-movement-row" : ""}`;
       const isFsQueue = list === $("fsQueueList");
       const cover = getArtworkUrl(item, 160);
       const numCell = (isFsQueue && index === currentIndex)
         ? `<div class="track-num" aria-label="正在播放"><span class="fs-eq-bars"><i></i><i></i><i></i></span></div>`
         : `<div class="track-num" aria-label="队列第 ${realIndex + 1} 首">${realIndex + 1}</div>`;
+      const displayTitle = (gi && (item.movementLabel || item.part))
+        ? (item.movementLabel || item.part)
+        : (item.title || "");
       const subText = isFsQueue && item.album
         ? `${item.artist || "未知艺人"} · ${item.album}`
         : (item.artist || "未知艺人");
@@ -181,7 +239,7 @@
           <img alt="" loading="lazy">
         </div>
         <div class="track-info">
-          <div class="track-title">${escapeHtml(item.title || "")}</div>
+          <div class="track-title">${escapeHtml(displayTitle)}</div>
           <div class="track-subtitle">${escapeHtml(subText)}</div>
         </div>
         ${(!isFsQueue && index === currentIndex) ? `<div class="eq-wave"><span></span><span></span><span></span></div>` : ""}
@@ -243,15 +301,223 @@
     toast("已清空后续队列");
   });
 
+  // Skip directly to the next complete work in queue (or invoke Classical Radio when at the last work)
+  if ($("btnNextWork")) {
+    $("btnNextWork").addEventListener("click", async () => {
+      const q = lastState?.queue || [];
+      const curIdx = Number(lastState?.index ?? -1);
+      const offset = Number(lastState?.queueOffset || 0);
+      const curItem = curIdx >= 0 && curIdx < q.length ? q[curIdx] : null;
+      const curWork = String(curItem?.workTitle || curItem?.work || "").trim();
+      let targetLocal = -1;
+      for (let i = Math.max(0, curIdx + 1); i < q.length; i++) {
+        const w = String(q[i]?.workTitle || q[i]?.work || "").trim();
+        if (!curWork || w !== curWork) {
+          targetLocal = i;
+          break;
+        }
+      }
+      if (targetLocal >= 0) {
+        const curRev = lastState ? (lastState.revision ?? lastState.queueRevision) : null;
+        try {
+          const res = await call("play", curRev != null ? { index: offset + targetLocal, revision: curRev } : { index: offset + targetLocal });
+          if (res && (res.slim || res.queue)) renderPlayback(res);
+          const targetWork = String(q[targetLocal]?.workTitle || q[targetLocal]?.work || q[targetLocal]?.title || "").trim();
+          toast(`切换至下一部作品：${targetWork}`);
+        } catch (err) {
+          toast(`切换失败：${err.message}`, "i-trash");
+        }
+        return;
+      }
+      // Already on the last work in queue -> Classical Radio picks & starts the next complete work
+      try {
+        const playOnServer = webPlayerMode || !central;
+        const res = await call("library", { action: "classical-radio", play: playOnServer });
+        if (playOnServer && res?.state) renderPlayback(res.state);
+        else if (Array.isArray(res?.tracks) && res.tracks.length) await playTracks(res.tracks, false, 0);
+        toast(`📻 古典电台续播：${[res.composer?.split(" · ")[0], res.workTitle].filter(Boolean).join(" · ")}`, "i-sparkles");
+      } catch (err) {
+        toast(`古典电台续播失败：${err.message}`, "i-trash");
+      }
+    });
+  }
+
+  // Roon-Style Signal Path Modal
+  function openSignalPathModal() {
+    const modal = $("signalPathModal");
+    if (!modal) return;
+    const state = lastState || {};
+    const track = state.nowPlaying || (typeof loadedWebTrackObj !== "undefined" ? loadedWebTrackObj : null) || state.queue?.[state.index];
+    if (!track) {
+      toast("当前没有正在播放的曲目");
+      return;
+    }
+    const fmt = (track.audioFormat || "").toUpperCase() || (track.lossless ? "FLAC" : "STREAM");
+    const isDsd = fmt === "DSF" || fmt === "DFF" || fmt.includes("DSD");
+    const bit = Number(track.bitDepth || 0);
+    const sr = Number(track.sampleRate || 0);
+    const br = Number(track.bitrate || 0);
+    const isLossless = Boolean(track.lossless || isDsd || fmt === "FLAC" || fmt === "ALAC" || fmt === "WAV" || fmt === "APE" || fmt === "WV");
+    const peqOn = Boolean(typeof peqProfile !== "undefined" && peqProfile?.enabled);
+    const rgInfo = typeof computeReplayGainInfo === "function" ? computeReplayGainInfo(track) : { active: false, db: null };
+    const rgOn = Boolean(typeof replayGainMode !== "undefined" && replayGainMode !== "off" && rgInfo.active);
+    const dspActive = peqOn || rgOn;
+
+    const grade = !isLossless ? "highquality" : (dspActive ? "enhanced" : "lossless");
+    const gradeTitle = grade === "lossless" ? "无损直通" : (grade === "enhanced" ? "无损增强（DSP）" : "高质流媒体");
+    const gradeSub = grade === "lossless"
+      ? "Lossless Signal Path · 未经有损重采样"
+      : (grade === "enhanced" ? "Enhanced Signal Path · 64-bit WebAudio DSP" : "High Quality Stream");
+
+    $("spGradeDot").className = `signal-dot ${grade}`;
+    $("spGradeTitle").textContent = gradeTitle;
+    $("spGradeSub").textContent = gradeSub;
+
+    const srLabel = sr >= 1000 ? `${(sr / 1000).toFixed(sr % 1000 === 0 ? 0 : 1)} kHz` : (sr > 0 ? `${sr} Hz` : "");
+    const specParts = [
+      fmt,
+      bit > 0 ? `${bit}-bit` : "",
+      srLabel,
+      br > 0 ? `${br} kbps` : ""
+    ].filter(Boolean);
+    const sourceDetail = [
+      specParts.join(" · ") || track.audioSummary || track.audioBadge || "标准音频流",
+      track.label ? `厂牌：${track.label}` : "",
+      track.source ? `音源：${track.source}` : ""
+    ].filter(Boolean).join(" | ");
+
+    const nodes = [
+      {
+        cls: isLossless ? "lossless" : "highquality",
+        title: "源介质（Source）",
+        detail: sourceDetail
+      },
+      {
+        cls: isLossless ? "lossless" : "highquality",
+        title: "服务端传输（Listening Room Engine）",
+        detail: [
+          isLossless ? "HTTP Range 无损直通流" : "自适应流媒体传输",
+          (typeof gaplessEnabled !== "undefined" && gaplessEnabled) ? "双缓冲无缝衔接（Gapless 已开）" : "常规缓冲切换"
+        ].join(" · ")
+      }
+    ];
+
+    if (peqOn) {
+      const presetName = typeof peqFindPresetName === "function" ? (peqFindPresetName(peqProfile.presetId) || "自定义") : "已开启";
+      const activeBands = (peqProfile.bands || []).filter(b => Math.abs(Number(b.gainDb || 0)) >= 0.05).length;
+      nodes.push({
+        cls: "enhanced",
+        title: "10 段参数均衡器（PEQ）",
+        detail: `预设：${presetName} · ${activeBands} 个生效频段 · 前级 ${Number(peqProfile.preampDb || 0).toFixed(1)} dB`
+      });
+    }
+    if (rgOn) {
+      const modeName = replayGainMode === "album" ? "专辑模式" : "单曲模式";
+      nodes.push({
+        cls: "enhanced",
+        title: "响度均衡（ReplayGain）",
+        detail: `${modeName} · 实时增益 ${rgInfo.db > 0 ? "+" : ""}${rgInfo.db} dB（防削波保护）`
+      });
+    }
+    if (!dspActive) {
+      nodes.push({
+        cls: isLossless ? "lossless" : "highquality",
+        title: "音频 DSP 引擎",
+        detail: "Bypass · PEQ 与响度均衡已旁路直通"
+      });
+    }
+
+    const ctxRate = (typeof peqAudioCtx !== "undefined" && peqAudioCtx && peqAudioCtx.sampleRate)
+      ? `${(peqAudioCtx.sampleRate / 1000).toFixed(peqAudioCtx.sampleRate % 1000 === 0 ? 0 : 1)} kHz`
+      : "";
+    const remoteDirect = !webPlayerMode && state.directOutput && typeof state.directOutput === "object" ? state.directOutput : null;
+    const remoteOutRate = Number(state.outputSampleRate || 0);
+    const remoteOutRateLabel = remoteOutRate >= 1000
+      ? `${(remoteOutRate / 1000).toFixed(remoteOutRate % 1000 === 0 ? 0 : 1)} kHz`
+      : "";
+    let outTitle = webPlayerMode ? "Web 播放端输出（Browser Audio）" : "远端播放器输出";
+    let outDetailParts;
+    if (webPlayerMode) {
+      outDetailParts = [
+        ctxRate ? `WebAudio 引擎 · 输出采样率 ${ctxRate}` : "原生 HTML5 无损音频管线",
+        state.playing ? "正在播放" : "已暂停"
+      ];
+    } else if (remoteDirect && remoteDirect.active) {
+      outTitle = `USB DAC 源码直通（${remoteDirect.deviceName || "USB DAC"}）`;
+      outDetailParts = [
+        remoteDirect.detail || "Bit-Perfect 源码直通 · 已绕过 Android SRC",
+        state.playing ? "正在播放" : "已暂停"
+      ];
+    } else {
+      outDetailParts = [
+        remoteDirect && remoteDirect.enabled ? `直通状态：${remoteDirect.headline}` : "设备原生硬解输出",
+        remoteOutRateLabel ? `音轨采样率 ${remoteOutRateLabel}` : "",
+        state.playing ? "正在播放" : "已暂停"
+      ];
+    }
+    nodes.push({
+      cls: remoteDirect && remoteDirect.active ? "lossless" : grade,
+      title: outTitle,
+      detail: outDetailParts.filter(Boolean).join(" · ")
+    });
+
+    const host = $("spNodes");
+    host.replaceChildren();
+    nodes.forEach(n => {
+      const el = document.createElement("div");
+      el.className = "signal-node";
+      el.innerHTML = `
+        <div class="signal-node-rail">
+          <span class="signal-node-pin ${n.cls}"></span>
+          <span class="signal-node-line"></span>
+        </div>
+        <div>
+          <div class="signal-node-title">${escapeHtml(n.title)}</div>
+          <div class="signal-node-detail">${escapeHtml(n.detail)}</div>
+        </div>
+      `;
+      host.appendChild(el);
+    });
+    modal.hidden = false;
+  }
+
+  ["miniQualityTag", "qualityBadge"].forEach(id => {
+    const el = $(id);
+    if (el) {
+      el.title = "点击查看 Signal Path 音频信号路径";
+      el.addEventListener("click", e => {
+        e.stopPropagation();
+        openSignalPathModal();
+      });
+    }
+  });
+  if ($("btnCloseSignalPath")) {
+    $("btnCloseSignalPath").addEventListener("click", () => { $("signalPathModal").hidden = true; });
+  }
+  if ($("signalPathModal")) {
+    $("signalPathModal").addEventListener("click", e => {
+      if (e.target === $("signalPathModal")) $("signalPathModal").hidden = true;
+    });
+  }
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && $("signalPathModal") && !$("signalPathModal").hidden) {
+      $("signalPathModal").hidden = true;
+    }
+  });
+
   const btnAutoDj = $("btnToggleAutoDj");
   if (btnAutoDj) {
-    // 续播由手机自己执行（不依赖打开的网页），这里只读写手机上的开关。
     btnAutoDj.classList.toggle("active", autoDjEnabled);
     btnAutoDj.addEventListener("click", async () => {
       const enabled = !autoDjEnabled;
       try {
-        await call("library", { action: "autodj", enabled });
-        toast(enabled ? "✨ 已开启智能续播：队列快播完时，手机会自动续上同频曲目" : "已关闭智能续播", "i-sparkles");
+        const res = await call("library", { action: "autodj", enabled });
+        if (res && (res.slim || res.queue)) renderPlayback(res);
+        else {
+          autoDjEnabled = enabled;
+          btnAutoDj.classList.toggle("active", enabled);
+        }
+        toast(enabled ? "✨ 已开启智能续播：古典作品播完将自动整曲续播下一部" : "已关闭智能续播", "i-sparkles");
       } catch (err) {
         toast(`设置失败：${err.message}`, "i-trash");
       }

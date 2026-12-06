@@ -84,7 +84,7 @@
   ]);
   const MUTATING_LIBRARY_ACTIONS = new Set([
     "create", "delete", "playlist-add", "playlist-remove",
-    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill"
+    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-bookmarks", "local-bookmarks"
   ]);
 
   const remoteCacheMem = new Map();
@@ -305,7 +305,7 @@
       const action = fields.action || "";
       if (LOCAL_READ_LIBRARY_ACTIONS.has(action)) {
         if (!filesRev) return null;
-        const libPrefix = action === "classical" ? "classical-v18|" : (fields.category === 1 ? "album-v6|" : "");
+        const libPrefix = action === "classical" ? "classical-v23|" : (fields.category === 1 ? "album-v7|" : "");
         return { ns, group: "files", rev: filesRev, ttl: 0, key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}` };
       }
       if (action === "listening-guide" && !fields.generate && !fields.job) {
@@ -348,6 +348,9 @@
       const action = fields.action || "";
       if (MUTATING_LIBRARY_ACTIONS.has(action) || (action === "listening-guide" && fields.generate)) {
         invalidateRemoteCacheGroup("files");
+        if (action === "classical-prefer" || action === "classical-bookmarks" || action === "local-bookmarks") {
+          remoteCacheMem.clear();
+        }
       }
       if (action === "tidal-favorite") {
         invalidateRemoteCacheGroup("online");
@@ -390,7 +393,15 @@
   // ─── Cloud library while remote-controlling a device ─────────────────────
   // Songs of the cloud library live on this server: read them here instead of asking the device,
   // which would only fetch them from the same server and send them back through the relay.
-  const CLOUD_READ_LIBRARY_ACTIONS = new Set(["local", "classical", "lyrics", "album-notes"]);
+  const CLOUD_READ_LIBRARY_ACTIONS = new Set([
+    "local", "classical", "lyrics", "album-notes",
+    "classical-insights", "classical-bookmarks", "classical-prefer",
+    "classical-compare-ai", "classical-radio", "local-bookmarks"
+  ]);
+  const SERVER_ONLY_LIBRARY_ACTIONS = new Set([
+    "classical-insights", "classical-bookmarks", "classical-prefer",
+    "classical-compare-ai", "classical-radio", "local-bookmarks"
+  ]);
   const LIBRARY_SCOPE_KEY = "listening_room_library_scope";
   let libraryScope = (() => {
     try { return localStorage.getItem(LIBRARY_SCOPE_KEY) === "cloud" ? "cloud" : "device"; } catch { return "device"; }
@@ -438,7 +449,10 @@
   }
 
   async function call(op, fields = {}) {
-    if (op === "library" && cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) {
+    if (op === "library" && (
+      (cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) ||
+      (unifiedPage && SERVER_ONLY_LIBRARY_ACTIONS.has(fields.action))
+    )) {
       return callCloud(op, fields);
     }
     let spec = classifyRemoteCache(op, fields);

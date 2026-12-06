@@ -170,7 +170,7 @@
           currentCollection = null;
           currentGroup = null;
           if (typeof classicalWebState === "object") {
-            classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "" };
+            classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "", era: "", form: "", label: "", hiRes: false, multiOnly: false, focusOpen: false };
           }
           loadLibrary();
         });
