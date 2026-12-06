@@ -184,6 +184,8 @@
       </n-tabs>
     </n-card>
 
+    <ZhNamesPanel />
+
     <!-- Filter & Batch Toolbar -->
     <n-card size="small" style="margin-bottom: 14px">
       <n-space align="center" wrap :size="10">
@@ -412,6 +414,7 @@ import {
   type DataTableRowKey,
 } from "naive-ui";
 import { callAdmin, callControl } from "../api/client";
+import ZhNamesPanel from "../components/ZhNamesPanel.vue";
 import { useAdminStore } from "../stores/admin";
 import type { AdminTrack, LibraryStats, LyricsCandidate } from "../types/api";
 import { fmtAudioSpec, fmtBytes, fmtTrackTime } from "../utils/format";

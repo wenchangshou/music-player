@@ -35,6 +35,35 @@ fn mjson(m: &Map<String, Value>) -> String {
     serde_json::to_string(m).unwrap_or_else(|_| "{}".into())
 }
 
+/// Chinese display names given by the name-translation task (`crate::zh_names`), by track:
+/// (field, original, value). Empty when the task never ran.
+fn zh_overlay(conn: &Connection, track: Option<i64>) -> HashMap<i64, Vec<(String, String, String)>> {
+    let mut out: HashMap<i64, Vec<(String, String, String)>> = HashMap::new();
+    let sql = format!(
+        "SELECT track_id, field, original, value FROM zh_name_changes WHERE rolled_back_at = 0{}",
+        if track.is_some() { " AND track_id = ?" } else { "" }
+    );
+    let Ok(mut st) = conn.prepare(&sql) else { return out };
+    let rows = match track {
+        Some(t) => st.query_map([t], |r| Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).map(|it| it.flatten().collect::<Vec<_>>()),
+        None => st.query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).map(|it| it.flatten().collect::<Vec<_>>()),
+    };
+    for (t, e) in rows.unwrap_or_default() {
+        out.entry(t).or_default().push(e);
+    }
+    out
+}
+
+/// Re-reading a file's tags puts back the names the translation replaced: show the Chinese
+/// name again. A field that now holds anything else (new tags, a manual edit) is left alone.
+fn apply_zh_overlay(meta: &mut Map<String, Value>, entries: &[(String, String, String)]) {
+    for (field, original, value) in entries {
+        if meta.get(field).map(util::py_str).unwrap_or_default().trim() == original.as_str() {
+            meta.insert(field.clone(), json!(value));
+        }
+    }
+}
+
 /// `json.dumps(list_of_ints)` (default separators).
 fn ids_json(ids: &[i64]) -> String {
     format!("[{}]", ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))
@@ -858,8 +887,17 @@ impl Store {
                     "INSERT INTO source_tracks (id, source_id, rel_path, file_name, file_size, fingerprint, cover_rel_path, lrc_rel_path,
                      guide_rel_path, notes_rel_path, tags_enriched, favorite, ord, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )?;
+                let overlay = zh_overlay(&tx, None);
                 for r in &rows {
-                    ins.execute(params![r.tid, source_id, r.rel, r.name, r.size, r.fp, r.cover, r.lrc, r.guide, r.notes, r.enriched, r.fav, r.ord, mjson(&r.meta)])?;
+                    let mj = match overlay.get(&r.tid) {
+                        Some(names) => {
+                            let mut meta = r.meta.clone();
+                            apply_zh_overlay(&mut meta, names);
+                            mjson(&meta)
+                        }
+                        None => mjson(&r.meta),
+                    };
+                    ins.execute(params![r.tid, source_id, r.rel, r.name, r.size, r.fp, r.cover, r.lrc, r.guide, r.notes, r.enriched, r.fav, r.ord, mj])?;
                 }
             }
             tx.execute("UPDATE sources SET last_scan_at = ?, track_count = ?, last_error = '' WHERE id = ?", params![now, rows.len() as i64, source_id])?;
@@ -1383,11 +1421,15 @@ impl Store {
         let mut meta = rec.meta.clone();
         probe::merge_probed(&mut meta, probed, false);
         meta.insert("classical".into(), json!((rec.library_type == "classical") as i64));
-        let mj = mjson(&meta);
+        // The seed cache keeps the names as tagged; the track keeps its Chinese display names.
+        let seed = mjson(&meta);
         let db = self.db();
-        let _ = db.execute("UPDATE source_tracks SET tags_enriched = 1, meta_json = ? WHERE id = ?", params![mj, rec.id]);
+        if let Some(names) = zh_overlay(&db, Some(rec.id)).get(&rec.id) {
+            apply_zh_overlay(&mut meta, names);
+        }
+        let _ = db.execute("UPDATE source_tracks SET tags_enriched = 1, meta_json = ? WHERE id = ?", params![mjson(&meta), rec.id]);
         if rec.file_size > 0 {
-            let _ = db.execute(UPSERT_SEED, params![rec.file_name.to_lowercase(), rec.file_size, mj]);
+            let _ = db.execute(UPSERT_SEED, params![rec.file_name.to_lowercase(), rec.file_size, seed]);
         }
     }
 
@@ -2230,6 +2272,58 @@ mod tests {
         // Root deletion must be rejected
         assert!(drv.delete_entry("", true).is_err());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rescans_keep_chinese_display_names() {
+        let base = std::env::temp_dir().join(format!("lr_zh_scan_{}", util::token_hex(4)));
+        let music = base.join("music");
+        std::fs::create_dir_all(music.join("Coldplay - Parachutes")).unwrap();
+        let file = music.join("Coldplay - Parachutes/05 Yellow.flac");
+        std::fs::write(&file, b"not really flac").unwrap();
+        let store = Store::open(&base.join("data")).unwrap();
+        store
+            .db()
+            .execute(
+                "INSERT INTO sources (id, name, kind, config_json) VALUES ('s1', 'local', 'local', ?)",
+                [json!({"path": music.to_string_lossy()}).to_string()],
+            )
+            .unwrap();
+        store.db().execute_batch(
+            "CREATE TABLE IF NOT EXISTS zh_name_changes (track_id INTEGER NOT NULL, field TEXT NOT NULL, original TEXT NOT NULL,
+             value TEXT NOT NULL, job_id TEXT NOT NULL, applied_at INTEGER NOT NULL, rolled_back_at INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (track_id, field));",
+        )
+        .unwrap();
+        store.scan_source_sync("s1").unwrap();
+        let read = |store: &Store| -> (i64, Map<String, Value>) {
+            store.db().query_row("SELECT id, meta_json FROM source_tracks", [], |r| Ok((r.get(0)?, parse_meta(&r.get::<_, String>(1)?)))).unwrap()
+        };
+        let (tid, meta) = read(&store);
+        let original = util::s(&Value::Object(meta.clone()), "title");
+        assert!(!original.is_empty());
+        // What the translation task does: record the original and show the Chinese name.
+        let mut translated = meta.clone();
+        translated.insert("title".into(), json!("黄色"));
+        store.db().execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", params![mjson(&translated), tid]).unwrap();
+        store
+            .db()
+            .execute("INSERT INTO zh_name_changes (track_id, field, original, value, job_id, applied_at) VALUES (?, 'title', ?, '黄色', 'j', 0)", params![tid, original])
+            .unwrap();
+
+        // The file changes: the rescan rebuilds the metadata from the file, the name stays Chinese.
+        std::fs::write(&file, b"not really flac, but longer").unwrap();
+        store.scan_source_sync("s1").unwrap();
+        assert_eq!(util::s(&Value::Object(read(&store).1), "title"), "黄色");
+        // Unchanged file: the stored metadata is kept as is.
+        store.scan_source_sync("s1").unwrap();
+        assert_eq!(util::s(&Value::Object(read(&store).1), "title"), "黄色");
+        // After a rollback the original name comes back from the file and stays.
+        store.db().execute("UPDATE zh_name_changes SET rolled_back_at = 1", []).unwrap();
+        std::fs::write(&file, b"not really flac, changed again").unwrap();
+        store.scan_source_sync("s1").unwrap();
+        assert_eq!(util::s(&Value::Object(read(&store).1), "title"), original);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

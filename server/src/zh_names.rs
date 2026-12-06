@@ -1,0 +1,1410 @@
+//! 线上曲库名称中文化：把曲库展示元数据（`source_tracks.meta_json` 里的 title / artist /
+//! albumArtist / album）中的外文名称批量换成简体中文。
+//!
+//! - 只改索引库的展示元数据并同步曲库镜像；从不打开、写入音频文件或其标签。
+//! - 译名先进词典 `zh_name_dict`（按「类别 + 原文」唯一），同一原文在全库只有一个译名，
+//!   重复启动不会产生不同译名。
+//! - 每个被改动的字段在 `zh_name_changes` 里留有原值，用于回滚；重新读取文件标签把字段
+//!   恢复成原值时，[`crate::sources::Store`] 会重新套用译名（见 `zh_overlay`）。
+//! - 任务分「快照 → 翻译 → 写回」三段，进度落库，可暂停、断点续跑；单条失败只记录不中断。
+//! - 已是中文的字段跳过；疑似乱码、AI 不确定或校验不通过的名称进待复核清单，不覆盖。
+
+use crate::ai::Ai;
+use crate::services::AdminLog;
+use crate::sources::Store;
+use crate::text::rx;
+use crate::util::{self, ApiResult};
+use parking_lot::Mutex;
+use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+/// The display fields this task may change, in the order they are shown.
+pub const FIELDS: [&str; 4] = ["title", "artist", "albumArtist", "album"];
+
+/// Names sent to the AI per request.
+const BATCH: usize = 30;
+/// Tracks written per transaction, and how often the library mirror is rebuilt meanwhile.
+const APPLY_CHUNK: usize = 200;
+const MIRROR_EVERY: usize = 1000;
+/// AI attempts per name before it is listed as failed for this job.
+const MAX_ATTEMPTS: i64 = 3;
+/// Consecutive failed AI requests before the job pauses itself (service down, quota used up).
+const MAX_CONSECUTIVE_ERRORS: usize = 5;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS zh_name_jobs (
+    id TEXT PRIMARY KEY, status TEXT NOT NULL, phase TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER NOT NULL DEFAULT 0,
+    stats_json TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS zh_name_job_tracks (
+    job_id TEXT NOT NULL, track_id INTEGER NOT NULL, outcome TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (job_id, track_id));
+CREATE TABLE IF NOT EXISTS zh_name_dict (
+    kind TEXT NOT NULL, original TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'ai',
+    job_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY (kind, original));
+CREATE TABLE IF NOT EXISTS zh_name_changes (
+    track_id INTEGER NOT NULL, field TEXT NOT NULL, original TEXT NOT NULL, value TEXT NOT NULL, job_id TEXT NOT NULL,
+    applied_at INTEGER NOT NULL, rolled_back_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (track_id, field));
+CREATE INDEX IF NOT EXISTS idx_zh_name_changes_job ON zh_name_changes(job_id);
+";
+
+// ─── Classification ─────────────────────────────────────────────────────────────────────────
+
+/// What a display value is, as far as this task is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Empty,
+    /// Digits and punctuation only ("1999", "#1"): nothing to translate.
+    NoLetters,
+    /// Chinese characters and no other letters.
+    Chinese,
+    /// Latin, Japanese, Korean, Cyrillic… letters and no Chinese-only text.
+    Foreign,
+    /// Chinese characters mixed with Latin or other letters, e.g. "夜曲 (Live)".
+    Mixed,
+    /// Mojibake or placeholder text: listed for review, never sent or changed.
+    Garbled,
+}
+
+impl Class {
+    pub fn label(self) -> &'static str {
+        match self {
+            Class::Empty => "empty",
+            Class::NoLetters => "noLetters",
+            Class::Chinese => "chinese",
+            Class::Foreign => "foreign",
+            Class::Mixed => "mixed",
+            Class::Garbled => "garbled",
+        }
+    }
+
+    pub fn needs_work(self) -> bool {
+        matches!(self, Class::Foreign | Class::Mixed | Class::Garbled)
+    }
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ebef}')
+}
+
+fn is_kana_or_hangul(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9f}'
+        | '\u{ac00}'..='\u{d7af}' | '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}')
+}
+
+/// UTF-8 read as Latin-1/Windows-1252 ("Ã©", "â€™"), C1 controls, replacement characters.
+static MOJIBAKE: LazyLock<Regex> = LazyLock::new(|| rx(r"[ÃÂâÐÑ][\x{0080}-\x{00BF}\x{2018}-\x{203A}\x{20AC}\x{0152}-\x{0178}]|[\x{0080}-\x{009F}\x{FFFD}]"));
+
+pub fn looks_garbled(s: &str) -> bool {
+    if MOJIBAKE.is_match(s) {
+        return true;
+    }
+    let letters = s.chars().filter(|c| c.is_alphabetic()).count();
+    if letters == 0 && s.matches('?').count() >= 3 {
+        return true; // "???" left by a tagger that could not encode the name
+    }
+    // GBK / Shift-JIS bytes shown as Latin-1: mostly accented letters, e.g. "ÄãºÃ".
+    let high = s.chars().filter(|c| ('\u{00c0}'..='\u{00ff}').contains(c)).count();
+    high >= 4 && high * 2 >= letters
+}
+
+pub fn classify(value: &str) -> Class {
+    let s = value.trim();
+    if s.is_empty() {
+        return Class::Empty;
+    }
+    if looks_garbled(s) {
+        return Class::Garbled;
+    }
+    let (mut han, mut kana, mut other) = (0, 0, 0);
+    for c in s.chars() {
+        if is_han(c) {
+            han += 1;
+        } else if is_kana_or_hangul(c) {
+            kana += 1;
+        } else if c.is_alphabetic() {
+            other += 1;
+        }
+    }
+    if han + kana + other == 0 {
+        Class::NoLetters
+    } else if kana > 0 {
+        Class::Foreign
+    } else if other == 0 {
+        Class::Chinese
+    } else if han > 0 {
+        Class::Mixed
+    } else {
+        Class::Foreign
+    }
+}
+
+/// The dictionary a field's names belong to: album artists share the artist dictionary.
+pub fn kind_of(field: &str) -> &'static str {
+    match field {
+        "title" => "title",
+        "album" => "album",
+        _ => "artist",
+    }
+}
+
+fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "title" => "曲名",
+        "album" => "专辑",
+        _ => "艺人",
+    }
+}
+
+// ─── Validation of a proposed name ──────────────────────────────────────────────────────────
+
+/// Version words that must survive translation, in brackets or after a dash (so a song called
+/// "Live Forever" is not mistaken for a live version). Remaster and Deluxe are always versions.
+static VERSION_RULES: LazyLock<Vec<(Regex, &'static [&'static str], &'static str)>> = LazyLock::new(|| {
+    let ctx = r"(?i)(?:[\(\[（【]|\s[-–—]\s)[^\)\]）】]*";
+    vec![
+        (rx(&format!(r"{ctx}\blive\b")), &["现场"][..], "现场版"),
+        (rx(r"(?i)\bremaster(?:ed)?\b|\bremastering\b"), &["重制"][..], "重制版"),
+        (rx(r"(?i)\bdeluxe\b"), &["豪华"][..], "豪华版"),
+        (rx(&format!(r"{ctx}\bacoustic\b")), &["不插电", "原声"][..], "不插电/原声版"),
+        (rx(&format!(r"{ctx}\binstrumental\b")), &["伴奏", "纯音乐", "器乐"][..], "伴奏/纯音乐版"),
+        (rx(&format!(r"{ctx}\bdemo\b")), &["小样", "demo", "Demo", "样带"][..], "小样"),
+        (rx(&format!(r"{ctx}\bremix(?:es)?\b")), &["混音", "remix", "Remix"][..], "混音版"),
+        (rx(&format!(r"{ctx}\bexpanded\b")), &["扩充", "扩展", "加长"][..], "扩充版"),
+        (rx(&format!(r"{ctx}\banniversary\b")), &["周年"][..], "周年版"),
+        (rx(&format!(r"{ctx}\bbonus\b")), &["附赠", "额外", "bonus", "Bonus"][..], "附赠曲"),
+    ]
+});
+static DIGITS: LazyLock<Regex> = LazyLock::new(|| rx(r"\d+"));
+
+/// Why a proposed Chinese name cannot be used as is, or None when it can.
+pub fn reject_reason(original: &str, class: Class, proposed: &str) -> Option<String> {
+    let p = proposed.trim();
+    if p.is_empty() {
+        return Some("译名为空".into());
+    }
+    if p.contains('\n') || p.chars().count() > original.chars().count() * 2 + 30 {
+        return Some("译名格式异常（换行或过长）".into());
+    }
+    if !p.chars().any(is_han) {
+        return Some("译名不含中文".into());
+    }
+    if p.chars().any(is_kana_or_hangul) {
+        return Some("译名仍含日文假名或韩文".into());
+    }
+    if looks_garbled(p) {
+        return Some("译名疑似乱码".into());
+    }
+    for d in DIGITS.find_iter(original) {
+        if !p.contains(d.as_str()) {
+            return Some(format!("译名缺少原文中的数字 {}", d.as_str()));
+        }
+    }
+    for (re, any, label) in VERSION_RULES.iter() {
+        if re.is_match(original) && !any.iter().any(|w| p.contains(w)) {
+            return Some(format!("版本信息丢失（应保留「{label}」）"));
+        }
+    }
+    if class == Class::Mixed {
+        let mut run = String::new();
+        for c in original.chars().chain(std::iter::once(' ')) {
+            if is_han(c) {
+                run.push(c);
+            } else if !run.is_empty() {
+                if !p.contains(&run) {
+                    return Some(format!("混排值中的中文「{run}」被改动"));
+                }
+                run.clear();
+            }
+        }
+    }
+    None
+}
+
+// ─── Dictionary ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub value: String,
+    /// ok: use `value`; keep: leave the original; review: a person decides; failed: retry.
+    pub status: String,
+    pub reason: String,
+    pub attempts: i64,
+}
+
+type Dict = HashMap<(String, String), Entry>;
+
+fn load_dict(conn: &Connection) -> Dict {
+    conn.prepare("SELECT kind, original, value, status, reason, attempts FROM zh_name_dict")
+        .and_then(|mut st| {
+            st.query_map([], |r| {
+                Ok(((r.get(0)?, r.get(1)?), Entry { value: r.get(2)?, status: r.get(3)?, reason: r.get(4)?, attempts: r.get(5)? }))
+            })
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
+fn save_entry(conn: &Connection, kind: &str, original: &str, e: &Entry, source: &str, job: &str) {
+    let _ = conn.execute(
+        "INSERT INTO zh_name_dict (kind, original, value, status, reason, attempts, source, job_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(kind, original) DO UPDATE SET value=excluded.value, status=excluded.status, reason=excluded.reason,
+         attempts=excluded.attempts, source=excluded.source, job_id=excluded.job_id, updated_at=excluded.updated_at",
+        params![kind, original, e.value, e.status, e.reason, e.attempts, source, job, util::now_secs()],
+    );
+}
+
+/// Whether a name still has to go to the AI in this job.
+fn pending(entry: Option<&Entry>) -> bool {
+    match entry {
+        None => true,
+        Some(e) => e.status == "failed" && e.attempts < MAX_ATTEMPTS,
+    }
+}
+
+// ─── Per-track plan ─────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Plan {
+    /// (field, original, new value)
+    pub changes: Vec<(String, String, String)>,
+    pub review: Vec<(String, String)>,
+    pub failed: Vec<(String, String)>,
+}
+
+impl Plan {
+    pub fn outcome(&self) -> &'static str {
+        if !self.failed.is_empty() {
+            "failed"
+        } else if !self.review.is_empty() {
+            "review"
+        } else if !self.changes.is_empty() {
+            "succeeded"
+        } else {
+            "skipped"
+        }
+    }
+}
+
+pub fn plan_track(meta: &Map<String, Value>, dict: &Dict) -> Plan {
+    let mut plan = Plan::default();
+    for f in FIELDS {
+        let v = meta.get(f).map(util::py_str).unwrap_or_default();
+        let v = v.trim();
+        let class = classify(v);
+        if !class.needs_work() {
+            continue;
+        }
+        if class == Class::Garbled {
+            plan.review.push((f.into(), "疑似乱码".into()));
+            continue;
+        }
+        match dict.get(&(kind_of(f).to_string(), v.to_string())) {
+            Some(e) if e.status == "ok" && e.value != v => plan.changes.push((f.into(), v.into(), e.value.clone())),
+            Some(e) if e.status == "ok" || e.status == "keep" => {}
+            Some(e) if e.status == "review" => plan.review.push((f.into(), e.reason.clone())),
+            Some(e) => plan.failed.push((f.into(), util::or(e.reason.clone(), "翻译失败"))),
+            None => plan.failed.push((f.into(), "未取得译名".into())),
+        }
+    }
+    plan
+}
+
+// ─── Prompt ─────────────────────────────────────────────────────────────────────────────────
+
+const SYSTEM_PROMPT: &str = "你是资深音乐资料编目编辑，负责把曲库里的曲名、艺人名、专辑名定为简体中文显示名称。\n\
+规则：\n\
+1. 有正式中文发行名或公认中文译名时，必须使用它（例如 Coldplay→酷玩乐队，Sigur Rós→Sigur Rós 若无通行译名则音译为「西格·罗斯」，久石譲→久石让，Moonlight Sonata→月光奏鸣曲）。\n\
+2. 没有正式译名时：曲名、专辑名做自然、准确的简体中文翻译；艺人名用稳定、通行的中文音译。日文、韩文名称同样转成简体中文（日文汉字名转为简体字写法）。\n\
+3. 专有名词、作品编号与型号（Op.、BWV、K.、Hob.、D.、No. 等）、阿拉伯数字一律原样保留，不要改写成汉字数字；必要的原文缩写可保留。\n\
+4. 版本信息要保留并中文化：Live→现场版，Remastered/Remaster→重制版，Deluxe Edition→豪华版，Acoustic→不插电版，Instrumental→伴奏版，Demo→小样，Remix→混音版，Bonus Track→附赠曲；括号等结构保持，不得把不同版本合并成同一个名字。\n\
+5. 原文里已有的中文部分一字不改，只翻译外文部分。乐队、厂牌、项目名的标点等识别特征尽量保留。\n\
+6. 纯缩写、字母组合或公认不翻译的名称（如 U2、AC/DC、ABBA、M83）可原样返回原文。\n\
+7. 拿不准译名、疑似乱码或无法辨认时，sure 写 false，不要猜测。\n\
+输入是 JSON 数组，每项有 i（序号）、type（曲名/艺人/专辑）、text（原文），可能附带 artist、album、composer、classical、glossary（已定译名，必须沿用）作为参考。\n\
+只输出一个 JSON 对象，不要任何解释：{\"items\":[{\"i\":0,\"zh\":\"中文名\",\"sure\":true}]}，每个输入项对应一项。";
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub kind: String,
+    pub text: String,
+    pub class: Class,
+    pub context: Map<String, Value>,
+}
+
+fn user_prompt(items: &[Item]) -> String {
+    let rows: Vec<Value> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let mut o = Map::new();
+            o.insert("i".into(), json!(i));
+            o.insert("type".into(), json!(kind_label(&it.kind)));
+            o.insert("text".into(), json!(it.text));
+            for (k, v) in &it.context {
+                o.insert(k.clone(), v.clone());
+            }
+            Value::Object(o)
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_default()
+}
+
+static JSON_BLOCK: LazyLock<Regex> = LazyLock::new(|| rx(r"\{[\s\S]*\}"));
+
+/// The dictionary entries for one AI reply; items the reply misses come back as failed.
+pub fn read_reply(items: &[Item], reply: &str) -> Vec<Entry> {
+    let mut got: HashMap<usize, (String, bool)> = HashMap::new();
+    if let Some(m) = JSON_BLOCK.find(reply.trim()) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(m.as_str()) {
+            for row in util::as_arr(parsed.get("items")) {
+                let i = util::py_int(row.get("i").unwrap_or(&json!(-1)), -1);
+                if i >= 0 && (i as usize) < items.len() {
+                    let sure = row.get("sure").map(util::truthy).unwrap_or(true);
+                    got.insert(i as usize, (util::st(row, "zh"), sure));
+                }
+            }
+        }
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| match got.get(&i) {
+            None => Entry { value: String::new(), status: "failed".into(), reason: "AI 回复缺少此项".into(), attempts: 1 },
+            Some((zh, false)) => Entry { value: zh.clone(), status: "review".into(), reason: "AI 不确定译名".into(), attempts: 1 },
+            Some((zh, true)) if zh.trim() == it.text => Entry { value: it.text.clone(), status: "keep".into(), reason: "保留原文".into(), attempts: 1 },
+            Some((zh, true)) => match reject_reason(&it.text, it.class, zh) {
+                Some(r) => Entry { value: zh.trim().to_string(), status: "review".into(), reason: r, attempts: 1 },
+                None => Entry { value: zh.trim().to_string(), status: "ok".into(), reason: String::new(), attempts: 1 },
+            },
+        })
+        .collect()
+}
+
+// ─── Job runner ─────────────────────────────────────────────────────────────────────────────
+
+/// Sends (system, user) to a chat model and returns its text.
+pub type Translate = Arc<dyn Fn(&str, &str) -> ApiResult<String> + Send + Sync>;
+
+pub struct ZhNames {
+    store: Arc<Store>,
+    logs: Arc<AdminLog>,
+    ai: Option<Arc<Ai>>,
+    translate: Translate,
+    pace: Duration,
+    running: AtomicBool,
+    stop: AtomicBool,
+    live: Mutex<Value>,
+}
+
+static ARTIST_SPLIT: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\s*(?:,|，|&|＆|~|;|；|、|/|\bfeat\.?|\bft\.|\bwith\b|\band\b|\bx\b)\s*"));
+static VERSION_HINT: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\b(?:live|remaster(?:ed)?|deluxe|acoustic|demo|instrumental|anniversary|expanded)\b"));
+static ROCK: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)rock|摇滚|post|后摇"));
+
+impl ZhNames {
+    pub fn new(store: Arc<Store>, logs: Arc<AdminLog>, ai: Arc<Ai>) -> Arc<Self> {
+        let caller = ai.clone();
+        let translate: Translate = Arc::new(move |system: &str, user: &str| {
+            let r = caller.complete(&json!({
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "temperature": 0.1, "max_tokens": 4096, "keepLanguage": true,
+            }))?;
+            Ok(util::s(&r, "content"))
+        });
+        Self::with_translator(store, logs, Some(ai), translate, Duration::from_millis(1200))
+    }
+
+    pub fn with_translator(store: Arc<Store>, logs: Arc<AdminLog>, ai: Option<Arc<Ai>>, translate: Translate, pace: Duration) -> Arc<Self> {
+        {
+            let db = store.db();
+            let _ = db.execute_batch(SCHEMA);
+            // A job cut off by a restart continues only when an admin resumes it.
+            let _ = db.execute(
+                "UPDATE zh_name_jobs SET status = 'paused', error = '服务重启中断，可继续执行', updated_at = ? WHERE status = 'running'",
+                [util::now_secs()],
+            );
+        }
+        Arc::new(Self { store, logs, ai, translate, pace, running: AtomicBool::new(false), stop: AtomicBool::new(false), live: Mutex::new(json!({})) })
+    }
+
+    fn rows(&self) -> Vec<(i64, Map<String, Value>)> {
+        let db = self.store.read_db();
+        db.prepare("SELECT id, meta_json FROM source_tracks ORDER BY id")
+            .and_then(|mut st| {
+                st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .map(|it| it.flatten().map(|(id, mj)| (id, util::parse_json_or(&mj, json!({})).as_object().cloned().unwrap_or_default())).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    fn service(&self) -> Value {
+        let cfg = self.ai.as_ref().map(|a| a.handle_config(&json!({}))).unwrap_or_else(|| json!({"configured": true, "provider": "test", "model": "test"}));
+        let endpoint = util::s(&cfg, "endpoint");
+        let host = endpoint.split("://").nth(1).unwrap_or(&endpoint).split('/').next().unwrap_or("").to_string();
+        let model = util::s(&cfg, "model");
+        json!({
+            "configured": util::b(&cfg, "configured"),
+            "provider": util::s(&cfg, "provider"),
+            "host": if host.is_empty() && util::s(&cfg, "provider") == "managed" { "托管网关（服务器环境变量配置）".to_string() } else { host },
+            "model": model,
+        })
+    }
+
+    /// Names (by dictionary) the tracks need and that have no decision yet, with context for the prompt.
+    fn collect_pending(&self, rows: &[(i64, Map<String, Value>)], dict: &Dict) -> Vec<Item> {
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut items = Vec::new();
+        for (_, meta) in rows {
+            for f in FIELDS {
+                let v = meta.get(f).map(util::py_str).unwrap_or_default().trim().to_string();
+                let class = classify(&v);
+                if !matches!(class, Class::Foreign | Class::Mixed) {
+                    continue;
+                }
+                let key = (kind_of(f).to_string(), v.clone());
+                if !pending(dict.get(&key)) || !seen.insert(key.clone()) {
+                    continue;
+                }
+                let mut context = Map::new();
+                let g = |k: &str| meta.get(k).map(util::py_str).unwrap_or_default().trim().to_string();
+                match key.0.as_str() {
+                    "title" => {
+                        context.insert("artist".into(), json!(g("artist")));
+                        context.insert("album".into(), json!(g("album")));
+                    }
+                    "album" => {
+                        context.insert("artist".into(), json!(util::or(g("albumArtist"), &g("artist"))));
+                    }
+                    _ => {
+                        context.insert("album".into(), json!(g("album")));
+                    }
+                }
+                if !g("composer").is_empty() {
+                    context.insert("composer".into(), json!(g("composer")));
+                }
+                if meta.get("classical").map(util::truthy).unwrap_or(false) {
+                    context.insert("classical".into(), json!(true));
+                }
+                context.retain(|_, v| v.as_str().map(|s| !s.is_empty()).unwrap_or(true));
+                items.push(Item { kind: key.0, text: v, class, context });
+            }
+        }
+        // Single artists first, then combined artist credits, albums and titles, so the later
+        // requests can be given the names already decided.
+        let rank = |it: &Item| match it.kind.as_str() {
+            "artist" if ARTIST_SPLIT.split(&it.text).count() <= 1 => 0,
+            "artist" => 1,
+            "album" => 2,
+            _ => 3,
+        };
+        items.sort_by_key(rank);
+        items
+    }
+
+    /// Decided artist names that appear in an item, so translations stay consistent.
+    fn glossary(item: &Item, dict: &Dict) -> Map<String, Value> {
+        let mut out = Map::new();
+        let mut names: Vec<String> = Vec::new();
+        if item.kind == "artist" {
+            names.extend(ARTIST_SPLIT.split(&item.text).map(|s| s.trim().to_string()));
+        }
+        if let Some(a) = item.context.get("artist").and_then(Value::as_str) {
+            names.push(a.trim().to_string());
+            names.extend(ARTIST_SPLIT.split(a).map(|s| s.trim().to_string()));
+        }
+        for n in names {
+            if n.is_empty() || n == item.text {
+                continue;
+            }
+            if let Some(e) = dict.get(&("artist".to_string(), n.clone())).filter(|e| e.status == "ok") {
+                out.insert(n, json!(e.value));
+            }
+        }
+        out
+    }
+
+    fn translate_batch(&self, items: &[Item], dict: &Dict) -> Result<Vec<Entry>, String> {
+        let with_glossary: Vec<Item> = items
+            .iter()
+            .map(|it| {
+                let mut it = it.clone();
+                let g = Self::glossary(&it, dict);
+                if !g.is_empty() {
+                    it.context.insert("glossary".into(), Value::Object(g));
+                }
+                it
+            })
+            .collect();
+        let reply = (self.translate)(SYSTEM_PROMPT, &user_prompt(&with_glossary)).map_err(|e| e.message)?;
+        if !JSON_BLOCK.is_match(&reply) {
+            return Err("AI 回复不是 JSON".into());
+        }
+        Ok(read_reply(items, &reply))
+    }
+
+    // ── Preview ──
+
+    pub fn preview(&self, body: &Value) -> ApiResult<Value> {
+        let rows = self.rows();
+        let dict = { let db = self.store.read_db(); load_dict(&db) };
+        let mut field_counts: Map<String, Value> = Map::new();
+        let mut tracks_needing = 0usize;
+        let mut garbled_tracks = 0usize;
+        for f in FIELDS {
+            let mut m = Map::new();
+            for c in [Class::Empty, Class::NoLetters, Class::Chinese, Class::Foreign, Class::Mixed, Class::Garbled] {
+                m.insert(c.label().into(), json!(0));
+            }
+            field_counts.insert(f.into(), Value::Object(m));
+        }
+        let mut samples: HashMap<&'static str, Vec<Value>> = HashMap::new();
+        for (id, meta) in &rows {
+            let mut classes = Vec::new();
+            for f in FIELDS {
+                let v = meta.get(f).map(util::py_str).unwrap_or_default();
+                let c = classify(&v);
+                if let Some(n) = field_counts.get_mut(f).and_then(|m| m.get_mut(c.label())) {
+                    *n = json!(n.as_i64().unwrap_or(0) + 1);
+                }
+                classes.push((f, v.trim().to_string(), c));
+            }
+            let needs = classes.iter().any(|(_, _, c)| c.needs_work());
+            if needs {
+                tracks_needing += 1;
+            }
+            if classes.iter().any(|(_, _, c)| *c == Class::Garbled) {
+                garbled_tracks += 1;
+            }
+            let genre = meta.get("genre").map(util::py_str).unwrap_or_default();
+            let classical = meta.get("classical").map(util::truthy).unwrap_or(false) || !meta.get("composer").map(util::py_str).unwrap_or_default().is_empty();
+            let mut cats: Vec<&'static str> = Vec::new();
+            if !needs && classes.iter().any(|(_, _, c)| *c == Class::Chinese) {
+                cats.push("chinese");
+            }
+            if needs && ROCK.is_match(&genre) {
+                cats.push("rock");
+            }
+            if classes.iter().any(|(_, v, _)| v.chars().any(is_kana_or_hangul)) {
+                cats.push("japaneseKorean");
+            }
+            if needs && classical {
+                cats.push("classical");
+            }
+            if classes.iter().any(|(_, v, c)| c.needs_work() && VERSION_HINT.is_match(v)) {
+                cats.push("version");
+            }
+            if classes.iter().any(|(_, _, c)| *c == Class::Mixed) {
+                cats.push("mixed");
+            }
+            if classes.iter().any(|(_, _, c)| *c == Class::Garbled) {
+                cats.push("garbled");
+            }
+            for cat in cats {
+                let list = samples.entry(cat).or_default();
+                if list.len() < 3 {
+                    let mut fields = Map::new();
+                    for (f, v, c) in &classes {
+                        let current = dict.get(&(kind_of(f).to_string(), v.clone()));
+                        fields.insert((*f).into(), json!({
+                            "value": v, "class": c.label(),
+                            "decided": current.map(|e| json!({"value": e.value, "status": e.status, "reason": e.reason})).unwrap_or(Value::Null),
+                        }));
+                    }
+                    list.push(json!({"id": id, "genre": genre, "classical": classical, "fields": fields}));
+                }
+            }
+        }
+        let pending_items = self.collect_pending(&rows, &dict);
+        let mut unique: Map<String, Value> = Map::new();
+        for k in ["artist", "album", "title"] {
+            unique.insert(k.into(), json!(pending_items.iter().filter(|i| i.kind == k).count()));
+        }
+        let estimate = estimate(&pending_items, &util::s(&self.service(), "model"), self.pace);
+
+        // Optional: ask the AI about the sample names only, without saving anything.
+        let mut proposals: Vec<Value> = Vec::new();
+        if util::b(body, "translate") {
+            let wanted: HashSet<(String, String)> = samples
+                .values()
+                .flatten()
+                .flat_map(|s| FIELDS.iter().map(move |f| (kind_of(f).to_string(), util::s(&s["fields"][*f], "value"))))
+                .collect();
+            let items: Vec<Item> = pending_items.iter().filter(|i| wanted.contains(&(i.kind.clone(), i.text.clone()))).take(60).cloned().collect();
+            for chunk in items.chunks(BATCH) {
+                match self.translate_batch(chunk, &dict) {
+                    Ok(entries) => {
+                        for (it, e) in chunk.iter().zip(entries) {
+                            proposals.push(json!({"kind": it.kind, "original": it.text, "value": e.value, "status": e.status, "reason": e.reason}));
+                        }
+                    }
+                    Err(e) => return util::fail(502, format!("样例翻译失败：{e}")),
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "totalTracks": rows.len(),
+            "tracksNeedingWork": tracks_needing,
+            "tracksWithGarbled": garbled_tracks,
+            "fields": field_counts,
+            "pendingNames": unique,
+            "pendingNamesTotal": pending_items.len(),
+            "dictionarySize": dict.len(),
+            "service": self.service(),
+            "outbound": "仅发送待翻译的曲名、艺人名、专辑名原文，以及同曲的艺人/专辑/作曲家名称和是否古典的标记作为参考；不发送文件路径、文件名、用户、令牌或音频内容。",
+            "estimate": estimate,
+            "samples": samples,
+            "proposals": proposals,
+            "job": self.status(&json!({}))["job"].clone(),
+        }))
+    }
+
+    // ── Job control ──
+
+    fn job_row(&self, id: &str) -> Option<Value> {
+        let db = self.store.read_db();
+        db.query_row(
+            "SELECT id, status, phase, actor, created_at, updated_at, finished_at, stats_json, error FROM zh_name_jobs WHERE id = ?",
+            [id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?, "phase": r.get::<_, String>(2)?,
+                    "actor": r.get::<_, String>(3)?, "createdAt": r.get::<_, i64>(4)?, "updatedAt": r.get::<_, i64>(5)?,
+                    "finishedAt": r.get::<_, i64>(6)?, "stats": util::parse_json_or(&r.get::<_, String>(7)?, json!({})),
+                    "error": r.get::<_, String>(8)?,
+                }))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    fn latest_job_id(&self) -> Option<String> {
+        let db = self.store.read_db();
+        db.query_row("SELECT id FROM zh_name_jobs ORDER BY created_at DESC, rowid DESC LIMIT 1", [], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn status(&self, body: &Value) -> Value {
+        let id = util::or(util::s(body, "jobId"), &self.latest_job_id().unwrap_or_default());
+        let mut job = if id.is_empty() { Value::Null } else { self.job_row(&id).unwrap_or(Value::Null) };
+        if let Some(o) = job.as_object_mut() {
+            if util::s(&self.live.lock(), "id") == id {
+                if let Some(live) = self.live.lock().get("stats") {
+                    o.insert("stats".into(), live.clone());
+                }
+            }
+        }
+        json!({"ok": true, "running": self.running.load(Ordering::SeqCst), "job": job})
+    }
+
+    pub fn jobs(&self) -> Value {
+        let db = self.store.read_db();
+        let ids: Vec<String> = db
+            .prepare("SELECT id FROM zh_name_jobs ORDER BY created_at DESC, rowid DESC LIMIT 20")
+            .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        drop(db);
+        json!({"ok": true, "jobs": ids.iter().filter_map(|i| self.job_row(i)).collect::<Vec<_>>()})
+    }
+
+    fn save_job(&self, id: &str, status: &str, phase: &str, stats: &Value, error: &str) {
+        let now = util::now_secs();
+        let finished = if ["completed", "cancelled"].contains(&status) { now } else { 0 };
+        let _ = self.store.db().execute(
+            "UPDATE zh_name_jobs SET status = ?, phase = ?, stats_json = ?, error = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+            params![status, phase, util::to_json(stats), error, now, finished, id],
+        );
+        *self.live.lock() = json!({"id": id, "stats": stats});
+    }
+
+    /// Starts a new job, or resumes the latest unfinished one. `confirm` must be true: the
+    /// admin has seen the preview (service, outbound data, cost) first.
+    pub fn start(self: &Arc<Self>, body: &Value, actor: &str) -> ApiResult<Value> {
+        if !util::b(body, "confirm") {
+            return util::fail(400, "请先查看预览（服务、出站数据与预计费用），再确认启动");
+        }
+        if !self.service()["configured"].as_bool().unwrap_or(false) {
+            return util::fail(503, "AI 大模型尚未配置，无法启动名称中文化任务");
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return Ok(json!({"ok": true, "alreadyRunning": true, "job": self.status(&json!({}))["job"]}));
+        }
+        self.stop.store(false, Ordering::SeqCst);
+        let resume = self.latest_job_id().and_then(|id| self.job_row(&id)).filter(|j| util::s(j, "status") == "paused" && !util::b(body, "fresh"));
+        let id = match &resume {
+            Some(j) => util::s(j, "id"),
+            None => {
+                let id = format!("zh-{}-{}", util::now_secs(), util::token_hex(3));
+                let rows = self.rows();
+                let mut db = self.store.db();
+                let tx = db.transaction()?;
+                // Names that failed in an earlier job get fresh attempts.
+                tx.execute("UPDATE zh_name_dict SET attempts = 0 WHERE status = 'failed'", [])?;
+                tx.execute(
+                    "UPDATE zh_name_jobs SET status = 'cancelled', error = '已被新任务取代', finished_at = ? WHERE status = 'paused'",
+                    [util::now_secs()],
+                )?;
+                let now = util::now_secs();
+                tx.execute(
+                    "INSERT INTO zh_name_jobs (id, status, phase, actor, created_at, updated_at) VALUES (?, 'running', 'snapshot', ?, ?, ?)",
+                    params![id, actor, now, now],
+                )?;
+                {
+                    let mut ins = tx.prepare("INSERT OR IGNORE INTO zh_name_job_tracks (job_id, track_id) VALUES (?, ?)")?;
+                    for (tid, meta) in &rows {
+                        if FIELDS.iter().any(|f| classify(&meta.get(*f).map(util::py_str).unwrap_or_default()).needs_work()) {
+                            ins.execute(params![id, tid])?;
+                        }
+                    }
+                }
+                tx.commit()?;
+                id
+            }
+        };
+        if resume.is_some() {
+            let _ = self.store.db().execute("UPDATE zh_name_jobs SET status = 'running', error = '', updated_at = ? WHERE id = ?", params![util::now_secs(), id]);
+        }
+        self.logs.add("INFO", "library", &format!("{}名称中文化任务 {id}", if resume.is_some() { "继续" } else { "启动" }), actor);
+        let me = self.clone();
+        let job = id.clone();
+        let actor = actor.to_string();
+        let spawned = std::thread::Builder::new().name("zh-names".into()).spawn(move || {
+            me.run(&job, &actor);
+            me.running.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.running.store(false, Ordering::SeqCst);
+            return util::fail(500, "无法启动后台任务");
+        }
+        Ok(json!({"ok": true, "resumed": resume.is_some(), "job": self.job_row(&id)}))
+    }
+
+    pub fn pause(&self) -> Value {
+        self.stop.store(true, Ordering::SeqCst);
+        json!({"ok": true, "stopping": self.running.load(Ordering::SeqCst)})
+    }
+
+    /// Ends a paused job for good; its changes stay (use rollback to undo them).
+    pub fn cancel(&self, body: &Value) -> ApiResult<Value> {
+        if self.running.load(Ordering::SeqCst) {
+            return util::fail(409, "任务运行中，请先暂停");
+        }
+        let id = util::or(util::s(body, "jobId"), &self.latest_job_id().unwrap_or_default());
+        let n = self.store.db().execute(
+            "UPDATE zh_name_jobs SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ? AND status = 'paused'",
+            params![util::now_secs(), util::now_secs(), id],
+        )?;
+        Ok(json!({"ok": n > 0, "jobId": id}))
+    }
+
+    fn snapshot_rows(&self, job: &str, only_open: bool) -> Vec<(i64, Map<String, Value>)> {
+        let db = self.store.read_db();
+        let sql = format!(
+            "SELECT t.id, t.meta_json FROM zh_name_job_tracks j JOIN source_tracks t ON t.id = j.track_id WHERE j.job_id = ?{} ORDER BY t.id",
+            if only_open { " AND j.outcome = ''" } else { "" }
+        );
+        db.prepare(&sql)
+            .and_then(|mut st| {
+                st.query_map([job], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .map(|it| it.flatten().map(|(id, mj)| (id, util::parse_json_or(&mj, json!({})).as_object().cloned().unwrap_or_default())).collect())
+            })
+            .unwrap_or_default()
+    }
+
+    fn run(&self, job: &str, actor: &str) {
+        let mut stats = self.job_row(job).map(|j| j["stats"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let total: i64 = self.store.read_db().query_row("SELECT COUNT(*) FROM zh_name_job_tracks WHERE job_id = ?", [job], |r| r.get(0)).unwrap_or(0);
+        stats["total"] = json!(total);
+        for k in ["aiRequests", "aiErrors", "namesTranslated", "namesKept", "namesReview", "namesFailed"] {
+            if stats.get(k).is_none() {
+                stats[k] = json!(0);
+            }
+        }
+        self.count_outcomes(job, &mut stats);
+        let bump = |stats: &mut Value, k: &str, n: i64| stats[k] = json!(stats[k].as_i64().unwrap_or(0) + n);
+
+        // Phase 2: translate the names the snapshot needs.
+        self.save_job(job, "running", "translate", &stats, "");
+        let mut consecutive = 0usize;
+        for _round in 0..MAX_ATTEMPTS {
+            let rows = self.snapshot_rows(job, true);
+            let mut dict = { let db = self.store.read_db(); load_dict(&db) };
+            let items = self.collect_pending(&rows, &dict);
+            stats["namesPending"] = json!(items.len());
+            if items.is_empty() {
+                break;
+            }
+            for chunk in items.chunks(BATCH) {
+                if self.stop.load(Ordering::SeqCst) {
+                    self.save_job(job, "paused", "translate", &stats, "已暂停");
+                    self.logs.add("INFO", "library", &format!("名称中文化任务 {job} 已暂停（翻译阶段）"), actor);
+                    return;
+                }
+                bump(&mut stats, "aiRequests", 1);
+                let result = self.translate_batch(chunk, &dict);
+                let db = self.store.db();
+                match result {
+                    Ok(entries) => {
+                        consecutive = 0;
+                        for (it, mut e) in chunk.iter().zip(entries) {
+                            let before = dict.get(&(it.kind.clone(), it.text.clone())).map(|e| e.attempts).unwrap_or(0);
+                            e.attempts += before;
+                            let k = match e.status.as_str() {
+                                "ok" => "namesTranslated",
+                                "keep" => "namesKept",
+                                "review" => "namesReview",
+                                _ => "namesFailed",
+                            };
+                            bump(&mut stats, k, 1);
+                            save_entry(&db, &it.kind, &it.text, &e, "ai", job);
+                            dict.insert((it.kind.clone(), it.text.clone()), e);
+                        }
+                    }
+                    Err(err) => {
+                        consecutive += 1;
+                        bump(&mut stats, "aiErrors", 1);
+                        stats["lastError"] = json!(util::clip(&err, 200));
+                        for it in chunk {
+                            let before = dict.get(&(it.kind.clone(), it.text.clone())).map(|e| e.attempts).unwrap_or(0);
+                            let e = Entry { value: String::new(), status: "failed".into(), reason: util::clip(&err, 200), attempts: before + 1 };
+                            save_entry(&db, &it.kind, &it.text, &e, "ai", job);
+                            dict.insert((it.kind.clone(), it.text.clone()), e);
+                        }
+                    }
+                }
+                drop(db);
+                stats["namesPending"] = json!(stats["namesPending"].as_i64().unwrap_or(0) - chunk.len() as i64);
+                self.save_job(job, "running", "translate", &stats, "");
+                if consecutive >= MAX_CONSECUTIVE_ERRORS {
+                    let msg = format!("AI 服务连续 {consecutive} 次请求失败，任务已自动暂停：{}", util::s(&stats, "lastError"));
+                    self.save_job(job, "paused", "translate", &stats, &msg);
+                    self.logs.add("WARN", "library", &format!("名称中文化任务 {job}：{msg}"), actor);
+                    return;
+                }
+                std::thread::sleep(self.pace);
+            }
+        }
+
+        // Phase 3: write the names back, track by track.
+        self.save_job(job, "running", "apply", &stats, "");
+        let dict = { let db = self.store.read_db(); load_dict(&db) };
+        let open = self.snapshot_rows(job, true);
+        let mut since_sync = 0usize;
+        for chunk in open.chunks(APPLY_CHUNK) {
+            if self.stop.load(Ordering::SeqCst) {
+                self.store.sync_mirror_from_db();
+                self.count_outcomes(job, &mut stats);
+                self.save_job(job, "paused", "apply", &stats, "已暂停");
+                return;
+            }
+            // A storage scan rewrites whole sources: let it finish first.
+            while self.store.scan_snapshot().get("active") == Some(&json!(true)) && !self.stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
+            if let Err(e) = self.apply_tracks(job, &ids, &dict) {
+                stats["lastError"] = json!(format!("写回失败：{}", e.message));
+            }
+            since_sync += chunk.len();
+            if since_sync >= MIRROR_EVERY {
+                self.store.sync_mirror_from_db();
+                since_sync = 0;
+            }
+            self.count_outcomes(job, &mut stats);
+            self.save_job(job, "running", "apply", &stats, "");
+        }
+        self.store.sync_mirror_from_db();
+        self.count_outcomes(job, &mut stats);
+        self.save_job(job, "completed", "done", &stats, "");
+        self.logs.add(
+            "INFO",
+            "library",
+            &format!(
+                "名称中文化任务 {job} 完成：共 {} 首，成功 {}，跳过 {}，待复核 {}，失败 {}，改动字段 {}",
+                stats["total"], stats["succeeded"], stats["skipped"], stats["review"], stats["failed"], stats["fieldsChanged"]
+            ),
+            actor,
+        );
+    }
+
+    /// Writes the planned names of these tracks (reading each track's current values again).
+    fn apply_tracks(&self, job: &str, ids: &[i64], dict: &Dict) -> ApiResult<()> {
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        let now = util::now_secs();
+        for tid in ids {
+            let mj: Option<String> = tx.query_row("SELECT meta_json FROM source_tracks WHERE id = ?", [tid], |r| r.get(0)).optional()?;
+            let Some(mj) = mj else {
+                tx.execute("UPDATE zh_name_job_tracks SET outcome = 'skipped', detail = '曲目已不在曲库' WHERE job_id = ? AND track_id = ?", params![job, tid])?;
+                continue;
+            };
+            let mut meta = util::parse_json_or(&mj, json!({})).as_object().cloned().unwrap_or_default();
+            let plan = plan_track(&meta, dict);
+            for (field, original, value) in &plan.changes {
+                meta.insert(field.clone(), json!(value));
+                tx.execute(
+                    "INSERT INTO zh_name_changes (track_id, field, original, value, job_id, applied_at, rolled_back_at) VALUES (?, ?, ?, ?, ?, ?, 0)
+                     ON CONFLICT(track_id, field) DO UPDATE SET original = excluded.original, value = excluded.value,
+                     job_id = excluded.job_id, applied_at = excluded.applied_at, rolled_back_at = 0",
+                    params![tid, field, original, value, job, now],
+                )?;
+            }
+            if !plan.changes.is_empty() {
+                tx.execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", params![util::to_json(&Value::Object(meta)), tid])?;
+            }
+            let detail: Vec<String> = plan
+                .failed
+                .iter()
+                .map(|(f, r)| format!("{f}: 失败 {r}"))
+                .chain(plan.review.iter().map(|(f, r)| format!("{f}: 待复核 {r}")))
+                .collect();
+            tx.execute(
+                "UPDATE zh_name_job_tracks SET outcome = ?, detail = ? WHERE job_id = ? AND track_id = ?",
+                params![plan.outcome(), format!("{}|{}", plan.changes.len(), detail.join("；")), job, tid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn count_outcomes(&self, job: &str, stats: &mut Value) {
+        let db = self.store.read_db();
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        let mut fields = 0i64;
+        if let Ok(mut st) = db.prepare("SELECT outcome, detail FROM zh_name_job_tracks WHERE job_id = ?") {
+            if let Ok(it) = st.query_map([job], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (o, d) in it.flatten() {
+                    *counts.entry(o).or_default() += 1;
+                    fields += d.split('|').next().and_then(|n| n.parse::<i64>().ok()).unwrap_or(0);
+                }
+            }
+        }
+        let done: i64 = counts.iter().filter(|(k, _)| !k.is_empty()).map(|(_, v)| *v).sum();
+        stats["processed"] = json!(done);
+        for k in ["succeeded", "skipped", "review", "failed"] {
+            stats[k] = json!(counts.get(k).copied().unwrap_or(0));
+        }
+        stats["fieldsChanged"] = json!(fields);
+    }
+
+    // ── Review list, manual decisions, rollback ──
+
+    /// Names awaiting review or that failed, with how many tracks use them.
+    pub fn issues(&self, body: &Value) -> Value {
+        let status = util::or(util::s(body, "status"), "review");
+        let statuses: Vec<&str> = if status == "all" { vec!["review", "failed"] } else { vec![status.as_str()] };
+        let limit = util::i(body, "limit", 200).clamp(1, 2000) as usize;
+        let rows = self.rows();
+        let mut uses: HashMap<(String, String), Vec<i64>> = HashMap::new();
+        let mut garbled: Vec<Value> = Vec::new();
+        for (id, meta) in &rows {
+            for f in FIELDS {
+                let v = meta.get(f).map(util::py_str).unwrap_or_default().trim().to_string();
+                let c = classify(&v);
+                if c == Class::Garbled && statuses.contains(&"review") && garbled.len() < limit {
+                    garbled.push(json!({"kind": kind_of(f), "field": f, "original": v, "status": "review", "reason": "疑似乱码", "value": "", "tracks": 1, "trackIds": [id]}));
+                }
+                if matches!(c, Class::Foreign | Class::Mixed) {
+                    uses.entry((kind_of(f).to_string(), v)).or_default().push(*id);
+                }
+            }
+        }
+        let dict = { let db = self.store.read_db(); load_dict(&db) };
+        let mut items: Vec<Value> = dict
+            .iter()
+            .filter(|(_, e)| statuses.contains(&e.status.as_str()))
+            .filter_map(|((kind, original), e)| {
+                let ids = uses.get(&(kind.clone(), original.clone()))?;
+                Some(json!({
+                    "kind": kind, "original": original, "status": e.status, "reason": e.reason, "value": e.value,
+                    "attempts": e.attempts, "tracks": ids.len(), "trackIds": ids.iter().take(20).collect::<Vec<_>>(),
+                }))
+            })
+            .collect();
+        items.sort_by(|a, b| util::i(b, "tracks", 0).cmp(&util::i(a, "tracks", 0)).then_with(|| util::s(a, "original").cmp(&util::s(b, "original"))));
+        let total = items.len() + garbled.len();
+        items.truncate(limit);
+        json!({"ok": true, "status": status, "total": total, "items": items, "garbled": garbled})
+    }
+
+    /// An admin's decision for a name: use `value` (or keep the original when `keep`). Applied
+    /// to the tracks by the next run.
+    pub fn resolve(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        let kind = util::st(body, "kind");
+        let original = util::st(body, "original");
+        if !["title", "artist", "album"].contains(&kind.as_str()) || original.is_empty() {
+            return util::fail(400, "请指定名称类别与原文");
+        }
+        let (status, value) = if util::b(body, "keep") {
+            ("keep", original.clone())
+        } else {
+            let v = util::clip(util::st(body, "value").trim(), 300);
+            if v.is_empty() {
+                return util::fail(400, "请填写中文名称");
+            }
+            ("ok", v)
+        };
+        let e = Entry { value: value.clone(), status: status.into(), reason: format!("人工确认（{actor}）"), attempts: 0 };
+        save_entry(&self.store.db(), &kind, &original, &e, "manual", "");
+        self.logs.add("INFO", "library", &format!("名称中文化：人工确认{} 「{original}」→「{value}」", kind_label(&kind)), actor);
+        Ok(json!({"ok": true, "kind": kind, "original": original, "value": value, "status": status}))
+    }
+
+    /// Restores the original value of every field a job changed, unless the field was edited
+    /// since (then it is left alone and counted as a conflict). Only the four name fields.
+    pub fn rollback(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        if !util::b(body, "confirm") {
+            return util::fail(400, "请确认回滚");
+        }
+        if self.running.load(Ordering::SeqCst) {
+            return util::fail(409, "任务运行中，请先暂停再回滚");
+        }
+        let job = util::st(body, "jobId");
+        if job.is_empty() || self.job_row(&job).is_none() {
+            return util::fail(404, "找不到该任务");
+        }
+        let (restored, conflicts, tracks) = {
+            let mut db = self.store.db();
+            let tx = db.transaction()?;
+            let changes: Vec<(i64, String, String, String)> = tx
+                .prepare("SELECT track_id, field, original, value FROM zh_name_changes WHERE job_id = ? AND rolled_back_at = 0 ORDER BY track_id")?
+                .query_map([&job], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .flatten()
+                .collect();
+            let mut by_track: HashMap<i64, Vec<(String, String, String)>> = HashMap::new();
+            for (t, f, o, v) in changes {
+                by_track.entry(t).or_default().push((f, o, v));
+            }
+            let (mut restored, mut conflicts) = (0i64, 0i64);
+            let now = util::now_secs();
+            for (tid, fields) in &by_track {
+                let mj: Option<String> = tx.query_row("SELECT meta_json FROM source_tracks WHERE id = ?", [tid], |r| r.get(0)).optional()?;
+                let mut meta = mj.map(|m| util::parse_json_or(&m, json!({})).as_object().cloned().unwrap_or_default());
+                let mut changed = false;
+                for (f, original, value) in fields {
+                    if let Some(m) = meta.as_mut() {
+                        if m.get(f).map(util::py_str).unwrap_or_default().trim() == value {
+                            m.insert(f.clone(), json!(original));
+                            changed = true;
+                            restored += 1;
+                        } else {
+                            conflicts += 1;
+                        }
+                    }
+                    tx.execute("UPDATE zh_name_changes SET rolled_back_at = ? WHERE track_id = ? AND field = ?", params![now, tid, f])?;
+                }
+                if changed {
+                    tx.execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", params![util::to_json(&Value::Object(meta.unwrap())), tid])?;
+                }
+            }
+            tx.commit()?;
+            (restored, conflicts, by_track.len())
+        };
+        self.store.sync_mirror_from_db();
+        self.logs.add("WARN", "library", &format!("回滚名称中文化任务 {job}：恢复 {restored} 个字段（{tracks} 首），{conflicts} 个字段已被修改而保留"), actor);
+        Ok(json!({"ok": true, "jobId": job, "tracks": tracks, "restored": restored, "conflicts": conflicts}))
+    }
+}
+
+/// Requests, tokens, time and (for DeepSeek) money for translating these names.
+fn estimate(items: &[Item], model: &str, pace: Duration) -> Value {
+    let requests = items.len().div_ceil(BATCH);
+    let tokens = |s: &str| s.chars().map(|c| if c.is_ascii() { 0.3 } else { 1.0 }).sum::<f64>();
+    let system = tokens(SYSTEM_PROMPT);
+    let mut input = system * requests as f64;
+    let mut output = 0.0;
+    for it in items {
+        let ctx: f64 = it.context.values().map(|v| tokens(&util::py_str(v))).sum();
+        input += 18.0 + tokens(&it.text) + ctx;
+        output += 14.0 + tokens(&it.text) * 0.9;
+    }
+    let (input, output) = (input.ceil() as i64, output.ceil() as i64);
+    // Seconds: about 20 s per request for the model to answer, plus the pause between requests.
+    let seconds = requests as f64 * (20.0 + pace.as_secs_f64());
+    let lower = model.to_lowercase();
+    let cost = if lower.contains("deepseek") {
+        let yuan = input as f64 / 1e6 * 2.0 + output as f64 / 1e6 * 8.0;
+        json!({"currency": "CNY", "amount": (yuan * 100.0).ceil() / 100.0, "basis": "按 DeepSeek 标准价（输入 ¥2 / 输出 ¥8 每百万 tokens）估算，实际以服务商账单为准"})
+    } else {
+        json!({"currency": "", "amount": Value::Null, "basis": "未知该模型单价，请按服务商价格与上面的 tokens 估算"})
+    };
+    json!({
+        "requests": requests, "namesPerRequest": BATCH, "inputTokens": input, "outputTokens": output,
+        "minutes": (seconds / 60.0).ceil() as i64, "rate": format!("串行，单并发，每次请求后间隔 {:.1} 秒", pace.as_secs_f64()),
+        "cost": cost,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_values() {
+        assert_eq!(classify(""), Class::Empty);
+        assert_eq!(classify("1999"), Class::NoLetters);
+        assert_eq!(classify("夜曲"), Class::Chinese);
+        assert_eq!(classify("七里香（Live）"), Class::Mixed);
+        assert_eq!(classify("Explosions in the Sky"), Class::Foreign);
+        assert_eq!(classify("久石譲"), Class::Chinese); // kanji only: cannot tell from Chinese
+        assert_eq!(classify("あいみょん"), Class::Foreign);
+        assert_eq!(classify("坂本龍一 の 音楽"), Class::Foreign);
+        assert_eq!(classify("Sigur Rós"), Class::Foreign);
+        assert_eq!(classify("Ágætis byrjun"), Class::Foreign);
+        assert_eq!(classify("Où est passée l'été"), Class::Foreign);
+        assert_eq!(classify("ÄãºÃ£¬ÊÀ½ç"), Class::Garbled);
+        assert_eq!(classify("BjÃ¶rk"), Class::Garbled);
+        assert_eq!(classify("???"), Class::Garbled);
+        assert_eq!(classify("Don\u{fffd}t"), Class::Garbled);
+    }
+
+    #[test]
+    fn rejects_unsafe_names() {
+        assert_eq!(reject_reason("Hey Jude", Class::Foreign, "嘿 朱迪"), None);
+        assert!(reject_reason("Hey Jude", Class::Foreign, "Hey Jude").is_some());
+        assert!(reject_reason("Yellow (Live)", Class::Foreign, "黄色").unwrap().contains("现场版"));
+        assert_eq!(reject_reason("Yellow (Live)", Class::Foreign, "黄色（现场版）"), None);
+        assert_eq!(reject_reason("Live Forever", Class::Foreign, "永生"), None);
+        assert!(reject_reason("Abbey Road (Remastered 2009)", Class::Foreign, "艾比路（重制版）").unwrap().contains("2009"));
+        assert_eq!(reject_reason("Abbey Road (Remastered 2009)", Class::Foreign, "艾比路（2009 重制版）"), None);
+        assert!(reject_reason("Rumours (Deluxe Edition)", Class::Foreign, "谣言").is_some());
+        assert!(reject_reason("Piano Sonata No. 14, Op. 27", Class::Foreign, "第十四钢琴奏鸣曲").is_some());
+        assert_eq!(reject_reason("Piano Sonata No. 14, Op. 27", Class::Foreign, "第14号钢琴奏鸣曲，Op. 27"), None);
+        assert!(reject_reason("七里香 (Live)", Class::Mixed, "七里香（现场版）").is_none());
+        assert!(reject_reason("七里香 (Live)", Class::Mixed, "七里香味（现场版）").is_none());
+        assert!(reject_reason("七里香 (Live)", Class::Mixed, "七里（现场版）").unwrap().contains("七里香"));
+        assert!(reject_reason("あいみょん", Class::Foreign, "爱缪あ").unwrap().contains("假名"));
+    }
+
+    fn item(kind: &str, text: &str) -> Item {
+        Item { kind: kind.into(), text: text.into(), class: classify(text), context: Map::new() }
+    }
+
+    #[test]
+    fn reads_ai_reply() {
+        let items = vec![item("artist", "Coldplay"), item("artist", "U2"), item("title", "Yellow (Live)"), item("title", "Xyzzy"), item("album", "Lost")];
+        let reply = "好的：{\"items\":[{\"i\":0,\"zh\":\"酷玩乐队\",\"sure\":true},{\"i\":1,\"zh\":\"U2\",\"sure\":true},\
+            {\"i\":2,\"zh\":\"黄色\",\"sure\":true},{\"i\":3,\"zh\":\"某某\",\"sure\":false}]}";
+        let e = read_reply(&items, reply);
+        assert_eq!((e[0].status.as_str(), e[0].value.as_str()), ("ok", "酷玩乐队"));
+        assert_eq!(e[1].status, "keep");
+        assert_eq!(e[2].status, "review");
+        assert_eq!(e[3].status, "review");
+        assert_eq!(e[4].status, "failed");
+    }
+
+    #[test]
+    fn plans_tracks() {
+        let mut dict = Dict::new();
+        let ok = |v: &str| Entry { value: v.into(), status: "ok".into(), reason: String::new(), attempts: 1 };
+        dict.insert(("title".into(), "Yellow".into()), ok("黄色"));
+        dict.insert(("artist".into(), "Coldplay".into()), ok("酷玩乐队"));
+        dict.insert(("album".into(), "Parachutes".into()), Entry { value: "降落伞".into(), status: "review".into(), reason: "AI 不确定译名".into(), attempts: 1 });
+        let meta: Map<String, Value> = serde_json::from_value(json!({"title": "Yellow", "artist": "Coldplay", "albumArtist": "Coldplay", "album": "Parachutes", "genre": "Rock"})).unwrap();
+        let p = plan_track(&meta, &dict);
+        assert_eq!(p.changes.len(), 3);
+        assert_eq!(p.review.len(), 1);
+        assert_eq!(p.outcome(), "review");
+        let chinese: Map<String, Value> = serde_json::from_value(json!({"title": "夜曲", "artist": "周杰伦", "album": "十一月的萧邦"})).unwrap();
+        assert_eq!(plan_track(&chinese, &dict).outcome(), "skipped");
+        let unknown: Map<String, Value> = serde_json::from_value(json!({"title": "Clocks"})).unwrap();
+        assert_eq!(plan_track(&unknown, &dict).outcome(), "failed");
+    }
+
+    struct Fixture {
+        dir: std::path::PathBuf,
+        store: Arc<Store>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        names: Arc<ZhNames>,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fixture() -> Fixture {
+        let dir = std::env::temp_dir().join(format!("zh_names_test_{}", util::token_hex(6)));
+        let store = Store::open(&dir).unwrap();
+        {
+            let db = store.db();
+            db.execute("INSERT INTO sources (id, name, kind, config_json) VALUES ('s1', '测试源', 'local', '{}')", []).unwrap();
+            let tracks = [
+                (1, json!({"title": "Yellow", "artist": "Coldplay", "albumArtist": "Coldplay", "album": "Parachutes", "genre": "Rock"})),
+                (2, json!({"title": "Yellow (Live)", "artist": "Coldplay", "album": "Live 2003"})),
+                (3, json!({"title": "夜曲", "artist": "周杰伦", "album": "十一月的萧邦"})),
+                (4, json!({"title": "Your Hand in Mine", "artist": "Explosions in the Sky", "album": "The Earth Is Not a Cold Dead Place", "genre": "Post-Rock"})),
+                (5, json!({"title": "マリーゴールド", "artist": "あいみょん", "album": "瞬間的シックスセンス"})),
+                (6, json!({"title": "BjÃ¶rk", "artist": "Mystery", "album": "Parachutes"})),
+            ];
+            for (id, meta) in tracks {
+                db.execute(
+                    "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (?, 's1', ?, ?, ?)",
+                    params![id, format!("a/{id}.flac"), format!("{id}.flac"), meta.to_string()],
+                )
+                .unwrap();
+            }
+        }
+        let table: HashMap<&str, (&str, bool)> = HashMap::from([
+            ("Yellow", ("黄色", true)),
+            ("Coldplay", ("酷玩乐队", true)),
+            ("Parachutes", ("降落伞", true)),
+            ("Yellow (Live)", ("黄色（现场版）", true)),
+            ("Live 2003", ("2003 现场", true)),
+            ("Your Hand in Mine", ("你的手在我手中", true)),
+            ("Explosions in the Sky", ("天空爆炸", true)),
+            ("The Earth Is Not a Cold Dead Place", ("地球不是冰冷的死地", true)),
+            ("マリーゴールド", ("万寿菊", true)),
+            ("あいみょん", ("爱缪", true)),
+            ("瞬間的シックスセンス", ("瞬间的第六感", true)),
+            ("Mystery", ("神秘", false)),
+        ]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let translate: Translate = Arc::new(move |system: &str, user: &str| {
+            assert!(system.contains("简体中文"));
+            assert!(!user.contains(".flac"), "file names must not leave the server");
+            counter.fetch_add(1, Ordering::SeqCst);
+            let rows: Vec<Value> = serde_json::from_str(user).unwrap();
+            let items: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    let (zh, sure) = table.get(util::s(r, "text").as_str()).copied().unwrap_or(("", false));
+                    json!({"i": r["i"], "zh": zh, "sure": sure})
+                })
+                .collect();
+            Ok(json!({"items": items}).to_string())
+        });
+        let names = ZhNames::with_translator(store.clone(), Arc::new(AdminLog::new(50)), None, translate, Duration::ZERO);
+        Fixture { dir, store, calls, names }
+    }
+
+    fn meta(store: &Store, id: i64) -> Value {
+        let mj: String = store.db().query_row("SELECT meta_json FROM source_tracks WHERE id = ?", [id], |r| r.get(0)).unwrap();
+        serde_json::from_str(&mj).unwrap()
+    }
+
+    fn run(f: &Fixture, body: Value) -> Value {
+        f.names.start(&body, "admin").unwrap();
+        for _ in 0..500 {
+            if !f.names.running.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        f.names.status(&json!({}))["job"].clone()
+    }
+
+    #[test]
+    fn translates_library_once_and_rolls_back() {
+        let f = fixture();
+        let preview = f.names.preview(&json!({})).unwrap();
+        assert_eq!(preview["totalTracks"], 6);
+        assert_eq!(preview["tracksNeedingWork"], 5);
+        assert_eq!(f.calls.load(Ordering::SeqCst), 0, "preview without translate makes no AI calls");
+        assert!(f.names.start(&json!({}), "admin").is_err(), "start needs confirmation");
+
+        let job = run(&f, json!({"confirm": true}));
+        assert_eq!(job["status"], "completed");
+        let stats = &job["stats"];
+        assert_eq!(stats["total"], 5);
+        assert_eq!(stats["processed"], 5);
+        assert_eq!(stats["review"], 1); // track 6: garbled title, unsure artist
+        assert_eq!(stats["succeeded"], 4);
+        let m1 = meta(&f.store, 1);
+        assert_eq!((m1["title"].as_str(), m1["artist"].as_str(), m1["albumArtist"].as_str(), m1["album"].as_str()), (Some("黄色"), Some("酷玩乐队"), Some("酷玩乐队"), Some("降落伞")));
+        assert_eq!(m1["genre"], "Rock", "other fields untouched");
+        assert_eq!(meta(&f.store, 2)["title"], "黄色（现场版）");
+        assert_eq!(meta(&f.store, 3)["title"], "夜曲");
+        assert_eq!(meta(&f.store, 5)["artist"], "爱缪");
+        let m6 = meta(&f.store, 6);
+        assert_eq!((m6["title"].as_str(), m6["artist"].as_str(), m6["album"].as_str()), (Some("BjÃ¶rk"), Some("Mystery"), Some("降落伞")));
+        let (rel, name): (String, String) = f.store.db().query_row("SELECT rel_path, file_name FROM source_tracks WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((rel.as_str(), name.as_str()), ("a/1.flac", "1.flac"));
+
+        // Again: nothing left to translate or change.
+        let calls = f.calls.load(Ordering::SeqCst);
+        let again = run(&f, json!({"confirm": true, "fresh": true}));
+        assert_eq!(f.calls.load(Ordering::SeqCst), calls);
+        assert_eq!(again["stats"]["total"], 1, "only the track awaiting review is left");
+        assert_eq!(again["stats"]["fieldsChanged"], 0);
+
+        // Review list, then an admin decision applied by the next run.
+        let issues = f.names.issues(&json!({}));
+        assert_eq!(issues["items"][0]["original"], "Mystery");
+        assert_eq!(issues["garbled"][0]["original"], "BjÃ¶rk");
+        f.names.resolve(&json!({"kind": "artist", "original": "Mystery", "value": "谜"}), "admin").unwrap();
+        let third = run(&f, json!({"confirm": true, "fresh": true}));
+        assert_eq!(meta(&f.store, 6)["artist"], "谜");
+        assert_eq!(third["stats"]["review"], 1, "the garbled title still waits");
+
+        // A manual edit after the job survives the rollback.
+        {
+            let mut m = meta(&f.store, 4);
+            m["title"] = json!("你的手（人工）");
+            f.store.db().execute("UPDATE source_tracks SET meta_json = ? WHERE id = 4", [m.to_string()]).unwrap();
+        }
+        let first = util::s(&job, "id");
+        let rb = f.names.rollback(&json!({"jobId": first, "confirm": true}), "admin").unwrap();
+        assert_eq!(rb["conflicts"], 1);
+        let m1 = meta(&f.store, 1);
+        assert_eq!((m1["title"].as_str(), m1["artist"].as_str(), m1["album"].as_str()), (Some("Yellow"), Some("Coldplay"), Some("Parachutes")));
+        assert_eq!(meta(&f.store, 4)["title"], "你的手（人工）");
+        assert_eq!(meta(&f.store, 4)["artist"], "Explosions in the Sky");
+        assert_eq!(meta(&f.store, 6)["artist"], "谜", "the third job's change is not part of this rollback");
+        assert!(zh_overlay_count(&f.store) >= 1);
+    }
+
+    fn zh_overlay_count(store: &Store) -> i64 {
+        store.db().query_row("SELECT COUNT(*) FROM zh_name_changes WHERE rolled_back_at = 0", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn failed_names_are_listed_and_retried_by_a_new_job() {
+        let f = fixture();
+        let fail = Arc::new(AtomicBool::new(true));
+        let flag = fail.clone();
+        let inner = f.names.translate.clone();
+        let translate: Translate = Arc::new(move |s: &str, u: &str| {
+            if flag.load(Ordering::SeqCst) {
+                Err(crate::util::ApiError::new(502, "AI 服务返回 HTTP 429"))
+            } else {
+                inner(s, u)
+            }
+        });
+        let names = ZhNames::with_translator(f.store.clone(), Arc::new(AdminLog::new(50)), None, translate, Duration::ZERO);
+        let tiny = |n: &Arc<ZhNames>| {
+            n.start(&json!({"confirm": true}), "admin").unwrap();
+            for _ in 0..500 {
+                if !n.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            n.status(&json!({}))["job"].clone()
+        };
+        // All names fit in one request per round: 3 failed rounds, below the auto-pause limit.
+        let job = tiny(&names);
+        assert_eq!(job["status"], "completed");
+        assert_eq!(job["stats"]["failed"], 5);
+        assert_eq!(meta(&f.store, 1)["title"], "Yellow");
+        fail.store(false, Ordering::SeqCst);
+        let next = names.start(&json!({"confirm": true, "fresh": true}), "admin").unwrap();
+        assert_eq!(next["resumed"], false);
+        for _ in 0..500 {
+            if !names.running.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(meta(&f.store, 1)["title"], "黄色");
+    }
+}

@@ -15,6 +15,7 @@ pub mod ai;
 pub mod services;
 pub mod downloads;
 pub mod health;
+pub mod zh_names;
 pub mod archive;
 pub mod engine;
 pub mod mcp;

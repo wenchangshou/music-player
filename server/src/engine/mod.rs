@@ -125,6 +125,7 @@ pub struct Engine {
     pub auth: Arc<Auth>,
     pub ai: Arc<Ai>,
     pub health: Arc<Health>,
+    pub zh_names: Arc<crate::zh_names::ZhNames>,
     pub archive: Arc<Archive>,
     pub relay: Arc<RelayHub>,
     pub pair_token: String,
@@ -163,6 +164,7 @@ impl Engine {
         store.set_kv("mcp_api_token", &mcp_token);
         let ai = Ai::new(store.clone(), &cfg.ai_managed)?;
         let health = Health::new(store.clone(), logs.clone(), ai.clone());
+        let zh_names = crate::zh_names::ZhNames::new(store.clone(), logs.clone(), ai.clone());
         let archive = Archive::new(store.clone(), logs.clone());
         let relay = Arc::new(RelayHub::new(auth.clone(), &cfg.data_dir, &cfg.releases_dir)?);
         let default_quality = match store.get_kv("stream_quality", "3").trim().parse::<i64>() {
@@ -181,6 +183,7 @@ impl Engine {
             auth,
             ai,
             health,
+            zh_names,
             archive,
             relay,
             pair_token,

@@ -216,7 +216,9 @@ impl Ai {
         }
         let mut payload = Map::new();
         payload.insert("model".into(), json!(model));
-        payload.insert("messages".into(), Value::Array(in_chinese(clean)));
+        // Name translation asks for Chinese names itself; every other caller keeps names as written.
+        let messages = if util::b(body, "keepLanguage") { clean } else { in_chinese(clean) };
+        payload.insert("messages".into(), Value::Array(messages));
         if let Some(Value::Number(n)) = body.get("max_tokens") {
             if let Some(mt) = n.as_i64().filter(|v| *v > 0) {
                 payload.insert("max_tokens".into(), json!(mt.min(4096)));
