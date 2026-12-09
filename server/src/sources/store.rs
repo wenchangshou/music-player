@@ -284,9 +284,19 @@ CREATE TABLE IF NOT EXISTS track_waveforms (
 CREATE TABLE IF NOT EXISTS user_tags (
     entity_key TEXT NOT NULL, tag TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (entity_key, tag));
 CREATE INDEX IF NOT EXISTS idx_user_tags_tag ON user_tags(tag);
+CREATE TABLE IF NOT EXISTS source_dirs (
+    source_id TEXT NOT NULL, rel_path TEXT NOT NULL, mtime TEXT NOT NULL, PRIMARY KEY (source_id, rel_path));
 CREATE TABLE IF NOT EXISTS lyrics_index (
     track_id INTEGER PRIMARY KEY, plain_text TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0);
 ";
+
+/// A driver's mtime as Unix seconds: the local driver gives seconds, WebDAV an HTTP date.
+fn mtime_secs(m: &str) -> Option<i64> {
+    m.parse::<i64>().ok().or_else(|| chrono::DateTime::parse_from_rfc2822(m).ok().map(|t| t.timestamp()))
+}
+
+/// The longest an incremental scan may go on without a full one (7 days).
+const FULL_SCAN_EVERY_SECS: i64 = 7 * 24 * 3600;
 
 const UPSERT_SEED: &str = "INSERT INTO tag_seed_cache (file_name_lower, file_size, meta_json) VALUES (?, ?, ?)
     ON CONFLICT(file_name_lower, file_size) DO UPDATE SET meta_json=excluded.meta_json";
@@ -1429,6 +1439,7 @@ impl Store {
         {
             let db = self.db();
             db.execute("DELETE FROM source_tracks WHERE source_id = ?", [source_id])?;
+            db.execute("DELETE FROM source_dirs WHERE source_id = ?", [source_id])?;
             db.execute("DELETE FROM sources WHERE id = ?", [source_id])?;
         }
         self.sync_mirror_from_db();
@@ -1448,7 +1459,9 @@ impl Store {
         Value::Object(self.scan_status.lock().clone())
     }
 
-    pub fn start_scan(self: &Arc<Self>, source_id: &str) -> Value {
+    /// `full`: walk every directory. Otherwise leaf directories whose modification time is
+    /// unchanged since the last scan keep their previous rows without being listed.
+    pub fn start_scan(self: &Arc<Self>, source_id: &str, full: bool) -> Value {
         if self.scan_status.lock().get("active") == Some(&json!(true)) {
             return json!({"ok": true, "alreadyRunning": true, "scan": self.scan_snapshot()});
         }
@@ -1469,7 +1482,7 @@ impl Store {
             .name("network-source-scan".into())
             .spawn(move || {
                 let _g = me.scan_lock.lock();
-                let _ = if sid.is_empty() { me.scan_all_sync().map(|_| ()) } else { me.scan_source_sync(&sid).map(|_| ()) };
+                let _ = if sid.is_empty() { me.scan_all_with(full).map(|_| ()) } else { me.scan_source_with(&sid, full).map(|_| ()) };
                 me.status_update(&[("active", json!(false)), ("updatedAt", json!(util::now_secs()))]);
                 me.scan_active.store(false, Ordering::SeqCst);
             })
@@ -1478,10 +1491,14 @@ impl Store {
     }
 
     pub fn scan_all_sync(&self) -> ApiResult<Value> {
+        self.scan_all_with(true)
+    }
+
+    fn scan_all_with(&self, full: bool) -> ApiResult<Value> {
         let mut total = 0;
         for s in self.list_sources(false) {
             if util::b(&s, "enabled") {
-                if let Ok(r) = self.scan_source_sync(&util::s(&s, "id")) {
+                if let Ok(r) = self.scan_source_with(&util::s(&s, "id"), full) {
                     total += util::i(&r, "total", 0);
                 }
             }
@@ -1490,9 +1507,29 @@ impl Store {
     }
 
     pub fn scan_source_sync(&self, source_id: &str) -> ApiResult<Value> {
+        self.scan_source_with(source_id, true)
+    }
+
+    pub fn scan_source_with(&self, source_id: &str, full: bool) -> ApiResult<Value> {
         let src = self.get_source_raw(source_id).ok_or_else(|| ApiError::bad(format!("音源不存在: {source_id}")))?;
         let is_classical = src.library_type == "classical";
         let drv = self.get_driver(source_id)?;
+        // A directory's mtime only follows its direct children, and a file rewritten in place
+        // may not touch it at all: an incremental scan becomes a full one at least weekly.
+        let full_key = format!("scan_full_at:{source_id}");
+        let last_full: i64 = self.get_kv(&full_key, "0").parse().unwrap_or(0);
+        let scan_started = util::now_secs();
+        let last_scan: i64 = self.read_db().query_row("SELECT last_scan_at FROM sources WHERE id = ?", [source_id], |r| r.get(0)).unwrap_or(0);
+        let incremental = !full && last_scan > 0 && util::now_secs() - last_full < FULL_SCAN_EVERY_SECS;
+        // Leaf directories (no subdirectories) seen by the last scan, with their mtimes.
+        let known_leaves: HashMap<String, String> = if incremental {
+            let db = self.read_db();
+            let mut st = db.prepare("SELECT rel_path, mtime FROM source_dirs WHERE source_id = ?")?;
+            let rows = st.query_map([source_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.flatten().collect()
+        } else {
+            HashMap::new()
+        };
         self.status_update(&[
             ("active", json!(true)),
             ("sourceId", json!(source_id)),
@@ -1514,7 +1551,9 @@ impl Store {
         type Item = (DirEntry, String, String, String, String);
         let mut audio_items: Vec<Item> = Vec::new();
         let mut visited: HashSet<String> = HashSet::new();
-        let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::from([String::new()]);
+        let mut pending: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::from([(String::new(), String::new())]);
+        let mut leaves_seen: Vec<(String, String)> = Vec::new();
+        let mut skipped: Vec<(String, String)> = Vec::new();
         // Cloud providers can reject bursts even when only directory listings
         // are requested. Respect the source's rate-limited setting here too.
         let workers = if src.rate_limited { 1usize } else { 4usize };
@@ -1522,9 +1561,9 @@ impl Store {
         let walk = (|| -> anyhow::Result<()> {
             while !pending.is_empty() {
                 let mut batch = Vec::new();
-                while let Some(d) = pending.pop_front() {
+                while let Some((d, m)) = pending.pop_front() {
                     if visited.insert(d.clone()) {
-                        batch.push(d);
+                        batch.push((d, m));
                     }
                     if batch.len() >= workers * 3 {
                         break;
@@ -1533,8 +1572,8 @@ impl Store {
                 if batch.is_empty() {
                     break;
                 }
-                let results: Vec<(String, anyhow::Result<Vec<DirEntry>>)> = std::thread::scope(|s| {
-                    let chunks: Vec<Vec<String>> = batch.chunks(batch.len().div_ceil(workers)).map(|c| c.to_vec()).collect();
+                let results: Vec<((String, String), anyhow::Result<Vec<DirEntry>>)> = std::thread::scope(|s| {
+                    let chunks: Vec<Vec<(String, String)>> = batch.chunks(batch.len().div_ceil(workers)).map(|c| c.to_vec()).collect();
                     let handles: Vec<_> = chunks
                         .into_iter()
                         .map(|chunk| {
@@ -1543,7 +1582,7 @@ impl Store {
                                 if rate_limited {
                                     std::thread::sleep(std::time::Duration::from_millis(500));
                                 }
-                                let r = drv.list_dir(&d);
+                                let r = drv.list_dir(&d.0);
                                 (d, r)
                             }).collect::<Vec<_>>())
                         })
@@ -1554,7 +1593,7 @@ impl Store {
                     }
                     Ok::<_, anyhow::Error>(results)
                 })?;
-                for (dir, res) in results {
+                for ((dir, dir_mtime), res) in results {
                     let entries = match res {
                         Ok(e) => e,
                         // Never replace a complete index with a partial walk:
@@ -1564,9 +1603,15 @@ impl Store {
                     let mut files_by_lower: HashMap<String, String> = HashMap::new();
                     let mut images: Vec<String> = Vec::new();
                     let mut audio_in_dir: Vec<DirEntry> = Vec::new();
+                    let mut has_subdirs = false;
                     for e in entries {
                         if e.is_dir {
-                            pending.push_back(e.rel_path.clone());
+                            has_subdirs = true;
+                            if !e.mtime.is_empty() && known_leaves.get(&e.rel_path) == Some(&e.mtime) {
+                                skipped.push((e.rel_path.clone(), e.mtime.clone()));
+                            } else {
+                                pending.push_back((e.rel_path.clone(), e.mtime.clone()));
+                            }
                         } else {
                             let low = e.name.to_lowercase();
                             files_by_lower.insert(low.clone(), e.rel_path.clone());
@@ -1577,6 +1622,9 @@ impl Store {
                                 audio_in_dir.push(e);
                             }
                         }
+                    }
+                    if !has_subdirs && !dir.is_empty() && !dir_mtime.is_empty() {
+                        leaves_seen.push((dir.clone(), dir_mtime.clone()));
                     }
                     if audio_in_dir.is_empty() {
                         continue;
@@ -1603,6 +1651,27 @@ impl Store {
             let _ = self.db().execute("UPDATE sources SET last_error = ? WHERE id = ?", params![util::clip(&msg, 300), source_id]);
             self.status_update(&[("message", json!(format!("扫描失败：{msg}")))]);
             return util::fail(502, msg);
+        }
+        // Unchanged leaf directories keep their previous rows: their fingerprint is rebuilt
+        // from the stored one, so stage 2 reuses the stored metadata as for an unchanged file.
+        if !skipped.is_empty() {
+            let skip_set: HashSet<&str> = skipped.iter().map(|(d, _)| d.as_str()).collect();
+            let db = self.read_db();
+            let mut st = db.prepare(
+                "SELECT rel_path, file_name, file_size, fingerprint, cover_rel_path, lrc_rel_path, guide_rel_path, notes_rel_path
+                 FROM source_tracks WHERE source_id = ? ORDER BY ord",
+            )?;
+            let rows = st.query_map([source_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?))
+            })?;
+            for (rel, name, size, fp, cover, lrc, guide, notes) in rows.flatten() {
+                let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                if !skip_set.contains(parent) {
+                    continue;
+                }
+                let etag = fp.split_once(':').map(|(_, t)| t.to_string()).unwrap_or_default();
+                audio_items.push((DirEntry { name, rel_path: rel, is_dir: false, size, etag, mtime: String::new() }, cover, lrc, guide, notes));
+            }
         }
         let total = audio_items.len();
         self.status_update(&[("total", json!(total)), ("message", json!(format!("正在整理索引（共 {total} 首）…")))]);
@@ -1731,15 +1800,34 @@ impl Store {
                 }
             }
             tx.execute("UPDATE sources SET last_scan_at = ?, track_count = ?, last_error = '' WHERE id = ?", params![now, rows.len() as i64, source_id])?;
+            tx.execute("DELETE FROM source_dirs WHERE source_id = ?", [source_id])?;
+            {
+                let mut ins = tx.prepare("INSERT OR REPLACE INTO source_dirs (source_id, rel_path, mtime) VALUES (?, ?, ?)")?;
+                for (d, m) in leaves_seen.iter().chain(skipped.iter()) {
+                    // Mtimes have one-second resolution: a directory changed around the scan may
+                    // change again within the same second, so it is listed again next time.
+                    let settled = mtime_secs(m).is_some_and(|t| t < scan_started - 2);
+                    if settled {
+                        ins.execute(params![source_id, d, m])?;
+                    }
+                }
+            }
+            if !incremental {
+                tx.execute("INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)", params![full_key, now.to_string()])?;
+            }
             tx.commit()?;
         }
         self.sync_mirror_from_db();
         self.status_update(&[
             ("processed", json!(total)),
-            ("message", json!(format!("「{}」扫描完成，共 {} 首", src.name, rows.len()))),
+            ("message", json!(if incremental {
+                format!("「{}」增量扫描完成，共 {} 首（{} 个未变化的目录未重新读取）", src.name, rows.len(), skipped.len())
+            } else {
+                format!("「{}」扫描完成，共 {} 首", src.name, rows.len())
+            })),
             ("updatedAt", json!(now)),
         ]);
-        Ok(json!({"ok": true, "sourceId": source_id, "total": rows.len()}))
+        Ok(json!({"ok": true, "sourceId": source_id, "total": rows.len(), "incremental": incremental, "skippedDirs": skipped.len()}))
     }
 
     /// Each translated track's pre-translation names (rolled-back changes excluded), for search.
@@ -3338,6 +3426,58 @@ mod tests {
         // Root deletion must be rejected
         assert!(drv.delete_entry("", true).is_err());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_scan_skips_unchanged_album_dirs() {
+        let base = std::env::temp_dir().join(format!("lr_incr_{}", util::now_ms()));
+        let music = base.join("music");
+        for d in ["A/Album1", "A/Album2", "B/Album3"] {
+            std::fs::create_dir_all(music.join(d)).unwrap();
+            std::fs::write(music.join(d).join("01 x.flac"), b"dummy").unwrap();
+        }
+        // WebDAV getlastmodified, as OpenList and CloudDrive2 send it.
+        assert_eq!(mtime_secs("Tue, 08 Dec 2026 17:02:28 GMT"), Some(1796749348));
+        assert_eq!(mtime_secs("1796749348"), Some(1796749348));
+        let store = Store::open(&base.join("data")).unwrap();
+        store
+            .db()
+            .execute("INSERT INTO sources (id, name, kind, config_json) VALUES ('s1', 'local', 'local', ?)", [json!({"path": music.to_string_lossy()}).to_string()])
+            .unwrap();
+        // Age every directory past the one-second guard, as a library on disk would be.
+        let age = |p: &std::path::Path| {
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        };
+        for d in ["A/Album1", "A/Album2", "B/Album3"] {
+            age(&music.join(d));
+        }
+        let r = store.scan_source_with("s1", false).unwrap();
+        assert_eq!((util::b(&r, "incremental"), util::i(&r, "total", 0)), (false, 3), "first scan is full");
+        let r = store.scan_source_with("s1", false).unwrap();
+        assert_eq!((util::b(&r, "incremental"), util::i(&r, "skippedDirs", 0), util::i(&r, "total", 0)), (true, 3, 3));
+
+        // A track added to an existing album: only that album's mtime moves.
+        std::fs::write(music.join("A/Album1/02 y.flac"), b"dummy two").unwrap();
+        std::fs::remove_file(music.join("B/Album3/01 x.flac")).unwrap();
+        std::fs::create_dir_all(music.join("C/Album4")).unwrap();
+        std::fs::write(music.join("C/Album4/01 z.flac"), b"dummy").unwrap();
+        let r = store.scan_source_with("s1", false).unwrap();
+        assert_eq!(util::i(&r, "skippedDirs", 0), 1, "only A/Album2 is unchanged");
+        let mut rels: Vec<String> = {
+            let db = store.db();
+            let mut st = db.prepare("SELECT rel_path FROM source_tracks WHERE source_id = 's1'").unwrap();
+            st.query_map([], |r| r.get(0)).unwrap().flatten().collect()
+        };
+        rels.sort();
+        assert_eq!(rels, ["A/Album1/01 x.flac", "A/Album1/02 y.flac", "A/Album2/01 x.flac", "C/Album4/01 z.flac"]);
+        // Directories changed this second are listed again rather than trusted.
+        let r = store.scan_source_with("s1", false).unwrap();
+        assert_eq!((util::i(&r, "skippedDirs", 0), util::i(&r, "total", 0)), (1, 4));
+        // An explicit full scan walks everything.
+        let r = store.scan_source_with("s1", true).unwrap();
+        assert_eq!((util::b(&r, "incremental"), util::i(&r, "skippedDirs", 0), util::i(&r, "total", 0)), (false, 0, 4));
         let _ = std::fs::remove_dir_all(&base);
     }
 

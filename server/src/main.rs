@@ -89,7 +89,7 @@ fn bootstrap_default_sources(eng: &Arc<Engine>, seed_json: &Path) {
             println!("[bootstrap] Skipped {name}: {}", e.message);
         }
     }
-    store.start_scan("");
+    store.start_scan("", true);
 }
 
 fn main() -> anyhow::Result<()> {

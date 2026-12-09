@@ -732,7 +732,7 @@ impl Engine {
         match op.as_str() {
             "web-users" => return self.web_users(body, username),
             "sources" => return self.handle_sources(body),
-            "library-scan" => return Ok(self.store.start_scan(&util::s(body, "sourceId"))),
+            "library-scan" => return Ok(self.store.start_scan(&util::s(body, "sourceId"), util::b(body, "full"))),
             "library" => {
                 let act = util::s(body, "action");
                 if act == "listening-guide" && !util::b(body, "generate") && !util::b(body, "job") {
@@ -1098,7 +1098,8 @@ impl Engine {
                 let id = util::s(&res, "id");
                 let enabled = self.store.get_source_raw(&id).map(|s| s.enabled).unwrap_or(true);
                 if util::b_or(body, "scanNow", true) && enabled {
-                    self.store.start_scan(&id);
+                    // The source's settings may have moved its root: walk everything.
+                    self.store.start_scan(&id, true);
                 }
                 res["scan"] = self.store.scan_snapshot();
                 Ok(res)
@@ -1123,7 +1124,7 @@ impl Engine {
                 }
                 self.store.delete_source(&sid)
             }
-            "scan" => Ok(self.store.start_scan(&util::s(body, "id"))),
+            "scan" => Ok(self.store.start_scan(&util::s(body, "id"), util::b(body, "full"))),
             a => util::fail(400, format!("未知 sources 操作: {a}")),
         }
     }
