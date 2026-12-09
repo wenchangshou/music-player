@@ -23,3 +23,4 @@ pub mod central;
 pub mod legacy;
 pub mod server;
 pub mod netease;
+pub mod dlna;

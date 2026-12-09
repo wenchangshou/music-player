@@ -64,28 +64,71 @@ fn apply_zh_overlay(meta: &mut Map<String, Value>, entries: &[(String, String, S
     }
 }
 
-/// Put a track's pre-translation names into `origNames`/`origCredit` so search finds both the
-/// Chinese and the original. Only fields still showing the translation count.
-fn add_original_names(meta: &mut Map<String, Value>, entries: &[(String, String, String)]) {
+pub fn normalize_zh_display_mode(mode: &str) -> &'static str {
+    match mode.trim().to_lowercase().as_str() {
+        "orig" | "original" | "raw" => "orig",
+        "mixed" | "bilingual" | "both" => "mixed",
+        _ => "zh",
+    }
+}
+
+/// Project translated display fields according to `mode` ("zh" | "orig" | "mixed") and attach
+/// alternate names into `origNames`/`origCredit` so search always finds both Chinese and original.
+/// Only fields still holding the translated value are projected; manual admin edits stay untouched.
+fn apply_zh_display_mode(meta: &mut Map<String, Value>, entries: &[(String, String, String)], mode: &str) {
     let current = |m: &Map<String, Value>, f: &str| m.get(f).map(util::py_str).unwrap_or_default().trim().to_string();
-    let mut names: Vec<&str> = Vec::new();
-    let mut by_field: HashMap<&str, &str> = HashMap::new();
+    let mode = normalize_zh_display_mode(mode);
+    let mut alt_names: Vec<String> = Vec::new();
+    let mut orig_by_field: HashMap<&str, &str> = HashMap::new();
+    let mut updates: Vec<(String, String)> = Vec::new();
+
     for (field, original, value) in entries {
-        if current(meta, field) == value.trim() && !original.trim().is_empty() {
-            by_field.insert(field.as_str(), original.trim());
-            if !names.contains(&original.trim()) {
-                names.push(original.trim());
+        let cur = current(meta, field);
+        let val = value.trim();
+        let orig = original.trim();
+        if cur != val || orig.is_empty() {
+            continue;
+        }
+        orig_by_field.insert(field.as_str(), orig);
+        let same = val.eq_ignore_ascii_case(orig);
+        match mode {
+            "orig" => {
+                updates.push((field.clone(), orig.to_string()));
+                if !val.is_empty() && !alt_names.iter().any(|x| x == val) {
+                    alt_names.push(val.to_string());
+                }
+            }
+            "mixed" => {
+                if !same && !val.to_lowercase().contains(&orig.to_lowercase()) {
+                    updates.push((field.clone(), format!("{val} ({orig})")));
+                }
+                if !alt_names.iter().any(|x| x == orig) {
+                    alt_names.push(orig.to_string());
+                }
+                if !val.is_empty() && !alt_names.iter().any(|x| x == val) {
+                    alt_names.push(val.to_string());
+                }
+            }
+            _ => {
+                if !alt_names.iter().any(|x| x == orig) {
+                    alt_names.push(orig.to_string());
+                }
             }
         }
     }
-    if names.is_empty() {
+    if orig_by_field.is_empty() {
         return;
     }
     let credit_field = if current(meta, "albumArtist").is_empty() { "artist" } else { "albumArtist" };
-    if let Some(o) = by_field.get(credit_field) {
+    if let Some(o) = orig_by_field.get(credit_field) {
         meta.insert("origCredit".into(), json!(o));
     }
-    meta.insert("origNames".into(), json!(names.join(" ")));
+    for (field, projected) in updates {
+        meta.insert(field, json!(projected));
+    }
+    if !alt_names.is_empty() {
+        meta.insert("origNames".into(), json!(alt_names.join(" ")));
+    }
 }
 
 /// `json.dumps(list_of_ints)` (default separators).
@@ -184,6 +227,17 @@ fn set_event(ev: &Event) {
     cv.notify_all();
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SourceHealth {
+    pub status: String,
+    pub consecutive_failures: u32,
+    pub last_error: String,
+    pub last_error_at: i64,
+    pub last_ok_at: i64,
+    pub cooldown_until: i64,
+    pub last_alert_at: i64,
+}
+
 pub struct Store {
     pub data_dir: PathBuf,
     pub mirror: Arc<LibraryMirror>,
@@ -193,6 +247,7 @@ pub struct Store {
     art_sems: Mutex<HashMap<String, Arc<Semaphore>>>,
     art_inflight: Mutex<HashMap<String, Event>>,
     enrich_inflight: Mutex<HashSet<i64>>,
+    source_health: Mutex<HashMap<String, SourceHealth>>,
     pub active_streams: AtomicI64,
     scan_lock: Mutex<()>,
     mirror_sync_lock: Mutex<()>,
@@ -224,6 +279,13 @@ CREATE TABLE IF NOT EXISTS play_events (
     device TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', played_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_play_events_time ON play_events(played_at DESC);
 CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS track_waveforms (
+    track_id INTEGER PRIMARY KEY, peaks_json TEXT NOT NULL, bins INTEGER NOT NULL DEFAULT 160, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS user_tags (
+    entity_key TEXT NOT NULL, tag TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (entity_key, tag));
+CREATE INDEX IF NOT EXISTS idx_user_tags_tag ON user_tags(tag);
+CREATE TABLE IF NOT EXISTS lyrics_index (
+    track_id INTEGER PRIMARY KEY, plain_text TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0);
 ";
 
 const UPSERT_SEED: &str = "INSERT INTO tag_seed_cache (file_name_lower, file_size, meta_json) VALUES (?, ?, ?)
@@ -295,6 +357,7 @@ impl Store {
             art_sems: Mutex::new(HashMap::new()),
             art_inflight: Mutex::new(HashMap::new()),
             enrich_inflight: Mutex::new(HashSet::new()),
+            source_health: Mutex::new(HashMap::new()),
             active_streams: AtomicI64::new(0),
             scan_lock: Mutex::new(()),
             mirror_sync_lock: Mutex::new(()),
@@ -304,8 +367,12 @@ impl Store {
             files_revision: AtomicI64::new(util::now_secs()),
         });
         store.sync_mirror_from_db();
+        let _ = store.db().execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS lyrics_fts USING fts5(track_id UNINDEXED, plain_text, tokenize='trigram');",
+        );
         store.spawn_artwork_warmer();
         store.spawn_dsf_tag_backfill();
+        store.spawn_lyrics_indexer();
         Ok(store)
     }
 
@@ -342,6 +409,742 @@ impl Store {
 
     pub fn get_kv_json(&self, key: &str) -> Value {
         util::parse_json_or(&self.get_kv(key, ""), Value::Null)
+    }
+
+    // ------------------------------------------------------------------ waveforms, user tags & history
+
+    pub fn get_waveform(&self, track_id: i64) -> Option<Vec<u8>> {
+        let raw: String = self
+            .read_db()
+            .query_row("SELECT peaks_json FROM track_waveforms WHERE track_id = ?", [track_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()?;
+        serde_json::from_str::<Vec<u8>>(&raw).ok().filter(|v| !v.is_empty())
+    }
+
+    pub fn save_waveform(&self, track_id: i64, peaks: &[u8]) {
+        if peaks.is_empty() {
+            return;
+        }
+        let Ok(js) = serde_json::to_string(peaks) else { return };
+        let _ = self.db().execute(
+            "INSERT INTO track_waveforms (track_id, peaks_json, bins, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(track_id) DO UPDATE SET peaks_json=excluded.peaks_json, bins=excluded.bins, updated_at=excluded.updated_at",
+            params![track_id, js, peaks.len() as i64, util::now_secs()],
+        );
+    }
+
+    /// Persist real FFmpeg-analyzed Dynamic Range (DR) into `source_tracks.meta_json` if not yet set.
+    pub fn save_track_dr(&self, track_id: i64, dr: f64) {
+        if track_id >= 0 || !dr.is_finite() || dr <= 0.0 {
+            return;
+        }
+        let rounded = util::py_round_n(dr, 1);
+        let db = self.db();
+        let Ok(mj) = db.query_row("SELECT meta_json FROM source_tracks WHERE id = ?", [track_id], |r| r.get::<_, String>(0)) else {
+            return;
+        };
+        let mut meta = parse_meta(&mj);
+        if meta.get("dr").map(|v| !v.is_null()).unwrap_or(false) {
+            return;
+        }
+        meta.insert("dr".into(), json!({"dr": rounded, "value": rounded, "source": "ffmpeg", "checkedAt": util::now_secs()}));
+        let _ = db.execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", params![mjson(&meta), track_id]);
+    }
+
+    // ------------------------------------------------------------------ upstream source health & 115 circuit breaker
+
+    pub fn record_source_ok(&self, source_id: &str) {
+        if source_id.is_empty() {
+            return;
+        }
+        let mut map = self.source_health.lock();
+        let e = map.entry(source_id.to_string()).or_default();
+        e.status = "ok".into();
+        e.consecutive_failures = 0;
+        e.cooldown_until = 0;
+        e.last_ok_at = util::now_secs();
+    }
+
+    pub fn record_source_failure(&self, source_id: &str, err: &str, is_cloud_webdav: bool) -> (bool, i64) {
+        if source_id.is_empty() {
+            return (false, 0);
+        }
+        let now = util::now_secs();
+        let low = err.to_lowercase();
+        let looks_rate_limited = is_cloud_webdav
+            && (low.contains("500")
+                || low.contains("429")
+                || low.contains("403")
+                || low.contains("unexpected error")
+                || low.contains("failed link")
+                || low.contains("限流")
+                || low.contains("rate"));
+        let mut should_alert = false;
+        let result = {
+            let mut map = self.source_health.lock();
+            let e = map.entry(source_id.to_string()).or_default();
+            e.consecutive_failures = e.consecutive_failures.saturating_add(1);
+            e.last_error = util::clip(err, 220);
+            e.last_error_at = now;
+            if e.consecutive_failures >= 3 && (now - e.last_alert_at) >= 900 {
+                e.last_alert_at = now;
+                should_alert = true;
+            }
+            if looks_rate_limited {
+                e.status = "rate_limited".into();
+                let cd = if e.consecutive_failures >= 2 {
+                    (20 * (e.consecutive_failures as i64 - 1)).min(90)
+                } else {
+                    0
+                };
+                if cd > 0 {
+                    e.cooldown_until = now + cd;
+                }
+                (true, cd)
+            } else {
+                e.status = "error".into();
+                (false, 0)
+            }
+        };
+        if should_alert {
+            let wh = self.get_alert_webhook();
+            if !wh.is_empty() {
+                let sname = self.get_source_raw(source_id).map(|s| s.name).unwrap_or_else(|| source_id.to_string());
+                let title = if looks_rate_limited {
+                    format!("【听音室告警】存储源「{sname}」触发限流")
+                } else {
+                    format!("【听音室告警】存储源「{sname}」连续拉流失败")
+                };
+                let body_txt = format!("{title}\n错误详情：{err}\n建议：稍候冷却或检查 OpenList / 网盘授权状态。");
+                std::thread::spawn(move || {
+                    let _ = post_alert_webhook(&wh, &title, &body_txt);
+                });
+            }
+        }
+        result
+    }
+
+    pub fn get_alert_webhook(&self) -> String {
+        self.get_kv("alert_webhook_url", "").trim().to_string()
+    }
+
+    pub fn set_alert_webhook(&self, url: &str) {
+        self.set_kv("alert_webhook_url", url.trim());
+    }
+
+    pub fn test_alert_webhook(&self, override_url: &str) -> Result<(), String> {
+        let u = if !override_url.trim().is_empty() {
+            override_url.trim().to_string()
+        } else {
+            self.get_alert_webhook()
+        };
+        if u.is_empty() {
+            return Err("请先填写 Webhook 告警地址".into());
+        }
+        post_alert_webhook(&u, "【听音室】Webhook 告警测试", "【听音室】这是一条测试告警通知，说明存储源异常推送通道已连通。")
+    }
+
+    // ------------------------------------------------------------------ pinned audio cache & user data backup/restore
+
+    pub fn pinned_cache_ids(&self) -> HashSet<i64> {
+        match self.get_kv_json("pinned_cache_tracks_v1") {
+            Value::Array(arr) => arr.iter().filter_map(|v| v.as_i64()).collect(),
+            _ => HashSet::new(),
+        }
+    }
+
+    pub fn set_cache_pin(&self, track_id: i64, pinned: bool) -> Vec<i64> {
+        let mut set = self.pinned_cache_ids();
+        if pinned {
+            set.insert(track_id);
+        } else {
+            set.remove(&track_id);
+        }
+        let mut vec: Vec<i64> = set.into_iter().collect();
+        vec.sort_unstable();
+        self.set_kv("pinned_cache_tracks_v1", &util::to_json(&json!(vec)));
+        vec
+    }
+
+    pub fn export_user_backup(&self) -> Value {
+        let db = self.read_db();
+        let favorites: Vec<i64> = db
+            .prepare("SELECT id FROM source_tracks WHERE favorite = 1")
+            .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        let playlists: Vec<Value> = db
+            .prepare("SELECT name, ids_json, updated_at FROM playlists ORDER BY name")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok(json!({"name": r.get::<_, String>(0)?, "ids": parse_ids(&r.get::<_, String>(1)?), "updatedAt": r.get::<_, i64>(2)?})))
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let user_tags: Vec<Value> = db
+            .prepare("SELECT entity_key, tag, created_at FROM user_tags ORDER BY created_at DESC")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok(json!({"entityKey": r.get::<_, String>(0)?, "tag": r.get::<_, String>(1)?, "createdAt": r.get::<_, i64>(2)?})))
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let kv: Vec<Value> = db
+            .prepare("SELECT key, value FROM kv_store WHERE key NOT LIKE 'lrc:%' AND key NOT LIKE 'guide:%' AND key NOT LIKE 'saved_queue_%' ORDER BY key")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok(json!({"key": r.get::<_, String>(0)?, "value": r.get::<_, String>(1)?})))
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let zh_dict: Vec<Value> = db
+            .prepare("SELECT kind, original, value, status, reason, source, updated_at FROM zh_name_dict")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({
+                        "kind": r.get::<_, String>(0)?, "original": r.get::<_, String>(1)?,
+                        "value": r.get::<_, String>(2)?, "status": r.get::<_, String>(3)?,
+                        "reason": r.get::<_, String>(4)?, "source": r.get::<_, String>(5)?,
+                        "updatedAt": r.get::<_, i64>(6)?,
+                    }))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let recent_plays: Vec<Value> = db
+            .prepare("SELECT track_id, played_at FROM recent_plays ORDER BY played_at DESC LIMIT 2000")
+            .and_then(|mut s| {
+                s.query_map([], |r| Ok(json!({"trackId": r.get::<_, i64>(0)?, "playedAt": r.get::<_, i64>(1)?})))
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        json!({
+            "ok": true,
+            "version": 1,
+            "exportedAt": util::now_secs(),
+            "counts": {
+                "favorites": favorites.len(),
+                "playlists": playlists.len(),
+                "userTags": user_tags.len(),
+                "kv": kv.len(),
+                "zhDict": zh_dict.len(),
+                "recentPlays": recent_plays.len(),
+            },
+            "favorites": favorites,
+            "playlists": playlists,
+            "userTags": user_tags,
+            "kv": kv,
+            "zhDict": zh_dict,
+            "recentPlays": recent_plays,
+        })
+    }
+
+    pub fn import_user_backup(&self, data: &Value) -> Value {
+        let now = util::now_secs();
+        let (mut fav_n, mut pl_n, mut tag_n, mut kv_n, mut dict_n, mut rp_n) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        {
+            let db = self.db();
+            for v in util::as_arr(data.get("favorites")) {
+                if let Some(id) = v.as_i64() {
+                    if db.execute("UPDATE source_tracks SET favorite = 1 WHERE id = ?", [id]).unwrap_or(0) > 0 {
+                        fav_n += 1;
+                    }
+                }
+            }
+            for p in util::as_arr(data.get("playlists")) {
+                let name = util::clip(&util::st(p, "name"), 64);
+                if name.is_empty() {
+                    continue;
+                }
+                let ids: Vec<i64> = util::as_arr(p.get("ids")).iter().filter_map(|x| x.as_i64()).collect();
+                let updated = util::i(p, "updatedAt", now);
+                if db
+                    .execute(
+                        "INSERT INTO playlists (name, ids_json, updated_at) VALUES (?, ?, ?)
+                         ON CONFLICT(name) DO UPDATE SET ids_json=excluded.ids_json, updated_at=MAX(playlists.updated_at, excluded.updated_at)",
+                        params![name, ids_json(&ids), updated],
+                    )
+                    .is_ok()
+                {
+                    pl_n += 1;
+                }
+            }
+            for t in util::as_arr(data.get("userTags")) {
+                let ek = util::clip(&util::st(t, "entityKey"), 160);
+                let tag = util::clip(&util::st(t, "tag"), 32);
+                if ek.is_empty() || tag.is_empty() {
+                    continue;
+                }
+                let ca = util::i(t, "createdAt", now);
+                if db
+                    .execute("INSERT OR IGNORE INTO user_tags (entity_key, tag, created_at) VALUES (?, ?, ?)", params![ek, tag, ca])
+                    .unwrap_or(0)
+                    > 0
+                {
+                    tag_n += 1;
+                }
+            }
+            for item in util::as_arr(data.get("kv")) {
+                let k = util::st(item, "key");
+                let v = util::s(item, "value");
+                if k.is_empty() || k.starts_with("lrc:") || k.starts_with("guide:") {
+                    continue;
+                }
+                if db
+                    .execute("INSERT INTO kv_store (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![k, v])
+                    .is_ok()
+                {
+                    kv_n += 1;
+                }
+            }
+            for d in util::as_arr(data.get("zhDict")) {
+                let (kind, orig, val, status) = (util::st(d, "kind"), util::st(d, "original"), util::st(d, "value"), util::or(util::st(d, "status"), "ok"));
+                if kind.is_empty() || orig.is_empty() {
+                    continue;
+                }
+                let res = db.execute(
+                    "INSERT INTO zh_name_dict (kind, original, value, status, reason, source, job_id, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, '', ?)
+                     ON CONFLICT(kind, original) DO UPDATE SET value=excluded.value, status=excluded.status, updated_at=excluded.updated_at",
+                    params![kind, orig, val, status, util::s(d, "reason"), util::or(util::s(d, "source"), "backup"), util::i(d, "updatedAt", now)],
+                );
+                if res.is_ok() {
+                    dict_n += 1;
+                }
+            }
+            for rp in util::as_arr(data.get("recentPlays")) {
+                let tid = util::i(rp, "trackId", 0);
+                let at = util::i(rp, "playedAt", 0);
+                if tid == 0 || at <= 0 {
+                    continue;
+                }
+                if db
+                    .execute(
+                        "INSERT INTO recent_plays (track_id, played_at) VALUES (?, ?)
+                         ON CONFLICT(track_id) DO UPDATE SET played_at=MAX(recent_plays.played_at, excluded.played_at)",
+                        params![tid, at],
+                    )
+                    .is_ok()
+                {
+                    rp_n += 1;
+                }
+            }
+        }
+        self.sync_mirror_from_db();
+        json!({
+            "ok": true,
+            "restored": {
+                "favorites": fav_n,
+                "playlists": pl_n,
+                "userTags": tag_n,
+                "kv": kv_n,
+                "zhDict": dict_n,
+                "recentPlays": rp_n,
+            }
+        })
+    }
+
+    pub fn is_source_cooling_down(&self, source_id: &str) -> Option<(i64, String)> {
+        let now = util::now_secs();
+        let map = self.source_health.lock();
+        let e = map.get(source_id)?;
+        if e.cooldown_until > now {
+            Some((e.cooldown_until - now, e.last_error.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub fn source_health_snapshot(&self, source_id: &str) -> Value {
+        let now = util::now_secs();
+        let map = self.source_health.lock();
+        match map.get(source_id) {
+            Some(h) => {
+                let cd = (h.cooldown_until - now).max(0);
+                let eff_status = if cd > 0 {
+                    "rate_limited"
+                } else if h.status.is_empty() {
+                    "ok"
+                } else {
+                    h.status.as_str()
+                };
+                json!({
+                    "status": eff_status,
+                    "consecutiveFailures": h.consecutive_failures,
+                    "lastError": h.last_error,
+                    "lastErrorAt": h.last_error_at,
+                    "lastOkAt": h.last_ok_at,
+                    "cooldownRemaining": cd,
+                })
+            }
+            None => json!({
+                "status": "ok",
+                "consecutiveFailures": 0,
+                "lastError": "",
+                "lastErrorAt": 0,
+                "lastOkAt": 0,
+                "cooldownRemaining": 0,
+            }),
+        }
+    }
+
+    pub fn played_track_ids(&self) -> HashSet<i64> {
+        let db = self.read_db();
+        let mut out = HashSet::new();
+        for sql in ["SELECT track_id FROM recent_plays", "SELECT DISTINCT track_id FROM play_events"] {
+            if let Ok(mut st) = db.prepare(sql) {
+                if let Ok(rows) = st.query_map([], |r| r.get::<_, i64>(0)) {
+                    for id in rows.flatten() {
+                        out.insert(id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn play_counts_map(&self) -> HashMap<i64, i64> {
+        let db = self.read_db();
+        let mut out: HashMap<i64, i64> = HashMap::new();
+        if let Ok(mut st) = db.prepare("SELECT track_id, COUNT(*) FROM play_events GROUP BY track_id") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                for (tid, cnt) in rows.flatten() {
+                    out.insert(tid, cnt);
+                }
+            }
+        }
+        if let Ok(mut st) = db.prepare("SELECT track_id FROM recent_plays") {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, i64>(0)) {
+                for tid in rows.flatten() {
+                    out.entry(tid).or_insert(1);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn favorite_track_ids(&self) -> Vec<i64> {
+        self.read_db()
+            .prepare("SELECT id FROM source_tracks WHERE favorite = 1 ORDER BY id DESC")
+            .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+    }
+
+    pub fn high_dr_track_ids(&self, min_dr: f64) -> Vec<i64> {
+        let db = self.read_db();
+        let mut out = Vec::new();
+        if let Ok(mut st) = db.prepare("SELECT id, meta_json FROM source_tracks WHERE meta_json LIKE '%\"dr\"%'") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for (tid, mj) in rows.flatten() {
+                    let mv = util::parse_json_or(&mj, json!({}));
+                    let dr = mv.get("dr").and_then(|d| {
+                        d.as_f64()
+                            .or_else(|| d.get("dr").and_then(|v| v.as_f64()))
+                            .or_else(|| d.get("value").and_then(|v| v.as_f64()))
+                    });
+                    if let Some(v) = dr {
+                        if v >= min_dr {
+                            out.push(tid);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn recently_added_track_ids(&self, limit: usize) -> Vec<i64> {
+        let lim = limit.clamp(1, 500) as i64;
+        self.read_db()
+            .prepare("SELECT id FROM source_tracks ORDER BY rowid DESC LIMIT ?")
+            .and_then(|mut s| s.query_map([lim], |r| r.get(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+    }
+
+    // ------------------------------------------------------------------ lyrics full-text index & search
+
+    pub fn strip_lrc_to_plain(raw: &str) -> String {
+        let mut lines = Vec::new();
+        for line in raw.lines() {
+            let mut rest = line.trim();
+            while rest.starts_with('[') {
+                if let Some(end) = rest.find(']') {
+                    let tag = &rest[1..end];
+                    let lower = tag.to_lowercase();
+                    if lower.starts_with("ti:") || lower.starts_with("ar:") || lower.starts_with("al:") || lower.starts_with("by:") || lower.starts_with("offset:") {
+                        rest = "";
+                        break;
+                    }
+                    rest = rest[end + 1..].trim();
+                } else {
+                    break;
+                }
+            }
+            if !rest.is_empty() {
+                lines.push(rest);
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub fn index_lyrics_text(&self, track_id: i64, raw_lrc: &str) {
+        let plain = Self::strip_lrc_to_plain(raw_lrc);
+        if plain.is_empty() {
+            return;
+        }
+        let plain_simp = crate::text::to_simplified(&plain);
+        let db = self.db();
+        let _ = db.execute(
+            "INSERT INTO lyrics_index (track_id, plain_text, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(track_id) DO UPDATE SET plain_text=excluded.plain_text, updated_at=excluded.updated_at",
+            params![track_id, plain_simp, util::now_secs()],
+        );
+        let _ = db.execute("DELETE FROM lyrics_fts WHERE track_id = ?", [track_id]);
+        let _ = db.execute("INSERT INTO lyrics_fts (track_id, plain_text) VALUES (?, ?)", params![track_id, plain_simp]);
+    }
+
+    fn spawn_lyrics_indexer(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            // 1. Index all kv-cached lyrics (lrc:<id>) immediately (pure SQLite, very fast)
+            let kv_rows: Vec<(i64, String)> = {
+                let db = me.read_db();
+                db.prepare("SELECT key, value FROM kv_store WHERE key LIKE 'lrc:%'")
+                    .and_then(|mut s| {
+                        s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                            .map(|it| {
+                                it.flatten()
+                                    .filter_map(|(k, v)| k.strip_prefix("lrc:")?.parse::<i64>().ok().map(|id| (id, v)))
+                                    .collect()
+                            })
+                    })
+                    .unwrap_or_default()
+            };
+            let existing: HashSet<i64> = {
+                let db = me.read_db();
+                db.prepare("SELECT track_id FROM lyrics_index")
+                    .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
+                    .unwrap_or_default()
+            };
+            for (tid, txt) in kv_rows {
+                if !existing.contains(&tid) && !txt.trim().is_empty() {
+                    me.index_lyrics_text(tid, &txt);
+                }
+            }
+            // 2. Index local-disk .lrc sidecar files gently in background (skip slow remote WebDAV/SMB)
+            let sidecars: Vec<(i64, String, String)> = {
+                let db = me.read_db();
+                db.prepare(
+                    "SELECT st.id, st.source_id, st.lrc_rel_path FROM source_tracks st
+                     JOIN sources s ON s.id = st.source_id
+                     WHERE s.enabled = 1 AND s.kind = 'local' AND st.lrc_rel_path != ''",
+                )
+                .and_then(|mut s| {
+                    s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default()
+            };
+            for (tid, sid, rel) in sidecars {
+                if existing.contains(&tid) {
+                    continue;
+                }
+                if let Ok(drv) = me.get_driver(&sid) {
+                    if let Ok(bytes) = drv.read_bytes(&rel, 256 * 1024) {
+                        let txt = String::from_utf8_lossy(&bytes);
+                        if !txt.trim().is_empty() {
+                            me.index_lyrics_text(tid, &txt);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn search_lyrics_text(&self, query: &str, limit: usize) -> Vec<Value> {
+        let q = crate::text::to_simplified(query.trim());
+        let q_low = q.to_lowercase();
+        if q_low.chars().count() < 2 {
+            return vec![];
+        }
+        let lim = limit.clamp(1, 30) as i64;
+        let db = self.read_db();
+        let mut hits: Vec<(i64, String)> = Vec::new();
+        if q_low.chars().count() >= 3 {
+            let escaped = format!("\"{}\"", q.replace('"', "\"\""));
+            if let Ok(mut st) = db.prepare("SELECT track_id, plain_text FROM lyrics_fts WHERE plain_text MATCH ? LIMIT ?") {
+                if let Ok(rows) = st.query_map(params![escaped, lim * 2], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                    hits = rows.flatten().collect();
+                }
+            }
+        }
+        if hits.is_empty() {
+            let pat = format!("%{}%", q_low.replace('%', "\\%").replace('_', "\\_"));
+            if let Ok(mut st) = db.prepare("SELECT track_id, plain_text FROM lyrics_index WHERE lower(plain_text) LIKE ? ESCAPE '\\' LIMIT ?") {
+                if let Ok(rows) = st.query_map(params![pat, lim * 2], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                    hits = rows.flatten().collect();
+                }
+            }
+        }
+        drop(db);
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (tid, plain) in hits {
+            if !seen.insert(tid) {
+                continue;
+            }
+            let snippet = plain
+                .lines()
+                .find(|l| l.to_lowercase().contains(&q_low))
+                .map(|l| util::clip(l.trim(), 90))
+                .unwrap_or_default();
+            if snippet.is_empty() {
+                continue;
+            }
+            if let Some(mut tr) = self.get_remote_track(tid) {
+                tr["snippet"] = json!(snippet);
+                tr["isLocal"] = json!(true);
+                out.push(tr);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn list_all_user_tags(&self) -> Vec<(String, usize)> {
+        let db = self.read_db();
+        db.prepare("SELECT tag, COUNT(*) FROM user_tags GROUP BY tag ORDER BY COUNT(*) DESC, tag ASC")
+            .and_then(|mut st| {
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize)))
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn get_entity_tags(&self, entity_key: &str) -> Vec<String> {
+        let key = entity_key.trim();
+        if key.is_empty() {
+            return vec![];
+        }
+        self.read_db()
+            .prepare("SELECT tag FROM user_tags WHERE entity_key = ? ORDER BY created_at ASC")
+            .and_then(|mut st| st.query_map([key], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+    }
+
+    pub fn add_entity_tag(&self, entity_key: &str, tag: &str) -> Vec<String> {
+        let key = entity_key.trim();
+        let t = util::clip(tag.trim(), 32);
+        if !key.is_empty() && !t.is_empty() {
+            let _ = self.db().execute(
+                "INSERT OR IGNORE INTO user_tags (entity_key, tag, created_at) VALUES (?, ?, ?)",
+                params![key, t, util::now_secs()],
+            );
+        }
+        self.get_entity_tags(key)
+    }
+
+    pub fn remove_entity_tag(&self, entity_key: &str, tag: &str) -> Vec<String> {
+        let key = entity_key.trim();
+        let t = tag.trim();
+        if !key.is_empty() && !t.is_empty() {
+            let _ = self.db().execute("DELETE FROM user_tags WHERE entity_key = ? AND tag = ?", params![key, t]);
+        }
+        self.get_entity_tags(key)
+    }
+
+    pub fn entities_with_tag(&self, tag: &str) -> HashSet<String> {
+        let t = tag.trim();
+        if t.is_empty() {
+            return HashSet::new();
+        }
+        self.read_db()
+            .prepare("SELECT entity_key FROM user_tags WHERE tag = ?")
+            .and_then(|mut st| st.query_map([t], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+    }
+
+    pub fn get_listening_history(&self, limit: usize, offset: usize, username: &str) -> Value {
+        let lim = limit.clamp(1, 200) as i64;
+        let off = offset.min(50_000) as i64;
+        let db = self.read_db();
+        let mut items: Vec<Value> = Vec::new();
+        let (sql, has_user) = if !username.trim().is_empty() {
+            (
+                "SELECT id, track_id, title, artist, album, genre, duration_ms, played_ms, sample_rate, bit_depth, fmt, device, played_at
+                 FROM play_events WHERE (username = ? OR username = '') ORDER BY played_at DESC LIMIT ? OFFSET ?",
+                true,
+            )
+        } else {
+            (
+                "SELECT id, track_id, title, artist, album, genre, duration_ms, played_ms, sample_rate, bit_depth, fmt, device, played_at
+                 FROM play_events ORDER BY played_at DESC LIMIT ? OFFSET ?",
+                false,
+            )
+        };
+        if let Ok(mut st) = db.prepare(sql) {
+            let mapper = |r: &Row| -> rusqlite::Result<Value> {
+                let tid: i64 = r.get(1)?;
+                let sr: i64 = r.get(8)?;
+                let bd: i64 = r.get(9)?;
+                let fmt: String = r.get(10)?;
+                Ok(json!({
+                    "eventId": r.get::<_, i64>(0)?,
+                    "id": tid,
+                    "trackId": tid,
+                    "title": r.get::<_, String>(2)?,
+                    "artist": r.get::<_, String>(3)?,
+                    "album": r.get::<_, String>(4)?,
+                    "genre": r.get::<_, String>(5)?,
+                    "duration": (r.get::<_, i64>(6)? / 1000).max(0),
+                    "playedMs": r.get::<_, i64>(7)?,
+                    "sampleRate": sr,
+                    "bitDepth": bd,
+                    "audioFormat": fmt,
+                    "device": r.get::<_, String>(11)?,
+                    "playedAt": r.get::<_, i64>(12)?,
+                    "isLocal": tid < 0,
+                    "kind": if tid < 0 { "local" } else { "online" },
+                    "cover": if tid < 0 { format!("/api/artwork/{tid}") } else { String::new() },
+                }))
+            };
+            let collected: Vec<Value> = if has_user {
+                st.query_map(params![username.trim(), lim, off], mapper).map(|it| it.flatten().collect()).unwrap_or_default()
+            } else {
+                st.query_map(params![lim, off], mapper).map(|it| it.flatten().collect()).unwrap_or_default()
+            };
+            items = collected;
+        }
+        if items.is_empty() && off == 0 {
+            if let Ok(mut st) = db.prepare(
+                "SELECT rp.track_id, rp.played_at, st.meta_json FROM recent_plays rp
+                 LEFT JOIN source_tracks st ON st.id = rp.track_id ORDER BY rp.played_at DESC LIMIT ?",
+            ) {
+                if let Ok(rows) = st.query_map([lim], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?))) {
+                    for (tid, at, mj) in rows.flatten() {
+                        let m = Value::Object(parse_meta(&mj.unwrap_or_default()));
+                        items.push(json!({
+                            "id": tid,
+                            "trackId": tid,
+                            "title": util::s(&m, "title"),
+                            "artist": util::s(&m, "artist"),
+                            "album": util::s(&m, "album"),
+                            "genre": util::s(&m, "genre"),
+                            "duration": util::i(&m, "duration", 0),
+                            "sampleRate": util::i(&m, "sampleRate", 0),
+                            "bitDepth": util::i(&m, "bitDepth", 0),
+                            "audioFormat": util::s(&m, "format").to_uppercase(),
+                            "device": "听音室",
+                            "playedAt": at,
+                            "isLocal": tid < 0,
+                            "kind": if tid < 0 { "local" } else { "online" },
+                            "cover": if tid < 0 { format!("/api/artwork/{tid}") } else { String::new() },
+                        }));
+                    }
+                }
+            }
+        }
+        json!({ "items": items, "offset": off, "limit": lim, "hasMore": items.len() as i64 >= lim })
     }
 
     // ------------------------------------------------------------------ seed cache
@@ -470,8 +1273,10 @@ impl Store {
                     }
                 }
             }
+            let sid = r.get::<_, String>("id")?;
+            let health = self.source_health_snapshot(&sid);
             Ok(json!({
-                "id": r.get::<_, String>("id")?,
+                "id": sid,
                 "name": r.get::<_, String>("name")?,
                 "kind": r.get::<_, String>("kind")?,
                 "libraryType": r.get::<_, String>("library_type")?,
@@ -481,6 +1286,7 @@ impl Store {
                 "lastScanAt": r.get::<_, i64>("last_scan_at")?,
                 "trackCount": r.get::<_, i64>("track_count")?,
                 "lastError": r.get::<_, String>("last_error")?,
+                "health": health,
             }))
         })
         .map(|it| it.flatten().collect())
@@ -942,8 +1748,106 @@ impl Store {
         overlay.into_iter().map(|(t, e)| (t, e.into_iter().map(|(_, original, _)| original).collect::<Vec<_>>().join(" "))).collect()
     }
 
+    /// Deduplicated `(original, translated)` pairs from both `zh_name_dict` and active
+    /// `zh_name_changes`, enabling bidirectional bilingual query expansion across all search modes.
+    pub fn zh_dict_pairs(&self) -> Vec<(String, String)> {
+        let db = self.read_db();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut out: Vec<(String, String)> = Vec::new();
+        if let Ok(mut st) = db.prepare("SELECT original, value FROM zh_name_dict WHERE status = 'ok' AND original != '' AND value != '' LIMIT 4000") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (o, v) in rows.flatten() {
+                    let key = (o.to_lowercase(), v.to_lowercase());
+                    if key.0 != key.1 && seen.insert(key) {
+                        out.push((o, v));
+                    }
+                }
+            }
+        }
+        if let Ok(mut st) = db.prepare("SELECT DISTINCT original, value FROM zh_name_changes WHERE rolled_back_at = 0 AND original != '' AND value != '' LIMIT 4000") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (o, v) in rows.flatten() {
+                    let key = (o.to_lowercase(), v.to_lowercase());
+                    if key.0 != key.1 && seen.insert(key) {
+                        out.push((o, v));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Pre-translation `(title, artist, album)` for one track so external lyrics matching
+    /// (LRCLIB / NetEase / TIDAL) always queries the original song/artist names instead of Chinese translations.
+    pub fn original_track_names(&self, track_id: i64, meta: &Value) -> (String, String, String) {
+        let mut title = util::st(meta, "title");
+        let mut artist = util::st(meta, "artist");
+        let mut album = util::st(meta, "album");
+        if track_id < 0 {
+            let db = self.read_db();
+            if let Some(entries) = zh_overlay(&db, Some(track_id)).get(&track_id) {
+                for (field, original, _) in entries {
+                    let orig = original.trim();
+                    if orig.is_empty() {
+                        continue;
+                    }
+                    match field.as_str() {
+                        "title" => title = orig.to_string(),
+                        "artist" => artist = orig.to_string(),
+                        "album" => album = orig.to_string(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (title, artist, album)
+    }
+
+    /// Map of `track_id -> (orig_title, orig_artist)` for translated tracks, used by mobile library export.
+    pub fn zh_original_title_artist_map(&self) -> HashMap<i64, (String, String)> {
+        let overlay = zh_overlay(&self.read_db(), None);
+        let mut out: HashMap<i64, (String, String)> = HashMap::new();
+        for (tid, entries) in overlay {
+            let mut ot = String::new();
+            let mut oa = String::new();
+            for (field, original, _) in entries {
+                let orig = original.trim();
+                if orig.is_empty() {
+                    continue;
+                }
+                match field.as_str() {
+                    "title" => ot = orig.to_string(),
+                    "artist" => oa = orig.to_string(),
+                    _ => {}
+                }
+            }
+            if !ot.is_empty() || !oa.is_empty() {
+                out.insert(tid, (ot, oa));
+            }
+        }
+        out
+    }
+
+    pub fn zh_display_mode(&self) -> String {
+        normalize_zh_display_mode(&self.get_kv("zh_display_mode", "zh")).to_string()
+    }
+
+    pub fn set_zh_display_mode(&self, mode: &str) -> String {
+        let norm = normalize_zh_display_mode(mode);
+        self.set_kv("zh_display_mode", norm);
+        self.sync_mirror_from_db();
+        norm.to_string()
+    }
+
+    pub fn zh_translated_track_count(&self) -> i64 {
+        self.read_db()
+            .query_row("SELECT COUNT(DISTINCT track_id) FROM zh_name_changes WHERE rolled_back_at = 0", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
     pub fn sync_mirror_from_db(&self) {
         let _g = self.mirror_sync_lock.lock();
+        let display_mode = self.zh_display_mode();
         let (rows, pl_rows, zh): (Vec<(i64, i64, String, String, String)>, Vec<(String, String)>, _) = {
             let db = self.read_db();
             let rows = db
@@ -966,7 +1870,7 @@ impl Store {
             meta.insert("id".into(), json!(tid));
             meta.insert("classical".into(), json!((lt == "classical") as i64));
             if let Some(entries) = zh.get(&tid) {
-                add_original_names(&mut meta, entries);
+                apply_zh_display_mode(&mut meta, entries, &display_mode);
             }
             if !lrc.is_empty() {
                 meta.insert("lyrics".into(), json!("synced"));
@@ -1632,14 +2536,31 @@ impl Store {
         let me = self.clone();
         std::thread::spawn(move || {
             // Brief startup delay so initial mirror warm & HTTP ready happen first.
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(5));
             let pending = me.mirror.pending_artwork_tokens(DEVICE_ID);
-            for tok in pending.into_iter().take(400) {
+            let mut consec_fail = 0usize;
+            for tok in pending.into_iter().take(200) {
                 while me.active_streams.load(Ordering::Relaxed) > 0 {
                     std::thread::sleep(Duration::from_millis(500));
                 }
-                let _ = me.fetch_artwork_by_token(&tok);
-                std::thread::sleep(Duration::from_millis(80));
+                // Never burst-warm WebDAV / rate-limited cloud drives (e.g. 115 Cloud) at startup;
+                // their covers are fetched lazily on demand and cached on disk.
+                if let ArtLookup::Miss(_, sample_tid) = me.mirror.lookup_artwork(&tok) {
+                    if let Some(rec) = me.get_track_record(sample_tid) {
+                        if rec.rate_limited || rec.source_kind == "webdav" {
+                            continue;
+                        }
+                    }
+                }
+                if me.fetch_artwork_by_token(&tok).is_some() {
+                    consec_fail = 0;
+                } else {
+                    consec_fail += 1;
+                    if consec_fail >= 8 {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
             me.art_warming.store(false, Ordering::SeqCst);
         });
@@ -1714,6 +2635,9 @@ impl Store {
         match self.get_driver(&rec.source_id).ok().and_then(|d| d.read_bytes(rel, 512 * 1024).ok()) {
             Some(raw) => {
                 let t = String::from_utf8_lossy(&raw).trim().to_string();
+                if !guide && !t.is_empty() {
+                    self.index_lyrics_text(track_id, &t);
+                }
                 json!({"lyrics": t, "subtitles": t})
             }
             None => empty,
@@ -1728,6 +2652,7 @@ impl Store {
             let _ = d.write_text(&target, text);
         }
         if !guide {
+            self.index_lyrics_text(track_id, text);
             let mut meta = rec.meta.clone();
             meta.insert("lyrics".into(), json!("synced"));
             self.db().execute("UPDATE source_tracks SET lrc_rel_path = ?, meta_json = ? WHERE id = ?", params![target, mjson(&meta), track_id])?;
@@ -2235,6 +3160,95 @@ impl Store {
             .and_then(|mut s| s.query_map([], record_from_row).map(|it| it.flatten().collect()))
             .unwrap_or_default()
     }
+
+    // --- Timed Private Share Links (read-only zero-login listening card & DLNA signed stream) ---
+
+    pub fn create_share_link(
+        &self,
+        owner: &str,
+        kind: &str,
+        title: &str,
+        subtitle: &str,
+        track_ids: &[i64],
+        ttl_hours: i64,
+    ) -> Value {
+        let now = util::now_secs();
+        let ttl = ttl_hours.clamp(1, 24 * 30);
+        let expires_at = now + ttl * 3600;
+        let token = util::token_hex(12);
+        let ids: Vec<i64> = track_ids.iter().copied().filter(|&id| id != 0).take(120).collect();
+        let rec = json!({
+            "token": token,
+            "owner": owner,
+            "kind": kind,
+            "title": title,
+            "subtitle": subtitle,
+            "trackIds": ids,
+            "createdAt": now,
+            "expiresAt": expires_at,
+            "ttlHours": ttl,
+        });
+        self.set_kv(&format!("share_link:{token}"), &util::to_json(&rec));
+        rec
+    }
+
+    pub fn get_share_link(&self, token: &str) -> Option<Value> {
+        let clean = token.trim();
+        if clean.len() < 12 || clean.len() > 64 || !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return None;
+        }
+        let v = self.get_kv_json(&format!("share_link:{clean}"));
+        if !v.is_object() {
+            return None;
+        }
+        let exp = util::i(&v, "expiresAt", 0);
+        if exp <= util::now_secs() {
+            return None;
+        }
+        Some(v)
+    }
+
+    pub fn list_share_links(&self, owner: &str, is_admin: bool) -> Vec<Value> {
+        let now = util::now_secs();
+        let db = self.read_db();
+        let mut out = Vec::new();
+        if let Ok(mut st) = db.prepare("SELECT key, value FROM kv WHERE key LIKE 'share_link:%'") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (_, raw) in rows.flatten() {
+                    let v: Value = util::parse_json_or(&raw, json!(null));
+                    if !v.is_object() {
+                        continue;
+                    }
+                    if util::s(&v, "kind") == "dlna" {
+                        continue;
+                    }
+                    if util::i(&v, "expiresAt", 0) <= now {
+                        continue;
+                    }
+                    if !is_admin && !owner.is_empty() && util::s(&v, "owner") != owner {
+                        continue;
+                    }
+                    out.push(v);
+                }
+            }
+        }
+        out.sort_by(|a, b| util::i(b, "createdAt", 0).cmp(&util::i(a, "createdAt", 0)));
+        out
+    }
+
+    pub fn revoke_share_link(&self, token: &str, owner: &str, is_admin: bool) -> bool {
+        let clean = token.trim();
+        let key = format!("share_link:{clean}");
+        let v = self.get_kv_json(&key);
+        if !v.is_object() {
+            return false;
+        }
+        if !is_admin && !owner.is_empty() && util::s(&v, "owner") != owner {
+            return false;
+        }
+        let _ = self.db().execute("DELETE FROM kv WHERE key = ?", [key]);
+        true
+    }
 }
 
 /// Tags and audio spec of a file in a source: its first 64 KB, and for DSF also the ID3 tag
@@ -2257,6 +3271,25 @@ fn probe_source_file(drv: &dyn Driver, rel: &str, name: &str, size: i64) -> Opti
         }
     }
     Some(probed)
+}
+
+fn post_alert_webhook(url: &str, title: &str, text: &str) -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let payload = if url.contains("feishu.cn") || url.contains("larksuite.com") {
+        json!({"msg_type": "text", "content": {"text": text}})
+    } else if url.contains("dingtalk.com") {
+        json!({"msgtype": "text", "text": {"content": text}})
+    } else {
+        json!({"title": title, "text": text, "content": text})
+    };
+    let resp = client.post(url).json(&payload).send().map_err(|e| format!("发送失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Webhook 返回 HTTP {}", resp.status().as_u16()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2357,6 +3390,72 @@ mod tests {
         std::fs::write(&file, b"not really flac, changed again").unwrap();
         store.scan_source_sync("s1").unwrap();
         assert_eq!(util::s(&Value::Object(read(&store).1), "title"), original);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zh_display_mode_switches_zh_orig_and_mixed() {
+        let base = std::env::temp_dir().join(format!("lr_zh_mode_{}", util::now_ms()));
+        let music = base.join("music");
+        std::fs::create_dir_all(music.join("Pink Floyd - The Dark Side of the Moon")).unwrap();
+        let file = music.join("Pink Floyd - The Dark Side of the Moon/01 Time.flac");
+        std::fs::write(&file, b"dummy").unwrap();
+        let store = Store::open(&base.join("data")).unwrap();
+        store
+            .db()
+            .execute(
+                "INSERT INTO sources (id, name, kind, config_json) VALUES ('s1', 'local', 'local', ?)",
+                [json!({"path": music.to_string_lossy()}).to_string()],
+            )
+            .unwrap();
+        store.db().execute_batch(
+            "CREATE TABLE IF NOT EXISTS zh_name_changes (track_id INTEGER NOT NULL, field TEXT NOT NULL, original TEXT NOT NULL,
+             value TEXT NOT NULL, job_id TEXT NOT NULL, applied_at INTEGER NOT NULL, rolled_back_at INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (track_id, field));",
+        ).unwrap();
+        store.scan_source_sync("s1").unwrap();
+        let (tid, mut meta): (i64, Map<String, Value>) = store
+            .db()
+            .query_row("SELECT id, meta_json FROM source_tracks", [], |r| Ok((r.get(0)?, parse_meta(&r.get::<_, String>(1)?))))
+            .unwrap();
+        let orig_title = util::s(&Value::Object(meta.clone()), "title");
+        meta.insert("title".into(), json!("时间"));
+        store.db().execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", params![mjson(&meta), tid]).unwrap();
+        store.db().execute(
+            "INSERT INTO zh_name_changes (track_id, field, original, value, job_id, applied_at) VALUES (?, 'title', ?, '时间', 'j1', 0)",
+            params![tid, orig_title],
+        ).unwrap();
+
+        assert_eq!(store.set_zh_display_mode("zh"), "zh");
+        assert_eq!(util::s(&store.get_remote_track(tid).unwrap(), "title"), "时间");
+
+        assert_eq!(store.set_zh_display_mode("orig"), "orig");
+        assert_eq!(util::s(&store.get_remote_track(tid).unwrap(), "title"), orig_title);
+        // Searching in Chinese still works in orig mode
+        let q_zh = store.mirror.query_local(DEVICE_ID, &json!({"query": "时间"})).unwrap();
+        assert_eq!(util::i(&q_zh, "total", 0), 1);
+
+        assert_eq!(store.set_zh_display_mode("mixed"), "mixed");
+        assert_eq!(util::s(&store.get_remote_track(tid).unwrap(), "title"), format!("时间 ({orig_title})"));
+        let q_orig = store.mirror.query_local(DEVICE_ID, &json!({"query": orig_title})).unwrap();
+        assert_eq!(util::i(&q_orig, "total", 0), 1);
+
+        assert_eq!(store.zh_translated_track_count(), 1);
+        let (ot, _, _) = store.original_track_names(tid, &Value::Object(meta.clone()));
+        assert_eq!(ot, orig_title);
+
+        // Verify backup export/restore and cache pin protection
+        store.add_entity_tag(&format!("track:{tid}"), "试音碟");
+        store.set_cache_pin(tid, true);
+        assert!(store.pinned_cache_ids().contains(&tid));
+        let exported = store.export_user_backup();
+        assert_eq!(util::i(&exported["counts"], "userTags", 0), 1);
+        store.remove_entity_tag(&format!("track:{tid}"), "试音碟");
+        let restored = store.import_user_backup(&exported);
+        assert_eq!(util::i(&restored["restored"], "userTags", 0), 1);
+        assert!(store.get_entity_tags(&format!("track:{tid}")).contains(&"试音碟".to_string()));
+        store.set_cache_pin(tid, false);
+        assert!(!store.pinned_cache_ids().contains(&tid));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

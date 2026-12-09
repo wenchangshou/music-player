@@ -651,6 +651,8 @@ impl Engine {
             .collect();
         players.sort_by(|a, b| util::b(b, "playing").cmp(&util::b(a, "playing")).then_with(|| util::i(b, "lastActive", 0).cmp(&util::i(a, "lastActive", 0))));
         let tools = crate::mcp::tools();
+        let users_list = self.auth.list_users_detailed();
+        let pending_count = users_list.iter().filter(|u| util::b(u, "pending")).count();
         json!({
             "currentUser": current_user,
             "server": {
@@ -659,7 +661,9 @@ impl Engine {
             },
             "library": {"tracks": util::i(&summary, "tracks", 0), "albums": util::i(&summary, "albums", 0), "classical": cls_stats, "scan": self.store.scan_snapshot()},
             "sources": self.store.list_sources(true), "streaming": self.hub.status_summary(), "downloads": self.downloads.list_jobs(120),
-            "users": self.auth.list_users_detailed(), "sessions": self.auth.list_sessions(), "activePlayers": players,
+            "users": users_list, "pendingUsersCount": pending_count,
+            "invites": self.auth.list_invites(), "registration": self.auth.get_registration_config(),
+            "sessions": self.auth.list_sessions(), "activePlayers": players,
             "cache": storage["audioCache"], "storage": storage,
             "centralRelay": self.central.get().map(|c| c.status()).unwrap_or(Value::Null),
             "relayHub": self.relay.summary(), "aiConfig": self.ai.handle_config(&json!({})),
@@ -741,7 +745,53 @@ impl Engine {
                 self.logs.add("INFO", "auth", &format!("更新用户 {target} 权限: {}", util::to_json(&Value::Object(up.clone()))), current_user);
                 Ok(json!({"ok": true, "username": target, "permissions": up, "users": self.auth.list_users_detailed()}))
             }
-            "users-list" => Ok(json!({"users": self.auth.list_users_detailed(), "sessions": self.auth.list_sessions(), "currentUser": current_user})),
+            "users-list" => Ok(json!({
+                "users": self.auth.list_users_detailed(),
+                "sessions": self.auth.list_sessions(),
+                "invites": self.auth.list_invites(),
+                "registration": self.auth.get_registration_config(),
+                "currentUser": current_user,
+            })),
+            "user-approve" => {
+                let target = util::st(body, "username").to_lowercase();
+                let perms = body.get("permissions").filter(|v| v.is_object());
+                self.auth.approve_user(&target, perms)?;
+                self.logs.add("INFO", "auth", &format!("审核通过新用户 {target}"), current_user);
+                Ok(json!({"ok": true, "username": target, "users": self.auth.list_users_detailed()}))
+            }
+            "user-reject" => {
+                let target = util::st(body, "username").to_lowercase();
+                self.auth.reject_user(&target)?;
+                self.logs.add("WARN", "auth", &format!("拒绝并删除待审核申请 {target}"), current_user);
+                Ok(json!({"ok": true, "username": target, "users": self.auth.list_users_detailed()}))
+            }
+            "registration-config" => {
+                let cfg = self.auth.save_registration_config(body)?;
+                self.logs.add("INFO", "auth", &format!("更新自助注册策略: {}", util::to_json(&cfg)), current_user);
+                Ok(json!({"ok": true, "registration": cfg}))
+            }
+            "invite-create" => {
+                let note = util::st(body, "note");
+                let max_uses = util::i(body, "maxUses", 1);
+                let expires_days = util::i(body, "expiresDays", 7);
+                let auto_approve = body.get("autoApprove").map(util::truthy).unwrap_or(true);
+                let perms = body.get("permissions").filter(|v| v.is_object());
+                let inv = self.auth.create_invite(current_user, &note, max_uses, expires_days, auto_approve, perms)?;
+                self.logs.add("INFO", "auth", &format!("生成邀请码 {}", util::s(&inv, "code")), current_user);
+                Ok(json!({"ok": true, "invite": inv, "invites": self.auth.list_invites()}))
+            }
+            "invite-revoke" => {
+                let code = util::st(body, "code");
+                let ok = self.auth.revoke_invite(&code)?;
+                self.logs.add("WARN", "auth", &format!("作废邀请码 {code}"), current_user);
+                Ok(json!({"ok": ok, "invites": self.auth.list_invites()}))
+            }
+            "invite-delete" => {
+                let code = util::st(body, "code");
+                let ok = self.auth.delete_invite(&code)?;
+                self.logs.add("INFO", "auth", &format!("删除邀请码 {code}"), current_user);
+                Ok(json!({"ok": ok, "invites": self.auth.list_invites()}))
+            }
             "library-stats" => Ok(self.admin_library_stats()),
             "library-tracks" => Ok(self.admin_library_tracks(body)),
             "library-edit-track" => self.admin_edit_track(body, current_user),
@@ -777,10 +827,98 @@ impl Engine {
             "zh-names-issues" => Ok(self.zh_names.issues(body)),
             "zh-names-resolve" => self.zh_names.resolve(body, current_user),
             "zh-names-rollback" => self.zh_names.rollback(body, current_user),
+            "zh-names-display-mode" => {
+                let req_mode = util::st(body, "mode");
+                let mode = if req_mode.is_empty() {
+                    self.store.zh_display_mode()
+                } else {
+                    let norm = crate::sources::store::normalize_zh_display_mode(&req_mode);
+                    let saved = self.store.set_zh_display_mode(norm);
+                    // Refresh live playback session queues so now-playing & queue names reflect immediately
+                    for ps in self.sessions.lock().values_mut() {
+                        let mut changed = false;
+                        for qt in ps.queue.iter_mut().chain(ps.unshuffled.iter_mut()) {
+                            let tid = util::py_int(qt.get("id").unwrap_or(&json!(0)), 0);
+                            if tid < 0 {
+                                if let Some(mut rt) = self.store.get_remote_track(tid) {
+                                    rt["isLocal"] = json!(true);
+                                    rt["streamUrl"] = json!(format!("/api/stream/{tid}"));
+                                    *qt = rt;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            ps.queue_revision += 1;
+                        }
+                    }
+                    self.logs.add("INFO", "zh_names", &format!("切换曲库名称展示模式为: {saved}"), current_user);
+                    saved
+                };
+                Ok(json!({
+                    "ok": true,
+                    "mode": mode,
+                    "translatedTracks": self.store.zh_translated_track_count(),
+                }))
+            }
             "archive-status" => Ok(self.archive.status(&util::s(body, "sourceId"))),
             "archive-start" => self.archive.start(body, current_user),
             "archive-cancel" => Ok(self.archive.cancel()),
             "archive-config" => Ok(self.archive.save_config(body, current_user)),
+            "backup-export" => {
+                self.logs.add("INFO", "backup", "导出全库用户资产备份（收藏/歌单/标签/书签/词典）", current_user);
+                Ok(self.store.export_user_backup())
+            }
+            "backup-restore" => {
+                let data = body.get("data").unwrap_or(body);
+                let res = self.store.import_user_backup(data);
+                self.logs.add("INFO", "backup", &format!("导入恢复用户资产备份: {}", util::to_json(&res["restored"])), current_user);
+                Ok(res)
+            }
+            "cache-pins" => {
+                let op = util::or(util::st(body, "op"), "list").to_lowercase();
+                if op == "pin" || op == "unpin" {
+                    let tid = util::py_int(body.get("trackId").or(body.get("id")).unwrap_or(&json!(0)), 0);
+                    if tid == 0 {
+                        return Err(ApiError::bad("缺少 trackId"));
+                    }
+                    let pinned = op == "pin";
+                    self.store.set_cache_pin(tid, pinned);
+                    self.logs.add("INFO", "cache", &format!("{}缓存曲目 #{tid}", if pinned { "锁定保护" } else { "取消锁定" }), current_user);
+                }
+                let ids: Vec<i64> = self.store.pinned_cache_ids().into_iter().collect();
+                let items: Vec<Value> = ids
+                    .iter()
+                    .map(|&tid| {
+                        let tr = self.store.get_remote_track(tid);
+                        json!({
+                            "id": tid,
+                            "title": tr.as_ref().map(|t| util::s(t, "title")).unwrap_or_else(|| format!("曲目 #{tid}")),
+                            "artist": tr.as_ref().map(|t| util::s(t, "artist")).unwrap_or_default(),
+                            "album": tr.as_ref().map(|t| util::s(t, "album")).unwrap_or_default(),
+                            "audioBadge": tr.as_ref().map(|t| util::s(t, "audioBadge")).unwrap_or_default(),
+                        })
+                    })
+                    .collect();
+                Ok(json!({"ok": true, "pins": items, "cacheStats": self.cache.stats()}))
+            }
+            "alert-webhook" => {
+                let op = util::or(util::st(body, "op"), "get").to_lowercase();
+                match op.as_str() {
+                    "save" => {
+                        let url = util::st(body, "url");
+                        self.store.set_alert_webhook(&url);
+                        self.logs.add("INFO", "alert", if url.is_empty() { "清除存储源异常 Webhook 告警地址" } else { "更新存储源异常 Webhook 告警地址" }, current_user);
+                        Ok(json!({"ok": true, "url": url}))
+                    }
+                    "test" => {
+                        let url = util::st(body, "url");
+                        self.store.test_alert_webhook(&url).map_err(ApiError::bad)?;
+                        Ok(json!({"ok": true, "sent": true}))
+                    }
+                    _ => Ok(json!({"ok": true, "url": self.store.get_alert_webhook()})),
+                }
+            }
             "logs" => {
                 let limit = util::i(body, "limit", 150);
                 Ok(json!({"events": self.logs.list(limit, &util::s(body, "level")), "serviceLogs": self.read_service_logs(limit)}))

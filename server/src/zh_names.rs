@@ -710,7 +710,13 @@ impl ZhNames {
                 }
             }
         }
-        json!({"ok": true, "running": self.running.load(Ordering::SeqCst), "job": job})
+        json!({
+            "ok": true,
+            "running": self.running.load(Ordering::SeqCst),
+            "job": job,
+            "displayMode": self.store.zh_display_mode(),
+            "translatedTracks": self.store.zh_translated_track_count(),
+        })
     }
 
     pub fn jobs(&self) -> Value {

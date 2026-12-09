@@ -135,6 +135,7 @@ pub struct Engine {
     default_quality: i64,
     lrc_cache: Mutex<HashMap<String, Value>>,
     mobile_cache: Mutex<Option<(String, Arc<MobileBody>)>>,
+    waveform_inflight: Mutex<HashSet<i64>>,
     pub(crate) radar: Mutex<(bool, String)>,
 }
 
@@ -193,6 +194,7 @@ impl Engine {
             default_quality,
             lrc_cache: Mutex::new(HashMap::new()),
             mobile_cache: Mutex::new(None),
+            waveform_inflight: Mutex::new(HashSet::new()),
             radar: Mutex::new((false, String::new())),
         });
         eng.with_session(DEFAULT_SESSION_KEY, |_| ());
@@ -406,6 +408,15 @@ impl Engine {
         ps.playing = play;
         self.store.record_play(tid_of(&cur), 0, "", "", 0);
         self.persist_queue(ps);
+        if play {
+            let next_i = (ps.index + 1) as usize;
+            if let Some(next_tr) = ps.queue.get(next_i) {
+                let next_tid = tid_of(next_tr);
+                if next_tid < 0 {
+                    self.cache.prefetch_track_gentle(next_tid);
+                }
+            }
+        }
     }
 
     fn attach_audiophile_meta(&self, track: Option<&Value>) -> Value {
@@ -550,13 +561,14 @@ impl Engine {
             }
         }
         *cache = None; // release the previous revision before building the next one
+        let orig_ta = self.store.zh_original_title_artist_map();
         let mut raw: Vec<u8> = Vec::with_capacity(entry.tracks.len() * 400);
         raw.extend_from_slice(format!("{{\"revision\":{},\"standardSources\":{std_n},\"classicalSources\":{cls_n},\"tracks\":[", serde_json::to_string(&entry.rev).unwrap_or_default()).as_bytes());
         for (i, t) in entry.tracks.iter().enumerate() {
             if i > 0 {
                 raw.push(b',');
             }
-            let _ = serde_json::to_writer(&mut raw, &Self::mobile_track(&entry, t));
+            let _ = serde_json::to_writer(&mut raw, &Self::mobile_track(&entry, t, orig_ta.get(&t.id)));
         }
         raw.extend_from_slice(b"],\"playlists\":{");
         for (i, (k, v)) in entry.playlists.iter().enumerate() {
@@ -577,7 +589,7 @@ impl Engine {
         MobileLibrary::Body(body)
     }
 
-    fn mobile_track(entry: &crate::mirror::Entry, t: &crate::mirror::MTrack) -> Value {
+    fn mobile_track(entry: &crate::mirror::Entry, t: &crate::mirror::MTrack, orig_ta: Option<&(String, String)>) -> Value {
         let mut m = Map::new();
         m.insert("id".into(), json!(t.id));
         m.insert("title".into(), json!(t.title));
@@ -617,6 +629,29 @@ impl Engine {
             if !src.is_empty() {
                 m.insert(dst.into(), json!(src));
             }
+        }
+        if !t.orig_names.is_empty() {
+            m.insert("origNames".into(), json!(t.orig_names));
+        }
+        if let Some((ot, oa)) = orig_ta {
+            if !ot.is_empty() {
+                m.insert("origTitle".into(), json!(ot));
+            }
+            if !oa.is_empty() {
+                m.insert("origArtist".into(), json!(oa));
+            }
+        }
+        let mut py_parts: Vec<String> = Vec::new();
+        for f in [&t.title, &t.artist, &t.album, &t.album_artist] {
+            if crate::text::has_han(f) {
+                let p = crate::text::pinyin_terms(f);
+                if !p.is_empty() {
+                    py_parts.push(p);
+                }
+            }
+        }
+        if !py_parts.is_empty() {
+            m.insert("pinyin".into(), json!(py_parts.join(" ")));
         }
         Value::Object(m)
     }
@@ -778,6 +813,9 @@ impl Engine {
             "ai" => return self.ai.call(body),
             "client-sync" => return Ok(self.client_sync(body, skey, username)),
             "handoff" => return self.handoff(body, skey, username),
+            "dlna" => return self.handle_dlna(body, username),
+            "share-link" => return self.handle_share_link(body, username, is_admin),
+            "zones" => return self.handle_zones(body, skey, username),
             "peq" => return services::peq_handle(&self.store, body, username),
             "listening-stats" => {
                 if util::or(util::st(body, "action"), "get").to_lowercase() == "record" {
@@ -1117,7 +1155,10 @@ impl Engine {
             "qobuz-login" => {
                 let st = hub.qobuz_login(&util::s(body, "email"), &util::s(body, "password"), &util::s(body, "token"), &util::s(body, "userId"))?;
                 Ok(json!({
-                    "status": st, "addedCount": st.get("addedCount").cloned().unwrap_or(json!(1)),
+                    "status": st,
+                    "addedCount": st.get("addedCount").cloned().unwrap_or(json!(0)),
+                    "updatedCount": st.get("updatedCount").cloned().unwrap_or(json!(0)),
+                    "importedNames": st.get("importedNames").cloned().unwrap_or(json!([])),
                     "partialErrors": st.get("partialErrors").cloned().unwrap_or(json!([])),
                     "resumedDownloads": self.downloads.on_platform_reauthenticated("qobuz"),
                 }))
@@ -1335,6 +1376,352 @@ impl Engine {
         }
     }
 
+    fn handle_dlna(&self, body: &Value, username: &str) -> ApiResult<Value> {
+        let action = util::or(util::st(body, "action"), "discover").to_lowercase();
+        match action.as_str() {
+            "discover" => {
+                let devices = crate::dlna::discover(1800);
+                Ok(json!({
+                    "ok": true,
+                    "devices": devices,
+                    "lanIp": crate::dlna::detect_lan_ipv4().unwrap_or_default(),
+                }))
+            }
+            "cast" => {
+                let av_url = util::st(body, "avTransportUrl");
+                if av_url.is_empty() {
+                    return util::fail(400, "缺少 DLNA 设备控制地址");
+                }
+                let tid = util::py_int(body.get("trackId").or(body.get("id")).unwrap_or(&json!(0)), 0);
+                if tid == 0 {
+                    return util::fail(400, "缺少要投射的曲目 ID");
+                }
+                let tr = self.store.get_remote_track(tid).unwrap_or_else(|| json!({
+                    "id": tid,
+                    "title": util::or(util::st(body, "title"), &format!("曲目 {tid}")),
+                    "artist": util::st(body, "artist"),
+                    "album": util::st(body, "album"),
+                    "duration": util::i(body, "duration", 0),
+                    "audioFormat": util::st(body, "audioFormat"),
+                }));
+                let title = util::or(util::st(&tr, "title"), &format!("曲目 {tid}"));
+                let artist = util::st(&tr, "artist");
+                let album = util::st(&tr, "album");
+                let dur = util::i(&tr, "duration", 0).max(0) as u64;
+                let fmt = util::st(&tr, "audioFormat").to_lowercase();
+                let mime = if fmt.contains("mp3") {
+                    "audio/mpeg"
+                } else if fmt.contains("wav") {
+                    "audio/wav"
+                } else if fmt.contains("aac") || fmt.contains("m4a") {
+                    "audio/mp4"
+                } else if fmt.contains("dsf") || fmt.contains("dsd") {
+                    "audio/x-dsf"
+                } else {
+                    "audio/flac"
+                };
+
+                let mut origin = util::st(body, "origin");
+                if origin.is_empty() || origin.contains("localhost") || origin.contains("127.0.0.1") {
+                    let port = url::Url::parse(&origin).ok().and_then(|u| u.port()).unwrap_or(8880);
+                    if let Some(ip) = crate::dlna::detect_lan_ipv4() {
+                        origin = format!("http://{ip}:{port}");
+                    }
+                }
+                let origin = origin.trim_end_matches('/');
+                let share = self.store.create_share_link(username, "dlna", &title, &artist, &[tid], 12);
+                let tok = util::s(&share, "token");
+                let media_url = format!("{origin}/api/share-stream/{tok}/{tid}");
+                let art_url = format!("{origin}/api/share-art/{tok}/{tid}");
+                crate::dlna::cast_track(&av_url, &media_url, &title, &artist, &album, &art_url, mime, dur)
+                    .map_err(|e| ApiError::new(502, e))?;
+                Ok(json!({ "ok": true, "trackId": tid, "title": title, "mediaUrl": media_url }))
+            }
+            "pause" => {
+                let av_url = util::st(body, "avTransportUrl");
+                crate::dlna::transport_action(&av_url, "Pause").map_err(|e| ApiError::new(502, e))?;
+                Ok(json!({ "ok": true }))
+            }
+            "resume" | "play" => {
+                let av_url = util::st(body, "avTransportUrl");
+                crate::dlna::transport_action(&av_url, "Play").map_err(|e| ApiError::new(502, e))?;
+                Ok(json!({ "ok": true }))
+            }
+            "stop" => {
+                let av_url = util::st(body, "avTransportUrl");
+                crate::dlna::transport_action(&av_url, "Stop").map_err(|e| ApiError::new(502, e))?;
+                Ok(json!({ "ok": true }))
+            }
+            "seek" => {
+                let av_url = util::st(body, "avTransportUrl");
+                let sec = util::i(body, "sec", 0).max(0) as u64;
+                crate::dlna::seek(&av_url, sec).map_err(|e| ApiError::new(502, e))?;
+                Ok(json!({ "ok": true }))
+            }
+            "volume" => {
+                let rc_url = util::st(body, "renderingControlUrl");
+                if rc_url.is_empty() {
+                    return util::fail(400, "该设备不支持远程音量调节");
+                }
+                let vol = util::i(body, "volume", 50).clamp(0, 100) as u8;
+                crate::dlna::set_volume(&rc_url, vol).map_err(|e| ApiError::new(502, e))?;
+                Ok(json!({ "ok": true, "volume": vol }))
+            }
+            "status" => {
+                let av_url = util::st(body, "avTransportUrl");
+                let st = crate::dlna::get_status(&av_url).map_err(|e| ApiError::new(502, e))?;
+                Ok(json!({ "ok": true, "status": st }))
+            }
+            other => util::fail(400, format!("未知 DLNA 操作: {other}")),
+        }
+    }
+
+    fn handle_share_link(&self, body: &Value, username: &str, is_admin: bool) -> ApiResult<Value> {
+        let action = util::or(util::st(body, "action"), "list").to_lowercase();
+        match action.as_str() {
+            "create" => {
+                let kind = util::or(util::st(body, "kind"), "track");
+                let ids: Vec<i64> = util::as_arr(body.get("trackIds"))
+                    .iter()
+                    .filter_map(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .filter(|&id| id != 0)
+                    .take(120)
+                    .collect();
+                if ids.is_empty() {
+                    return util::fail(400, "缺少要分享的曲目 ID");
+                }
+                let first = self.store.get_remote_track(ids[0]);
+                let title = util::or(
+                    util::st(body, "title"),
+                    &first.as_ref().map(|t| util::s(t, "title")).unwrap_or_else(|| "无损音乐分享".into()),
+                );
+                let subtitle = util::or(
+                    util::st(body, "subtitle"),
+                    &first.as_ref().map(|t| util::s(t, "artist")).unwrap_or_default(),
+                );
+                let ttl_hours = util::i(body, "ttlHours", 24);
+                let rec = self.store.create_share_link(username, &kind, &title, &subtitle, &ids, ttl_hours);
+                let tok = util::s(&rec, "token");
+                self.logs.add("INFO", "share", &format!("创建私密试听分享链「{title}」({} 首, {ttl_hours}h)", ids.len()), username);
+                Ok(json!({ "ok": true, "share": rec, "path": format!("/share/{tok}") }))
+            }
+            "list" => {
+                let list = self.store.list_share_links(username, is_admin);
+                Ok(json!({ "ok": true, "shares": list }))
+            }
+            "revoke" => {
+                let tok = util::st(body, "token");
+                let ok = self.store.revoke_share_link(&tok, username, is_admin);
+                Ok(json!({ "ok": ok }))
+            }
+            other => util::fail(400, format!("未知分享操作: {other}")),
+        }
+    }
+
+    // ------------------------------------------------------------------ Roon-style Waveform, Multi-Zone & Transfer
+
+    pub fn get_or_compute_waveform(self: &Arc<Self>, tid: i64) -> Value {
+        if tid == 0 {
+            return json!({"trackId": tid, "peaks": [], "bins": 0, "real": false});
+        }
+        if let Some(peaks) = self.store.get_waveform(tid) {
+            return json!({"trackId": tid, "peaks": peaks, "bins": peaks.len(), "real": true, "cached": true});
+        }
+        // Check local source file or existing audio cache (raw or transcoded)
+        let mut path: Option<PathBuf> = None;
+        if let Some(rec) = self.store.get_track_record(tid) {
+            let ext = { let e = crate::probe::ext_of(&rec.file_name); if e.is_empty() { ".flac".to_string() } else { e } };
+            if let Ok(drv) = self.store.get_driver(&rec.source_id) {
+                path = drv.local_path(&rec.rel_path).filter(|p| p.is_file());
+            }
+            if path.is_none() {
+                for cand in [
+                    self.cache.raw_cache_path(tid, &ext),
+                    self.cache.transcoded_cache_path(tid, "q0", ".flac"),
+                    self.cache.transcoded_cache_path(tid, "q1", ".aac"),
+                    self.cache.transcoded_cache_path(tid, "q2", ".aac"),
+                ] {
+                    if std::fs::metadata(&cand).map(|m| m.len() > 4096).unwrap_or(false) {
+                        path = Some(cand);
+                        break;
+                    }
+                }
+            }
+        } else if tid > 0 {
+            for (tier, ext) in [("raw", ".flac"), ("q0", ".flac"), ("q1", ".aac")] {
+                let cand = if tier == "raw" {
+                    self.cache.raw_cache_path(tid, ext)
+                } else {
+                    self.cache.transcoded_cache_path(tid, tier, ext)
+                };
+                if std::fs::metadata(&cand).map(|m| m.len() > 4096).unwrap_or(false) {
+                    path = Some(cand);
+                    break;
+                }
+            }
+        }
+        let Some(p) = path else {
+            return json!({"trackId": tid, "peaks": [], "bins": 0, "real": false, "pending": true});
+        };
+        {
+            let mut inflight = self.waveform_inflight.lock();
+            if !inflight.insert(tid) {
+                return json!({"trackId": tid, "peaks": [], "bins": 0, "real": false, "pending": true});
+            }
+        }
+        let analysis = crate::probe::analyze_waveform_and_dr(&p.to_string_lossy(), 160);
+        self.waveform_inflight.lock().remove(&tid);
+        match analysis {
+            Some((v, dr)) if !v.is_empty() => {
+                self.store.save_waveform(tid, &v);
+                if let Some(d) = dr {
+                    self.store.save_track_dr(tid, d);
+                }
+                json!({"trackId": tid, "peaks": v, "bins": v.len(), "dr": dr, "real": true, "cached": false})
+            }
+            _ => json!({"trackId": tid, "peaks": [], "bins": 0, "real": false}),
+        }
+    }
+
+    fn handle_zones(self: &Arc<Self>, body: &Value, skey: &str, username: &str) -> ApiResult<Value> {
+        let action = util::or(util::st(body, "action"), "list").to_lowercase();
+        match action.as_str() {
+            "list" => {
+                let browser_zone = self.with_session(skey, |ps| {
+                    let cur = ps.current().cloned();
+                    json!({
+                        "id": "browser",
+                        "name": "本浏览器",
+                        "platform": "web",
+                        "online": true,
+                        "playing": ps.playing,
+                        "volume": ps.volume,
+                        "positionMs": ps.position(),
+                        "durationMs": ps.duration_ms,
+                        "queueTotal": ps.queue.len(),
+                        "nowPlaying": cur.map(|t| json!({
+                            "id": tid_of(&t),
+                            "title": util::s(&t, "title"),
+                            "artist": util::s(&t, "artist"),
+                            "album": util::s(&t, "album"),
+                            "cover": util::s(&t, "cover"),
+                            "playing": ps.playing,
+                        })),
+                    })
+                });
+                let dev_res = self.relay.list_devices(username, "");
+                let mut zones = vec![browser_zone];
+                for d in util::as_arr(dev_res.get("devices")) {
+                    if util::s(d, "platform") == "web" {
+                        continue;
+                    }
+                    zones.push(d.clone());
+                }
+                Ok(json!({ "ok": true, "username": username, "zones": zones }))
+            }
+            "control" => {
+                let target = util::or(util::st(body, "target"), "browser");
+                let cmd = util::st(body, "cmd");
+                if cmd.is_empty() {
+                    return util::fail(400, "缺少 cmd 参数");
+                }
+                let mut payload = json!({ "op": cmd });
+                if let Some(v) = body.get("value") {
+                    payload["value"] = v.clone();
+                }
+                if target == "browser" {
+                    let st = self.handle_control(&payload, skey, username, true, None)?;
+                    return Ok(json!({ "ok": true, "target": "browser", "state": st }));
+                }
+                let dref = self.relay.target_device_for_user(username, &target)?;
+                let r = self.relay.control(&dref, &payload)?;
+                Ok(json!({ "ok": true, "target": target, "receipt": r }))
+            }
+            "transfer" => {
+                let from = util::or(util::st(body, "from"), "browser");
+                let to = util::st(body, "to");
+                if to.is_empty() || from == to {
+                    return util::fail(400, "请选择不同的目标播放端");
+                }
+                let uname = util::or(username.trim().to_lowercase(), "default");
+                // 1. Capture queue, index, positionMs from `from` zone
+                let (tracks, idx, pos_ms, from_name) = if from == "browser" {
+                    self.with_session(skey, |ps| {
+                        let pos = ps.position();
+                        let i = ps.index.clamp(0, ps.queue.len().saturating_sub(1) as i64);
+                        let q = ps.queue.clone();
+                        if ps.playing {
+                            ps.playing = false;
+                            ps.position_ms = pos;
+                            ps.state_time = util::now_f64();
+                        }
+                        self.save_handoff(&uname, ps, "本浏览器");
+                        (q, i, pos, "本浏览器".to_string())
+                    })
+                } else {
+                    let dref = self.relay.target_device_for_user(username, &from)?;
+                    let snap = self.relay.snapshot(&dref, false)?;
+                    let q = util::as_arr(snap.get("queue")).to_vec();
+                    let i = util::i(&snap, "index", 0).clamp(0, q.len().saturating_sub(1) as i64);
+                    let pos = util::i(&snap, "position", 0).max(0);
+                    if util::b(&snap, "playing") {
+                        let _ = self.relay.control(&dref, &json!({ "op": "toggle" }));
+                    }
+                    (q, i, pos, dref.name.clone())
+                };
+                if tracks.is_empty() {
+                    return util::fail(400, format!("「{from_name}」当前队列为空，无法转移播放"));
+                }
+                // 2. Dispatch queue + seek to `to` zone
+                if to == "browser" {
+                    let hydrated: Vec<Value> = tracks.iter().take(120).filter_map(|t| {
+                        let tid = tid_of(t);
+                        if tid < 0 {
+                            self.hydrate_track(&json!(tid)).or_else(|| Some(t.clone()))
+                        } else {
+                            Some(t.clone())
+                        }
+                    }).collect();
+                    let safe_idx = idx.clamp(0, hydrated.len().saturating_sub(1) as i64);
+                    let key = self.with_session(skey, |ps| {
+                        ps.queue = hydrated.clone();
+                        ps.unshuffled = hydrated;
+                        ps.shuffle = false;
+                        ps.queue_revision += 1;
+                        self.select_index(ps, safe_idx, true);
+                        ps.position_ms = pos_ms;
+                        ps.state_time = util::now_f64();
+                        self.persist_queue(ps);
+                        ps.session_key.clone()
+                    });
+                    let st = self.build_state(false, &key, username);
+                    return Ok(json!({ "ok": true, "from": from, "to": "browser", "positionMs": pos_ms, "state": st }));
+                }
+                let to_ref = self.relay.target_device_for_user(username, &to)?;
+                let device_tracks: Vec<Value> = tracks.iter().take(80).map(|t| {
+                    let mut m = t.as_object().cloned().unwrap_or_default();
+                    if tid_of(t) < 0 {
+                        m.insert("kind".into(), json!("cloud"));
+                    }
+                    Value::Object(m)
+                }).collect();
+                let safe_idx = idx.clamp(0, device_tracks.len().saturating_sub(1) as i64);
+                let _ = self.relay.control(&to_ref, &json!({
+                    "op": "library",
+                    "action": "play-list",
+                    "tracks": device_tracks,
+                    "index": safe_idx,
+                    "shuffle": false,
+                }))?;
+                if pos_ms > 2000 {
+                    let _ = self.relay.control(&to_ref, &json!({ "op": "seek", "ms": pos_ms }));
+                }
+                Ok(json!({ "ok": true, "from": from, "to": to, "toName": to_ref.name, "positionMs": pos_ms }))
+            }
+            a => util::fail(400, format!("未知 zones 操作: {a}")),
+        }
+    }
+
     // ------------------------------------------------------------------ library actions
 
     fn handle_library(self: &Arc<Self>, body: &Value, skey: &str, username: &str) -> ApiResult<Value> {
@@ -1342,18 +1729,621 @@ impl Engine {
         let store = &self.store;
         match action.as_str() {
             "local" => {
-                let mut res = store.mirror.query_local(DEVICE_ID, body).unwrap_or_else(|| json!({"tracks": [], "groups": [], "total": 0, "next": -1, "playlists": []}));
+                let played_filter = util::st(body, "playedFilter");
+                let tag_inc = util::st(body, "tag");
+                let tag_exc = util::st(body, "excludeTag");
+                let sort_str = util::st(body, "sort");
+                let has_q = !util::st(body, "query").is_empty() || !util::st(body, "artist").is_empty();
+                let extra = crate::mirror::LocalFocusExtra {
+                    played_ids: if !played_filter.is_empty() { Some(store.played_track_ids()) } else { None },
+                    include_tag_entities: if !tag_inc.is_empty() { Some(store.entities_with_tag(&tag_inc)) } else { None },
+                    exclude_tag_entities: if !tag_exc.is_empty() { Some(store.entities_with_tag(&tag_exc)) } else { None },
+                    play_counts: if sort_str == "most_played" { Some(store.play_counts_map()) } else { None },
+                    zh_dict_pairs: if has_q { store.zh_dict_pairs() } else { vec![] },
+                    include_classical: util::b(body, "includeClassical"),
+                };
+                let mut res = store
+                    .mirror
+                    .query_local_with_extra(DEVICE_ID, body, &extra)
+                    .unwrap_or_else(|| json!({"tracks": [], "groups": [], "total": 0, "next": -1, "playlists": []}));
                 if util::b(body, "group") {
                     let ids: Vec<i64> = util::as_arr(res.get("tracks")).iter().take(20).map(tid_of).collect();
                     if !ids.is_empty() {
                         store.trigger_enrich_tracks(&ids);
                     }
+                    let gk = util::s(body, "group");
+                    if !gk.is_empty() {
+                        res["tags"] = json!(store.get_entity_tags(&format!("album:{gk}")));
+                    }
                 } else if util::i(body, "offset", 0) == 0 {
                     let uname = util::or(username.trim().to_lowercase(), "default");
                     let bm_raw = store.get_kv(&format!("local_bookmarks_v1:{uname}"), "[]");
                     res["localBookmarks"] = util::parse_json_or(&bm_raw, json!([]));
+                    let all_tags: Vec<Value> = store
+                        .list_all_user_tags()
+                        .into_iter()
+                        .map(|(t, c)| json!({"tag": t, "count": c}))
+                        .collect();
+                    res["userTags"] = Value::Array(all_tags);
                 }
                 return Ok(res);
+            }
+            "local-tags" => {
+                let op = util::or(util::st(body, "op"), "all").to_lowercase();
+                let entity_key = util::st(body, "entityKey");
+                let tag = util::st(body, "tag");
+                let tags = match op.as_str() {
+                    "add" => store.add_entity_tag(&entity_key, &tag),
+                    "remove" => store.remove_entity_tag(&entity_key, &tag),
+                    "get" => store.get_entity_tags(&entity_key),
+                    _ => vec![],
+                };
+                let all_tags: Vec<Value> = store
+                    .list_all_user_tags()
+                    .into_iter()
+                    .map(|(t, c)| json!({"tag": t, "count": c}))
+                    .collect();
+                return Ok(json!({ "ok": true, "entityKey": entity_key, "tags": tags, "userTags": all_tags }));
+            }
+            "album-versions" => {
+                let op = util::or(util::st(body, "op"), "list").to_lowercase();
+                let uname = util::or(username.trim().to_lowercase(), "default");
+                let pref_kv = format!("album_primary_v1:{uname}");
+                if op == "set-primary" {
+                    let norm_key = util::st(body, "normKey");
+                    let group_id = util::s(body, "groupId");
+                    if norm_key.is_empty() || group_id.is_empty() {
+                        return util::fail(400, "缺少 normKey 或 groupId");
+                    }
+                    let mut map = match store.get_kv_json(&pref_kv) {
+                        Value::Object(m) => m,
+                        _ => Map::new(),
+                    };
+                    map.insert(norm_key, json!(group_id));
+                    store.set_kv(&pref_kv, &util::to_json(&Value::Object(map)));
+                    return Ok(json!({ "ok": true }));
+                }
+                let album_title = util::st(body, "album");
+                let artist = util::st(body, "artist");
+                let current_group = util::s(body, "group");
+                if album_title.is_empty() {
+                    return Ok(json!({ "ok": true, "versions": [] }));
+                }
+                let norm_album = normalize_album_edition_key(&album_title);
+                if norm_album.is_empty() {
+                    return Ok(json!({ "ok": true, "versions": [] }));
+                }
+                let norm_artist = artist.to_lowercase();
+                let Some(entry) = store.mirror_entry() else {
+                    return Ok(json!({ "ok": true, "versions": [] }));
+                };
+                let mut by_group: HashMap<String, Vec<&Arc<crate::mirror::MTrack>>> = HashMap::new();
+                for t in &entry.tracks {
+                    if normalize_album_edition_key(&t.album) == norm_album {
+                        if !norm_artist.is_empty() {
+                            let ta = t.artist.to_lowercase();
+                            let taa = t.album_artist.to_lowercase();
+                            let first_tok = norm_artist.split(|c: char| c == '·' || c == '/' || c == ',' || c == '&').next().unwrap_or("").trim();
+                            if !first_tok.is_empty() && !ta.contains(first_tok) && !taa.contains(first_tok) && !norm_artist.contains(&ta) {
+                                continue;
+                            }
+                        }
+                        let gk = crate::mirror::heur::group_for(t, 1).0;
+                        by_group.entry(gk).or_default().push(t);
+                    }
+                }
+                let pref_map = store.get_kv_json(&pref_kv);
+                let primary_gid = util::s(&pref_map, &norm_album);
+                let mut versions: Vec<Value> = Vec::new();
+                for (gk, members) in by_group {
+                    let Some(first) = members.first() else { continue };
+                    let rec = store.get_track_record(first.id);
+                    let meta = rec.as_ref().map(|r| Value::Object(r.meta.clone())).unwrap_or(json!({}));
+                    let sr = first.sample_rate.max(util::i(&meta, "sampleRate", 0));
+                    let bd = first.bit_depth.max(util::i(&meta, "bitDepth", 0));
+                    let fmt = util::or(first.audio_format.to_uppercase(), &util::s(&meta, "format").to_uppercase());
+                    let dr = meta.get("dr").cloned().unwrap_or(Value::Null);
+                    let lc = meta.get("losslessCheck").cloned().unwrap_or(Value::Null);
+                    let src_name = rec.as_ref().map(|r| r.source_name.clone()).unwrap_or_default();
+                    let label = util::s(&meta, "label");
+                    let score = (if fmt.contains("DSD") { 400_000 } else { sr }) + bd * 1000 + members.len() as i64;
+                    versions.push(json!({
+                        "groupId": gk,
+                        "title": first.album,
+                        "artist": if !first.album_artist.is_empty() { &first.album_artist } else { &first.artist },
+                        "format": fmt,
+                        "bitDepth": bd,
+                        "sampleRate": sr,
+                        "audioBadge": first.audio_badge,
+                        "dr": dr,
+                        "losslessCheck": lc,
+                        "sourceName": src_name,
+                        "label": label,
+                        "year": first.year,
+                        "trackCount": members.len(),
+                        "artworkId": first.id,
+                        "cover": format!("/api/artwork/{}", first.id),
+                        "isCurrent": gk == current_group,
+                        "isPrimary": !primary_gid.is_empty() && gk == primary_gid,
+                        "_score": score,
+                    }));
+                }
+                versions.sort_by(|a, b| {
+                    util::b(b, "isPrimary")
+                        .cmp(&util::b(a, "isPrimary"))
+                        .then_with(|| util::i(b, "_score", 0).cmp(&util::i(a, "_score", 0)))
+                });
+                return Ok(json!({ "ok": true, "normKey": norm_album, "versions": versions }));
+            }
+            "album-credits" => {
+                let ids: Vec<i64> = util::as_arr(body.get("trackIds"))
+                    .iter()
+                    .filter_map(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .take(80)
+                    .collect();
+                let mut seen: HashSet<(String, String)> = HashSet::new();
+                let mut credits: Vec<Value> = Vec::new();
+                let roles: &[(&str, &str)] = &[
+                    ("label", "厂牌"),
+                    ("producer", "制作人"),
+                    ("engineer", "录音 / 母带"),
+                    ("conductor", "指挥"),
+                    ("ensemble", "乐团"),
+                    ("composer", "作曲"),
+                    ("genre", "流派"),
+                    ("country", "地区"),
+                    ("year", "年份"),
+                ];
+                for tid in ids {
+                    let Some(rec) = store.get_track_record(tid) else { continue };
+                    let mv = Value::Object(rec.meta);
+                    for &(field, role) in roles {
+                        let raw = util::st(&mv, field);
+                        if raw.is_empty() || raw == "0" {
+                            continue;
+                        }
+                        for part in raw.split(|c| c == ';' || c == '；').map(str::trim).filter(|s| !s.is_empty()) {
+                            let key = (field.to_string(), part.to_lowercase());
+                            if seen.insert(key) {
+                                credits.push(json!({ "field": field, "role": role, "value": part }));
+                            }
+                        }
+                    }
+                }
+                return Ok(json!({ "ok": true, "credits": credits }));
+            }
+            "credit-works" => {
+                let field = util::st(body, "field");
+                let value = util::st(body, "value");
+                if field.is_empty() || value.is_empty() {
+                    return util::fail(400, "缺少 field 或 value");
+                }
+                let allowed = ["label", "producer", "engineer", "conductor", "ensemble", "composer", "artist", "genre", "country", "year"];
+                if !allowed.contains(&field.as_str()) {
+                    return util::fail(400, "不支持的演职员字段");
+                }
+                let target_low = value.to_lowercase();
+                let db = store.read_db();
+                let mut albums: HashMap<String, Value> = HashMap::new();
+                let mut matched_tracks: Vec<Value> = Vec::new();
+                if let Ok(mut st) = db.prepare("SELECT id, meta_json FROM source_tracks ORDER BY id ASC") {
+                    if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                        for (tid, mj) in rows.flatten() {
+                            if !mj.to_lowercase().contains(&target_low) {
+                                continue;
+                            }
+                            let meta: Value = util::parse_json_or(&mj, json!({}));
+                            let fv = util::st(&meta, &field).to_lowercase();
+                            if !fv.contains(&target_low) {
+                                continue;
+                            }
+                            let alb = util::or(util::st(&meta, "album"), "未知专辑");
+                            let art = util::or(util::st(&meta, "albumArtist"), &util::st(&meta, "artist"));
+                            let key = format!("{}\0{}", alb.to_lowercase(), art.to_lowercase());
+                            albums.entry(key).or_insert_with(|| json!({
+                                "title": alb,
+                                "artist": art,
+                                "year": util::s(&meta, "year"),
+                                "artworkId": tid,
+                                "cover": format!("/api/artwork/{tid}"),
+                                "count": 0,
+                            }));
+                            if let Some(a) = albums.get_mut(&format!("{}\0{}", alb.to_lowercase(), art.to_lowercase())) {
+                                a["count"] = json!(util::i(a, "count", 0) + 1);
+                            }
+                            if matched_tracks.len() < 150 {
+                                matched_tracks.push(json!({
+                                    "id": tid,
+                                    "kind": "local",
+                                    "isLocal": true,
+                                    "title": util::s(&meta, "title"),
+                                    "artist": util::s(&meta, "artist"),
+                                    "album": alb,
+                                    "duration": util::i(&meta, "duration", 0),
+                                    "audioFormat": util::s(&meta, "format").to_uppercase(),
+                                    "bitDepth": util::i(&meta, "bitDepth", 0),
+                                    "sampleRate": util::i(&meta, "sampleRate", 0),
+                                    "cover": format!("/api/artwork/{tid}"),
+                                }));
+                            }
+                        }
+                    }
+                }
+                let mut alb_list: Vec<Value> = albums.into_values().collect();
+                alb_list.sort_by(|a, b| util::s(a, "title").cmp(&util::s(b, "title")));
+                return Ok(json!({
+                    "ok": true,
+                    "field": field,
+                    "value": value,
+                    "albums": alb_list,
+                    "tracks": matched_tracks,
+                }));
+            }
+            "history-insights" => {
+                let days = util::i(body, "days", 30);
+                let limit = util::i(body, "limit", 80).clamp(1, 200) as usize;
+                let offset = util::i(body, "offset", 0).max(0) as usize;
+                let stats = store.get_listening_stats(days, username);
+                let history = store.get_listening_history(limit, offset, username);
+                return Ok(json!({ "ok": true, "stats": stats, "history": history }));
+            }
+            "home-discover" => {
+                let seed = util::i(body, "seed", util::now_secs() / 3600) as u64;
+                let Some(entry) = store.mirror_entry() else {
+                    return Ok(json!({
+                        "ok": true, "continueListening": null, "unplayedAlbums": [], "recentAlbums": [],
+                        "topArtists": [], "libraryStats": {"albums": 0, "tracks": 0, "hiresCount": 0, "unplayedCount": 0}
+                    }));
+                };
+                let played = store.played_track_ids();
+                let mut album_order: Vec<String> = Vec::new();
+                let mut albums_map: HashMap<String, (String, String, Vec<&Arc<crate::mirror::MTrack>>)> = HashMap::new();
+                let mut hires_tracks = 0usize;
+                let mut unplayed_tracks = 0usize;
+                for t in &entry.tracks {
+                    if crate::mirror::is_hi_res(t) {
+                        hires_tracks += 1;
+                    }
+                    if !played.contains(&t.id) {
+                        unplayed_tracks += 1;
+                    }
+                    let (gk, gl, gd) = crate::mirror::heur::group_for(t, 1);
+                    match albums_map.get_mut(&gk) {
+                        Some(v) => v.2.push(t),
+                        None => {
+                            album_order.push(gk.clone());
+                            albums_map.insert(gk, (gl, gd, vec![t]));
+                        }
+                    }
+                }
+                let make_album = |gk: &str, l: &str, d: &str, members: &[&Arc<crate::mirror::MTrack>]| -> Value {
+                    let first = members[0];
+                    let yr = members.iter().map(|m| m.year.as_str()).find(|y| !y.is_empty()).unwrap_or("");
+                    let badge = members.iter().map(|m| m.audio_badge.as_str()).find(|b| !b.is_empty()).unwrap_or("");
+                    json!({
+                        "id": gk,
+                        "title": crate::labels::display_album(l, d),
+                        "artist": crate::labels::display_credit(d),
+                        "year": yr,
+                        "audioBadge": badge,
+                        "count": members.len(),
+                        "artworkId": first.id,
+                        "cover": format!("/artwork/m/{}.jpg", crate::mirror::album_artwork_token(&entry.art_secret, first)),
+                        "isLocal": true,
+                        "source": "local",
+                    })
+                };
+                // 1. Unplayed blind-box albums (deterministic shuffle by seed)
+                let mut unplayed_keys: Vec<&String> = album_order
+                    .iter()
+                    .filter(|k| {
+                        let members = &albums_map[*k].2;
+                        !members.is_empty() && members.iter().all(|m| !played.contains(&m.id))
+                    })
+                    .collect();
+                // Deterministic LCG shuffle using `seed`
+                let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                for i in (1..unplayed_keys.len()).rev() {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let j = ((rng >> 33) as usize) % (i + 1);
+                    unplayed_keys.swap(i, j);
+                }
+                let unplayed_albums: Vec<Value> = unplayed_keys
+                    .into_iter()
+                    .take(8)
+                    .map(|k| {
+                        let (l, d, m) = &albums_map[k];
+                        make_album(k, l, d, m)
+                    })
+                    .collect();
+                // 2. Recently added albums
+                let recent_albums: Vec<Value> = album_order
+                    .iter()
+                    .rev()
+                    .take(8)
+                    .map(|k| {
+                        let (l, d, m) = &albums_map[k];
+                        make_album(k, l, d, m)
+                    })
+                    .collect();
+                // 3. Continue listening (active queue track or most recent play)
+                let cur_q = self.with_session(skey, |ps| {
+                    ps.current().cloned().map(|t| json!({
+                        "track": t,
+                        "playing": ps.playing,
+                        "positionMs": ps.position(),
+                        "durationMs": ps.duration_ms,
+                        "queueTotal": ps.queue.len(),
+                    }))
+                });
+                let continue_listening = cur_q.or_else(|| {
+                    store.recent_tracks(1).into_iter().next().map(|t| json!({
+                        "track": t,
+                        "playing": false,
+                        "positionMs": 0,
+                        "durationMs": util::i(&t, "duration", 0) * 1000,
+                        "queueTotal": 0,
+                    }))
+                });
+                // 4. Top artists from 30-day listening stats
+                let stats30 = store.get_listening_stats(30, username);
+                let top_artists = stats30.get("topArtists").cloned().unwrap_or_else(|| json!([]));
+                return Ok(json!({
+                    "ok": true,
+                    "seed": seed,
+                    "continueListening": continue_listening,
+                    "unplayedAlbums": unplayed_albums,
+                    "recentAlbums": recent_albums,
+                    "topArtists": top_artists,
+                    "libraryStats": {
+                        "albums": album_order.len(),
+                        "tracks": entry.tracks.len(),
+                        "hiresCount": hires_tracks,
+                        "unplayedCount": unplayed_tracks,
+                    },
+                }));
+            }
+            "smart-playlists" => {
+                let op = util::or(util::st(body, "op"), "list").to_lowercase();
+                let sp_id = util::st(body, "id");
+                let Some(entry) = store.mirror_entry() else {
+                    return Ok(json!({ "ok": true, "playlists": [], "tracks": [] }));
+                };
+                let played_ids = store.played_track_ids();
+                let play_counts = store.play_counts_map();
+                let fav_ids = store.favorite_track_ids();
+                let high_dr_ids = store.high_dr_track_ids(12.0);
+                let recent_ids = store.recently_added_track_ids(120);
+
+                let compute_ids = |kind: &str| -> Vec<i64> {
+                    match kind {
+                        "recent_added" => recent_ids.iter().copied().filter(|id| entry.track(*id).is_some()).take(80).collect(),
+                        "unplayed" => entry.tracks.iter().filter(|t| !played_ids.contains(&t.id)).map(|t| t.id).take(120).collect(),
+                        "top_played" => {
+                            let mut v: Vec<(i64, i64)> = play_counts
+                                .iter()
+                                .filter(|(id, c)| **c > 0 && entry.track(**id).is_some())
+                                .map(|(id, c)| (*id, *c))
+                                .collect();
+                            v.sort_by(|a, b| b.1.cmp(&a.1));
+                            v.into_iter().take(50).map(|(id, _)| id).collect()
+                        }
+                        "hires_dsd" => {
+                            let mut v: Vec<(i64, i64)> = entry
+                                .tracks
+                                .iter()
+                                .filter(|t| crate::mirror::is_hi_res(t))
+                                .map(|t| {
+                                    let dsd = t.audio_format.to_uppercase().contains("DSD") || t.sample_rate >= 2_822_400;
+                                    (t.id, (if dsd { 10_000_000 } else { 0 }) + t.sample_rate + t.bit_depth * 1000)
+                                })
+                                .collect();
+                            v.sort_by(|a, b| b.1.cmp(&a.1));
+                            v.into_iter().take(120).map(|(id, _)| id).collect()
+                        }
+                        "high_dr" => high_dr_ids.iter().copied().filter(|id| entry.track(*id).is_some()).take(100).collect(),
+                        "favorites" => fav_ids.iter().copied().filter(|id| entry.track(*id).is_some()).take(120).collect(),
+                        _ => vec![],
+                    }
+                };
+
+                let defs: &[(&str, &str, &str, &str)] = &[
+                    ("recent_added", "最新入库精选", "最近新加入本地曲库的音频", "new"),
+                    ("unplayed", "尚未探索 · 未听过", "曲库里还没播放过的宝藏曲目", "unplayed"),
+                    ("top_played", "最常循环 Top 50", "按实际播放次数自动排序", "top"),
+                    ("hires_dsd", "Hi-Res / DSD 高解析", "24-bit / 88.2kHz+ 与 DSD 母带", "hires"),
+                    ("high_dr", "高动态 DR≥12 试音", "大动态未压缩发烧录音精选", "dr"),
+                    ("favorites", "红心收藏精选", "所有已标红心喜爱的本地曲目", "fav"),
+                ];
+
+                if op == "tracks" {
+                    let ids = compute_ids(&sp_id);
+                    let meta = defs.iter().find(|d| d.0 == sp_id);
+                    let tracks: Vec<Value> = ids.iter().filter_map(|id| store.get_remote_track(*id)).collect();
+                    return Ok(json!({
+                        "ok": true,
+                        "id": sp_id,
+                        "title": meta.map(|m| m.1).unwrap_or("智能歌单"),
+                        "subtitle": meta.map(|m| m.2).unwrap_or(""),
+                        "total": tracks.len(),
+                        "tracks": tracks,
+                    }));
+                }
+
+                let mut out = Vec::new();
+                for &(id, title, subtitle, kind) in defs {
+                    let ids = compute_ids(id);
+                    if ids.is_empty() && (id == "high_dr" || id == "top_played" || id == "favorites") {
+                        continue;
+                    }
+                    let cover = ids.first().map(|tid| format!("/api/artwork/{tid}")).unwrap_or_default();
+                    let sample_id = ids.first().copied().unwrap_or(0);
+                    out.push(json!({
+                        "id": id,
+                        "title": title,
+                        "subtitle": subtitle,
+                        "kind": kind,
+                        "count": ids.len(),
+                        "artworkId": sample_id,
+                        "cover": cover,
+                    }));
+                }
+                return Ok(json!({ "ok": true, "playlists": out }));
+            }
+            "quick-search" => {
+                let raw_q = util::st(body, "query");
+                let q_simp = crate::text::to_simplified(&raw_q).to_lowercase();
+                let tokens: Vec<&str> = q_simp.split_whitespace().collect();
+                let uname = util::or(username.trim().to_lowercase(), "default");
+                let bm_raw = store.get_kv(&format!("local_bookmarks_v1:{uname}"), "[]");
+                let all_bookmarks = match util::parse_json_or(&bm_raw, json!([])) {
+                    Value::Array(a) => a,
+                    _ => vec![],
+                };
+                let all_tags = store.list_all_user_tags();
+
+                if tokens.is_empty() {
+                    let recent = store.recent_tracks(6);
+                    return Ok(json!({
+                        "ok": true,
+                        "query": "",
+                        "artists": [],
+                        "albums": [],
+                        "tracks": recent,
+                        "lyrics": [],
+                        "tags": all_tags.into_iter().take(8).map(|(t, c)| json!({"tag": t, "count": c})).collect::<Vec<_>>(),
+                        "bookmarks": all_bookmarks.into_iter().take(6).collect::<Vec<_>>(),
+                    }));
+                }
+
+                let Some(entry) = store.mirror_entry() else {
+                    return Ok(json!({ "ok": true, "query": raw_q, "artists": [], "albums": [], "tracks": [], "lyrics": [], "tags": [], "bookmarks": [] }));
+                };
+
+                // Broad bilingual + diacritic + pinyin + zh_name_dict query matcher (with Tier-2 fuzzy fallback)
+                let dict_pairs = store.zh_dict_pairs();
+                let bq = crate::text::BroadQuery::parse(&raw_q, &dict_pairs);
+                // Match artists & albums directly (covering translated + original + bilingual aliases + pinyin)
+                let mut track_hits: Vec<Value> = Vec::new();
+                let mut artist_map: HashMap<String, (String, i64, usize, u32)> = HashMap::new();
+                let mut album_map: HashMap<String, (String, String, String, i64, String, usize, u32)> = HashMap::new();
+
+                let mut matched_pairs: Vec<(u32, &Arc<crate::mirror::MTrack>)> = entry
+                    .tracks
+                    .iter()
+                    .zip(entry.search.iter())
+                    .filter(|(_, hay)| bq.matches_strict(hay, ""))
+                    .map(|(t, _)| (100u32, t))
+                    .collect();
+
+                if matched_pairs.is_empty() {
+                    let mut scored: Vec<(u32, &Arc<crate::mirror::MTrack>)> = entry
+                        .tracks
+                        .iter()
+                        .zip(entry.search.iter())
+                        .filter_map(|(t, hay)| {
+                            let sc = bq.broad_score(hay, "");
+                            (sc > 0).then_some((sc, t))
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.0.cmp(&a.0));
+                    matched_pairs = scored.into_iter().take(80).collect();
+                }
+
+                for (base_sc, t) in matched_pairs {
+                    if track_hits.len() < 12 {
+                        let mut obj = crate::mirror::to_remote_track(t, &entry.art_secret);
+                        obj.insert("isLocal".into(), json!(true));
+                        track_hits.push(Value::Object(obj));
+                    }
+                    // Aggregate matching artists (checked across display name, pinyin, orig_credit, orig_names, composer)
+                    let (ak, al, _) = crate::mirror::heur::group_for(t, 3);
+                    let artist_raw = format!("{} {} {} {} {}", al, crate::text::pinyin_terms(&al), t.orig_credit, t.composer, t.orig_names);
+                    let artist_norm = crate::text::search_norm(&artist_raw);
+                    let artist_cmp: String = artist_norm.chars().filter(|c| !c.is_whitespace()).collect();
+                    let a_boost = if bq.matches_strict(&artist_norm, &artist_cmp) {
+                        100u32
+                    } else {
+                        bq.broad_score(&artist_norm, &artist_cmp)
+                    };
+                    if a_boost >= 20 {
+                        let e = artist_map.entry(ak).or_insert_with(|| (crate::labels::display_credit(&al), t.id, 0, a_boost));
+                        e.2 += 1;
+                        if a_boost > e.3 { e.3 = a_boost; }
+                    }
+                    // Aggregate matching albums (boosting albums whose title or original album title matches directly!)
+                    let (gk, gl, gd) = crate::mirror::heur::group_for(t, 1);
+                    let alb_raw = format!("{} {} {} {}", gl, gd, crate::text::pinyin_terms(&gl), t.orig_names);
+                    let alb_norm = crate::text::search_norm(&alb_raw);
+                    let alb_cmp: String = alb_norm.chars().filter(|c| !c.is_whitespace()).collect();
+                    let alb_boost = if bq.matches_strict(&alb_norm, &alb_cmp) { 100 } else { base_sc };
+                    let e = album_map.entry(gk).or_insert_with(|| {
+                        (
+                            crate::labels::display_album(&gl, &gd),
+                            crate::labels::display_credit(&gd),
+                            t.year.clone(),
+                            t.id,
+                            t.audio_badge.clone(),
+                            0,
+                            alb_boost,
+                        )
+                    });
+                    e.5 += 1;
+                    if alb_boost > e.6 { e.6 = alb_boost; }
+                }
+
+                let mut artists: Vec<(u32, usize, Value)> = artist_map
+                    .into_iter()
+                    .map(|(k, (name, aid, cnt, sc))| (sc, cnt, json!({"id": k, "title": name, "artworkId": aid, "cover": format!("/api/artwork/{aid}"), "count": cnt})))
+                    .collect();
+                artists.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                let artists: Vec<Value> = artists.into_iter().take(6).map(|(_, _, v)| v).collect();
+
+                let mut albums: Vec<(u32, usize, Value)> = album_map
+                    .into_iter()
+                    .map(|(k, (title, artist, year, aid, badge, cnt, sc))| {
+                        (sc, cnt, json!({"id": k, "title": title, "artist": artist, "year": year, "artworkId": aid, "cover": format!("/api/artwork/{aid}"), "audioBadge": badge, "count": cnt}))
+                    })
+                    .collect();
+                albums.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                let albums: Vec<Value> = albums.into_iter().take(8).map(|(_, _, v)| v).collect();
+
+                let lyrics_hits = if q_simp.chars().count() >= 2 {
+                    store.search_lyrics_text(&raw_q, 6)
+                } else {
+                    vec![]
+                };
+
+                let tags_hits: Vec<Value> = all_tags
+                    .into_iter()
+                    .filter(|(t, _)| {
+                        let th = format!("{} {}", t.to_lowercase(), crate::text::pinyin_terms(t));
+                        tokens.iter().all(|tok| th.contains(tok))
+                    })
+                    .take(5)
+                    .map(|(t, c)| json!({"tag": t, "count": c}))
+                    .collect();
+
+                let bm_hits: Vec<Value> = all_bookmarks
+                    .into_iter()
+                    .filter(|bm| {
+                        let name = util::s(bm, "name");
+                        let bh = format!("{} {}", name.to_lowercase(), crate::text::pinyin_terms(&name));
+                        tokens.iter().all(|tok| bh.contains(tok))
+                    })
+                    .take(5)
+                    .collect();
+
+                return Ok(json!({
+                    "ok": true,
+                    "query": raw_q,
+                    "artists": artists,
+                    "albums": albums,
+                    "tracks": track_hits,
+                    "lyrics": lyrics_hits,
+                    "tags": tags_hits,
+                    "bookmarks": bm_hits,
+                }));
             }
             "local-bookmarks" => {
                 let uname = util::or(username.trim().to_lowercase(), "default");
@@ -1379,6 +2369,14 @@ impl Engine {
                             "artist": util::st(body, "artist"),
                             "decade": util::st(body, "decade"),
                             "hiRes": util::b(body, "hiRes"),
+                            "excludeGenre": util::st(body, "excludeGenre"),
+                            "excludeCountry": util::st(body, "excludeCountry"),
+                            "excludeArtist": util::st(body, "excludeArtist"),
+                            "excludeDecade": util::st(body, "excludeDecade"),
+                            "excludeHiRes": util::b(body, "excludeHiRes"),
+                            "playedFilter": util::st(body, "playedFilter"),
+                            "tag": util::st(body, "tag"),
+                            "excludeTag": util::st(body, "excludeTag"),
                             "createdAt": util::now_secs(),
                         });
                         list.retain(|x| util::st(x, "name") != name);
@@ -1584,7 +2582,12 @@ impl Engine {
                 if let Value::Object(ref mut m) = cmd {
                     m.insert("_preferred".into(), pref_val);
                 }
-                let mut res = store.mirror.query_classical(DEVICE_ID, &cmd).unwrap_or_else(|| json!({
+                let zh_pairs = if util::st(body, "query").is_empty() {
+                    Vec::new()
+                } else {
+                    store.zh_dict_pairs()
+                };
+                let mut res = store.mirror.query_classical_with_dict(DEVICE_ID, &cmd, &zh_pairs).unwrap_or_else(|| json!({
                     "stats": {"works": 0, "composers": 0, "performers": 0, "albums": 0, "tracks": 0},
                     "composers": [], "performers": [], "albums": [], "works": [], "shuffledTracks": [],
                 }));
@@ -1699,9 +2702,11 @@ impl Engine {
             }
             "lyrics-missing" => return Ok(store.mirror.query_lyrics_missing(DEVICE_ID, body).unwrap_or_else(|| json!({"tracks": [], "total": 0, "next": -1}))),
             "lyrics-candidates" => {
-                let ct = body.get("title").filter(|v| !v.is_null()).map(|v| util::py_str(v).trim().to_string());
-                let ca = body.get("artist").filter(|v| !v.is_null()).map(|v| util::py_str(v).trim().to_string());
-                return self.search_lyrics_candidates(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), ct, ca, &util::st(body, "query"));
+                let auto = util::b(body, "auto");
+                let ct = if auto { None } else { body.get("title").filter(|v| !v.is_null()).map(|v| util::py_str(v).trim().to_string()) };
+                let ca = if auto { None } else { body.get("artist").filter(|v| !v.is_null()).map(|v| util::py_str(v).trim().to_string()) };
+                let cq = if auto { String::new() } else { util::st(body, "query") };
+                return self.search_lyrics_candidates(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), ct, ca, &cq);
             }
             "lyrics-preview" => return Ok(self.fetch_candidate_lyrics(&util::s(body, "source"), &util::s(body, "track"))),
             "verify-lossless" => {
@@ -1887,14 +2892,28 @@ impl Engine {
     fn search_lyrics_candidates(&self, tid: i64, custom_title: Option<String>, custom_artist: Option<String>, custom_query: &str) -> ApiResult<Value> {
         let rec = self.store.get_track_record(tid).ok_or_else(|| ApiError::not_found("找不到该曲目"))?;
         let meta = Value::Object(rec.meta);
-        let (dt, da) = (util::st(&meta, "title"), util::st(&meta, "artist"));
+        let (disp_t, disp_a) = (util::st(&meta, "title"), util::st(&meta, "artist"));
+        let (orig_t, orig_a, _) = self.store.original_track_names(tid, &meta);
+        let (dt, da) = (
+            if orig_t.is_empty() { disp_t.clone() } else { orig_t.clone() },
+            if orig_a.is_empty() { disp_a.clone() } else { orig_a.clone() },
+        );
         let dur = util::i(&meta, "duration", 0);
+        // If caller passed the translated display name unchanged (older clients), still prefer original names!
+        let mixed_t = if !orig_t.is_empty() && !disp_t.is_empty() { format!("{disp_t} ({orig_t})") } else { String::new() };
+        let mixed_a = if !orig_a.is_empty() && !disp_a.is_empty() { format!("{disp_a} ({orig_a})") } else { String::new() };
+        let custom_title = custom_title.map(|v| {
+            if !orig_t.is_empty() && (v == disp_t || (!mixed_t.is_empty() && v == mixed_t)) { orig_t.clone() } else { v }
+        });
+        let custom_artist = custom_artist.map(|v| {
+            if !orig_a.is_empty() && (v == disp_a || (!mixed_a.is_empty() && v == mixed_a)) { orig_a.clone() } else { v }
+        });
         let custom = custom_title.is_some() || custom_artist.is_some();
         let st = custom_title.unwrap_or(dt.clone());
         let sa = custom_artist.unwrap_or(da.clone());
         let q = if custom { format!("{st} {sa}").trim().to_string() } else if !custom_query.is_empty() { custom_query.to_string() } else { format!("{dt} {da}").trim().to_string() };
         if q.is_empty() {
-            return Ok(json!({"candidates": []}));
+            return Ok(json!({"candidates": [], "searchTitle": st, "searchArtist": sa}));
         }
         {
             let mut c = self.lrc_cache.lock();
@@ -1904,18 +2923,26 @@ impl Engine {
         }
         let want_t = norm_lyrics_key(&clean_lyrics_title(if st.is_empty() { &q } else { &st }));
         let want_a = norm_lyrics_key(&sa);
+        let alt_t = norm_lyrics_key(&clean_lyrics_title(&disp_t));
+        let alt_a = norm_lyrics_key(&disp_a);
         let is_match = |t: &str, a: &str, d: i64| -> bool {
             let tk = norm_lyrics_key(&clean_lyrics_title(t));
-            if want_t.is_empty() || tk.is_empty() {
+            if tk.is_empty() {
                 return false;
             }
-            if !(tk == want_t || tk.contains(&want_t) || want_t.contains(&tk)) {
+            let title_hit = (!want_t.is_empty() && (tk == want_t || tk.contains(&want_t) || want_t.contains(&tk)))
+                || (!alt_t.is_empty() && (tk == alt_t || tk.contains(&alt_t) || alt_t.contains(&tk)));
+            if !title_hit {
                 return false;
             }
-            if !want_a.is_empty() {
+            if !want_a.is_empty() || !alt_a.is_empty() {
                 let ak = norm_lyrics_key(a);
-                if !ak.is_empty() && !ak.contains(&want_a) && !want_a.contains(&ak) {
-                    return false;
+                if !ak.is_empty() {
+                    let art_hit = (!want_a.is_empty() && (ak.contains(&want_a) || want_a.contains(&ak)))
+                        || (!alt_a.is_empty() && (ak.contains(&alt_a) || alt_a.contains(&ak)));
+                    if !art_hit {
+                        return false;
+                    }
                 }
             }
             !(dur > 0 && d > 0 && (dur - d).abs() > 18)
@@ -1975,7 +3002,7 @@ impl Engine {
             }
         }
         cands.sort_by_key(|c| (!util::b(c, "match"), util::s(c, "source") != "网易云"));
-        Ok(json!({"candidates": cands}))
+        Ok(json!({"candidates": cands, "searchTitle": st, "searchArtist": sa}))
     }
 }
 
@@ -1991,6 +3018,16 @@ pub fn clean_lyrics_title(t: &str) -> String {
 
 pub fn norm_lyrics_key(t: &str) -> String {
     NORM_LYR.replace_all(&t.to_lowercase(), "").into_owned()
+}
+
+static CLEAN_EDITION: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"(?i)\s*[\(\[（【][^)\]）】]*(?:remaster|deluxe|edition|special|expanded|bonus|anniversary|sacd|dsd|hi-?res|flac|24\s*-?bit|16\s*-?bit|96\s*khz|192\s*khz|48\s*khz|44\.1\s*khz|mqa|mqs|xr?cd|shm|lp|vinyl|母带|典藏|再版|黑胶|珍藏|无损|复刻|版本)[^)\]）】]*[\)\]）】]")
+});
+
+pub fn normalize_album_edition_key(title: &str) -> String {
+    let stripped = CLEAN_EDITION.replace_all(title, " ");
+    let collapsed = WS.replace_all(stripped.trim(), " ").to_lowercase();
+    NORM_LYR.replace_all(&collapsed, "").into_owned()
 }
 
 pub fn is_synced_lrc(t: &str) -> bool {

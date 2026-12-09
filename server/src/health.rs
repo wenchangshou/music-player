@@ -420,10 +420,17 @@ impl Health {
                 break;
             }
             let (title, artist, album) = (util::st(&meta, "title"), util::st(&meta, "artist"), util::st(&meta, "album"));
+            let (orig_title, orig_artist, _) = self.store.original_track_names(tid, &meta);
+            let lrc_title = if orig_title.is_empty() { &title } else { &orig_title };
+            let lrc_artist = if orig_artist.is_empty() { &artist } else { &orig_artist };
             self.set("current", json!(if artist.is_empty() { title.clone() } else { format!("{artist} - {title}") }));
             let mut fixed = false;
-            if need_lrc && !title.is_empty() {
-                let items = lrclib_search(&reqwest::blocking::Client::new(), format!("{title} {artist}").trim(), 8);
+            if need_lrc && !lrc_title.is_empty() {
+                let client = reqwest::blocking::Client::new();
+                let mut items = lrclib_search(&client, format!("{lrc_title} {lrc_artist}").trim(), 8);
+                if items.is_empty() && (lrc_title != &title || lrc_artist != &artist) && !title.is_empty() {
+                    items = lrclib_search(&client, format!("{title} {artist}").trim(), 8);
+                }
                 let mut best = String::new();
                 for it in items.iter().take(5) {
                     let synced = util::st(it, "syncedLyrics");

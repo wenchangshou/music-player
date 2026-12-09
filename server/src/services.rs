@@ -54,13 +54,27 @@ pub const PEQ_FREQS: [i64; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000,
 
 pub fn peq_presets() -> Value {
     json!([
-        {"id": "flat", "name": "原音直通 (Flat)", "desc": "零染色直出，适合参考级监听与母带试听", "preampDb": 0.0, "gains": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-        {"id": "harman_iem", "name": "Harman 2019 入耳 (IEM)", "desc": "适度极低频下潜与 3kHz 人声自然聚焦", "preampDb": -3.0, "gains": [2.8, 2.2, 0.8, -0.5, -0.4, 0.5, 1.8, 2.2, 0.5, -0.8]},
-        {"id": "harman_oe", "name": "Harman 头戴发烧 (Over-Ear)", "desc": "宽厚低频骨架 + 清澈空气感延伸", "preampDb": -2.5, "gains": [2.5, 2.0, 0.5, -0.6, 0.0, 0.6, 1.4, 1.2, 0.8, 0.5]},
-        {"id": "classical_hall", "name": "古典音乐厅 (Symphony)", "desc": "大提琴/低音提琴厚度与小提琴高频空气泛音", "preampDb": -2.0, "gains": [1.5, 1.2, 0.4, -0.3, 0.0, 0.4, 0.8, 1.4, 2.0, 1.8]},
-        {"id": "vocal_warm", "name": "人声温润 (Vocal Warmth)", "desc": "中频密度增强，适度柔化 4-8kHz 齿音", "preampDb": -2.0, "gains": [0.5, 1.0, 1.4, 1.2, 0.8, 1.5, 1.8, -1.0, -1.2, 0.4]},
-        {"id": "bass_punch", "name": "低频氛围 (Deep Bass)", "desc": "31-125Hz 弹性低频增强，流行/爵士/电音", "preampDb": -4.0, "gains": [4.0, 3.5, 2.0, 0.4, -0.5, 0.0, 0.6, 1.0, 0.8, 0.5]},
-        {"id": "shanling_m7", "name": "山灵 M7 润泽微调", "desc": "模拟 AKM/ESS 润泽模拟味，柔和耐听不刺耳", "preampDb": -1.5, "gains": [1.2, 1.5, 0.8, 0.4, 0.2, 0.6, 0.5, -0.6, 0.4, 1.0]},
+        {"id": "flat", "category": "basic", "name": "原音直通 (Flat)", "desc": "零染色直出，适合参考级监听与母带试听", "preampDb": 0.0, "gains": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+        {"id": "harman_iem", "category": "basic", "name": "Harman 2019 入耳 (IEM)", "desc": "适度极低频下潜与 3kHz 人声自然聚焦", "preampDb": -3.0, "gains": [2.8, 2.2, 0.8, -0.5, -0.4, 0.5, 1.8, 2.2, 0.5, -0.8]},
+        {"id": "harman_oe", "category": "basic", "name": "Harman 头戴发烧 (Over-Ear)", "desc": "宽厚低频骨架 + 清澈空气感延伸", "preampDb": -2.5, "gains": [2.5, 2.0, 0.5, -0.6, 0.0, 0.6, 1.4, 1.2, 0.8, 0.5]},
+        {"id": "classical_hall", "category": "basic", "name": "古典音乐厅 (Symphony)", "desc": "大提琴/低音提琴厚度与小提琴高频空气泛音", "preampDb": -2.0, "gains": [1.5, 1.2, 0.4, -0.3, 0.0, 0.4, 0.8, 1.4, 2.0, 1.8]},
+        {"id": "vocal_warm", "category": "basic", "name": "人声温润 (Vocal Warmth)", "desc": "中频密度增强，适度柔化 4-8kHz 齿音", "preampDb": -2.0, "gains": [0.5, 1.0, 1.4, 1.2, 0.8, 1.5, 1.8, -1.0, -1.2, 0.4]},
+        {"id": "bass_punch", "category": "basic", "name": "低频氛围 (Deep Bass)", "desc": "31-125Hz 弹性低频增强，流行/爵士/电音", "preampDb": -4.0, "gains": [4.0, 3.5, 2.0, 0.4, -0.5, 0.0, 0.6, 1.0, 0.8, 0.5]},
+        {"id": "shanling_m7", "category": "basic", "name": "山灵 M7 润泽微调", "desc": "模拟 AKM/ESS 润泽模拟味，柔和耐听不刺耳", "preampDb": -1.5, "gains": [1.2, 1.5, 0.8, 0.4, 0.2, 0.6, 0.5, -0.6, 0.4, 1.0]},
+        // AutoEQ Over-Ear Flagships (Harman 2018 Target)
+        {"id": "autoeq_hd600", "category": "over-ear", "name": "Sennheiser HD 600", "desc": "AutoEQ Harman：补齐 31-62Hz 极低频滚降，收敛 3.5kHz 微亮，保留经典中频质感", "preampDb": -5.5, "gains": [5.5, 3.8, 0.6, -1.2, -0.4, -0.2, 0.4, -1.6, 0.8, 1.4]},
+        {"id": "autoeq_hd650", "category": "over-ear", "name": "Sennheiser HD 650 / 6XX", "desc": "AutoEQ Harman：提升极低频下潜，清理 200Hz 暖糊并轻提极高频通透度", "preampDb": -5.8, "gains": [5.8, 3.6, 0.2, -1.8, -0.6, 0.0, 0.8, 0.2, 1.6, 2.4]},
+        {"id": "autoeq_hd800s", "category": "over-ear", "name": "Sennheiser HD 800S", "desc": "AutoEQ Harman：补强次低频与中频肉感，精准驯服 6kHz 高频峰，声场依旧宏大", "preampDb": -5.2, "gains": [5.2, 3.4, 0.8, -0.6, 0.2, 0.6, 2.2, -1.4, -2.6, 0.6]},
+        {"id": "autoeq_sundara", "category": "over-ear", "name": "HiFiMAN Sundara", "desc": "AutoEQ Harman：平板低频下潜延伸 + 填平 2kHz 凹陷，平滑 8kHz 齿音", "preampDb": -4.6, "gains": [4.5, 2.6, 0.5, -0.4, -0.2, 0.3, 2.4, 0.2, -1.8, 0.4]},
+        {"id": "autoeq_arya", "category": "over-ear", "name": "HiFiMAN Arya Organic / Stealth", "desc": "AutoEQ Harman：加强极低频气势，略微柔化 4-8kHz 明亮度，古典编制极佳", "preampDb": -3.8, "gains": [3.8, 2.2, 0.4, -0.5, 0.2, 0.8, 1.6, -1.2, -1.6, 0.5]},
+        {"id": "autoeq_dt1990", "category": "over-ear", "name": "Beyerdynamic DT 1990 Pro", "desc": "AutoEQ Harman：大幅抚平 8kHz 拜亚高频刺峰，增强低频厚度与耐听度", "preampDb": -4.2, "gains": [4.0, 2.0, -0.4, -1.4, 0.0, 0.8, 1.6, -1.2, -4.8, -1.0]},
+        {"id": "autoeq_utopia", "category": "over-ear", "name": "Focal Utopia", "desc": "AutoEQ Harman：补齐 31-62Hz 极低频延伸并微调中高频顺滑度", "preampDb": -4.5, "gains": [4.5, 2.5, 0.2, -0.6, -0.2, 0.4, 1.2, -0.8, -1.0, 0.6]},
+        {"id": "autoeq_xm5", "category": "over-ear", "name": "Sony WH-1000XM5", "desc": "AutoEQ Harman：大幅削减 125-250Hz 肥厚低频，拉回清晰通透人声与高频细节", "preampDb": -3.2, "gains": [0.4, -1.8, -4.2, -4.6, -1.4, 0.8, 2.4, 3.0, 1.8, 1.2]},
+        // AutoEQ Flagship IEMs (Harman 2019 IE Target)
+        {"id": "autoeq_ie600", "category": "iem", "name": "Sennheiser IE 600", "desc": "AutoEQ Harman IE：柔化 4-8kHz 金属微刺感，保留凌厉动态与深沉低频", "preampDb": -2.2, "gains": [0.8, 0.4, -0.6, -0.8, 0.4, 1.2, 1.4, -1.8, -2.4, 0.4]},
+        {"id": "autoeq_ier_m9", "category": "iem", "name": "Sony IER-M9", "desc": "AutoEQ Harman IE：轻提 2-4kHz 人声明亮度与极高频空气感，保留温润监听底色", "preampDb": -3.0, "gains": [1.8, 0.6, -0.8, -1.2, -0.4, 0.6, 2.4, 2.6, 1.2, 1.8]},
+        {"id": "autoeq_blessing3", "category": "iem", "name": "水月雨 Blessing 3", "desc": "AutoEQ Harman IE：补厚低频下潜与 125-250Hz 温暖感，平衡中高频能量", "preampDb": -3.5, "gains": [3.4, 2.2, 1.2, 0.4, -0.2, 0.0, -0.6, -0.8, 0.6, 0.4]},
+        {"id": "autoeq_airpods_pro2", "category": "iem", "name": "Apple AirPods Pro 2", "desc": "AutoEQ Harman IE：收紧中低频并适度增强 4-8kHz 细节解析力", "preampDb": -2.5, "gains": [0.8, -0.4, -1.4, -1.2, -0.2, 0.8, 1.4, 2.2, 1.8, 1.0]},
     ])
 }
 

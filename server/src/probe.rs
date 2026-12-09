@@ -277,6 +277,9 @@ fn apply_tag_map(tags: &Tags, out: &mut Map<String, Value>) {
         ("part", &["part", "movementname", "movement"][..]),
         ("conductor", &["conductor"][..]),
         ("ensemble", &["ensemble", "orchestra", "band"][..]),
+        ("label", &["label", "organization", "publisher", "recordlabel"][..]),
+        ("producer", &["producer", "producedby"][..]),
+        ("engineer", &["engineer", "mixer", "mastering", "recordingengineer"][..]),
         ("discSubtitle", &["discsubtitle", "setsubtitle"][..]),
     ] {
         let v = first(keys);
@@ -1015,6 +1018,125 @@ pub fn analyze_audio_integrity(file_path: &str, sample_rate: i64, bit_depth: i64
     out
 }
 
+/// Bucket raw mono 16-bit PCM samples into `bins` normalized waveform bar heights `[8..=100]`.
+pub fn compute_waveform_bins(samples: &[i16], bins: usize) -> Vec<u8> {
+    let bins = bins.clamp(16, 400);
+    if samples.is_empty() {
+        return vec![];
+    }
+    let total = samples.len();
+    let mut raw = Vec::with_capacity(bins);
+    let mut max_val = 0.0f64;
+    for i in 0..bins {
+        let s0 = (i * total) / bins;
+        let s1 = (((i + 1) * total) / bins).max(s0 + 1).min(total);
+        let mut sum_sq = 0.0f64;
+        let mut peak = 0.0f64;
+        for &s in &samples[s0..s1] {
+            let v = (s as f64 / 32768.0).abs();
+            sum_sq += v * v;
+            if v > peak {
+                peak = v;
+            }
+        }
+        let n = (s1 - s0).max(1) as f64;
+        let rms = (sum_sq / n).sqrt();
+        // Blend RMS and peak so classical dynamics remain sculpted and legible.
+        let val = rms * 0.68 + peak * 0.32;
+        if val > max_val {
+            max_val = val;
+        }
+        raw.push(val);
+    }
+    let scale = if max_val > 1e-5 { max_val } else { 1.0 };
+    raw.into_iter()
+        .map(|v| {
+            let norm = (v / scale).clamp(0.0, 1.0).powf(0.76);
+            (8.0 + norm * 92.0).round().clamp(8.0, 100.0) as u8
+        })
+        .collect()
+}
+
+/// Compute TT-style Dynamic Range (DR) in dB from mono 16-bit PCM samples.
+/// Splits into 3-second windows, takes the 2nd-highest window peak against the RMS
+/// of the top 20% loudest windows, returning a value rounded to 1 decimal place.
+pub fn compute_dynamic_range(samples: &[i16], sample_rate: usize) -> Option<f64> {
+    let sr = sample_rate.max(1000);
+    let block_len = sr * 3;
+    if samples.len() < sr * 2 {
+        return None;
+    }
+    let mut blocks: Vec<(f64, f64)> = Vec::new();
+    for chunk in samples.chunks(block_len) {
+        if chunk.len() < sr {
+            continue;
+        }
+        let mut sum_sq = 0.0f64;
+        let mut peak = 0.0f64;
+        for &s in chunk {
+            let v = (s as f64 / 32768.0).abs();
+            sum_sq += v * v;
+            if v > peak {
+                peak = v;
+            }
+        }
+        let rms = (sum_sq / chunk.len() as f64).sqrt();
+        if rms > 1e-4 && peak > 1e-4 {
+            blocks.push((rms, peak));
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut rms_sorted: Vec<f64> = blocks.iter().map(|b| b.0).collect();
+    rms_sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let top_n = ((rms_sorted.len() as f64 * 0.20).ceil() as usize).max(1);
+    let top_rms = (rms_sorted[..top_n].iter().map(|r| r * r).sum::<f64>() / top_n as f64).sqrt();
+    if top_rms <= 1e-6 {
+        return None;
+    }
+    let mut peaks_sorted: Vec<f64> = blocks.iter().map(|b| b.1).collect();
+    peaks_sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let ref_peak = if peaks_sorted.len() >= 2 { peaks_sorted[1] } else { peaks_sorted[0] };
+    if ref_peak <= top_rms {
+        return Some(1.0);
+    }
+    let dr = 20.0 * (ref_peak / top_rms).log10();
+    Some(util::py_round_n(dr.clamp(1.0, 28.0), 1))
+}
+
+/// Extract BOTH a Roon-style waveform envelope AND TT-style Dynamic Range (DR)
+/// in a single fast FFmpeg decode pass (mono 8kHz s16le, ~80–150ms per track).
+pub fn analyze_waveform_and_dr(file_path: &str, bins: usize) -> Option<(Vec<u8>, Option<f64>)> {
+    let ffmpeg = which("ffmpeg")?;
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-nostdin", "-i", file_path, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 4 {
+        return None;
+    }
+    let bytes = &out.stdout;
+    let n_samples = bytes.len() / 2;
+    let mut samples = Vec::with_capacity(n_samples);
+    for chunk in bytes.chunks_exact(2) {
+        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    let peaks = compute_waveform_bins(&samples, bins);
+    if peaks.is_empty() {
+        return None;
+    }
+    let dr = compute_dynamic_range(&samples, 8000);
+    Some((peaks, dr))
+}
+
+/// Extract a Roon-style waveform envelope via FFmpeg (reuses single-pass analyzer).
+pub fn extract_waveform_peaks(file_path: &str, bins: usize) -> Option<Vec<u8>> {
+    analyze_waveform_and_dr(file_path, bins).map(|(p, _)| p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,5 +1205,39 @@ mod tests {
         assert_eq!(extract_id3_picture(&tag).as_deref(), Some(&b"front"[..]));
         assert_eq!(extract_id3_picture(&tag[..tag.len() - 20]).as_deref(), Some(&b"back"[..]));
         assert_eq!(extract_id3_picture(b"fLaC0000000000"), None);
+    }
+
+    #[test]
+    fn waveform_bins_normalize_and_preserve_dynamics() {
+        let mut pcm = vec![0i16; 4000];
+        for s in pcm[0..2000].iter_mut() {
+            *s = 3000;
+        }
+        for s in pcm[2000..4000].iter_mut() {
+            *s = 28000;
+        }
+        let bins = compute_waveform_bins(&pcm, 40);
+        assert_eq!(bins.len(), 40);
+        assert!(bins[0] >= 8 && bins[0] < 60);
+        assert!(bins[39] >= 95 && bins[39] <= 100);
+    }
+
+    #[test]
+    fn dynamic_range_distinguishes_brickwalled_from_dynamic() {
+        // 12 seconds at 8kHz: brickwalled constant square wave -> DR ~ 1
+        let loud = vec![24000i16; 8000 * 12];
+        let dr_loud = compute_dynamic_range(&loud, 8000).unwrap();
+        assert!(dr_loud <= 3.0, "expected low DR, got {dr_loud}");
+
+        // 12 seconds at 8kHz: mostly quiet with sharp musical transients -> DR >= 10
+        let mut dyn_pcm = vec![1800i16; 8000 * 12];
+        for sec in 0..12 {
+            let base = sec * 8000;
+            for k in 0..80 {
+                dyn_pcm[base + k] = 28000;
+            }
+        }
+        let dr_dyn = compute_dynamic_range(&dyn_pcm, 8000).unwrap();
+        assert!(dr_dyn >= 10.0, "expected high DR, got {dr_dyn}");
     }
 }

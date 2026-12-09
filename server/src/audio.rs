@@ -90,6 +90,7 @@ pub struct AudioCache {
     pub cache_dir: PathBuf,
     jobs: Mutex<HashMap<String, Arc<RawJob>>>,
     warm_inflight: Mutex<HashSet<i64>>,
+    analyze_inflight: Mutex<HashSet<i64>>,
     pruning: AtomicBool,
 }
 
@@ -132,7 +133,99 @@ impl AudioCache {
                 }
             }
         }
-        Arc::new(Self { store, max_bytes, cache_dir: dir, jobs: Mutex::new(HashMap::new()), warm_inflight: Mutex::new(HashSet::new()), pruning: AtomicBool::new(false) })
+        Arc::new(Self {
+            store,
+            max_bytes,
+            cache_dir: dir,
+            jobs: Mutex::new(HashMap::new()),
+            warm_inflight: Mutex::new(HashSet::new()),
+            analyze_inflight: Mutex::new(HashSet::new()),
+            pruning: AtomicBool::new(false),
+        })
+    }
+
+    /// Trigger a single-pass background FFmpeg analysis (real waveform + DR dynamic range)
+    /// once a track has been cached to local disk.
+    pub fn spawn_post_cache_analysis(self: &Arc<Self>, tid: i64, path: PathBuf) {
+        if tid == 0 || !nonempty_file(&path) {
+            return;
+        }
+        let need_wf = self.store.get_waveform(tid).is_none();
+        let need_dr = if tid < 0 {
+            self.store
+                .get_track_record(tid)
+                .map(|r| r.meta.get("dr").map(|v| v.is_null()).unwrap_or(true))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if !need_wf && !need_dr {
+            return;
+        }
+        {
+            let mut inf = self.analyze_inflight.lock();
+            if inf.len() >= 2 || !inf.insert(tid) {
+                return;
+            }
+        }
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name(format!("analyze-{tid}"))
+            .spawn(move || {
+                if let Some((peaks, dr)) = probe::analyze_waveform_and_dr(&path.to_string_lossy(), 160) {
+                    if !peaks.is_empty() {
+                        me.store.save_waveform(tid, &peaks);
+                    }
+                    if let Some(d) = dr {
+                        me.store.save_track_dr(tid, d);
+                    }
+                }
+                me.analyze_inflight.lock().remove(&tid);
+            })
+            .ok();
+    }
+
+    /// Gently pre-buffer the next track in queue into `audio_cache` when the source is healthy
+    /// and NOT rate-limited / cooling down, enabling instant gapless transitions on WebDAV/115.
+    pub fn prefetch_track_gentle(self: &Arc<Self>, tid: i64) {
+        if tid >= 0 {
+            return;
+        }
+        let Some(rec) = self.store.get_track_record(tid) else { return };
+        if rec.source_kind == "local" {
+            if let Ok(drv) = self.store.get_driver(&rec.source_id) {
+                if let Some(p) = drv.local_path(&rec.rel_path) {
+                    self.spawn_post_cache_analysis(tid, p);
+                }
+            }
+            return;
+        }
+        if self.store.is_source_cooling_down(&rec.source_id).is_some() {
+            return;
+        }
+        let ext = probe::ext_of(&rec.file_name);
+        if nonempty_file(&self.raw_cache_path(tid, &ext)) {
+            self.spawn_post_cache_analysis(tid, self.raw_cache_path(tid, &ext));
+            return;
+        }
+        {
+            let mut inf = self.warm_inflight.lock();
+            if !inf.is_empty() || !inf.insert(tid) {
+                return;
+            }
+        }
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name(format!("prefetch-{tid}"))
+            .spawn(move || {
+                // Wait briefly so the currently playing track finishes its initial burst first.
+                std::thread::sleep(Duration::from_secs(4));
+                if me.store.is_source_cooling_down(&rec.source_id).is_none() {
+                    let _ = me.ensure_raw_download(tid, &rec);
+                }
+                me.warm_inflight.lock().remove(&tid);
+            })
+            .ok();
     }
 
     pub fn raw_cache_path(&self, tid: i64, ext: &str) -> PathBuf {
@@ -209,8 +302,11 @@ impl AudioCache {
                     let _g = StreamGuard::new(&me.store);
                     let sr = drv.open_stream(&rec.rel_path, None, rec.file_size)?;
                     if sr.status != 200 && sr.status != 206 {
-                        anyhow::bail!("上游返回 HTTP {}", sr.status);
+                        let msg = format!("上游返回 HTTP {}", sr.status);
+                        me.store.record_source_failure(&rec.source_id, &msg, rec.source_kind == "webdav" || rec.rate_limited);
+                        anyhow::bail!(msg);
                     }
+                    me.store.record_source_ok(&rec.source_id);
                     let clen = header_of(&sr.headers, "Content-Length").and_then(|v| v.parse::<i64>().ok()).unwrap_or(rec.file_size);
                     job.update(|s| {
                         if clen > 0 {
@@ -255,6 +351,7 @@ impl AudioCache {
                             s.total_size = s.written;
                             s.completed = true;
                         });
+                        me.spawn_post_cache_analysis(tid, job.final_path.clone());
                         me.prune_lru_async();
                     } else {
                         let _ = std::fs::remove_file(&job.part_path);
@@ -262,8 +359,10 @@ impl AudioCache {
                     Ok(())
                 })();
                 if let Err(e) = res {
+                    let emsg = e.to_string();
+                    me.store.record_source_failure(&rec.source_id, &emsg, rec.source_kind == "webdav" || rec.rate_limited);
                     job.update(|s| {
-                        s.error = e.to_string();
+                        s.error = emsg;
                         s.headers_ready = true;
                     });
                     let _ = std::fs::remove_file(&job.part_path);
@@ -419,12 +518,19 @@ impl AudioCache {
         out
     }
 
+    fn cache_file_track_id(path: &Path) -> Option<i64> {
+        let stem = path.file_stem()?.to_str()?;
+        let (_, id_str) = stem.rsplit_once('_')?;
+        id_str.parse::<i64>().ok()
+    }
+
     pub fn prune_lru_async(self: &Arc<Self>) {
         if self.pruning.swap(true, Ordering::SeqCst) {
             return;
         }
         let me = self.clone();
         std::thread::spawn(move || {
+            let pinned = me.store.pinned_cache_ids();
             let mut files = me.cache_files();
             let mut total: u64 = files.iter().map(|f| f.1).sum();
             if total > me.max_bytes {
@@ -433,6 +539,9 @@ impl AudioCache {
                 for (_, sz, p) in files {
                     if total <= target {
                         break;
+                    }
+                    if Self::cache_file_track_id(&p).map(|id| pinned.contains(&id)).unwrap_or(false) {
+                        continue;
                     }
                     if std::fs::remove_file(&p).is_ok() {
                         total -= sz;
@@ -444,16 +553,30 @@ impl AudioCache {
     }
 
     pub fn stats(&self) -> Value {
+        let pinned = self.store.pinned_cache_ids();
         let files = self.cache_files();
+        let mut pinned_bytes = 0u64;
+        let mut pinned_files = 0usize;
+        for (_, sz, p) in &files {
+            if Self::cache_file_track_id(p).map(|id| pinned.contains(&id)).unwrap_or(false) {
+                pinned_files += 1;
+                pinned_bytes += *sz;
+            }
+        }
         serde_json::json!({
             "files": files.len(), "bytes": files.iter().map(|f| f.1).sum::<u64>(),
             "maxBytes": self.max_bytes, "dir": self.cache_dir.to_string_lossy(),
+            "pinnedTracks": pinned.len(), "pinnedFiles": pinned_files, "pinnedBytes": pinned_bytes,
         })
     }
 
     pub fn clear(&self) -> Value {
+        let pinned = self.store.pinned_cache_ids();
         let (mut removed, mut freed) = (0, 0u64);
         for (_, sz, p) in self.cache_files() {
+            if Self::cache_file_track_id(&p).map(|id| pinned.contains(&id)).unwrap_or(false) {
+                continue;
+            }
             if std::fs::remove_file(&p).is_ok() {
                 removed += 1;
                 freed += sz;
@@ -674,10 +797,15 @@ pub fn serve_upstream_direct(store: &Arc<Store>, drv: Arc<dyn Driver>, rec: &Tra
     }
     store.active_streams.fetch_add(1, Ordering::SeqCst);
     let sr = match drv.open_stream(&rec.rel_path, ctx.range.as_deref(), rec.file_size) {
-        Ok(s) => s,
+        Ok(s) => {
+            store.record_source_ok(&rec.source_id);
+            s
+        }
         Err(e) => {
             store.active_streams.fetch_sub(1, Ordering::SeqCst);
-            return Reply::error(502, &format!("音频流读取失败: {e}"));
+            let emsg = e.to_string();
+            let (is_rl, cd) = store.record_source_failure(&rec.source_id, &emsg, rec.source_kind == "webdav" || rec.rate_limited);
+            return upstream_stream_error_reply(&rec, &emsg, is_rl, cd);
         }
     };
     let mut r = Reply::new(sr.status).header("Content-Type", ctype).header("Cache-Control", "private, max-age=3600");
@@ -891,10 +1019,15 @@ fn stream_transcoded(store: &Arc<Store>, cache: &Arc<AudioCache>, drv: Arc<dyn D
     let feeder: Option<Box<dyn Read + Send>> = if local_src.is_none() {
         store.active_streams.fetch_add(1, Ordering::SeqCst);
         match drv.open_stream(&rec.rel_path, None, rec.file_size) {
-            Ok(s) => Some(s.body),
+            Ok(s) => {
+                store.record_source_ok(&rec.source_id);
+                Some(s.body)
+            }
             Err(e) => {
                 store.active_streams.fetch_sub(1, Ordering::SeqCst);
-                return Reply::error(502, &format!("音频流读取失败: {e}"));
+                let emsg = e.to_string();
+                let (is_rl, cd) = store.record_source_failure(&rec.source_id, &emsg, rec.source_kind == "webdav" || rec.rate_limited);
+                return upstream_stream_error_reply(&rec, &emsg, is_rl, cd);
             }
         }
     } else {
@@ -1043,6 +1176,14 @@ fn run_ffmpeg_stream(mut cmd: Command, feed: Option<FeedSource>, cache: Arc<Audi
         drop(cache_wf);
         if let Some(t) = tmp {
             if !disconnected && rc == 0 && feed_ok.load(Ordering::SeqCst) && sent > 4096 && t.is_file() && std::fs::rename(&t, &final_cache).is_ok() {
+                // Extract track_id from final_cache filename (<tier>_<tid>.<ext>) for auto waveform+DR analysis
+                if let Some(stem) = final_cache.file_stem().and_then(|s| s.to_str()) {
+                    if let Some((_, id_str)) = stem.rsplit_once('_') {
+                        if let Ok(parsed_tid) = id_str.parse::<i64>() {
+                            cache.spawn_post_cache_analysis(parsed_tid, final_cache.clone());
+                        }
+                    }
+                }
                 cache.prune_lru_async();
             } else {
                 let _ = std::fs::remove_file(&t);
@@ -1126,6 +1267,46 @@ fn with_download_disposition(rep: Reply, file_name: &str, ctx: &StreamCtx) -> Re
     rep.header("Content-Disposition", format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}"))
 }
 
+fn upstream_stream_error_reply(rec: &TrackRecord, raw_err: &str, is_rate_limited: bool, cooldown_secs: i64) -> Reply {
+    let src_label = if rec.source_name.is_empty() { "云盘存储源" } else { rec.source_name.as_str() };
+    if is_rate_limited {
+        let msg = if cooldown_secs > 0 {
+            format!("「{src_label}」触发网盘临时限流，正在自动冷却（约 {cooldown_secs} 秒后重试，或检查 OpenList 授权）")
+        } else {
+            format!("「{src_label}」拉流受限（上游返回异常，可能触发网盘临时风控，请稍候重试）")
+        };
+        let mut r = Reply::json(
+            502,
+            &serde_json::json!({
+                "error": msg,
+                "code": "UPSTREAM_RATE_LIMITED",
+                "sourceId": rec.source_id,
+                "sourceName": src_label,
+                "retryAfter": cooldown_secs.max(15),
+                "detail": raw_err,
+            }),
+            false,
+        )
+        .header("X-Upstream-Status", "rate_limited");
+        if cooldown_secs > 0 {
+            r = r.header("Retry-After", cooldown_secs.to_string());
+        }
+        r
+    } else {
+        Reply::json(
+            502,
+            &serde_json::json!({
+                "error": format!("「{src_label}」音频流读取失败: {raw_err}"),
+                "code": "UPSTREAM_ERROR",
+                "sourceId": rec.source_id,
+                "sourceName": src_label,
+            }),
+            false,
+        )
+        .header("X-Upstream-Status", "error")
+    }
+}
+
 pub fn handle_local_stream(store: &Arc<Store>, cache: &Arc<AudioCache>, tid: i64, default_q: i64, ctx: &StreamCtx) -> Reply {
     let Some(rec) = store.get_track_record(tid) else { return Reply::error(404, "曲目不存在") };
     let ext = probe::ext_of(&rec.file_name);
@@ -1161,6 +1342,7 @@ pub fn handle_local_stream(store: &Arc<Store>, cache: &Arc<AudioCache>, tid: i64
     }
     if rec.source_kind == "webdav" && !raw_override && !proxy_forced {
         if let Some(url) = drv.resolve_direct_redirect(&rec.rel_path, &ctx.user_agent, ctx.https) {
+            store.record_source_ok(&rec.source_id);
             if rec.tags_enriched == 0 {
                 store.trigger_enrich_tracks(&[tid]);
             }

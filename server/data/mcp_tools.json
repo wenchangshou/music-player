@@ -97,7 +97,7 @@
  },
  {
   "name": "music_search",
-  "description": "在本地/云端媒体库、TIDAL、Qobuz、网易云音乐中搜索歌曲、专辑、歌单或艺人；source 传 'all' 可跨全平台并发检索。",
+  "description": "在本地/云端媒体库（含标准流行库与古典音乐馆，支持中英双语互搜、变音符折叠、拼音、译名词典双向扩展、歌词全文与模糊宽泛兜底）、TIDAL、Qobuz、网易云音乐中搜索歌曲、专辑、歌单或艺人；source 传 'all' 可跨全平台并发检索。",
   "inputSchema": {
    "type": "object",
    "properties": {

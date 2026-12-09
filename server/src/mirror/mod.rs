@@ -10,7 +10,7 @@ pub mod heur;
 
 use crate::catalogue;
 use crate::labels;
-use crate::text::{name_key, to_simplified};
+use crate::text::{alpha_bucket, has_han, name_key, pinyin_terms, sort_key_pinyin, to_simplified};
 use crate::util::{self, ApiResult};
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -257,27 +257,7 @@ pub struct Entry {
 impl Entry {
     fn build(rev: &str, art_secret: &str, tracks: Vec<Arc<MTrack>>, playlists: Vec<(String, Vec<i64>)>, updated_at: Option<i64>) -> Self {
         let by_id = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
-        let search = tracks
-            .iter()
-            .map(|t| {
-                format!(
-                    "{} {} {} {} {} {} {} {} {} {} {} {}",
-                    t.title,
-                    t.artist,
-                    t.album,
-                    t.album_artist,
-                    t.genre,
-                    t.country,
-                    t.year,
-                    decade_of_year(&t.year),
-                    t.composer,
-                    t.work,
-                    labels::search_aliases(&t.title, &t.artist, &t.album, &t.album_artist),
-                    t.orig_names
-                )
-                .to_lowercase()
-            })
-            .collect();
+        let search = tracks.iter().map(|t| standard_hay(t)).collect();
         let album_count = tracks.iter().map(|t| group_for(t, 1).0).collect::<HashSet<_>>().len();
         let mut facets = build_local_facets(&tracks);
         if let Value::Object(ref mut m) = facets {
@@ -968,16 +948,15 @@ impl LibraryMirror {
     }
 
     pub fn query_local(&self, device_id: &str, command: &Value) -> Option<Value> {
+        self.query_local_with_extra(device_id, command, &LocalFocusExtra::default())
+    }
+
+    pub fn query_local_with_extra(&self, device_id: &str, command: &Value, extra: &LocalFocusExtra) -> Option<Value> {
         let entry = self.load(device_id)?;
-        let playlist = util::clip(&util::s(command, "playlist"), 64);
-        let fts_ids = if playlist.is_empty() {
-            let query = util::clip(&util::st(command, "query").to_lowercase(), 160);
-            let tokens: Vec<&str> = query.split_whitespace().collect();
-            self.fts_search(device_id, &tokens)
-        } else {
-            None
-        };
-        Some(query_local_entry_with_fts(&entry, command, fts_ids.as_ref()))
+        // Always scan the rich in-memory normalized + pinyin + bilingual index directly so
+        // diacritics (Dvořák), punctuation (AC/DC), pinyin initials (zjl), translated names,
+        // and fuzzy fallback are never dropped by SQLite FTS5 prefix-only filtering.
+        Some(query_local_entry_with_fts(&entry, command, None, extra))
     }
 
     pub fn query_lyrics_missing(&self, device_id: &str, command: &Value) -> Option<Value> {
@@ -1021,9 +1000,18 @@ impl LibraryMirror {
     }
 
     pub fn query_classical(&self, device_id: &str, command: &Value) -> Option<Value> {
+        self.query_classical_with_dict(device_id, command, &[])
+    }
+
+    pub fn query_classical_with_dict(
+        &self,
+        device_id: &str,
+        command: &Value,
+        zh_dict_pairs: &[(String, String)],
+    ) -> Option<Value> {
         let entry = self.load(device_id)?;
         let idx = self.classical_index(&entry);
-        Some(query_classical_index(&entry, &idx, command))
+        Some(query_classical_index(&entry, &idx, command, zh_dict_pairs))
     }
 
     /// Pick the next complete classical work for Roon-style Classical Radio continuation.
@@ -1279,20 +1267,73 @@ impl LibraryMirror {
 // ------------------------------------------------------------------------------------------
 
 fn standard_hay(t: &MTrack) -> String {
-    format!(
-        "{} {} {} {} {} {} {} {} {}",
-        t.title, t.artist, t.album, t.album_artist, t.genre, t.country, t.year, decade_of_year(&t.year), t.orig_names
-    )
-    .to_lowercase()
+    let raw = format!(
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        t.title,
+        t.artist,
+        t.album,
+        t.album_artist,
+        t.genre,
+        t.country,
+        t.year,
+        decade_of_year(&t.year),
+        t.composer,
+        t.work,
+        t.part,
+        t.conductor,
+        t.ensemble,
+        t.disc_subtitle,
+        t.label,
+        labels::search_aliases(&t.title, &t.artist, &t.album, &t.album_artist),
+        t.orig_names,
+        t.orig_credit,
+    );
+    let norm = crate::text::search_norm(&raw);
+    let compact: String = norm.chars().filter(|c| !c.is_whitespace()).collect();
+    // Single-pass pinyin extraction across unique Han fields for fast startup & full recall
+    let mut han_buf = String::new();
+    for field in [&t.title, &t.artist, &t.album, &t.album_artist, &t.composer, &t.work, &t.orig_names] {
+        if !field.is_empty() && has_han(field) {
+            if !han_buf.is_empty() {
+                han_buf.push(' ');
+            }
+            han_buf.push_str(field);
+        }
+    }
+    if han_buf.is_empty() {
+        format!("{norm} {compact}")
+    } else {
+        let py = pinyin_terms(&han_buf);
+        if py.is_empty() {
+            format!("{norm} {compact}")
+        } else {
+            format!("{norm} {compact} {py}")
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct LocalFocusExtra {
+    pub played_ids: Option<HashSet<i64>>,
+    pub include_tag_entities: Option<HashSet<String>>,
+    pub exclude_tag_entities: Option<HashSet<String>>,
+    pub play_counts: Option<HashMap<i64, i64>>,
+    pub zh_dict_pairs: Vec<(String, String)>,
+    pub include_classical: bool,
 }
 
 pub fn query_local_entry(entry: &Entry, command: &Value) -> Value {
-    query_local_entry_with_fts(entry, command, None)
+    query_local_entry_with_fts(entry, command, None, &LocalFocusExtra::default())
 }
 
-pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates: Option<&HashSet<i64>>) -> Value {
+pub fn query_local_entry_with_fts(
+    entry: &Entry,
+    command: &Value,
+    fts_candidates: Option<&HashSet<i64>>,
+    extra: &LocalFocusExtra,
+) -> Value {
     let playlist = util::clip(&util::s(command, "playlist"), 64);
-    let query = util::clip(&util::st(command, "query").to_lowercase(), 160);
+    let query = util::clip(&to_simplified(&util::st(command, "query")).to_lowercase(), 160);
     let artist_filter = util::clip(&util::st(command, "artist"), 160);
     let genre_filter = util::clip(&util::st(command, "genre"), 120);
     let country_filter = {
@@ -1313,50 +1354,76 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
     let offset = int_or(command.get("offset"), 0).clamp(0, 100_000) as usize;
     let limit = int_or(command.get("limit"), 50).clamp(1, 500) as usize;
 
-    let tokens: Vec<&str> = query.split_whitespace().collect();
+    let bq = crate::text::BroadQuery::parse(&query, &extra.zh_dict_pairs);
+    let include_cls = extra.include_classical || util::b(command, "includeClassical");
     let mut tracks: Vec<&Arc<MTrack>> = if !playlist.is_empty() {
         let base: Vec<&Arc<MTrack>> = match entry.playlists.iter().find(|p| p.0 == playlist) {
             None => vec![],
             Some((_, ids)) => ids.iter().filter_map(|id| entry.track(*id)).collect(),
         };
-        if tokens.is_empty() {
+        if bq.is_empty() {
             base
         } else {
-            base.into_iter().filter(|t| {
-                let hay = standard_hay(t);
-                tokens.iter().all(|tok| hay.contains(tok))
-            }).collect()
-        }
-    } else if !tokens.is_empty() {
-        if let Some(cands) = fts_candidates {
-            if cands.len().saturating_mul(4) < entry.tracks.len() {
-                let mut idxs: Vec<usize> = cands.iter().filter_map(|id| entry.by_id.get(id).copied()).collect();
-                idxs.sort_unstable();
-                idxs.into_iter()
-                    .filter_map(|i| {
-                        let t = &entry.tracks[i];
-                        let hay = &entry.search[i];
-                        (!is_classical(t) && tokens.iter().all(|tok| hay.contains(tok))).then_some(t)
-                    })
-                    .collect()
+            let strict: Vec<&Arc<MTrack>> = base
+                .iter()
+                .copied()
+                .filter(|t| {
+                    let hay = standard_hay(t);
+                    bq.matches_strict(&hay, "")
+                })
+                .collect();
+            if !strict.is_empty() {
+                strict
             } else {
-                let mut matched = Vec::with_capacity(cands.len().min(entry.tracks.len()));
-                for (t, hay) in entry.tracks.iter().zip(entry.search.iter()) {
-                    if cands.contains(&t.id) && !is_classical(t) && tokens.iter().all(|tok| hay.contains(tok)) {
-                        matched.push(t);
-                    }
-                }
-                matched
+                let mut scored: Vec<(u32, &Arc<MTrack>)> = base
+                    .into_iter()
+                    .filter_map(|t| {
+                        let hay = standard_hay(t);
+                        let sc = bq.broad_score(&hay, "");
+                        (sc > 0).then_some((sc, t))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0));
+                scored.into_iter().take(80).map(|(_, t)| t).collect()
             }
-        } else {
-            entry
+        }
+    } else if !bq.is_empty() {
+        let _ = fts_candidates;
+        // Tier 1: All-token + bilingual synonym + diacritic + pinyin strict match
+        let mut matched: Vec<&Arc<MTrack>> = entry
+            .tracks
+            .iter()
+            .zip(entry.search.iter())
+            .filter(|(t, hay)| (include_cls || !is_classical(t)) && bq.matches_strict(hay, ""))
+            .map(|(t, _)| t)
+            .collect();
+        // If searching yielded 0 hits in standard tracks, automatically also check classical tracks!
+        if matched.is_empty() && !include_cls {
+            matched = entry
                 .tracks
                 .iter()
                 .zip(entry.search.iter())
-                .filter(|(t, hay)| !is_classical(t) && tokens.iter().all(|tok| hay.contains(tok)))
+                .filter(|(t, hay)| is_classical(t) && bq.matches_strict(hay, ""))
                 .map(|(t, _)| t)
-                .collect()
+                .collect();
         }
+        // Tier 2: Broadened partial-token & Chinese bigram scored fallback (never miss slightly different translations)
+        if matched.is_empty() {
+            let mut scored: Vec<(u32, &Arc<MTrack>)> = entry
+                .tracks
+                .iter()
+                .zip(entry.search.iter())
+                .filter_map(|(t, hay)| {
+                    let sc = bq.broad_score(hay, "");
+                    (sc > 0).then_some((sc, t))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            matched = scored.into_iter().take(120).map(|(_, t)| t).collect();
+        }
+        matched
+    } else if include_cls {
+        entry.tracks.iter().collect()
     } else {
         entry.tracks.iter().filter(|t| !is_classical(t)).collect()
     };
@@ -1364,6 +1431,7 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
     if !artist_filter.is_empty() {
         let target = name_key(&artist_filter);
         let af_low = artist_filter.to_lowercase();
+        let af_bq = crate::text::BroadQuery::parse(&artist_filter, &extra.zh_dict_pairs);
         let mut exact = Vec::new();
         let mut partial = Vec::new();
         for t in tracks {
@@ -1379,6 +1447,14 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
                     if label.to_lowercase().contains(&af_low) || disp.to_lowercase().contains(&af_low) {
                         matched_partial = true;
                     }
+                }
+            }
+            if !matched_exact && !matched_partial {
+                let credit_raw = format!("{} {} {} {} {}", t.artist, t.album_artist, t.orig_credit, t.composer, t.orig_names);
+                let credit_norm = crate::text::search_norm(&credit_raw);
+                let credit_cmp: String = credit_norm.chars().filter(|c| !c.is_whitespace()).collect();
+                if af_bq.matches_strict(&credit_norm, &credit_cmp) {
+                    matched_partial = true;
                 }
             }
             if matched_exact {
@@ -1414,6 +1490,72 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
         tracks.retain(|t| is_hi_res(t));
     }
 
+    // Roon Focus NOT (exclusion) filters
+    let ex_genre = util::clip(&util::st(command, "excludeGenre"), 120);
+    if !ex_genre.is_empty() {
+        if ex_genre == "__empty__" {
+            tracks.retain(|t| !t.genre.trim().is_empty());
+        } else {
+            let g = ex_genre.to_lowercase();
+            tracks.retain(|t| !t.genre.trim().to_lowercase().contains(&g));
+        }
+    }
+    let ex_country = util::clip(&util::st(command, "excludeCountry"), 64);
+    if !ex_country.is_empty() {
+        let c = ex_country.to_lowercase();
+        tracks.retain(|t| !t.country.trim().to_lowercase().contains(&c));
+    }
+    let ex_artist = util::clip(&util::st(command, "excludeArtist"), 160);
+    if !ex_artist.is_empty() {
+        let target = name_key(&ex_artist);
+        let low = ex_artist.to_lowercase();
+        tracks.retain(|t| {
+            for cat in [3, 4] {
+                for (_, label, _) in groups_for(t, cat) {
+                    let disp = labels::display_credit(&label);
+                    if name_key(&label) == target || name_key(&disp) == target || label.to_lowercase().contains(&low) {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+    }
+    let ex_decade = util::clip(&util::st(command, "excludeDecade"), 32);
+    if !ex_decade.is_empty() {
+        if ex_decade.ends_with('s') || ex_decade == "1960s及以前" {
+            tracks.retain(|t| decade_of_year(&t.year) != ex_decade);
+        } else {
+            tracks.retain(|t| !t.year.contains(&ex_decade));
+        }
+    }
+    if util::b(command, "excludeHiRes") {
+        tracks.retain(|t| !is_hi_res(t));
+    }
+    // Played / Unplayed Focus filter
+    let played_filter = util::st(command, "playedFilter").to_lowercase();
+    if let Some(played) = extra.played_ids.as_ref() {
+        if played_filter == "unplayed" {
+            tracks.retain(|t| !played.contains(&t.id));
+        } else if played_filter == "played" {
+            tracks.retain(|t| played.contains(&t.id));
+        }
+    }
+    // User Tags include / exclude filter
+    let matches_entities = |t: &MTrack, set: &HashSet<String>| -> bool {
+        if set.contains(&format!("track:{}", t.id)) {
+            return true;
+        }
+        let alb_key = group_for(t, 1).0;
+        set.contains(&format!("album:{alb_key}")) || set.contains(&alb_key)
+    };
+    if let Some(inc) = extra.include_tag_entities.as_ref() {
+        tracks.retain(|t| matches_entities(t, inc));
+    }
+    if let Some(exc) = extra.exclude_tag_entities.as_ref() {
+        tracks.retain(|t| !matches_entities(t, exc));
+    }
+
     if category == 1 || (3..=6).contains(&category) {
         if group_key.is_empty() {
             let mut order: Vec<String> = Vec::new();
@@ -1429,42 +1571,149 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
                     }
                 }
             }
-            let shelf_key = |label: &str, detail: &str, members: &[&Arc<MTrack>]| -> (String, String) {
+            let display_of = |label: &str, detail: &str, members: &[&Arc<MTrack>]| -> (String, String) {
                 if category == 1 {
-                    let m: Vec<&MTrack> = members.iter().map(|a| a.as_ref()).collect();
-                    let raw_artist = to_simplified(&album_display_artist(&m, detail));
-                    let shown = labels::display_album(&to_simplified(label), &raw_artist);
-                    (shown.to_lowercase(), labels::display_credit(&raw_artist).to_lowercase())
-                } else {
-                    (labels::display_credit(&to_simplified(label)).to_lowercase(), detail.to_lowercase())
-                }
-            };
-            let mut keyed: Vec<((String, String), &String)> = order
-                .iter()
-                .map(|k| {
-                    let (l, d, m) = &grouped[k];
-                    (shelf_key(l, d, m), k)
-                })
-                .collect();
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-            let total = keyed.len();
-            let start = offset.min(total);
-            let page = limit.clamp(1, 120);
-            let end = (start + page).min(total);
-            let mut result_groups = Vec::new();
-            for (_, key) in &keyed[start..end] {
-                let (label, detail, members) = &grouped[*key];
-                let (title, eff_detail) = if category == 1 {
                     let m: Vec<&MTrack> = members.iter().map(|a| a.as_ref()).collect();
                     let raw_artist = to_simplified(&album_display_artist(&m, detail));
                     (labels::display_album(&to_simplified(label), &raw_artist), labels::display_credit(&raw_artist))
                 } else {
-                    (labels::display_credit(&to_simplified(label)), detail.clone())
+                    (labels::display_credit(&to_simplified(label)), detail.to_string())
+                }
+            };
+
+            let alpha_filter = util::st(command, "alpha").to_uppercase();
+            let mut alpha_set: HashSet<char> = HashSet::new();
+            struct GroupMeta<'a> {
+                key: &'a String,
+                title: String,
+                eff_detail: String,
+                alpha: char,
+                added_pos: usize,
+                year_num: i64,
+                plays: i64,
+                hires_score: i64,
+                track_count: usize,
+                rel_score: u32,
+            }
+            let mut metas: Vec<GroupMeta<'_>> = Vec::with_capacity(order.len());
+            for (idx, key) in order.iter().enumerate() {
+                let (l, d, members) = &grouped[key];
+                let (title, eff_detail) = display_of(l, d, members);
+                let alpha = alpha_bucket(&title);
+                alpha_set.insert(alpha);
+                if !alpha_filter.is_empty() {
+                    let want = alpha_filter.chars().next().unwrap_or('#');
+                    if alpha != want {
+                        continue;
+                    }
+                }
+                let rel_score = if bq.is_empty() {
+                    0
+                } else {
+                    let mut own_raw = format!("{title} {l}");
+                    for m in members.iter().take(6) {
+                        if !m.orig_names.is_empty() {
+                            own_raw.push(' ');
+                            own_raw.push_str(&m.orig_names);
+                        }
+                        if (category == 3 || category == 4) && !m.orig_credit.is_empty() {
+                            own_raw.push(' ');
+                            own_raw.push_str(&m.orig_credit);
+                        }
+                    }
+                    let py = pinyin_terms(&title);
+                    if !py.is_empty() {
+                        own_raw.push(' ');
+                        own_raw.push_str(&py);
+                    }
+                    let own_n = crate::text::search_norm(&own_raw);
+                    let own_c: String = own_n.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    let mut sc = if bq.matches_strict(&own_n, &own_c) {
+                        300 + bq.broad_score(&own_n, &own_c)
+                    } else {
+                        bq.broad_score(&own_n, &own_c) * 2
+                    };
+                    if category == 1 && !eff_detail.is_empty() {
+                        let dn = crate::text::search_norm(&format!("{eff_detail} {}", pinyin_terms(&eff_detail)));
+                        let dc: String = dn.chars().filter(|ch| !ch.is_whitespace()).collect();
+                        if bq.matches_strict(&dn, &dc) {
+                            sc += 120;
+                        } else {
+                            sc += bq.broad_score(&dn, &dc);
+                        }
+                    }
+                    sc
                 };
+                let year_num = members
+                    .iter()
+                    .filter_map(|m| m.year.trim().get(0..4).and_then(|y| y.parse::<i64>().ok()))
+                    .max()
+                    .unwrap_or(0);
+                let plays = extra
+                    .play_counts
+                    .as_ref()
+                    .map(|pc| members.iter().map(|m| pc.get(&m.id).copied().unwrap_or(0)).sum())
+                    .unwrap_or(0);
+                let hires_score = members
+                    .iter()
+                    .map(|m| {
+                        let dsd = m.audio_format.to_uppercase().contains("DSD") || m.sample_rate >= 2_822_400;
+                        (if dsd { 10_000_000 } else { 0 }) + m.sample_rate + m.bit_depth * 1000
+                    })
+                    .max()
+                    .unwrap_or(0);
+                metas.push(GroupMeta {
+                    key,
+                    title,
+                    eff_detail,
+                    alpha,
+                    added_pos: idx,
+                    year_num,
+                    plays,
+                    hires_score,
+                    track_count: members.len(),
+                    rel_score,
+                });
+            }
+
+            // In Artist views with a search query, drop incidental co-artists on duet/compilation tracks
+            // whenever at least one artist directly matches the query.
+            if !bq.is_empty() && (category == 3 || category == 4) && metas.iter().any(|m| m.rel_score > 0) {
+                metas.retain(|m| m.rel_score > 0);
+            }
+
+            match sort.as_str() {
+                "added" => metas.sort_by(|a, b| b.added_pos.cmp(&a.added_pos)),
+                "year_desc" => metas.sort_by(|a, b| b.year_num.cmp(&a.year_num).then_with(|| sort_key_pinyin(&a.title).cmp(&sort_key_pinyin(&b.title)))),
+                "year_asc" => metas.sort_by(|a, b| {
+                    let ay = if a.year_num == 0 { 9999 } else { a.year_num };
+                    let by = if b.year_num == 0 { 9999 } else { b.year_num };
+                    ay.cmp(&by).then_with(|| sort_key_pinyin(&a.title).cmp(&sort_key_pinyin(&b.title)))
+                }),
+                "most_played" => metas.sort_by(|a, b| b.plays.cmp(&a.plays).then_with(|| sort_key_pinyin(&a.title).cmp(&sort_key_pinyin(&b.title)))),
+                "hires" => metas.sort_by(|a, b| b.hires_score.cmp(&a.hires_score).then_with(|| sort_key_pinyin(&a.title).cmp(&sort_key_pinyin(&b.title)))),
+                "tracks_desc" => metas.sort_by(|a, b| b.track_count.cmp(&a.track_count).then_with(|| sort_key_pinyin(&a.title).cmp(&sort_key_pinyin(&b.title)))),
+                _ if !bq.is_empty() => metas.sort_by(|a, b| {
+                    b.rel_score
+                        .cmp(&a.rel_score)
+                        .then_with(|| b.track_count.cmp(&a.track_count))
+                        .then_with(|| sort_key_pinyin(&a.title).cmp(&sort_key_pinyin(&b.title)))
+                }),
+                _ => metas.sort_by_cached_key(|g| (sort_key_pinyin(&g.title), sort_key_pinyin(&g.eff_detail))),
+            }
+
+            let total = metas.len();
+            let start = offset.min(total);
+            let page = limit.clamp(1, 120);
+            let end = (start + page).min(total);
+            let mut result_groups = Vec::new();
+            for gm in &metas[start..end] {
+                let (_, _, members) = &grouped[gm.key];
                 let mut item = Map::new();
-                item.insert("id".into(), json!(key));
-                item.insert("title".into(), json!(title));
-                item.insert("detail".into(), json!(eff_detail));
+                item.insert("id".into(), json!(gm.key));
+                item.insert("title".into(), json!(gm.title));
+                item.insert("detail".into(), json!(gm.eff_detail));
+                item.insert("alpha".into(), json!(gm.alpha.to_string()));
                 item.insert("count".into(), json!(members.len()));
                 if let Some(first) = members.first() {
                     item.insert("artwork_id".into(), json!(first.id));
@@ -1488,10 +1737,17 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
                 }
                 result_groups.push(Value::Object(item));
             }
+            let mut available_alphas: Vec<String> = alpha_set.into_iter().map(|c| c.to_string()).collect();
+            available_alphas.sort_by(|a, b| {
+                let ra = if a == "#" { "~" } else { a.as_str() };
+                let rb = if b == "#" { "~" } else { b.as_str() };
+                ra.cmp(rb)
+            });
             let mut resp = Map::new();
             resp.insert("groups".into(), Value::Array(result_groups));
             resp.insert("next".into(), if end < total { json!(end) } else { json!(-1) });
             resp.insert("total".into(), json!(total));
+            resp.insert("availableAlphas".into(), json!(available_alphas));
             resp.insert("playlists".into(), json!(entry.playlist_names()));
             if offset == 0 || include_facets {
                 resp.insert("facets".into(), entry.facets.clone());
@@ -1503,10 +1759,50 @@ pub fn query_local_entry_with_fts(entry: &Entry, command: &Value, fts_candidates
 
     if !sort.is_empty() && sort != "added" {
         match sort.as_str() {
-            "artist" => tracks.sort_by_cached_key(|t| (t.artist.to_lowercase(), t.title.to_lowercase())),
-            "album" => tracks.sort_by_cached_key(|t| (t.album.to_lowercase(), t.title.to_lowercase())),
-            _ => tracks.sort_by_cached_key(|t| t.title.to_lowercase()),
+            "artist" => tracks.sort_by_cached_key(|t| (sort_key_pinyin(&t.artist), sort_key_pinyin(&t.title))),
+            "album" => tracks.sort_by_cached_key(|t| (sort_key_pinyin(&t.album), sort_key_pinyin(&t.title))),
+            "most_played" => {
+                let pc = extra.play_counts.as_ref();
+                tracks.sort_by(|a, b| {
+                    let ca = pc.and_then(|m| m.get(&a.id)).copied().unwrap_or(0);
+                    let cb = pc.and_then(|m| m.get(&b.id)).copied().unwrap_or(0);
+                    cb.cmp(&ca).then_with(|| sort_key_pinyin(&a.title).cmp(&sort_key_pinyin(&b.title)))
+                });
+            }
+            "hires" => tracks.sort_by(|a, b| {
+                let sa = (if a.audio_format.to_uppercase().contains("DSD") || a.sample_rate >= 2_822_400 { 10_000_000 } else { 0 }) + a.sample_rate + a.bit_depth * 1000;
+                let sb = (if b.audio_format.to_uppercase().contains("DSD") || b.sample_rate >= 2_822_400 { 10_000_000 } else { 0 }) + b.sample_rate + b.bit_depth * 1000;
+                sb.cmp(&sa)
+            }),
+            _ => tracks.sort_by_cached_key(|t| sort_key_pinyin(&t.title)),
         }
+    } else if !bq.is_empty() && group_key.is_empty() && tracks.len() > 1 {
+        // Rank direct song-title matches first, then artist/album matches, preserving relative order on ties.
+        tracks.sort_by_cached_key(|t| {
+            let tn = crate::text::search_norm(&t.title);
+            let tc: String = tn.chars().filter(|c| !c.is_whitespace()).collect();
+            let an = crate::text::search_norm(&format!("{} {} {} {}", t.artist, t.album_artist, t.orig_credit, t.composer));
+            let ac: String = an.chars().filter(|c| !c.is_whitespace()).collect();
+            let bn = crate::text::search_norm(&format!("{} {}", t.album, t.orig_names));
+            let bc: String = bn.chars().filter(|c| !c.is_whitespace()).collect();
+            let mut rank = 0u32;
+            if bq.matches_strict(&tn, &tc) {
+                rank += 400;
+            } else {
+                rank += bq.broad_score(&tn, &tc) * 2;
+            }
+            if bq.matches_strict(&an, &ac) {
+                rank += 200;
+            } else {
+                rank += bq.broad_score(&an, &ac);
+            }
+            if bq.matches_strict(&bn, &bc) {
+                rank += 120;
+            } else {
+                rank += bq.broad_score(&bn, &bc);
+            }
+            std::cmp::Reverse(rank)
+        });
     } else if category == 1 && !group_key.is_empty() {
         tracks.sort_by_cached_key(|t| {
             (
@@ -1676,7 +1972,7 @@ fn concise_album_performers(credits: &[Credit], fallback: &str) -> String {
     out
 }
 
-fn is_hi_res(t: &MTrack) -> bool {
+pub fn is_hi_res(t: &MTrack) -> bool {
     if t.bit_depth >= 24 || t.sample_rate >= 88_200 {
         return true;
     }
@@ -2276,7 +2572,12 @@ fn fmt_track(t: &MTrack, mov: &str, art_secret: &str, work_title: &str, w_key: &
     Value::Object(rt)
 }
 
-pub fn query_classical_index(_entry: &Entry, idx: &ClassicalIndex, command: &Value) -> Value {
+pub fn query_classical_index(
+    _entry: &Entry,
+    idx: &ClassicalIndex,
+    command: &Value,
+    zh_dict_pairs: &[(String, String)],
+) -> Value {
     let art = &idx.art_secret;
     let work_key_q = util::s(command, "workKey");
     let album_key = util::s(command, "albumKey");
@@ -2435,10 +2736,53 @@ pub fn query_classical_index(_entry: &Entry, idx: &ClassicalIndex, command: &Val
         }
     }
     if !query.is_empty() {
-        works.retain(|w| w.search_hay.contains(&query));
-        composers.retain(|c| c.name.to_lowercase().contains(&query));
-        performers.retain(|p| p.name.to_lowercase().contains(&query) || p.source_name.to_lowercase().contains(&query) || p.role.to_lowercase().contains(&query));
-        albums.retain(|a| a.search_hay.contains(&query));
+        let cbq = crate::text::BroadQuery::parse(&query, zh_dict_pairs);
+        let hay_match = |raw: &str| -> bool {
+            let n = crate::text::search_norm(raw);
+            let c: String = n.chars().filter(|ch| !ch.is_whitespace()).collect();
+            cbq.matches_strict(&n, &c)
+        };
+        let hay_broad = |raw: &str| -> u32 {
+            let n = crate::text::search_norm(raw);
+            let c: String = n.chars().filter(|ch| !ch.is_whitespace()).collect();
+            cbq.broad_score(&n, &c)
+        };
+
+        let w_strict: Vec<_> = works.iter().filter(|w| hay_match(&w.search_hay)).cloned().collect();
+        works = if !w_strict.is_empty() {
+            w_strict
+        } else {
+            let mut s: Vec<_> = works.into_iter().filter_map(|w| { let sc = hay_broad(&w.search_hay); (sc > 0).then_some((sc, w)) }).collect();
+            s.sort_by(|a, b| b.0.cmp(&a.0));
+            s.into_iter().take(60).map(|(_, w)| w).collect()
+        };
+
+        let c_strict: Vec<_> = composers.iter().filter(|c| hay_match(&format!("{} {}", c.name, c.key))).cloned().collect();
+        composers = if !c_strict.is_empty() {
+            c_strict
+        } else {
+            let mut s: Vec<_> = composers.into_iter().filter_map(|c| { let sc = hay_broad(&format!("{} {}", c.name, c.key)); (sc > 0).then_some((sc, c)) }).collect();
+            s.sort_by(|a, b| b.0.cmp(&a.0));
+            s.into_iter().take(40).map(|(_, c)| c).collect()
+        };
+
+        let p_strict: Vec<_> = performers.iter().filter(|p| hay_match(&format!("{} {} {}", p.name, p.source_name, p.role))).cloned().collect();
+        performers = if !p_strict.is_empty() {
+            p_strict
+        } else {
+            let mut s: Vec<_> = performers.into_iter().filter_map(|p| { let sc = hay_broad(&format!("{} {} {}", p.name, p.source_name, p.role)); (sc > 0).then_some((sc, p)) }).collect();
+            s.sort_by(|a, b| b.0.cmp(&a.0));
+            s.into_iter().take(40).map(|(_, p)| p).collect()
+        };
+
+        let a_strict: Vec<_> = albums.iter().filter(|a| hay_match(&a.search_hay)).cloned().collect();
+        albums = if !a_strict.is_empty() {
+            a_strict
+        } else {
+            let mut s: Vec<_> = albums.into_iter().filter_map(|a| { let sc = hay_broad(&a.search_hay); (sc > 0).then_some((sc, a)) }).collect();
+            s.sort_by(|a, b| b.0.cmp(&a.0));
+            s.into_iter().take(60).map(|(_, a)| a).collect()
+        };
     }
     // Cross-filtered Roon Focus facets: each dimension's counts reflect all OTHER active Focus filters.
     let match_comp = |c: &&Arc<ComposerItem>, skip: &str| -> bool {
@@ -2638,6 +2982,24 @@ impl MTrack {
 mod roon_classical_tests {
     use super::*;
 
+    #[test]
+    fn local_search_matches_simplified_and_traditional_without_changing_tags() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let tracks = json!([
+            {"id": 1, "title": "吻別", "artist": "張學友", "album": "吻別", "classical": 0},
+            {"id": 2, "title": "简单爱", "artist": "周杰伦", "album": "范特西", "classical": 0}
+        ]);
+        mirror.sync("test", &json!("r1"), &tracks, None, true).unwrap();
+        for q in ["张学友", "張學友", "吻别", "吻別"] {
+            let result = mirror.query_local("test", &json!({"query": q})).unwrap();
+            assert_eq!(result["total"], json!(1), "query: {q}");
+            assert_eq!(result["tracks"][0]["id"], json!(1));
+        }
+        let entry = Entry::build("r", "", vec![Arc::new(normalize_track(&tracks[0]).unwrap())], vec![("精选".into(), vec![1])], None);
+        assert_eq!(query_local_entry(&entry, &json!({"playlist": "精选", "query": "张学友"}))["total"], json!(1));
+        assert_eq!(entry.tracks[0].artist, "張學友");
+    }
+
     fn sample_tracks() -> Value {
         json!([
             {
@@ -2740,5 +3102,88 @@ mod roon_classical_tests {
         let new_tok = album_artwork_token(&entry2.art_secret, entry2.track(-103).unwrap());
         assert_ne!(old_tok, new_tok);
         assert!(matches!(mirror.lookup_artwork(&new_tok), ArtLookup::Hit(_)));
+    }
+
+    #[test]
+    fn broad_bilingual_search_covers_tracks_artists_and_albums() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let tracks = json!([
+            {
+                "id": 10, "title": "Yellow", "artist": "酷玩乐队", "album": "降落伞",
+                "albumArtist": "酷玩乐队", "classical": 0
+            },
+            {
+                "id": 11, "title": "月之暗面", "artist": "平克·弗洛伊德 / 未知客串嘉宾", "album": "月之暗面",
+                "albumArtist": "平克·弗洛伊德", "classical": 0
+            },
+            {
+                "id": 12, "title": "Back in Black", "artist": "AC/DC", "album": "Back in Black",
+                "albumArtist": "AC/DC", "classical": 0
+            },
+            {
+                "id": 13, "title": "第9号交响曲“自新大陆”", "artist": "赫伯特·冯·卡拉扬",
+                "album": "德沃夏克：自新大陆", "composer": "安东宁·德沃夏克",
+                "work": "e小调第9号交响曲“自新大陆”，Op. 95", "classical": 1
+            },
+            {
+                "id": 14, "title": "简单爱", "artist": "周杰伦", "album": "范特西",
+                "albumArtist": "周杰伦", "classical": 0
+            }
+        ]);
+        mirror.sync("dev_broad", &json!("r1"), &tracks, None, true).unwrap();
+
+        let extra = LocalFocusExtra {
+            zh_dict_pairs: vec![
+                ("Parachutes".into(), "降落伞".into()),
+                ("The Dark Side of the Moon".into(), "月之暗面".into()),
+                ("Fantasy".into(), "范特西".into()),
+            ],
+            include_classical: false,
+            ..Default::default()
+        };
+
+        // 1. Tracks: English query matches translated Chinese artist/album; punctuation & pinyin & classical fallback
+        let t_coldplay = mirror.query_local_with_extra("dev_broad", &json!({"query": "Coldplay"}), &extra).unwrap();
+        assert_eq!(t_coldplay["total"], json!(1));
+        assert_eq!(t_coldplay["tracks"][0]["id"], json!(10));
+
+        let t_acdc = mirror.query_local_with_extra("dev_broad", &json!({"query": "acdc"}), &extra).unwrap();
+        assert_eq!(t_acdc["tracks"][0]["id"], json!(12));
+
+        let t_zjl = mirror.query_local_with_extra("dev_broad", &json!({"query": "zjl"}), &extra).unwrap();
+        assert_eq!(t_zjl["tracks"][0]["id"], json!(14));
+
+        // Classical track automatically surfaced when standard tracks have 0 hits
+        let t_dvorak = mirror.query_local_with_extra("dev_broad", &json!({"query": "Dvorak"}), &extra).unwrap();
+        assert_eq!(t_dvorak["tracks"][0]["id"], json!(13));
+
+        // 2. Artists (category 3): English query finds translated Chinese artist AND filters out unrelated co-artist
+        let a_pf = mirror.query_local_with_extra("dev_broad", &json!({"category": 3, "query": "Pink Floyd"}), &extra).unwrap();
+        let pf_groups = a_pf["groups"].as_array().unwrap();
+        assert_eq!(pf_groups.len(), 1);
+        assert!(pf_groups[0]["title"].as_str().unwrap().contains("平克"));
+
+        // Artist filter also matches bilingual alias
+        let af_cp = mirror.query_local_with_extra("dev_broad", &json!({"artist": "Coldplay"}), &extra).unwrap();
+        assert_eq!(af_cp["total"], json!(1));
+        assert_eq!(af_cp["tracks"][0]["id"], json!(10));
+
+        // 3. Albums (category 1): English original album name in zh_name_dict finds translated Chinese album
+        let alb_para = mirror.query_local_with_extra("dev_broad", &json!({"category": 1, "query": "Parachutes"}), &extra).unwrap();
+        assert_eq!(alb_para["total"], json!(1));
+        assert_eq!(alb_para["groups"][0]["title"], json!("降落伞"));
+
+        let alb_dsotm = mirror.query_local_with_extra("dev_broad", &json!({"category": 1, "query": "Dark Side Moon"}), &extra).unwrap();
+        assert_eq!(alb_dsotm["total"], json!(1));
+        assert_eq!(alb_dsotm["groups"][0]["title"], json!("月之暗面"));
+
+        let alb_fan = mirror.query_local_with_extra("dev_broad", &json!({"category": 1, "query": "Fantasy"}), &extra).unwrap();
+        assert_eq!(alb_fan["total"], json!(1));
+        assert_eq!(alb_fan["groups"][0]["title"], json!("范特西"));
+
+        // 4. Classical Hall: bilingual composer / work / performer / album search
+        let cls = mirror.query_classical_with_dict("dev_broad", &json!({"query": "Dvorak Karajan"}), &extra.zh_dict_pairs).unwrap();
+        assert_eq!(cls["works"].as_array().unwrap().len(), 1);
+        assert_eq!(cls["albums"].as_array().unwrap().len(), 1);
     }
 }

@@ -1426,24 +1426,28 @@ impl StreamingHub {
         if pool.is_empty() {
             return false;
         }
-        let (mut any_ok, mut changed) = (false, false);
+        let (mut any_ok, mut updates) = (false, Vec::<(String, i64, Value)>::new());
         for acct in pool.iter_mut() {
             if !["active", "cooldown"].contains(&util::s(acct, "status").as_str()) && !force {
                 continue;
             }
+            let prev_refreshed = util::i(acct, "refreshed_at", 0);
             let prev = (acct.get("token").cloned(), acct.get("status").cloned(), acct.get("refreshed_at").cloned());
             if self.refresh_single_qobuz_account(acct, &app_id, force) {
                 any_ok = true;
             }
             if (acct.get("token").cloned(), acct.get("status").cloned(), acct.get("refreshed_at").cloned()) != prev {
-                changed = true;
+                updates.push((util::s(acct, "id"), prev_refreshed, acct.clone()));
             }
             std::thread::sleep(Duration::from_millis(300));
         }
-        if changed {
+        if !updates.is_empty() {
             let _g = self.lock.lock();
             let mut cur = self.load_session("qobuz_session");
-            self.persist_qobuz_pool(&mut cur, pool);
+            let mut latest = normalize_qobuz_pool(&cur, util::now_secs());
+            if merge_qobuz_refresh_updates(&mut latest, &updates) {
+                self.persist_qobuz_pool(&mut cur, latest);
+            }
         }
         any_ok
     }
@@ -1782,7 +1786,7 @@ impl StreamingHub {
         Some(a.clone())
     }
 
-    fn verify_and_upsert_qobuz_entry(&self, chunk: &str, fallback_uid: &str) -> ApiResult<Value> {
+    fn verify_and_upsert_qobuz_entry(&self, chunk: &str, fallback_uid: &str) -> ApiResult<(Value, bool)> {
         let parsed = parse_qobuz_paste(chunk);
         self.ensure_qobuz_app_credentials(false)?;
         let sess = self.load_session("qobuz_session");
@@ -1835,18 +1839,32 @@ impl StreamingHub {
         let raw = user_auth_token.trim();
         if !raw.is_empty() {
             let chunks = split_qobuz_batch_paste(raw);
-            let (mut added, mut errors) = (0, Vec::<String>::new());
+            let (mut added, mut updated, mut errors, mut names) = (0usize, 0usize, Vec::<String>::new(), Vec::<String>::new());
             for ch in &chunks {
                 match self.verify_and_upsert_qobuz_entry(ch, if chunks.len() == 1 { user_id } else { "" }) {
-                    Ok(_) => added += 1,
+                    Ok((entry, is_new)) => {
+                        if is_new {
+                            added += 1;
+                        } else {
+                            updated += 1;
+                        }
+                        let nm = util::s(&entry, "name");
+                        let cc = util::s(&entry, "country");
+                        let desc = if !cc.is_empty() { format!("{nm} ({cc})") } else { nm };
+                        if !desc.is_empty() {
+                            names.push(desc);
+                        }
+                    }
                     Err(e) => errors.push(e.message),
                 }
             }
-            if added == 0 && !errors.is_empty() {
+            if added == 0 && updated == 0 && !errors.is_empty() {
                 return Err(rt_err(errors[0].clone()));
             }
             let mut st = self.status_summary();
             st["addedCount"] = json!(added);
+            st["updatedCount"] = json!(updated);
+            st["importedNames"] = json!(names);
             if !errors.is_empty() {
                 st["partialErrors"] = json!(errors);
             }
@@ -1869,11 +1887,18 @@ impl StreamingHub {
         if tok.is_empty() {
             return Err(rt_err("Qobuz 登录未返回有效 Token"));
         }
-        self.upsert_qobuz_pool_account(&tok, &obj_or_empty(res.get("user")));
-        Ok(self.status_summary())
+        let (entry, is_new) = self.upsert_qobuz_pool_account(&tok, &obj_or_empty(res.get("user")));
+        let mut st = self.status_summary();
+        st["addedCount"] = json!(usize::from(is_new));
+        st["updatedCount"] = json!(usize::from(!is_new));
+        let nm = util::s(&entry, "name");
+        let cc = util::s(&entry, "country");
+        let desc = if !cc.is_empty() { format!("{nm} ({cc})") } else { nm };
+        st["importedNames"] = json!(if desc.is_empty() { vec![] } else { vec![desc] });
+        Ok(st)
     }
 
-    fn upsert_qobuz_pool_account(&self, token: &str, user: &Value) -> Value {
+    fn upsert_qobuz_pool_account(&self, token: &str, user: &Value) -> (Value, bool) {
         let cred = user.get("credential").cloned().unwrap_or(Value::Null);
         let params = obj_or_empty(cred.get("parameters"));
         let label = { let l = first_of(&cred, &["label", "description"]); if l.is_empty() { util::s(&params, "shortLabel") } else { l } };
@@ -1891,7 +1916,7 @@ impl StreamingHub {
         let mut sess = self.load_session("qobuz_session");
         let mut pool = normalize_qobuz_pool(&sess, now);
         let pos = pool.iter().position(|e| (!uid.is_empty() && util::s(e, "user_id") == uid) || util::s(e, "id") == aid || util::s(e, "token") == token);
-        let entry = match pos {
+        let (entry, is_new) = match pos {
             Some(i) => {
                 let m = &mut pool[i];
                 let keep = |m: &Value, k: &str, new: &str| if new.is_empty() { util::s(m, k) } else { new.to_string() };
@@ -1903,7 +1928,7 @@ impl StreamingHub {
                 ] {
                     m[k] = v;
                 }
-                m.clone()
+                (m.clone(), false)
             }
             None => {
                 let e = json!({
@@ -1911,11 +1936,11 @@ impl StreamingHub {
                     "status": "active", "cooldown_until": 0, "refreshed_at": now, "used_count": 0, "last_error": "",
                 });
                 pool.push(e.clone());
-                e
+                (e, true)
             }
         };
         self.persist_qobuz_pool(&mut sess, pool);
-        entry
+        (entry, is_new)
     }
 
     pub fn qobuz_search_tracks(&self, query: &str, offset: i64) -> ApiResult<Vec<Value>> {
@@ -2562,6 +2587,27 @@ pub fn normalize_qobuz_pool(sess: &Value, now: i64) -> Vec<Value> {
     pool
 }
 
+/// Merge refreshed account snapshots back into the latest persisted pool without clobbering
+/// accounts added or updated concurrently while the background refresh HTTP calls were in flight.
+pub fn merge_qobuz_refresh_updates(latest: &mut [Value], updates: &[(String, i64, Value)]) -> bool {
+    let mut changed = false;
+    for (aid, prev_refreshed, snap) in updates {
+        if let Some(dst) = latest.iter_mut().find(|a| util::s(a, "id") == *aid) {
+            // If the account was freshly imported/updated while refresh was running, keep the newer credential.
+            if util::i(dst, "refreshed_at", 0) > *prev_refreshed {
+                continue;
+            }
+            for k in ["token", "status", "refreshed_at", "label", "hires", "name", "country", "last_error"] {
+                if let Some(v) = snap.get(k) {
+                    dst[k] = v.clone();
+                }
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Extract {'code'|'token', 'user_id', 'user_obj'} from any pasted Qobuz string.
 pub fn parse_qobuz_paste(raw: &str) -> Value {
     let s = raw.trim();
@@ -2762,5 +2808,28 @@ mod tests {
         assert!(updated.matches("qobuz"));
         assert!(updated.matches("lyrics"));
         assert!(updated.matches("ai"));
+    }
+
+    #[test]
+    fn qobuz_refresh_merge_preserves_concurrently_added_and_updated_accounts() {
+        let mut latest = vec![
+            json!({"id": "qbz_1", "token": "old1", "status": "active", "refreshed_at": 100}),
+            json!({"id": "qbz_2", "token": "fresh2", "status": "active", "refreshed_at": 250}),
+            json!({"id": "qbz_3", "token": "new3", "status": "active", "refreshed_at": 260}),
+        ];
+        let updates = vec![
+            ("qbz_1".into(), 100, json!({"id": "qbz_1", "token": "refreshed1", "status": "active", "refreshed_at": 200})),
+            // qbz_2 was re-imported concurrently with refreshed_at=250 > prev 100 -> must NOT be reverted!
+            ("qbz_2".into(), 100, json!({"id": "qbz_2", "token": "stale2", "status": "expired", "refreshed_at": 200})),
+            // qbz_deleted was removed concurrently -> must NOT be resurrected!
+            ("qbz_deleted".into(), 100, json!({"id": "qbz_deleted", "token": "x", "status": "active", "refreshed_at": 200})),
+        ];
+        assert!(merge_qobuz_refresh_updates(&mut latest, &updates));
+        assert_eq!(latest.len(), 3);
+        assert_eq!(latest[0]["token"], "refreshed1");
+        assert_eq!(latest[1]["token"], "fresh2");
+        assert_eq!(latest[1]["status"], "active");
+        assert_eq!(latest[2]["id"], "qbz_3");
+        assert_eq!(latest[2]["token"], "new3");
     }
 }

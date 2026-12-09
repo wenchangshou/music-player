@@ -30,6 +30,10 @@ static RELAY_ART: LazyLock<Regex> = LazyLock::new(|| rx(r"^/artwork/r/([A-Za-z0-
 static TRACK_ART: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/artwork/(-?\d+)$"));
 static STREAM: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/stream/(-?\d+)$"));
 static LYRICS_RAW: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/lyrics/(-?\d+)\.lrc$"));
+static WAVEFORM: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/waveform/(-?\d+)$"));
+static SHARE_PAGE: LazyLock<Regex> = LazyLock::new(|| rx(r"^/share/([A-Za-z0-9_-]{12,64})$"));
+static SHARE_STREAM: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/share-stream/([A-Za-z0-9_-]{12,64})/(-?\d+)$"));
+static SHARE_ART: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/share-art/([A-Za-z0-9_-]{12,64})/(-?\d+)$"));
 
 #[derive(Default)]
 pub struct Metrics {
@@ -489,6 +493,69 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
                 None => r.json(404, &json!({"error": "Not found"})),
             }
         }
+        "/manifest.webmanifest" => {
+            let manifest = json!({
+                "name": "听音室 · Listening Room",
+                "short_name": "听音室",
+                "description": "Hi-Fi 无损音乐听音室 · 跨端控制与曲库策展",
+                "start_url": "/",
+                "scope": "/",
+                "display": "standalone",
+                "background_color": "#0d0f14",
+                "theme_color": "#0d0f14",
+                "orientation": "any",
+                "icons": [
+                    { "src": "/icon-192.svg", "sizes": "192x192", "type": "image/svg+xml", "purpose": "any maskable" },
+                    { "src": "/icon-512.svg", "sizes": "512x512", "type": "image/svg+xml", "purpose": "any maskable" }
+                ]
+            });
+            return Reply::bytes(200, "application/manifest+json; charset=utf-8", manifest.to_string().into_bytes(), "public, max-age=3600");
+        }
+        "/icon-192.svg" | "/icon-512.svg" => {
+            let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="35%" cy="28%" r="75%">
+      <stop offset="0%" stop-color="#1d222d"/>
+      <stop offset="100%" stop-color="#0b0d12"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f0ca86"/>
+      <stop offset="55%" stop-color="#d4a359"/>
+      <stop offset="100%" stop-color="#9e6d24"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="176" fill="none" stroke="url(#gold)" stroke-width="10" opacity="0.28"/>
+  <circle cx="256" cy="256" r="136" fill="none" stroke="url(#gold)" stroke-width="4" opacity="0.22"/>
+  <g fill="url(#gold)">
+    <rect x="136" y="216" width="22" height="80" rx="11"/>
+    <rect x="176" y="168" width="22" height="176" rx="11"/>
+    <rect x="216" y="128" width="22" height="256" rx="11"/>
+    <rect x="256" y="182" width="22" height="148" rx="11"/>
+    <rect x="296" y="144" width="22" height="224" rx="11"/>
+    <rect x="336" y="196" width="22" height="120" rx="11"/>
+  </g>
+</svg>"##;
+            return Reply::bytes(200, "image/svg+xml; charset=utf-8", svg.as_bytes().to_vec(), "public, max-age=86400");
+        }
+        "/sw.js" => {
+            let sw = r#"const CACHE = 'lr-shell-v1';
+self.addEventListener('install', e => { self.skipWaiting(); });
+self.addEventListener('activate', e => {
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+});
+self.addEventListener('fetch', e => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const u = new URL(req.url);
+  if (u.pathname.startsWith('/api/') || u.pathname.startsWith('/admin') || u.pathname.startsWith('/artwork/') || req.headers.has('range')) return;
+  if (u.pathname === '/icon-192.svg' || u.pathname === '/icon-512.svg' || u.pathname === '/room.webp') {
+    e.respondWith(caches.open(CACHE).then(c => c.match(req).then(m => m || fetch(req).then(res => { if (res.ok) c.put(req, res.clone()); return res; }))));
+  }
+});
+"#;
+            return Reply::bytes(200, "application/javascript; charset=utf-8", sw.as_bytes().to_vec(), "no-cache");
+        }
         "/app" | "/app/" => {
             if let Some(mut html) = read(&eng.admin_assets_dir.join("dist/index.html")) {
                 html = replace_once(&html, b"<html ", b"<html data-web-player=\"1\" ");
@@ -534,6 +601,7 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
                 "role": s.as_ref().map(|s| s.role.clone()).unwrap_or_default(),
                 "isAdmin": s.as_ref().map(|s| s.is_admin).unwrap_or(false),
                 "permissions": s.map(|s| Value::Object(s.permissions)).unwrap_or_else(|| Value::Object(Auth::default_permissions(false))),
+                "registration": eng.auth.public_registration_info(),
             }));
         }
         "/auth/tidal/browser/callback" => {
@@ -580,6 +648,46 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
             None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=300"),
         };
     }
+    if let Some(c) = SHARE_PAGE.captures(path) {
+        return render_share_page(eng, &c[1]);
+    }
+    if let Some(c) = SHARE_ART.captures(path) {
+        let tok = &c[1];
+        let tid: i64 = c[2].parse().unwrap_or(0);
+        let allowed = eng.store.get_share_link(tok).map(|s| {
+            util::as_arr(s.get("trackIds")).iter().any(|v| v.as_i64() == Some(tid))
+        }).unwrap_or(false);
+        if !allowed {
+            return Reply::bytes(404, "text/plain", b"not found".to_vec(), "no-store");
+        }
+        return match eng.store.fetch_artwork_by_track(tid) {
+            Some(b) => Reply::bytes(200, "image/jpeg", b, "public, max-age=3600"),
+            None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=120"),
+        };
+    }
+    if let Some(c) = SHARE_STREAM.captures(path) {
+        let tok = &c[1];
+        let tid: i64 = c[2].parse().unwrap_or(0);
+        let allowed = eng.store.get_share_link(tok).map(|s| {
+            util::as_arr(s.get("trackIds")).iter().any(|v| v.as_i64() == Some(tid))
+        }).unwrap_or(false);
+        if !allowed {
+            return Reply::bytes(403, "text/plain", b"share expired or forbidden".to_vec(), "no-store");
+        }
+        let ctx = StreamCtx {
+            range: r.headers.get("range").and_then(|v| v.to_str().ok()).map(String::from),
+            head,
+            user_agent: r.h("user-agent").to_string(),
+            https: r.h("x-forwarded-proto").eq_ignore_ascii_case("https"),
+            query: r.query.clone(),
+        };
+        return if tid > 0 {
+            let e2 = eng.clone();
+            audio::handle_online_stream(&eng.hub, &eng.cache, tid, 3, &ctx, &move |bd, sr, l| e2.badge_track(tid, bd, sr, l))
+        } else {
+            audio::handle_local_stream(&eng.store, &eng.cache, tid, 3, &ctx)
+        };
+    }
     if path.starts_with("/api/") || path.starts_with("/artwork/") {
         return api_get(st, r, head);
     }
@@ -588,6 +696,134 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
         return Reply::bytes(200, &mime_of(&p), read(&p).unwrap_or_default(), "public, max-age=3600");
     }
     r.json(404, &json!({"error": "Not found"}))
+}
+
+fn render_share_page(eng: &Arc<Engine>, token: &str) -> Reply {
+    let Some(share) = eng.store.get_share_link(token) else {
+        let html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>试听链接已失效 · 听音室</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#090c10;color:#e6edf3;font-family:system-ui,-apple-system,sans-serif}.box{padding:32px;border-radius:18px;border:1px solid rgba(212,163,89,.26);background:#12171f;max-width:420px;text-align:center}h2{margin:0 0 10px;color:#d4a359}p{margin:0;color:#8b949e;font-size:14px;line-height:1.6}</style></head><body><div class="box"><h2>试听链接已过期或已撤销</h2><p>该私密试听分享链接已超过有效时长或被主人关闭。</p></div></body></html>"#;
+        return Reply::bytes(404, "text/html; charset=utf-8", html.as_bytes().to_vec(), "no-store");
+    };
+    let ids: Vec<i64> = util::as_arr(share.get("trackIds")).iter().filter_map(|v| v.as_i64()).collect();
+    let tracks: Vec<Value> = ids
+        .iter()
+        .map(|&tid| {
+            let tr = eng.store.get_remote_track(tid);
+            json!({
+                "id": tid,
+                "title": tr.as_ref().map(|t| util::s(t, "title")).unwrap_or_else(|| format!("曲目 #{tid}")),
+                "artist": tr.as_ref().map(|t| util::s(t, "artist")).unwrap_or_default(),
+                "album": tr.as_ref().map(|t| util::s(t, "album")).unwrap_or_default(),
+                "duration": tr.as_ref().map(|t| util::i(t, "duration", 0)).unwrap_or(0),
+                "audioBadge": tr.as_ref().map(|t| util::s(t, "audioBadge")).unwrap_or_default(),
+                "streamUrl": format!("/api/share-stream/{token}/{tid}"),
+                "coverUrl": format!("/api/share-art/{token}/{tid}"),
+            })
+        })
+        .collect();
+    let payload = json!({
+        "title": util::s(&share, "title"),
+        "subtitle": util::s(&share, "subtitle"),
+        "owner": util::s(&share, "owner"),
+        "expiresAt": util::i(&share, "expiresAt", 0),
+        "tracks": tracks,
+    });
+    let safe_json = util::to_json(&payload).replace("</", "<\\/");
+    let title_esc = util::s(&share, "title").replace('<', "&lt;").replace('>', "&gt;");
+    let html = format!(
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title_esc} · 听音室私密试听</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(circle at 50% -10%,rgba(212,163,89,.16),transparent 58%),#090c10;color:#f0f4f8;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;padding:24px 16px 40px;display:flex;justify-content:center}}
+.card{{width:100%;max-width:560px;background:#12171f;border:1px solid rgba(212,163,89,.26);border-radius:20px;padding:24px;box-shadow:0 24px 64px rgba(0,0,0,.55)}}
+.kicker{{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#d4a359;font-weight:700;margin-bottom:14px;display:flex;justify-content:space-between;align-items:center}}
+.hero{{display:flex;gap:18px;align-items:center;margin-bottom:18px}}
+.cover{{width:116px;height:116px;border-radius:14px;background:#181f2a;border:1px solid rgba(255,255,255,.1);overflow:hidden;flex-shrink:0;display:grid;place-items:center;font-size:32px;color:#d4a359}}
+.cover img{{width:100%;height:100%;object-fit:cover;display:block}}
+.meta{{min-width:0;flex:1}}.meta h1{{margin:0 0 6px;font-size:20px;line-height:1.25}}.meta .sub{{color:#8b949e;font-size:13px;margin-bottom:8px}}
+.badge{{display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(212,163,89,.15);color:#d4a359;font-size:11px;font-weight:700}}
+.player{{background:#0d1117;border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:14px;margin-bottom:16px}}
+.ctrls{{display:flex;align-items:center;gap:10px;margin-bottom:10px}}
+.btn{{border:1px solid rgba(255,255,255,.12);background:#181f2a;color:#f0f4f8;border-radius:999px;height:36px;min-width:36px;padding:0 12px;cursor:pointer;font-size:13px}}
+.btn.primary{{background:#d4a359;color:#1a1206;border-color:#d4a359;font-weight:700;padding:0 18px}}
+.prog{{display:flex;align-items:center;gap:8px;font-size:11.5px;color:#8b949e;font-variant-numeric:tabular-nums}}
+.prog input{{flex:1;accent-color:#d4a359}}
+.list{{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:360px;overflow-y:auto}}
+.row{{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:10px;cursor:pointer;border:1px solid transparent}}
+.row:hover{{background:rgba(255,255,255,.04)}}.row.active{{background:rgba(212,163,89,.13);border-color:rgba(212,163,89,.35)}}
+.idx{{width:22px;text-align:center;font-size:12px;color:#8b949e}}.tinfo{{flex:1;min-width:0}}.tt{{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}.ts{{font-size:11.5px;color:#8b949e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.dur{{font-size:11.5px;color:#8b949e;font-variant-numeric:tabular-nums}}
+@media(max-width:500px){{.hero{{flex-direction:column;text-align:center}}}}
+</style></head><body>
+<div class="card">
+  <div class="kicker"><span>LISTENING ROOM · 私密无损试听</span><span id="expTxt"></span></div>
+  <div class="hero">
+    <div class="cover" id="covBox">♪<img id="covImg" hidden alt=""></div>
+    <div class="meta">
+      <h1 id="sTitle"></h1>
+      <div class="sub" id="sSub"></div>
+      <span class="badge" id="sBadge">Hi-Fi Lossless</span>
+    </div>
+  </div>
+  <div class="player">
+    <div class="ctrls">
+      <button class="btn" id="bPrev">⏮</button>
+      <button class="btn primary" id="bPlay">▶ 播放</button>
+      <button class="btn" id="bNext">⏭</button>
+      <span id="nowName" style="font-size:12.5px;color:#d4a359;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1"></span>
+    </div>
+    <div class="prog"><span id="tCur">0:00</span><input id="seek" type="range" min="0" max="100" value="0"><span id="tDur">0:00</span></div>
+  </div>
+  <ul class="list" id="tList"></ul>
+</div>
+<audio id="au" preload="metadata"></audio>
+<script>
+const D={safe_json};
+const au=document.getElementById("au"),seek=document.getElementById("seek"),bPlay=document.getElementById("bPlay");
+const fmt=s=>{{s=Math.max(0,Math.floor(s||0));return Math.floor(s/60)+":"+String(s%60).padStart(2,"0");}};
+document.getElementById("sTitle").textContent=D.title||"听音室试听分享";
+document.getElementById("sSub").textContent=[D.subtitle,D.owner?"来自 "+D.owner:""].filter(Boolean).join(" · ");
+const leftH=Math.max(1,Math.ceil((D.expiresAt-Date.now()/1000)/3600));
+document.getElementById("expTxt").textContent="剩余有效约 "+leftH+" 小时";
+let idx=0;
+function load(i,play){{
+  if(!D.tracks.length)return;
+  idx=(i+D.tracks.length)%D.tracks.length;
+  const t=D.tracks[idx];
+  au.src=t.streamUrl;
+  document.getElementById("nowName").textContent=t.title;
+  document.getElementById("sBadge").textContent=t.audioBadge||"Hi-Fi Lossless";
+  const img=document.getElementById("covImg");
+  img.onload=()=>{{img.hidden=false;document.getElementById("covBox").childNodes[0].nodeValue="";}};
+  img.onerror=()=>{{img.hidden=true;}};
+  img.src=t.coverUrl;
+  document.querySelectorAll(".row").forEach((r,k)=>r.classList.toggle("active",k===idx));
+  if(play)au.play().catch(()=>{{}});
+}}
+const ul=document.getElementById("tList");
+D.tracks.forEach((t,i)=>{{
+  const li=document.createElement("li");li.className="row";
+  li.innerHTML='<span class="idx">'+(i+1)+'</span><div class="tinfo"><div class="tt"></div><div class="ts"></div></div><span class="dur"></span>';
+  li.querySelector(".tt").textContent=t.title;
+  li.querySelector(".ts").textContent=[t.artist,t.album].filter(Boolean).join(" · ");
+  li.querySelector(".dur").textContent=t.duration?fmt(t.duration):"";
+  li.onclick=()=>load(i,true);
+  ul.appendChild(li);
+}});
+bPlay.onclick=()=>{{if(!au.src)load(0,true);else if(au.paused)au.play().catch(()=>{{}});else au.pause();}};
+document.getElementById("bPrev").onclick=()=>load(idx-1,true);
+document.getElementById("bNext").onclick=()=>load(idx+1,true);
+au.onplay=()=>bPlay.textContent="⏸ 暂停";
+au.onpause=()=>bPlay.textContent="▶ 播放";
+au.onended=()=>{{if(idx+1<D.tracks.length)load(idx+1,true);}};
+au.ontimeupdate=()=>{{
+  document.getElementById("tCur").textContent=fmt(au.currentTime);
+  document.getElementById("tDur").textContent=fmt(au.duration||D.tracks[idx]?.duration||0);
+  if(au.duration>0)seek.value=String((au.currentTime/au.duration)*100);
+}};
+seek.oninput=()=>{{if(au.duration>0)au.currentTime=(Number(seek.value)/100)*au.duration;}};
+if(D.tracks.length)load(0,false);
+</script></body></html>"#
+    );
+    Reply::bytes(200, "text/html; charset=utf-8", html.into_bytes(), "no-store")
 }
 
 fn web_auth(st: &AppState, r: &Req) -> Result<Session, Reply> {
@@ -718,6 +954,12 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         let t = util::st(&eng.store.read_lyrics(c[1].parse().unwrap_or(0), false), "lyrics");
         return if t.is_empty() { Reply::bytes(404, "text/plain; charset=utf-8", vec![], "no-store") } else { Reply::bytes(200, "text/plain; charset=utf-8", t.into_bytes(), "private, no-cache") };
     }
+    if let Some(c) = WAVEFORM.captures(path) {
+        let tid: i64 = c[1].parse().unwrap_or(0);
+        let wf = eng.get_or_compute_waveform(tid);
+        let cache_hdr = if util::b(&wf, "pending") { "no-store" } else { "private, max-age=86400" };
+        return Reply::json(200, &wf, r.gzip_ok()).header("Cache-Control", cache_hdr);
+    }
     if let Some(c) = RELAY_ART.captures(path) {
         return match eng.relay.artwork_bytes_for_user(&s.username, &c[1]) {
             Some(b) => Reply::bytes(200, "image/jpeg", b, "private, max-age=86400, immutable"),
@@ -826,6 +1068,36 @@ fn post(st: &AppState, r: &Req) -> Reply {
                 Err(LoginError::Invalid(m)) => r.json(400, &json!({"error": m})),
             };
         }
+        "/account/register" => {
+            let uname = util::st(&body, "username");
+            let pw = util::s(&body, "password");
+            let invite_code = util::or(util::st(&body, "inviteCode"), &util::st(&body, "invite_code"));
+            let note = util::st(&body, "note");
+            let cname = util::or(util::s(&body, "name"), "Web Browser").trim().to_string();
+            let plat = util::or(util::s(&body, "platform"), "web").trim().to_lowercase();
+            let duid = util::st(&body, "device_uid");
+            let ip = { let x = r.h("x-real-ip"); if x.is_empty() { r.peer.clone() } else { x.to_string() } }.split(',').next().unwrap_or("").trim().to_string();
+            return match eng.auth.register(&uname, &pw, &invite_code, &note, &cname, &ip, &plat, &duid) {
+                Ok(mut v) => {
+                    let eff_user = util::or(util::s(&v, "username"), &uname);
+                    if util::b(&v, "pending") || util::s(&v, "key").is_empty() {
+                        eng.logs.add("INFO", "auth", &format!("新用户注册申请待审核 ({ip} · {cname})"), &eff_user);
+                        r.json(200, &v)
+                    } else {
+                        let mut cookie = format!("{COOKIE_NAME}={}; Path=/; Max-Age=7776000; HttpOnly; SameSite=Lax", util::s(&v, "key"));
+                        if r.h("x-forwarded-proto").eq_ignore_ascii_case("https") {
+                            cookie.push_str("; Secure");
+                        }
+                        v["webPlayer"] = json!(true);
+                        eng.logs.add("INFO", "auth", &format!("新用户通过邀请码注册并登录 ({ip} · {cname})"), &eff_user);
+                        r.json(200, &v).header("Set-Cookie", cookie)
+                    }
+                }
+                Err(LoginError::Throttled(m)) => r.json(429, &json!({"error": m})),
+                Err(LoginError::Denied(m)) => r.json(403, &json!({"error": m, "needsSetup": !eng.auth.has_local_users()})),
+                Err(LoginError::Invalid(m)) => r.json(400, &json!({"error": m})),
+            };
+        }
         "/account/logout" => {
             if let Some(sess) = eng.auth.logout(r.h("authorization"), r.h("cookie")) {
                 eng.relay.evict_device(&sess.id);
@@ -889,7 +1161,29 @@ fn post(st: &AppState, r: &Req) -> Reply {
                 Err(rep) => return rep,
             };
             let dev = r.q("device").trim();
-            if !dev.is_empty() {
+            let op_name = util::st(&body, "op");
+            let lib_act = util::st(&body, "action");
+            let server_only_route = matches!(op_name.as_str(), "dlna" | "share-link" | "handoff")
+                || (op_name == "library"
+                    && matches!(
+                        lib_act.as_str(),
+                        "home-discover"
+                            | "smart-playlists"
+                            | "smart-playlist-tracks"
+                            | "quick-search"
+                            | "history-insights"
+                            | "local-tags"
+                            | "album-credits"
+                            | "credit-works"
+                            | "album-versions"
+                            | "local-bookmarks"
+                            | "classical-insights"
+                            | "classical-bookmarks"
+                            | "classical-prefer"
+                            | "classical-compare-ai"
+                            | "classical-radio"
+                    ));
+            if !dev.is_empty() && !server_only_route {
                 return res(eng.relay.target_device_for_user(&s.username, dev).and_then(|d| eng.relay.control(&d, &body)));
             }
             let skey = session_key(r, &s);

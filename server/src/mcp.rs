@@ -146,24 +146,47 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
             if query.is_empty() {
                 return Err(inv("query 不能为空".into()));
             }
+            let dict_pairs = eng.store.zh_dict_pairs();
             let one = |plat: &str| -> Result<Vec<Value>, ToolErr> {
                 if plat == "local" {
                     if kind == "TRACK" {
-                        let r = ctl(eng, json!({"op": "library", "action": "local", "query": query, "offset": offset}))?;
-                        return Ok(util::as_arr(r.get("tracks")).to_vec());
+                        let r = ctl(eng, json!({"op": "library", "action": "local", "query": query, "offset": offset, "includeClassical": true}))?;
+                        let mut hits = util::as_arr(r.get("tracks")).to_vec();
+                        // If track title/artist/album search still empty, fall back to quick-search (includes lyrics FTS & broad recall)
+                        if hits.is_empty() && offset == 0 {
+                            if let Ok(qs) = ctl(eng, json!({"op": "library", "action": "quick-search", "query": query})) {
+                                hits = util::as_arr(qs.get("tracks")).to_vec();
+                                if hits.is_empty() {
+                                    hits = util::as_arr(qs.get("lyrics")).to_vec();
+                                }
+                            }
+                        }
+                        return Ok(hits);
                     }
                     let cat = match kind.as_str() {
                         "ALBUM" => 1,
                         "ARTIST" => 3,
                         _ => 0,
                     };
-                    let r = ctl(eng, json!({"op": "library", "action": "local", "category": cat, "query": query, "offset": offset}))?;
+                    let r = ctl(eng, json!({"op": "library", "action": "local", "category": cat, "query": query, "offset": offset, "includeClassical": true}))?;
                     return Ok(if cat != 0 {
-                        util::as_arr(r.get("groups")).to_vec()
+                        let mut groups = util::as_arr(r.get("groups")).to_vec();
+                        if groups.is_empty() && offset == 0 {
+                            if let Ok(qs) = ctl(eng, json!({"op": "library", "action": "quick-search", "query": query})) {
+                                let qs_key = if cat == 1 { "albums" } else { "artists" };
+                                groups = util::as_arr(qs.get(qs_key)).to_vec();
+                            }
+                        }
+                        groups
                     } else {
+                        let bq = crate::text::BroadQuery::parse(&query, &dict_pairs);
                         util::as_arr(r.get("playlists"))
                             .iter()
-                            .filter(|p| util::py_str(p).to_lowercase().contains(&query.to_lowercase()))
+                            .filter(|p| {
+                                let pn = crate::text::search_norm(&util::py_str(p));
+                                let pc: String = pn.chars().filter(|c| !c.is_whitespace()).collect();
+                                bq.matches_strict(&pn, &pc) || bq.broad_score(&pn, &pc) > 0
+                            })
                             .map(|p| json!({"id": p, "title": p, "source": "local"}))
                             .collect()
                     });
@@ -171,7 +194,18 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
                 let act = if kind == "TRACK" { format!("{plat}-search") } else { format!("{plat}-collections") };
                 let r = ctl(eng, json!({"op": "library", "action": act, "kind": kind, "query": query, "offset": offset}))?;
                 let items = if kind == "TRACK" { r.get("tracks") } else { r.get("collections") };
-                Ok(util::as_arr(items).iter().take(25).cloned().collect())
+                let mut out: Vec<Value> = util::as_arr(items).iter().take(25).cloned().collect();
+                // Cross-language fallback for online platforms (e.g., Chinese query on TIDAL/Qobuz -> retry with English alias;
+                // or English query on NetEase -> retry with Chinese alias)
+                if out.is_empty() && offset == 0 {
+                    if let Some(alt_q) = crate::text::alternate_script_query(&query, plat != "netease", &dict_pairs) {
+                        if let Ok(r2) = ctl(eng, json!({"op": "library", "action": act, "kind": kind, "query": alt_q, "offset": 0})) {
+                            let items2 = if kind == "TRACK" { r2.get("tracks") } else { r2.get("collections") };
+                            out = util::as_arr(items2).iter().take(25).cloned().collect();
+                        }
+                    }
+                }
+                Ok(out)
             };
             if src != "all" {
                 if !ONLINE.contains(&src.as_str()) {
@@ -217,9 +251,16 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
             }
             if src == "local" {
                 if kind == "PLAYLIST" {
-                    return ctl(eng, json!({"op": "library", "action": "local", "playlist": aid}));
+                    return ctl(eng, json!({"op": "library", "action": "local", "playlist": aid, "includeClassical": true}));
                 }
-                return ctl(eng, json!({"op": "library", "action": "local", "category": 1, "group": aid, "limit": 500}));
+                if kind == "ARTIST" {
+                    let res = ctl(eng, json!({"op": "library", "action": "local", "category": 3, "group": aid, "limit": 500, "includeClassical": true}))?;
+                    if util::as_arr(res.get("tracks")).is_empty() {
+                        return ctl(eng, json!({"op": "library", "action": "local", "artist": aid, "limit": 500, "includeClassical": true}));
+                    }
+                    return Ok(res);
+                }
+                return ctl(eng, json!({"op": "library", "action": "local", "category": 1, "group": aid, "limit": 500, "includeClassical": true}));
             }
             ctl(eng, json!({"op": "library", "action": format!("{src}-collection"), "kind": kind, "collection": aid}))
         }
