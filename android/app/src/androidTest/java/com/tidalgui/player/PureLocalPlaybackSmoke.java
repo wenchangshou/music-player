@@ -107,6 +107,7 @@ final class PureLocalPlaybackSmoke {
                 service.setPureLocal(true);
             });
             RemotePureLocalSmoke.verify(service, a, downloaded, this::main);
+            verifyCloudCopy(file);
         } finally {
             act(() -> {
                 for (DownloadTasks.Job fixture : fixtures) {
@@ -126,6 +127,35 @@ final class PureLocalPlaybackSmoke {
                 PureLocal.prefs(service).edit().remove("queue").remove("queueIndex").remove("position")
                         .remove("history").apply();
             });
+        }
+    }
+
+    private void verifyCloudCopy(Uri source) throws Exception {
+        long id = -876543211L;
+        java.io.File dir = StorageLocations.get(service, StorageLocations.CLASSICAL).target;
+        dir.mkdirs();
+        java.io.File cached = new java.io.File(dir, "t_" + Math.abs(id) + ".wav");
+        require(cached.createNewFile(), "Cloud test fixture already exists");
+        try {
+            try (java.io.InputStream in = service.getContentResolver().openInputStream(source);
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(cached)) {
+                byte[] buf = new byte[8192];
+                for (int n; (n = in.read(buf)) > 0;) out.write(buf, 0, n);
+            }
+            CloudOfflineCache.changed();
+            TidalClient.Track song = new TidalClient.Track(new JSONObject().put("id", id)
+                    .put("classical", true).put("title", "Offline smoke").put("file_name", "track.wav")
+                    .put("webdav_url", "https://stream.5ifly.art/api/stream/" + id));
+            act(() -> service.replaceQueueAt(Collections.singletonList(song), 0));
+            await(() -> {
+                MediaItem item = service.player.getCurrentMediaItem();
+                return service.current() == song && service.playingCached && service.player.isPlaying()
+                        && item != null && item.localConfiguration != null
+                        && Uri.fromFile(cached).equals(item.localConfiguration.uri);
+            }, "Cloud download did not play from disk in pure-local mode");
+        } finally {
+            cached.delete();
+            CloudOfflineCache.changed();
         }
     }
 

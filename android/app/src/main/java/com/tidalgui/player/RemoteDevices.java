@@ -135,7 +135,7 @@ final class RemoteDevices {
                 track.artist = item.optString("artist");
                 track.album = item.optString("album");
                 String cover = item.optString("cover");
-                track.cover = cover.startsWith("https://") ? cover : "";
+                track.cover = (cover.startsWith("https://") || TidalClient.homeArtwork(cover, ServerProfiles.origin())) ? cover : "";
                 long id = item.optLong("id");
                 track.id = id;
                 String kind = item.optString("kind", "本地音乐".equals(item.optString("source")) ? "local" : "tidal");
@@ -278,7 +278,9 @@ final class RemoteDevices {
 
     boolean send(JSONObject command) {
         if (target == null || pending() >= 60) return false;
-        if ("volume".equals(command.optString("op"))) lastVolumeCommand = SystemClock.elapsedRealtime();
+        String op = command.optString("op");
+        if ("volume".equals(op)) lastVolumeCommand = SystemClock.elapsedRealtime();
+        if ("seek".equals(op)) lastSeekCommandAt = SystemClock.elapsedRealtime();
         if (state != null) state.predict(command);
         commands.add(command);
         listener.run();
@@ -317,7 +319,7 @@ final class RemoteDevices {
                         device.nowTitle = now.optString("title");
                         device.nowArtist = now.optString("artist");
                         String cover = now.optString("cover");
-                        device.nowCover = cover.startsWith("https://") ? cover : "";
+                        device.nowCover = (cover.startsWith("https://") || TidalClient.homeArtwork(cover, ServerProfiles.origin())) ? cover : "";
                         device.nowPlaying = now.optBoolean("playing");
                     }
                     result.add(device);
@@ -348,9 +350,12 @@ final class RemoteDevices {
         });
     }
 
+    private long lastSeekCommandAt;
+
     private void fetchState() {
         stateBusy = true;
-        lastState = SystemClock.elapsedRealtime();
+        final long reqStartedAt = SystemClock.elapsedRealtime();
+        lastState = reqStartedAt;
         int expected = generation;
         String device = target;
         network.execute(() -> {
@@ -368,7 +373,10 @@ final class RemoteDevices {
                 if (closed || expected != generation) return;
                 stateBusy = false;
                 if (parsed != null) {
-                    applyParsed(parsed);
+                    // Discard stale poll that started before a user seek command so progress/lyrics never bounce back.
+                    if (reqStartedAt >= lastSeekCommandAt) {
+                        applyParsed(parsed);
+                    }
                     error = "";
                 } else error = message;
                 listener.run();
@@ -383,15 +391,16 @@ final class RemoteDevices {
             if (SystemClock.elapsedRealtime() - lastVolumeCommand < 1200 && state.volume >= 0) {
                 parsed.volume = state.volume;
             }
-            // Position monotonic smoothing during continuous playback of same track
+            // Position monotonic smoothing during continuous playback of same track:
+            // Remote poll hold + RTT can easily create 1.5s-3.5s apparent backward drift; never bounce backward for jitter.
             if (state.playing && parsed.playing && !state.loading && !parsed.loading
                     && state.current() != null && parsed.current() != null
                     && state.current().id == parsed.current().id) {
                 long currentEst = state.position();
                 long drift = currentEst - parsed.positionMs;
-                // If remote reports a position that would jump backward due to network latency within 1.5s
-                if (drift > 0 && drift < 1500) {
-                    parsed.received = SystemClock.elapsedRealtime() - drift;
+                if (drift > 0 && drift < 3500) {
+                    parsed.positionMs = currentEst;
+                    parsed.received = SystemClock.elapsedRealtime();
                 }
             }
         }
@@ -478,7 +487,16 @@ final class RemoteDevices {
             }
         }
         String suffix = "?device=" + encode(device);
-        String id = request("POST", "/api/control" + suffix, command).optString("command");
+        JSONObject reply = request("POST", "/api/control" + suffix, command);
+        // Server-side mirrored library queries return the result directly with no need to poll /api/receipt.
+        JSONObject immediate = reply.optJSONObject("result");
+        if (immediate != null) {
+            String failure = immediate.optString("error");
+            if (!failure.isEmpty()) throw new IOException(failure);
+            return immediate;
+        }
+        String id = reply.optString("command");
+        if (id.isEmpty()) id = reply.optString("id");
         if (id.isEmpty()) throw new IOException("后台未返回命令编号");
         // wait=1 lets the relay hold the request until the device answers; older relays answer at
         // once without "held", so pause between requests for them.

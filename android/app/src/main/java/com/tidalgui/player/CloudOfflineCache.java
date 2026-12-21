@@ -13,17 +13,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -39,8 +34,32 @@ import okhttp3.Response;
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class CloudOfflineCache {
 
-    private static final String DIR_NAME = "cloud_offline_cache";
-    private static final String PREFS = "cloud_offline_cache_prefs";
+    static final class State {
+        final CloudQueue QUEUE = new CloudQueue();
+        final Set<Long> PREFETCHING = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+        final Set<Long> EXTRAS_DONE = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
+        final java.util.concurrent.atomic.AtomicLong prefetchEpoch = new java.util.concurrent.atomic.AtomicLong();
+        volatile okhttp3.Call prefetchCall;
+        volatile OfflineIndex snapshot;
+        volatile long revision;
+    }
+
+    // Supersede queued work as well as cancelling a currently blocked read. Manual
+    // downloads have their own jobs and never publish a call to prefetchCall.
+    static void cancelPrefetch() {
+        State state = state();
+        state.prefetchEpoch.incrementAndGet();
+        okhttp3.Call call = state.prefetchCall;
+        if (call != null) call.cancel();
+    }
+
+    static boolean prefetchAllowed(long epoch) {
+        return state().prefetchEpoch.get() == epoch && ServerProfiles.current().active()
+                && !MediaServerClient.state().leaving && !PureLocal.on();
+    }
+
+    static State state() { return ServerProfiles.current().offline; }
+
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "cloud-offline-cache");
         t.setPriority(Thread.NORM_PRIORITY - 1);
@@ -52,13 +71,62 @@ final class CloudOfflineCache {
             .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(90, java.util.concurrent.TimeUnit.SECONDS)
             .build();
-    private static final AtomicBoolean BUSY = new AtomicBoolean(false);
+    private static final OkHttpClient FIRST_HOP = MediaServerClient.HTTP.newBuilder().readTimeout(90, java.util.concurrent.TimeUnit.SECONDS)
+            .followRedirects(false).followSslRedirects(false).build();
+
+    // Only the serial cache worker writes this. A manual job can interrupt a blocked read.
+
+    private static Response executeDownload(okhttp3.Call call, long epoch) throws IOException {
+        if (epoch >= 0) {
+            state().prefetchCall = call;
+            if (!prefetchAllowed(epoch)) throw new IOException("预取已取消");
+            if (state().QUEUE.busy()) throw new IOException("优先手动下载");
+        }
+        return call.execute();
+    }
+
+    // Consume a direct response immediately. Rebuild redirected requests without account headers.
+    static Response openDownload(Context context, String url, long offset, boolean background) throws IOException {
+        return openDownload(context, url, offset, background ? state().prefetchEpoch.get() : -1);
+    }
+
+    private static Response openDownload(Context context, String url, long offset, long epoch) throws IOException {
+        Request.Builder builder = MediaServerClient.streamRequest(context, url, true);
+        if (offset > 0) builder.header("Range", "bytes=" + offset + "-");
+        Request request = builder.build();
+        Response first = executeDownload(FIRST_HOP.newCall(request), epoch);
+        boolean transfer = false;
+        okhttp3.HttpUrl target;
+        try {
+            MediaServerClient.checkStreamAccess(context, first.code(), true);
+            if (!first.isRedirect()) {
+                transfer = true;
+                return first;
+            }
+            String location = first.header("Location");
+            target = location == null ? null : request.url().resolve(location);
+            if (target == null) throw new IOException("下载跳转地址无效");
+        } finally {
+            if (!transfer) first.close();
+        }
+        Request.Builder direct = new Request.Builder().url(target)
+                .header("User-Agent", request.header("User-Agent"));
+        if (offset > 0) direct.header("Range", "bytes=" + offset + "-");
+        Response cdn = executeDownload(HTTP.newCall(direct.build()), epoch);
+        if ((cdn.code()==401 || cdn.code()==403 || cdn.code()==410)
+                && request.url().queryParameter("renew")==null) {
+            cdn.close();
+            String renewed = request.url().newBuilder().addQueryParameter("renew","1").build().toString();
+            return openDownload(context,renewed,offset,epoch);
+        }
+        return cdn;
+    }
+
 
     /** Songs fetched ahead of the play queue (weak signal on the subway); oldest are dropped. */
     private static final String KEY_AUTO = "auto_prefetched";
     private static final int AUTO_KEEP = 12;
     private static final Object AUTO_LOCK = new Object();
-    private static final Set<Long> PREFETCHING = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
     private static final ExecutorService PREFETCH = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "cloud-queue-prefetch");
         t.setPriority(Thread.MIN_PRIORITY);
@@ -77,45 +145,57 @@ final class CloudOfflineCache {
         }
     }
 
-    static final class CachedAlbumInfo {
-        final String album;
-        final String artist;
-        final List<TidalClient.Track> tracks;
-        final long bytes;
-
-        CachedAlbumInfo(String album, String artist, List<TidalClient.Track> tracks, long bytes) {
-            this.album = album;
-            this.artist = artist;
-            this.tracks = tracks;
-            this.bytes = bytes;
+    static synchronized OfflineIndex index(Context ctx) {
+        if (state().snapshot == null) {
+            state().snapshot = new OfflineIndex(cacheDirs(ctx), new java.util.HashSet<>(
+                    autoIds(ctx.getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE))));
         }
+        return state().snapshot;
+    }
+
+    static synchronized void changed() {
+        state().snapshot = null;
+        state().revision++;
+    }
+
+    private static synchronized void saved(Context context, long id, long bytes) {
+        state().snapshot = new OfflineIndex(index(context), id, bytes);
+        state().revision++;
     }
 
     private CloudOfflineCache() {}
 
     static boolean isBusy() {
-        return BUSY.get();
+        return state().QUEUE.busy();
+    }
+
+    static boolean saveLikes(Context context) {
+        return context.getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE).getBoolean("save_likes", false);
+    }
+
+    static void setSaveLikes(Context context, boolean on) {
+        context.getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE).edit().putBoolean("save_likes", on).apply();
     }
 
     static boolean wifiOnly(Context context) {
-        return context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return context.getApplicationContext().getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE)
                 .getBoolean("wifi_only", true);
     }
 
     static void setWifiOnly(Context context, boolean only) {
-        context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        context.getApplicationContext().getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE)
                 .edit().putBoolean("wifi_only", only).apply();
     }
 
     static long maxBytes(Context context) {
-        return context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return context.getApplicationContext().getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE)
                 .getLong("max_bytes", 0L); // 0 = unlimited
     }
 
     static void setMaxBytes(Context context, long bytes) {
-        context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        context.getApplicationContext().getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE)
                 .edit().putLong("max_bytes", Math.max(0L, bytes)).apply();
-        if (bytes > 0L) evictIfNeeded(context, bytes);
+
     }
 
     static String maxBytesLabel(Context context) {
@@ -140,7 +220,7 @@ final class CloudOfflineCache {
         }
     }
 
-    /** Whether any network that can reach the internet is up right now (not whether it is fast). */
+    /** An unvalidated Wi-Fi or Ethernet LAN can still reach Home. */
     static boolean isOnline(Context context) {
         try {
             ConnectivityManager cm = (ConnectivityManager) context.getApplicationContext()
@@ -149,7 +229,9 @@ final class CloudOfflineCache {
             Network net = cm.getActiveNetwork();
             if (net == null) return false;
             NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            return caps != null && (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
         } catch (Throwable ignored) {
             return true;
         }
@@ -157,110 +239,27 @@ final class CloudOfflineCache {
 
     /** Ids (absolute value, as in the file names) of every song whose audio is fully cached. */
     static Set<Long> cachedIds(Context context) {
-        Set<Long> ids = new java.util.HashSet<>();
-        if (context == null) return ids;
-        File[] files = cacheDir(context).listFiles();
-        if (files == null) return ids;
-        for (File f : files) {
-            String name = f.getName();
-            if (!f.isFile() || !name.startsWith("t_") || name.endsWith(".tmp") || name.endsWith(".lrc")
-                    || f.length() <= 4096) continue;
-            int dot = name.indexOf('.');
-            if (dot <= 2) continue;
-            try {
-                ids.add(Long.parseLong(name.substring(2, dot)));
-            } catch (NumberFormatException ignored) {
-                // Not one of ours.
-            }
-        }
-        return ids;
+        return index(context).saved.keySet();
     }
 
-    private static volatile Set<Long> recentIds;
-    private static volatile long recentIdsAt;
-
-    /** {@link #cachedIds}, re-read at most every few seconds: for marking rows while a list draws. */
     static boolean isCachedRecently(Context context, TidalClient.Track track) {
-        long now = android.os.SystemClock.elapsedRealtime();
-        Set<Long> ids = recentIds;
-        if (ids == null || now - recentIdsAt > 3_000) {
-            ids = cachedIds(context);
-            recentIds = ids;
-            recentIdsAt = now;
-        }
-        return isCachedId(ids, track);
+        return isCachedId(cachedIds(context), track);
     }
 
     static boolean isCachedId(Set<Long> ids, TidalClient.Track track) {
         return ids != null && track != null && ids.contains(Math.abs(track.id));
     }
 
-    static int evictIfNeeded(Context context, long limitBytes) {
-        if (context == null || limitBytes <= 0L) return 0;
-        File dir = cacheDir(context);
-        File[] files = dir.listFiles();
-        if (files == null || files.length == 0) return 0;
-        List<File> audioFiles = new ArrayList<>();
-        long total = 0L;
-        for (File f : files) {
-            if (!f.isFile() || f.getName().endsWith(".tmp")) continue;
-            total += f.length();
-            if (!f.getName().endsWith(".lrc")) audioFiles.add(f);
-        }
-        if (total <= limitBytes) return 0;
-        audioFiles.sort(Comparator.comparingLong(File::lastModified));
-        int evicted = 0;
-        for (File f : audioFiles) {
-            if (total <= limitBytes) break;
-            long len = f.length();
-            String name = f.getName();
-            int dot = name.lastIndexOf('.');
-            if (f.delete()) {
-                total -= len;
-                evicted++;
-                if (dot > 0) {
-                    File lrc = new File(dir, name.substring(0, dot) + ".lrc");
-                    if (lrc.isFile()) {
-                        total -= lrc.length();
-                        lrc.delete();
-                    }
-                }
-            }
-        }
-        return evicted;
+    private static File[] cacheDirs(Context context) {
+        File[] standard = StorageLocations.get(context, StorageLocations.AUDIO).dirs;
+        File[] classical = StorageLocations.get(context, StorageLocations.CLASSICAL).dirs;
+        File[] all = java.util.Arrays.copyOf(standard, standard.length + classical.length);
+        System.arraycopy(classical, 0, all, standard.length, classical.length);
+        return all;
     }
 
-    static List<CachedAlbumInfo> listCachedAlbums(Context context, LocalLibrary cloudLib) {
-        List<CachedAlbumInfo> out = new ArrayList<>();
-        if (context == null || cloudLib == null) return out;
-        List<TidalClient.Track> all = cloudLib.search("", null);
-        Map<String, List<TidalClient.Track>> byAlbum = new LinkedHashMap<>();
-        Map<String, Long> bytesByAlbum = new LinkedHashMap<>();
-        Map<String, String> artistByAlbum = new LinkedHashMap<>();
-        for (TidalClient.Track t : all) {
-            File f = cachedAudioFile(context, t);
-            if (f == null) continue;
-            String alb = (t.album == null || t.album.trim().isEmpty()) ? "单曲 / 未知专辑" : t.album.trim();
-            byAlbum.computeIfAbsent(alb, k -> new ArrayList<>()).add(t);
-            bytesByAlbum.put(alb, bytesByAlbum.getOrDefault(alb, 0L) + f.length());
-            if (!artistByAlbum.containsKey(alb) && t.artist != null && !t.artist.trim().isEmpty()) {
-                artistByAlbum.put(alb, t.artist.trim());
-            }
-        }
-        for (Map.Entry<String, List<TidalClient.Track>> e : byAlbum.entrySet()) {
-            String alb = e.getKey();
-            out.add(new CachedAlbumInfo(
-                    alb,
-                    artistByAlbum.getOrDefault(alb, ""),
-                    e.getValue(),
-                    bytesByAlbum.getOrDefault(alb, 0L)));
-        }
-        out.sort((a, b) -> Long.compare(b.bytes, a.bytes));
-        return out;
-    }
-
-    private static File cacheDir(Context context) {
-        File dir = new File(context.getApplicationContext().getFilesDir(), DIR_NAME);
+    private static File cacheDir(Context context, TidalClient.Track track) {
+        File dir = StorageLocations.get(context, CloudMusicKind.of(track).storage).target;
         if (!dir.exists()) dir.mkdirs();
         return dir;
     }
@@ -285,7 +284,14 @@ final class CloudOfflineCache {
 
     static File cachedAudioFile(Context context, TidalClient.Track track) {
         if (context == null || track == null || track.id == 0) return null;
-        File dir = cacheDir(context);
+        for (File dir : cacheDirs(context)) {
+            File found = audioIn(dir, track);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static File audioIn(File dir, TidalClient.Track track) {
         String stem = safeStem(track.id);
         String ext = audioExtension(track);
         File exact = new File(dir, stem + "." + ext);
@@ -301,7 +307,9 @@ final class CloudOfflineCache {
 
     static String cachedLyricsText(Context context, TidalClient.Track track) {
         if (context == null || track == null || track.id == 0) return null;
-        File lrc = new File(cacheDir(context), safeStem(track.id) + ".lrc");
+        File audio = cachedAudioFile(context, track);
+        if (audio == null) return null;
+        File lrc = new File(audio.getParentFile(), safeStem(track.id) + ".lrc");
         if (!lrc.isFile() || lrc.length() <= 0) return null;
         try {
             byte[] buf = new byte[(int) Math.min(lrc.length(), 512 * 1024)];
@@ -324,122 +332,128 @@ final class CloudOfflineCache {
         if (context == null || tracks == null || tracks.isEmpty()) return new Stats(0, 0, 0);
         int hit = 0;
         long bytes = 0;
+        OfflineIndex idx = index(context);
         for (TidalClient.Track t : tracks) {
-            File f = cachedAudioFile(context, t);
-            if (f != null) {
-                hit++;
-                bytes += f.length();
-            }
+            Long size = idx.saved.get(Math.abs(t.id));
+            if (size != null) { hit++; bytes += size; }
         }
         return new Stats(hit, tracks.size(), bytes);
     }
 
     static Stats totalCacheStats(Context context) {
-        if (context == null) return new Stats(0, 0, 0);
-        File dir = cacheDir(context);
-        File[] files = dir.listFiles();
-        if (files == null) return new Stats(0, 0, 0);
-        int count = 0;
-        long bytes = 0;
-        for (File f : files) {
-            if (!f.isFile() || f.getName().endsWith(".tmp")) continue;
-            bytes += f.length();
-            if (!f.getName().endsWith(".lrc")) count++;
-        }
-        return new Stats(count, count, bytes);
+        OfflineIndex idx = index(context);
+        return new Stats(idx.saved.size(), idx.saved.size(), idx.savedBytes);
     }
 
     static int removeTracks(Context context, List<TidalClient.Track> tracks) {
         if (context == null || tracks == null) return 0;
         int removed = 0;
-        File dir = cacheDir(context);
         for (TidalClient.Track t : tracks) {
-            File f = cachedAudioFile(context, t);
-            if (f != null && f.delete()) removed++;
-            File lrc = new File(dir, safeStem(t.id) + ".lrc");
-            if (lrc.isFile()) lrc.delete();
+            if (!isCachedRecently(context, t)) continue;
+            boolean deleted = false;
+            for (File dir : cacheDirs(context)) {
+                File f = audioIn(dir, t);
+                if (f != null && f.delete()) {
+                    deleted = true;
+                    new File(dir, safeStem(t.id) + ".lrc").delete();
+                }
+            }
+            if (deleted) removed++;
         }
+        changed();
         return removed;
     }
 
-    static int clearAll(Context context) {
-        if (context == null) return 0;
-        File[] files = cacheDir(context).listFiles();
-        if (files == null) return 0;
-        int removed = 0;
-        for (File f : files) {
-            if (f.isFile() && f.delete() && !f.getName().endsWith(".lrc") && !f.getName().endsWith(".tmp")) {
-                removed++;
-            }
+    private static void removePrefetch(Context ctx, long id) {
+        String prefix = safeStem(id) + ".";
+        for (File dir : cacheDirs(ctx)) {
+            File[] files = dir.listFiles((d, n) -> n.startsWith(prefix));
+            if (files != null) for (File file : files) if (file.isFile()) file.delete();
         }
-        return removed;
+    }
+
+    static void clearTemporary(Context ctx) {
+        WORKER.execute(ServerProfiles.scoped(() -> {
+            synchronized (AUTO_LOCK) {
+                SharedPreferences prefs = ctx.getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE);
+                for (long id : autoIds(prefs)) {
+                    removePrefetch(ctx, id);
+                }
+                saveAutoIds(prefs, new ArrayList<>());
+                changed();
+            }
+        }));
     }
 
     static void cacheTracksAsync(MainActivity ui, List<TidalClient.Track> tracks, String label) {
+        enqueue(ui, tracks, false);
+        if (isBusy()) MediaServerClient.showOfflineCacheManager(ui);
+    }
+
+    private static void awaitResume() {
+        while (state().QUEUE.paused) android.os.SystemClock.sleep(200);
+    }
+
+    static void enqueue(MainActivity ui, List<TidalClient.Track> tracks, boolean export) {
         if (ui == null || tracks == null || tracks.isEmpty()) return;
+        if (PureLocal.on(ui)) { ui.toast("请先关闭纯本地模式再下载"); return; }
         if (!MediaServerClient.canDownload(ui)) {
-            ui.toast("当前账号未获下载授权，请联系管理员在云端开启");
+            ui.toast("当前账号未获下载授权");
             return;
         }
-        if (wifiOnly(ui) && !isOnWifi(ui)) {
-            ui.toast("当前处于移动网络且开启了「仅 Wi-Fi 缓存」，可在离线缓存管理中关闭限制");
-            return;
-        }
-        if (!BUSY.compareAndSet(false, true)) {
-            ui.toast("已有云端下载/缓存任务正在进行中，请稍候…");
+        if (!export && wifiOnly(ui) && !isOnWifi(ui)) {
+            ui.toast("仅 Wi-Fi 下载已开启，可在下载管理中调整");
             return;
         }
         Context appCtx = ui.getApplicationContext();
-        ui.toast("开始离线缓存「" + label + "」（共 " + tracks.size() + " 首）");
-        WORKER.submit(() -> {
-            int ok = 0;
-            int skipped = 0;
+        List<CloudQueue.Job> jobs = state().QUEUE.add(tracks, export);
+        if (jobs.isEmpty()) { ui.toast("歌曲已在下载队列中"); return; }
+        cancelPrefetch();
+        ServerProfiles.current().audioCache.cancelPrefetch();
+        ui.toast("已加入下载队列 · " + jobs.size() + " 首");
+        WORKER.execute(ServerProfiles.scoped(() -> {
             int failed = 0;
-            File dir = cacheDir(appCtx);
-            try {
-                for (int i = 0; i < tracks.size(); i++) {
-                    TidalClient.Track t = tracks.get(i);
-                    if (t == null || !t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl)) {
-                        skipped++;
-                        continue;
-                    }
-                    if (cachedAudioFile(appCtx, t) != null) {
-                        forgetAuto(appCtx, t.id); // cached on purpose now: keep it
-                        skipped++;
-                        continue;
-                    }
-                    final int step = i + 1;
-                    final int total = tracks.size();
-                    if (step == 1 || step % 3 == 0 || step == total) {
-                        ui.runOnUiThread(() -> {
-                            if (!ui.isDestroyed()) ui.toast("离线缓存 " + step + "/" + total + " · " + t.title);
-                        });
-                    }
-                    try {
-                        downloadOne(appCtx, t, true);
+            for (int i=0; i<jobs.size(); i++) {
+                CloudQueue.Job job = jobs.get(i);
+                TidalClient.Track t = job.track;
+                state().QUEUE.active = job;
+                job.detail = "连接中";
+                String error = null;
+                try {
+                    awaitResume();
+                    if (!t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl))
+                        throw new IOException("曲目不属于当前服务器");
+                    if (!MediaServerClient.canDownload(appCtx)) throw new IOException("账号未获下载授权");
+                    if (i+1<jobs.size()) MediaServerClient.warmNext(appCtx,jobs.get(i+1).track,true);
+                    if (job.export) exportOne(appCtx, job);
+                    else {
+                        File audio = cachedAudioFile(appCtx, t);
+                        if (audio == null) {
+                            downloadOne(appCtx, t, job, -1);
+                            audio = cachedAudioFile(appCtx, t);
+                            if (audio == null) throw new IOException("保存后无法读取文件");
+                        } else if (!isCachedRecently(appCtx, t)
+                                && !index(appCtx).fits(maxBytes(appCtx), audio.length())) {
+                            throw new DownloadLimit();
+                        }
                         forgetAuto(appCtx, t.id);
-                        ok++;
-                    } catch (Exception err) {
-                        failed++;
+                        saved(appCtx, t.id, audio.length());
                     }
+                } catch (Exception err) {
+                    failed++;
+                    error = err instanceof DownloadLimit ? "已达下载上限，请调整下载设置" : CloudQueue.reason(err);
+                } finally {
+                    state().QUEUE.finish(job, error);
                 }
-            } finally {
-                long limit = maxBytes(appCtx);
-                if (limit > 0L) evictIfNeeded(appCtx, limit);
-                BUSY.set(false);
-                Stats st = albumCacheStats(appCtx, tracks);
-                final int fOk = ok, fFail = failed;
-                ui.runOnUiThread(() -> {
-                    if (ui.isDestroyed()) return;
-                    String sizeStr = Formatter.formatShortFileSize(ui, st.bytes);
-                    String msg = fFail > 0
-                            ? "离线缓存完成：成功 " + fOk + " 首，失败 " + fFail + " 首（已缓存 " + sizeStr + "）"
-                            : "「" + label + "」离线缓存完成（共 " + st.cachedCount + " 首 · " + sizeStr + "）";
-                    ui.toast(msg);
-                    ui.render();
-                });
             }
-        });
+            final int errors = failed;
+            ui.runOnUiThread(() -> {
+                if (ui.isDestroyed()) return;
+                if (errors > 0) ui.toast(errors + " 首失败，进入下载管理查看原因");
+                else if (!state().QUEUE.busy()) ui.toast("下载队列已完成");
+                ui.render();
+            });
+        }));
     }
 
     /**
@@ -447,39 +461,43 @@ final class CloudOfflineCache {
      * lost signal (subway tunnels) does not stop playback at the next song. Runs one download at a
      * time at low priority; an interrupted download resumes where it stopped on the next try.
      */
-    static void prefetchAsync(Context context, List<TidalClient.Track> tracks) {
-        prefetchAsync(context, tracks, true);
-    }
-
-    /** As above; without {@code audio} only the guide and the lyrics translation are fetched. */
-    static void prefetchAsync(Context context, List<TidalClient.Track> tracks, boolean withAudio) {
-        if (context == null || tracks == null || tracks.isEmpty()) return;
+    static void prefetchAsync(Context context, List<TidalClient.Track> tracks, boolean withAudio, long epoch) {
+        if (!prefetchAllowed(epoch) || tracks.isEmpty()) return;
         Context appCtx = context.getApplicationContext();
         PlaybackService playback = context instanceof PlaybackService ? (PlaybackService) context : null;
-        boolean audio = withAudio && MediaServerClient.canDownload(appCtx);
+        boolean audio = withAudio && (!wifiOnly(appCtx) || isOnWifi(appCtx)) && MediaServerClient.canDownload(appCtx);
         for (TidalClient.Track t : tracks) {
             if (t == null || !t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl)) continue;
             boolean need = audio && cachedAudioFile(appCtx, t) == null;
-            boolean extras = !EXTRAS_DONE.contains(t.id);
-            if (!need && !extras || !PREFETCHING.add(t.id)) continue;
-            PREFETCH.submit(() -> {
+            boolean extras = !state().EXTRAS_DONE.contains(t.id);
+            if (!need && !extras || !state().PREFETCHING.add(t.id)) continue;
+            PREFETCH.submit(ServerProfiles.scoped(() -> {
                 try {
-                    if (need) {
-                        downloadOne(appCtx, t, true);
-                        rememberAuto(appCtx, t.id);
+                    if (!prefetchAllowed(epoch)) return;
+                    if (need && !state().QUEUE.busy()) {
+                        // Serialize audio writes and promotions so prefetch cannot reclaim a saved track.
+                        WORKER.submit(ServerProfiles.scoped(() -> {
+                            if (!prefetchAllowed(epoch) || state().QUEUE.busy() || cachedAudioFile(appCtx, t) != null
+                                    || !MediaServerClient.canDownload(appCtx)) return;
+                            try {
+                                downloadOne(appCtx, t, null, epoch);
+                                rememberAuto(appCtx, t.id);
+                                changed();
+                            } catch (IOException ignored) {}
+                            finally { state().prefetchCall = null; }
+                        })).get();
                     }
-                    if (extras) prefetchExtras(appCtx, playback, t);
+                    if (extras && prefetchAllowed(epoch)) prefetchExtras(appCtx, playback, t);
                 } catch (Exception ignored) {
                     // Retried on the next check while the queue still holds the song.
                 } finally {
-                    PREFETCHING.remove(t.id);
+                    state().PREFETCHING.remove(t.id);
                 }
-            });
+            }));
         }
     }
 
     /** Songs whose guide and translation were already looked for in this run of the app. */
-    private static final Set<Long> EXTRAS_DONE = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     /**
      * Keep the listening guide and the lyrics translation on the phone too, so they still show
@@ -510,14 +528,18 @@ final class CloudOfflineCache {
         if (playback != null && lrc != null && !lrc.isEmpty() && LyricTranslation.wanted(appCtx, t, lrc)) {
             if (LyricTranslation.translate(playback, t, lrc) == null && LyricTranslation.wanted(appCtx, t, lrc)) complete = false;
         }
-        if (complete) EXTRAS_DONE.add(t.id);
+        if (complete) state().EXTRAS_DONE.add(t.id);
     }
 
+    private static final class DownloadLimit extends IOException {}
+
     /** Download one cloud song (and its lyrics) into the cache, resuming a partial .tmp file. */
-    private static void downloadOne(Context appCtx, TidalClient.Track t, boolean forDownload) throws IOException {
-        File dir = cacheDir(appCtx);
+    private static void downloadOne(Context appCtx, TidalClient.Track t, CloudQueue.Job job, long epoch) throws IOException {
+        boolean manual = job != null;
+        File dir = cacheDir(appCtx, t);
         File dst = new File(dir, safeStem(t.id) + "." + audioExtension(t));
         File tmp = new File(dir, dst.getName() + ".tmp");
+        if (manual && !index(appCtx).fits(maxBytes(appCtx), 4097)) throw new DownloadLimit();
         IOException last = null;
         for (int attempt = 0; attempt < 6; attempt++) {
             if (attempt > 0) {
@@ -528,52 +550,83 @@ final class CloudOfflineCache {
                     throw new IOException("已取消");
                 }
             }
+            if (manual) awaitResume();
+            if (wifiOnly(appCtx) && !isOnWifi(appCtx)) throw new IOException("等待 Wi-Fi");
             try {
-                MediaServerClient.ResolvedStream resolved = MediaServerClient.resolvePlaybackStream(appCtx, t.webdavUrl, forDownload);
                 long have = tmp.isFile() ? tmp.length() : 0L;
-                Request.Builder rb = new Request.Builder()
-                        .url(resolved.url)
-                        .header("User-Agent", resolved.userAgent);
-                if (resolved.authHeader != null && !resolved.authHeader.isEmpty()) {
-                    rb.header("Authorization", resolved.authHeader);
-                }
-                if (have > 0) rb.header("Range", "bytes=" + have + "-");
-                try (Response resp = HTTP.newCall(rb.build()).execute()) {
+                try (Response resp = openDownload(appCtx, t.webdavUrl, have, epoch)) {
                     if (resp.code() == 416 && have > 0) {
-                        // Already complete on a previous try.
+                        if (!("bytes */" + have).equals(resp.header("Content-Range"))) {
+                            tmp.delete();
+                            throw new IOException("下载文件长度不一致");
+                        }
                     } else {
                         if (!resp.isSuccessful() || resp.body() == null) {
                             throw new IOException("HTTP " + resp.code());
                         }
                         boolean append = have > 0 && resp.code() == 206;
+                        OfflineAudio.checkType(resp.header("Content-Type"));
+                        long expected;
+                        try {
+                            expected = OfflineAudio.responseSize(resp.code(), resp.header("Content-Range"), have, resp.body().contentLength());
+                        } catch (IOException mismatch) {
+                            tmp.delete();
+                            throw mismatch;
+                        }
+                        if (manual && expected >= 0 && !index(appCtx).fits(maxBytes(appCtx), expected)) {
+                            throw new DownloadLimit();
+                        }
+                        if (manual) {
+                            job.bytes = append ? have : 0;
+                            job.total = expected;
+                            job.detail = "下载中";
+                        }
+                        long nextCheck = android.os.SystemClock.elapsedRealtime() + 1000;
                         try (InputStream in = resp.body().byteStream();
                              FileOutputStream out = new FileOutputStream(tmp, append)) {
                             byte[] buf = new byte[65536];
                             int n;
                             while ((n = in.read(buf)) >= 0) {
-                                if (n > 0) out.write(buf, 0, n);
+                                if (manual) awaitResume();
+                                if (android.os.SystemClock.elapsedRealtime() >= nextCheck) {
+                                    if (wifiOnly(appCtx) && !isOnWifi(appCtx)) throw new IOException("等待 Wi-Fi");
+                                    nextCheck = android.os.SystemClock.elapsedRealtime() + 1000;
+                                }
+                                if (n > 0) { out.write(buf, 0, n); if (manual) job.bytes += n; }
                             }
                         }
+                        if (expected >= 0 && tmp.length() != expected) throw new IOException("下载尚未完整");
                     }
                 }
                 last = null;
                 break;
+            } catch (DownloadLimit full) {
+                throw full;
             } catch (MediaServerClient.AuthRequiredException auth) {
                 throw auth;
             } catch (IOException err) {
+                if (!manual || !MediaServerClient.canDownload(appCtx)) throw err;
+                if (manual) job.detail = "重试 " + (attempt + 1) + "/5 · " + CloudQueue.reason(err);
                 last = err;
             }
         }
         if (last != null) throw last;
-        if (tmp.length() < 4096) {
+        try {
+            OfflineAudio.check(tmp);
+        } catch (IOException invalid) {
             tmp.delete();
-            throw new IOException("音频文件过小");
+            throw invalid;
+        }
+        if (manual && !index(appCtx).fits(maxBytes(appCtx), tmp.length())) {
+            tmp.delete();
+            throw new DownloadLimit();
         }
         if (dst.exists()) dst.delete();
         if (!tmp.renameTo(dst)) {
             tmp.delete();
             throw new IOException("保存缓存文件失败");
         }
+        if (manual) job.detail = "保存歌词";
         // Also cache companion lyrics quietly if available
         try {
             org.json.JSONObject lrcObj = WebDavClient.lyrics(appCtx, t);
@@ -585,8 +638,7 @@ final class CloudOfflineCache {
                 }
             }
         } catch (Exception ignored) {}
-        long limit = maxBytes(appCtx);
-        if (limit > 0L) evictIfNeeded(appCtx, limit);
+
     }
 
     private static List<Long> autoIds(SharedPreferences prefs) {
@@ -611,16 +663,11 @@ final class CloudOfflineCache {
     /** Remember a queue prefetch; drop the oldest ones beyond {@link #AUTO_KEEP}. */
     private static void rememberAuto(Context appCtx, long id) {
         synchronized (AUTO_LOCK) {
-            SharedPreferences prefs = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            SharedPreferences prefs = appCtx.getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE);
             List<Long> ids = autoIds(prefs);
             ids.remove(Long.valueOf(id));
             ids.add(id);
-            File dir = cacheDir(appCtx);
-            while (ids.size() > AUTO_KEEP) {
-                String stem = safeStem(ids.remove(0));
-                File[] old = dir.listFiles((d, name) -> name.startsWith(stem + "."));
-                if (old != null) for (File f : old) f.delete();
-            }
+            while (ids.size() > AUTO_KEEP) removePrefetch(appCtx, ids.remove(0));
             saveAutoIds(prefs, ids);
         }
     }
@@ -628,9 +675,9 @@ final class CloudOfflineCache {
     /** A song the user cached on purpose is no longer a disposable prefetch. */
     private static void forgetAuto(Context appCtx, long id) {
         synchronized (AUTO_LOCK) {
-            SharedPreferences prefs = appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            SharedPreferences prefs = appCtx.getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE);
             List<Long> ids = autoIds(prefs);
-            if (ids.remove(Long.valueOf(id))) saveAutoIds(prefs, ids);
+            if (ids.removeIf(value -> Math.abs(value) == Math.abs(id))) saveAutoIds(prefs, ids);
         }
     }
 
@@ -639,90 +686,44 @@ final class CloudOfflineCache {
      * directly to the phone's download directory. Requires cloud-granted {@code allowDownload}.
      */
     static void downloadTracksToLocalAsync(MainActivity ui, List<TidalClient.Track> tracks, String label) {
-        if (ui == null || tracks == null || tracks.isEmpty()) return;
-        if (!MediaServerClient.canDownload(ui)) {
-            ui.toast("当前账号未获下载授权，请联系管理员在云端开启");
-            return;
-        }
-        if (!BUSY.compareAndSet(false, true)) {
-            ui.toast("已有云端下载任务正在进行中，请稍候…");
-            return;
-        }
-        Context appCtx = ui.getApplicationContext();
-        ui.toast("开始下载云端资源「" + label + "」（共 " + tracks.size() + " 首）");
-        WORKER.submit(() -> {
-            int ok = 0;
-            int failed = 0;
-            String firstErr = "";
-            try {
-                for (int i = 0; i < tracks.size(); i++) {
-                    TidalClient.Track t = tracks.get(i);
-                    if (t == null || !t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl)) {
-                        continue;
-                    }
-                    final int step = i + 1;
-                    final int total = tracks.size();
-                    if (step == 1 || step % 3 == 0 || step == total) {
-                        ui.runOnUiThread(() -> {
-                            if (!ui.isDestroyed()) ui.toast("下载云端资源 " + step + "/" + total + " · " + t.title);
-                        });
-                    }
-                    try {
-                        MediaServerClient.ResolvedStream resolved = MediaServerClient.resolvePlaybackStream(appCtx, t.webdavUrl, true);
-                        Request.Builder rb = new Request.Builder()
-                                .url(resolved.url)
-                                .header("User-Agent", resolved.userAgent);
-                        if (resolved.authHeader != null && !resolved.authHeader.isEmpty()) {
-                            rb.header("Authorization", resolved.authHeader);
-                        }
-                        String artist = t.payload.optString("album_artist", t.artist);
-                        if (artist.isEmpty()) artist = t.artist;
-                        String album = t.album.isEmpty() ? "云端单曲" : t.album;
-                        int trackNum = t.payload.optInt("track_number", 0);
-                        String prefix = trackNum > 0 ? String.format(Locale.ROOT, "%02d. ", trackNum) : "";
-                        String stem = prefix + (t.title == null ? "未知歌曲" : t.title);
-                        String ext = audioExtension(t);
-                        try (Response resp = HTTP.newCall(rb.build()).execute()) {
-                            if (!resp.isSuccessful() || resp.body() == null) {
-                                throw new IOException("HTTP " + resp.code());
-                            }
-                            try (InputStream in = resp.body().byteStream()) {
-                                MusicDownload.saveRawStream(appCtx, artist, album, stem, ext, in);
-                            }
-                        }
-                        try {
-                            org.json.JSONObject lrcObj = WebDavClient.lyrics(appCtx, t);
-                            String lrcText = lrcObj == null ? "" : lrcObj.optString("subtitles", lrcObj.optString("lyrics", "")).trim();
-                            if (!lrcText.isEmpty()) {
-                                MusicDownload.saveRawCompanion(appCtx, artist, album, stem, "lrc",
-                                        lrcText.getBytes(StandardCharsets.UTF_8));
-                            }
-                        } catch (Exception ignored) {}
-                        ok++;
-                    } catch (Exception err) {
-                        failed++;
-                        if (firstErr.isEmpty() && err.getMessage() != null) firstErr = err.getMessage();
-                        if (firstErr.contains("未获下载授权")) break;
-                    }
-                }
-            } finally {
-                BUSY.set(false);
-                final int fOk = ok, fFail = failed;
-                final String fErr = firstErr;
-                ui.runOnUiThread(() -> {
-                    if (ui.isDestroyed()) return;
-                    String msg;
-                    if (fOk == 0 && !fErr.isEmpty()) {
-                        msg = "下载失败：" + fErr;
-                    } else if (fFail > 0) {
-                        msg = "云端下载完成：成功 " + fOk + " 首，失败 " + fFail + " 首";
-                    } else {
-                        msg = "已下载到本机下载目录（共 " + fOk + " 首）";
-                    }
-                    ui.toast(msg);
-                    ui.render();
-                });
+        enqueue(ui, tracks, true);
+        if (isBusy()) MediaServerClient.showOfflineCacheManager(ui);
+    }
+
+    private static void exportOne(Context appCtx, CloudQueue.Job job) throws Exception {
+        TidalClient.Track t = job.track;
+        android.net.Uri directory = MusicDownload.exportDirectory(appCtx, job.kind);
+        String[] path = MusicDownload.cloudPath(t);
+        int trackNum = t.payload.optInt("track_number", 0);
+        String prefix = trackNum > 0 ? String.format(Locale.ROOT, "%02d. ", trackNum) : "";
+        String stem = prefix + (t.title == null ? "未知歌曲" : t.title);
+        String ext = audioExtension(t);
+        try (Response resp = openDownload(appCtx, t.webdavUrl, 0, false)) {
+            if (!resp.isSuccessful() || resp.body() == null) {
+                throw new IOException("HTTP " + resp.code());
             }
-        });
+            OfflineAudio.checkType(resp.header("Content-Type"));
+            try (InputStream in = resp.body().byteStream()) {
+                job.total = resp.body().contentLength();
+                job.detail = "正在导出";
+                MusicDownload.saveRawStream(appCtx, directory, path, stem, ext, new java.io.FilterInputStream(in) {
+                    @Override public int read(byte[] buffer, int offset, int len) throws IOException {
+                        awaitResume();
+                        int n = super.read(buffer, offset, len);
+                        if (n > 0) job.bytes += n;
+                        return n;
+                    }
+                });
+                job.detail = "保存歌词";
+            }
+        }
+        try {
+            org.json.JSONObject lrcObj = WebDavClient.lyrics(appCtx, t);
+            String lrcText = lrcObj == null ? "" : lrcObj.optString("subtitles", lrcObj.optString("lyrics", "")).trim();
+            if (!lrcText.isEmpty()) {
+                MusicDownload.saveRawCompanion(appCtx, directory, path, stem, "lrc",
+                        lrcText.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {}
     }
 }

@@ -37,16 +37,18 @@ final class CentralRelay implements AutoCloseable {
     private final Thread loop;
     // Slow I/O and online commands run off the poll thread so device heartbeats never stall.
     private final ThreadPoolExecutor searches = new ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(16));
+            new ArrayBlockingQueue<>(16), ServerProfiles.workers());
     private final ExecutorCompletionService<JSONObject> searchReceipts = new ExecutorCompletionService<>(searches);
     private final java.util.concurrent.ExecutorService librarySyncWorker = java.util.concurrent.Executors.newSingleThreadExecutor(task -> {
-        Thread t = new Thread(task, "tidal-library-mirror-sync");
+        Thread t = new Thread(ServerProfiles.scoped(task), "tidal-library-mirror-sync");
         t.setPriority(Thread.MIN_PRIORITY);
         t.setDaemon(true);
         return t;
     });
     private final java.util.concurrent.atomic.AtomicBoolean librarySyncRunning = new java.util.concurrent.atomic.AtomicBoolean();
     private volatile long nextLibrarySyncAllowedAt;
+    private volatile long lastSyncedLibraryRev = -1;
+    private volatile long lastLibrarySyncOkAt;
     private volatile boolean closed;
     volatile String status = "正在连接…";
     /** Woken early by {@link #networkAvailable()} while waiting to retry. */
@@ -60,6 +62,7 @@ final class CentralRelay implements AutoCloseable {
 
     static String normalizeOrigin(String input) throws IOException {
         String address = cleanInput(input);
+        if (ServerProfiles.HOME.equals(address)) return address;
         if (!address.contains("://") && !address.startsWith("//")) address = "https://" + address;
         try {
             URI endpoint = new URI(address);
@@ -101,7 +104,7 @@ final class CentralRelay implements AutoCloseable {
         this.key = key;
         searches.allowCoreThreadTimeOut(true);
         version = playback.getPackageManager().getPackageInfo(playback.getPackageName(), 0).versionName;
-        loop = new Thread(this::run, "tidal-central-relay");
+        loop = new Thread(ServerProfiles.scoped(this::run), "tidal-central-relay");
         loop.start();
     }
 
@@ -293,19 +296,20 @@ final class CentralRelay implements AutoCloseable {
         if ("library-scan".equals(operation)) {
             return RemoteLibrary.scan(playback, command, () -> main.post(playback::libraryChanged));
         }
-        if ("search".equals(operation) || "add".equals(operation)) {
-            TidalClient api = onMain(() -> playback.client);
+        if ("search".equals(operation)) {
+            TidalClient api = onMain(playback::tidal);
             if (api == null) throw new IOException("请先在此设备登录 TIDAL");
-            if ("search".equals(operation)) {
-                String query = command.getString("query").trim();
-                if (query.isEmpty() || query.length() > 160) throw new IOException("请输入 1–160 个字符");
-                JSONArray tracks = new JSONArray();
-                for (TidalClient.Track track : api.search(query, 0)) tracks.put(PlaybackService.remoteTrack(track));
-                return new JSONObject().put("tracks", tracks);
-            }
-            TidalClient.Track track = api.track(command.getLong("id"));
+            String query = command.getString("query").trim();
+            if (query.isEmpty() || query.length() > 160) throw new IOException("请输入 1–160 个字符");
+            JSONArray tracks = new JSONArray();
+            for (TidalClient.Track track : api.search(query, 0)) tracks.put(PlaybackService.remoteTrack(track));
+            return new JSONObject().put("tracks", tracks);
+        }
+        if ("add".equals(operation)) {
+            JSONObject sent = command.optJSONObject("track");
+            long id = sent != null && sent.has("id") ? sent.getLong("id") : command.getLong("id");
+            TidalClient.Track track = RemoteLibrary.resolveTrack(playback, this::onMain, id, sent);
             return onMain(() -> {
-                if (playback.client != api) throw new IOException("账号已切换");
                 playback.enqueue(track, command.optBoolean("next"));
                 return snapshot();
             });
@@ -342,22 +346,23 @@ final class CentralRelay implements AutoCloseable {
         }
     }
 
-    /** Play or queue a list of TIDAL tracks sent by another device of this account. */
+    /** Play or queue a list of tracks (Cloud, Local, TIDAL, Qobuz, NetEase) sent by another device. */
     private JSONObject playTracks(JSONObject command) throws Exception {
-        TidalClient api = onMain(() -> playback.client);
-        if (api == null) throw new IOException("请先在此设备登录 TIDAL");
-        JSONArray ids = command.getJSONArray("ids");
-        if (ids.length() < 1 || ids.length() > 50) throw new IOException("每次可发送 1–50 首歌曲");
+        JSONArray sentTracks = command.optJSONArray("tracks");
+        JSONArray ids = command.optJSONArray("ids");
+        int count = sentTracks != null ? sentTracks.length() : (ids != null ? ids.length() : 0);
+        if (count < 1 || count > 50) throw new IOException("每次可发送 1–50 首歌曲");
         String mode = command.getString("mode");
         if (!"play".equals(mode) && !"next".equals(mode) && !"end".equals(mode)) throw new IOException("无效播放操作");
-        // Look the tracks up a few at a time so a whole album arrives within the receipt window.
+        // Look tracks up in parallel so a whole album arrives within the receipt window.
         java.util.concurrent.ExecutorService lookups = java.util.concurrent.Executors.newFixedThreadPool(6);
         List<TidalClient.Track> tracks = new ArrayList<>();
         try {
             List<java.util.concurrent.Future<TidalClient.Track>> pending = new ArrayList<>();
-            for (int i = 0; i < ids.length(); i++) {
-                long id = ids.getLong(i);
-                pending.add(lookups.submit(() -> api.track(id)));
+            for (int i = 0; i < count; i++) {
+                JSONObject sent = sentTracks != null ? sentTracks.optJSONObject(i) : null;
+                long id = sent != null && sent.has("id") ? sent.getLong("id") : ids.getLong(i);
+                pending.add(lookups.submit(() -> RemoteLibrary.resolveTrack(playback, this::onMain, id, sent)));
             }
             for (java.util.concurrent.Future<TidalClient.Track> track : pending) {
                 try {
@@ -374,8 +379,10 @@ final class CentralRelay implements AutoCloseable {
         boolean shuffled = command.optBoolean("shuffle");
         long position = Math.max(0, command.optLong("position"));
         return onMain(() -> {
-            if (playback.client != api) throw new IOException("账号已切换");
-            if ("play".equals(mode)) playback.replaceQueue(tracks, start, shuffled, position);
+            if ("play".equals(mode)) {
+                if (!shuffled && playback.shuffle) playback.toggleShuffle();
+                playback.replaceQueue(tracks, start, shuffled, position);
+            }
             else playback.enqueueTracks(tracks, "next".equals(mode));
             return snapshot();
         });
@@ -397,8 +404,8 @@ final class CentralRelay implements AutoCloseable {
         // Other devices of the account may always start and manage downloads here; browsing
         // TIDAL with this device's login needs the owner's consent in the settings.
         JSONArray features = new JSONArray().put("downloads");
-        if (playback.lendTidal) features.put("tidal");
-        if (playback.lendTidal && playback.netease().signedIn()) features.put("netease");
+        if (playback.lendTidal && playback.client != null) features.put("tidal");
+        if (playback.lendTidal && playback.netease().ownSignedIn()) features.put("netease");
         result.put("features", features);
         result.remove("login");
         result.remove("loginError");
@@ -529,9 +536,14 @@ final class CentralRelay implements AutoCloseable {
         if (closed || playback.localLibrary == null) return;
         long now = android.os.SystemClock.elapsedRealtime();
         if (now < nextLibrarySyncAllowedAt) return;
+        long curRev = playback.localLibrary.revision();
+        if (curRev == lastSyncedLibraryRev && lastLibrarySyncOkAt > 0 && now - lastLibrarySyncOkAt < 120_000L) {
+            return;
+        }
         if (!librarySyncRunning.compareAndSet(false, true)) return;
         librarySyncWorker.submit(() -> {
             try {
+                long snapRev = playback.localLibrary.revision();
                 JSONObject payload = playback.localLibrary.exportMirrorPayload();
                 byte[] raw = payload.toString().getBytes(StandardCharsets.UTF_8);
                 java.io.ByteArrayOutputStream gzBuf = new java.io.ByteArrayOutputStream(Math.max(4096, raw.length / 4));
@@ -555,16 +567,20 @@ final class CentralRelay implements AutoCloseable {
                             TidalClient.readText(in, 4096);
                         }
                         reusable = true;
-                        nextLibrarySyncAllowedAt = 0;
+                        long doneAt = android.os.SystemClock.elapsedRealtime();
+                        lastSyncedLibraryRev = snapRev;
+                        lastLibrarySyncOkAt = doneAt;
+                        // Minimum 25 s debounce between mirror uploads so active scans never spam the relay.
+                        nextLibrarySyncAllowedAt = doneAt + 25_000L;
                     } else {
                         drainError(conn);
-                        nextLibrarySyncAllowedAt = android.os.SystemClock.elapsedRealtime() + 15_000;
+                        nextLibrarySyncAllowedAt = android.os.SystemClock.elapsedRealtime() + 20_000L;
                     }
                 } finally {
                     if (!reusable) conn.disconnect();
                 }
             } catch (Exception ignored) {
-                nextLibrarySyncAllowedAt = android.os.SystemClock.elapsedRealtime() + 15_000;
+                nextLibrarySyncAllowedAt = android.os.SystemClock.elapsedRealtime() + 20_000L;
             } finally {
                 librarySyncRunning.set(false);
             }

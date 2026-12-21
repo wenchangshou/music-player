@@ -148,7 +148,7 @@ final class NeteaseScreens {
     }
 
     boolean hasPlayerAccount() {
-        return !ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).getString("player_account", "").isEmpty();
+        return !ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).getString(ServerProfiles.key("player_account"), "").isEmpty();
     }
 
     void sources() {
@@ -202,10 +202,14 @@ final class NeteaseScreens {
     }
 
     private void tidalSource() {
-        boolean loggedIn = ui.remoteScreens.tidalApi() != null;
+        TidalClient api = ui.remoteScreens.tidalApi();
+        boolean loggedIn = api != null;
+        boolean cloudShared = loggedIn && api.cloudShared();
         String detail = ui.remoteScreens.lendHint();
         if (ui.remoteScreens.borrowsTidal()) {
             detail = "正在使用「" + ui.devices.targetName() + "」的登录。浏览、收藏、播放和下载均由该设备处理。";
+        } else if (cloudShared) {
+            detail = "已启用" + MediaServerClient.cloudTidalLabel(ui) + "，免登浏览、播放与下载（CDN 直连优先，失败自动回退云端）。";
         } else if (detail == null) {
             detail = loggedIn ? "已登录，可播放音乐并查看收藏和歌单。" : "在 TIDAL 网页上授权后，即可播放音乐并同步收藏。";
         }
@@ -223,16 +227,25 @@ final class NeteaseScreens {
     private void qobuzSource() {
         QobuzClient account = new QobuzClient(ui);
         boolean signedIn = account.signedIn();
+        boolean cloudShared = account.cloudShared();
         String detail = "使用 Qobuz 账号登录，浏览收藏的专辑和新碟。";
-        if (signedIn) {
+        if (cloudShared) {
+            detail = "已启用" + account.accountLabel() + "，免登浏览、播放与下载（CDN 直连优先，失败自动回退云端）。";
+        } else if (signedIn) {
             String label = account.accountLabel();
             detail = label.isEmpty() ? "已登录" : "已登录 · " + label;
         }
         LinearLayout qobuz = ui.panel("Qobuz", detail);
         Runnable browse = () -> ui.enterSource(SearchSource.QOBUZ);
         if (signedIn) {
-            qobuz.addView(ui.toolbar(ui.withIcon(ui.primary("进入 Qobuz", browse), "forward", BG),
-                    ui.secondary("测试连接", ui.qobuzScreens::diagnose)));
+            if (cloudShared) {
+                qobuz.addView(ui.toolbar(ui.withIcon(ui.primary("进入 Qobuz", browse), "forward", BG),
+                        ui.secondary("测试连接", ui.qobuzScreens::diagnose),
+                        ui.secondary("本机登录", ui.qobuzScreens::login)));
+            } else {
+                qobuz.addView(ui.toolbar(ui.withIcon(ui.primary("进入 Qobuz", browse), "forward", BG),
+                        ui.secondary("测试连接", ui.qobuzScreens::diagnose)));
+            }
         } else {
             qobuz.addView(ui.toolbar(ui.withIcon(ui.primary("登录 Qobuz", ui.qobuzScreens::login), "user", BG),
                     ui.secondary("音源主页", browse)));
@@ -241,23 +254,25 @@ final class NeteaseScreens {
 
     private void neteaseSource() {
         android.content.SharedPreferences prefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        NeteaseClient account = new NeteaseClient(prefs);
+        NeteaseClient account = new NeteaseClient(ui);
         boolean borrowed = ui.remoteScreens.borrowsNetease();
-        boolean needsEndpoint = NeteaseClient.DEFAULT_BASE.isEmpty() && prefs.getString(NeteaseClient.SETTING, "").isEmpty();
+        boolean cloudShared = account.cloudShared();
+        boolean needsEndpoint = NeteaseClient.defaultBase().isEmpty() && prefs.getString(NeteaseClient.settingKey(), "").isEmpty() && !cloudShared;
         String detail;
-        if (account.signedIn()) detail = "已登录，可收听每日推荐并查看个人歌单。";
+        if (account.ownSignedIn()) detail = "已登录，可收听每日推荐并查看个人歌单。";
+        else if (cloudShared) detail = "已启用" + MediaServerClient.cloudNeteaseLabel(ui) + "，免登查看歌单、播放和下载（直连网易云 CDN）。";
         else if (borrowed) detail = "正在使用「" + ui.devices.targetName() + "」的登录，可查看该设备账号的每日推荐和歌单。";
         else if (needsEndpoint) detail = "填写网易云接口地址后，即可浏览推荐歌单。";
         else detail = "可浏览推荐歌单，播放权限取决于账号。";
         LinearLayout netease = ui.panel("网易云音乐", detail);
         Runnable browse = () -> ui.enterSource(SearchSource.NETEASE);
         List<Button> actions = new ArrayList<>();
-        boolean offerLogin = account.usesDefaultBackend() && !account.signedIn();
+        boolean offerLogin = account.usesDefaultBackend() && !account.ownSignedIn();
         if (needsEndpoint && !borrowed) {
             actions.add(ui.withIcon(ui.primary("设置接口", this::configureNetease), "settings", BG));
             actions.add(ui.secondary("音源主页", browse));
         } else {
-            if (offerLogin && !borrowed) {
+            if (offerLogin && !borrowed && !cloudShared) {
                 actions.add(ui.withIcon(ui.primary("扫码登录", () -> showNeteaseLogin(account)), "user", BG));
                 actions.add(ui.secondary("音源主页", browse));
             } else {
@@ -266,11 +281,11 @@ final class NeteaseScreens {
             }
             actions.add(ui.secondary("接口设置", this::configureNetease));
         }
-        if (account.signedIn()) {
+        if (account.ownSignedIn()) {
             actions.add(ui.secondary("退出登录", () -> new AlertDialog.Builder(ui)
                     .setTitle("退出网易云登录？").setNegativeButton("取消", null)
                     .setPositiveButton("退出", (dialog, which) -> {
-                        prefs.edit().remove(NeteaseClient.SESSION).apply();
+                        prefs.edit().remove(NeteaseClient.sessionKey()).apply();
                         ui.render();
                     }).show()));
         }
@@ -392,7 +407,7 @@ final class NeteaseScreens {
                             return;
                         }
                         ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).edit()
-                                .putString(NeteaseClient.SESSION, session).apply();
+                                .putString(NeteaseClient.sessionKey(), session).apply();
                         dialog.dismiss();
                         if (ui.page == Page.NETEASE_PLAYLISTS) loadNeteasePlaylists(false);
                         else ui.render();
@@ -417,9 +432,9 @@ final class NeteaseScreens {
         EditText address = new EditText(ui);
         address.setSingleLine(true);
         address.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
-        boolean hasDefault = !NeteaseClient.DEFAULT_BASE.isEmpty();
-        address.setHint(hasDefault ? NeteaseClient.DEFAULT_BASE : "HTTPS 接口地址");
-        address.setText(prefs.getString(NeteaseClient.SETTING, ""));
+        boolean hasDefault = !NeteaseClient.defaultBase().isEmpty();
+        address.setHint(hasDefault ? NeteaseClient.defaultBase() : "HTTPS 接口地址");
+        address.setText(prefs.getString(NeteaseClient.settingKey(), ""));
         AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("网易云接口")
                 .setMessage(hasDefault ? "留空使用播放器默认后台。" : "填写提供网易云服务的 HTTPS 地址。").setView(address)
                 .setNegativeButton("取消", null).setPositiveButton("保存", null).show();
@@ -427,7 +442,7 @@ final class NeteaseScreens {
             try {
                 String value = address.getText().toString().trim();
                 String endpoint = value.isEmpty() ? "" : NeteaseClient.validateBase(value);
-                prefs.edit().putString(NeteaseClient.SETTING, endpoint).apply();
+                prefs.edit().putString(NeteaseClient.settingKey(), endpoint).apply();
                 dialog.dismiss();
                 if ((ui.page == Page.SEARCH && ui.searchSource == SearchSource.NETEASE)
                         || (ui.page == Page.COLLECTION && ui.collection.isNetease())) ui.catalogueScreens.load(false);

@@ -21,6 +21,16 @@
         </provider>
         <service android:name=".PlaybackService" android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <receiver android:name=".MusicWidgetProvider" android:exported="true" android:label="听音室播放控制">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.tidalgui.player.WIDGET_PREV" />
+                <action android:name="com.tidalgui.player.WIDGET_TOGGLE" />
+                <action android:name="com.tidalgui.player.WIDGET_NEXT" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_player_info" />
+        </receiver>
+        <activity android:name=".ServerSwitchActivity" android:exported="false" />
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:windowSoftInputMode="adjustResize">

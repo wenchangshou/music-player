@@ -27,7 +27,7 @@ final class AppUpdate {
     }
 
     private static HttpURLConnection connect(String path) throws IOException {
-        HttpURLConnection connection = (HttpURLConnection) new URL(PlayerAccount.requireOrigin() + path).openConnection();
+        HttpURLConnection connection = (HttpURLConnection) new URL(ServerProfiles.STREAM + path).openConnection();
         connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(8000);
         connection.setReadTimeout(15000);

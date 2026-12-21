@@ -125,23 +125,167 @@ abstract class UiKit extends ComponentActivity {
     }
 
     /**
-     * Full-screen cover: starts with what {@code shown} already displays, then loads a larger copy.
-     * Pinch or double-tap to zoom, drag while zoomed, tap to close.
+     * Full-screen cover viewer: starts with what {@code shown} already displays, upgrades to a
+     * larger copy without flicker, supports pinch/double-tap zoom, pan, tap to close, and saving
+     * the high-resolution cover image to the device gallery.
      */
     void zoomCover(ImageView shown, ArtLoad large) {
+        zoomCover(shown, large, "", null, null);
+    }
+
+    void zoomCover(ImageView shown, ArtLoad large, String title, TidalClient.Track track, String coverUrl) {
         android.app.Dialog dialog = new android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
-        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
-        frame.setBackgroundColor(0xff000000);
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        root.setBackgroundColor(0xf2000000);
+
+        android.widget.FrameLayout imageLayer = new android.widget.FrameLayout(this);
         ImageView image = new ImageView(this);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        image.setContentDescription("封面大图，点按关闭");
+        image.setContentDescription("封面大图，点按关闭，双指缩放");
         if (shown != null && shown.getDrawable() != null) {
             android.graphics.drawable.Drawable.ConstantState state = shown.getDrawable().getConstantState();
             image.setImageDrawable(state != null ? state.newDrawable(getResources()) : shown.getDrawable());
         }
-        frame.addView(image, new android.widget.FrameLayout.LayoutParams(-1, -1));
-        if (large != null) large.into(image);
+        imageLayer.addView(image, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        root.addView(imageLayer, new android.widget.FrameLayout.LayoutParams(-1, -1));
+
+        // Top translucent bar: title + live resolution badge + close button
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        GradientDrawable topShade = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM, new int[] {0xcc000000, 0x00000000});
+        topBar.setBackground(topShade);
+        topBar.setPadding(dp(16), dp(14), dp(12), dp(18));
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        String cleanTitle = title == null ? "" : title.trim();
+        if (cleanTitle.isEmpty() && track != null) {
+            cleanTitle = !track.album.isEmpty() ? track.album : track.title;
+        }
+        TextView titleView = new TextView(this);
+        titleView.setText(cleanTitle.isEmpty() ? "专辑封面" : cleanTitle);
+        titleView.setTextColor(0xffffffff);
+        titleView.setTextSize(15);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        titleCol.addView(titleView);
+
+        TextView dimView = new TextView(this);
+        dimView.setTextColor(0xb3ffffff);
+        dimView.setTextSize(12);
+        dimView.setPadding(0, dp(2), 0, 0);
+        titleCol.addView(dimView);
+        topBar.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1));
+
+        android.widget.ImageButton closeBtn = new android.widget.ImageButton(this);
+        closeBtn.setImageDrawable(new PlayerIcon("close", 0xffffffff, dp(20)));
+        closeBtn.setBackground(pillSurface(0x66000000, 0x33ffffff, 20));
+        closeBtn.setContentDescription("关闭封面大图");
+        closeBtn.setOnClickListener(v -> dialog.dismiss());
+        topBar.addView(closeBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        root.addView(topBar, new android.widget.FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+
+        // Bottom floating pill: Download original cover + hint
+        LinearLayout bottomWrap = new LinearLayout(this);
+        bottomWrap.setOrientation(LinearLayout.VERTICAL);
+        bottomWrap.setGravity(Gravity.CENTER_HORIZONTAL);
+        GradientDrawable bottomShade = new GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP, new int[] {0xcc000000, 0x00000000});
+        bottomWrap.setBackground(bottomShade);
+        bottomWrap.setPadding(dp(16), dp(22), dp(16), dp(22));
+
+        Button saveBtn = new Button(this);
+        saveBtn.setAllCaps(false);
+        saveBtn.setText("下载原图封面");
+        saveBtn.setTextColor(0xffffffff);
+        saveBtn.setTextSize(13.5f);
+        saveBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        saveBtn.setBackground(pillSurface(0xcc1f1f24, 0x44ffffff, 24));
+        saveBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                new PlayerIcon("download", 0xffffffff, dp(16)), null, null, null);
+        saveBtn.setCompoundDrawablePadding(dp(7));
+        saveBtn.setPadding(dp(20), 0, dp(22), 0);
+        saveBtn.setMinHeight(dp(44));
+        saveBtn.setMinimumHeight(dp(44));
+
+        boolean[] saving = {false};
+        final String saveLabel = cleanTitle;
+        Runnable triggerSave = () -> {
+            if (saving[0]) return;
+            saving[0] = true;
+            saveBtn.setEnabled(false);
+            saveBtn.setText("正在保存…");
+            android.graphics.Bitmap displayedSnap = extractBitmap(image.getDrawable());
+            new Thread(() -> {
+                byte[] raw = artwork == null ? null : artwork.fetchOriginalCoverBytes(track, coverUrl);
+                String savedInfo = saveCoverToGallery(raw, displayedSnap, saveLabel);
+                runOnUiThread(() -> {
+                    saving[0] = false;
+                    saveBtn.setEnabled(true);
+                    if (savedInfo != null) {
+                        saveBtn.setText("✓ 已保存到相册");
+                        toast("封面已保存：" + savedInfo);
+                    } else {
+                        saveBtn.setText("下载原图封面");
+                        toast("保存封面失败，暂无可保存的图像");
+                    }
+                });
+            }, "cover-save").start();
+        };
+        saveBtn.setOnClickListener(v -> triggerSave.run());
+        bottomWrap.addView(saveBtn, new LinearLayout.LayoutParams(-2, -2));
+
+        TextView hintView = new TextView(this);
+        hintView.setText("双指缩放 · 双击放大 · 长按保存 · 点按空白关闭");
+        hintView.setTextColor(0x88ffffff);
+        hintView.setTextSize(11);
+        hintView.setPadding(0, dp(8), 0, 0);
+        bottomWrap.addView(hintView);
+        root.addView(bottomWrap, new android.widget.FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+
+        // Respect status bar / cutout & navigation bar insets so bars never collide with system UI
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            androidx.core.graphics.Insets bars = insets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                            | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
+            topBar.setPadding(dp(16) + bars.left, dp(12) + bars.top, dp(12) + bars.right, dp(18));
+            bottomWrap.setPadding(dp(16) + bars.left, dp(22), dp(16) + bars.right, dp(18) + bars.bottom);
+            return insets;
+        });
+
+        Runnable refreshDim = () -> {
+            android.graphics.Bitmap bmp = extractBitmap(image.getDrawable());
+            if (bmp != null && bmp.getWidth() > 0 && bmp.getHeight() > 0) {
+                dimView.setText(bmp.getWidth() + " × " + bmp.getHeight());
+            } else {
+                dimView.setText("高清预览");
+            }
+        };
+        refreshDim.run();
+        image.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or2, ob) -> refreshDim.run());
+        if (large != null) {
+            large.into(image);
+        } else if (artwork != null && coverUrl != null && !coverUrl.trim().isEmpty()) {
+            artwork.load(image, coverUrl, 1280, cleanTitle);
+        }
+        // Poll once briefly after async HD cover lands to update resolution badge
+        image.postDelayed(refreshDim, 350);
+        image.postDelayed(refreshDim, 1200);
+
         float[] zoom = {1f};
+        boolean[] hudVisible = {true};
+        Runnable toggleHud = () -> {
+            hudVisible[0] = !hudVisible[0];
+            float alpha = hudVisible[0] ? 1f : 0f;
+            topBar.animate().alpha(alpha).setDuration(150).start();
+            bottomWrap.animate().alpha(alpha).setDuration(150).start();
+            topBar.setVisibility(hudVisible[0] ? View.VISIBLE : View.INVISIBLE);
+            bottomWrap.setVisibility(hudVisible[0] ? View.VISIBLE : View.INVISIBLE);
+        };
+
         android.view.ScaleGestureDetector pinch = new android.view.ScaleGestureDetector(this,
                 new android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
                     @Override public boolean onScale(android.view.ScaleGestureDetector detector) {
@@ -158,7 +302,11 @@ abstract class UiKit extends ComponentActivity {
         android.view.GestureDetector taps = new android.view.GestureDetector(this,
                 new android.view.GestureDetector.SimpleOnGestureListener() {
                     @Override public boolean onSingleTapConfirmed(android.view.MotionEvent event) {
-                        dialog.dismiss();
+                        if (zoom[0] > 1.05f) {
+                            toggleHud.run();
+                        } else {
+                            dialog.dismiss();
+                        }
                         return true;
                     }
 
@@ -167,6 +315,10 @@ abstract class UiKit extends ComponentActivity {
                         image.animate().scaleX(zoom[0]).scaleY(zoom[0]).translationX(0).translationY(0)
                                 .setDuration(180).start();
                         return true;
+                    }
+
+                    @Override public void onLongPress(android.view.MotionEvent event) {
+                        triggerSave.run();
                     }
 
                     @Override public boolean onScroll(android.view.MotionEvent start, android.view.MotionEvent now,
@@ -179,13 +331,123 @@ abstract class UiKit extends ComponentActivity {
                         return true;
                     }
                 });
-        frame.setOnTouchListener((view, event) -> {
+        imageLayer.setOnTouchListener((view, event) -> {
             pinch.onTouchEvent(event);
             taps.onTouchEvent(event);
             return true;
         });
-        dialog.setContentView(frame);
+        dialog.setContentView(root);
         dialog.show();
+    }
+
+    private GradientDrawable pillSurface(int fill, int stroke, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private static android.graphics.Bitmap extractBitmap(android.graphics.drawable.Drawable drawable) {
+        if (drawable instanceof android.graphics.drawable.BitmapDrawable) {
+            android.graphics.Bitmap b = ((android.graphics.drawable.BitmapDrawable) drawable).getBitmap();
+            if (b != null && !b.isRecycled()) return b;
+        }
+        return null;
+    }
+
+    static String sanitizeCoverFileName(String title) {
+        String base = title == null ? "" : title.trim()
+                .replaceAll("[\\\\/:*?\"<>|\\r\\n\\t]+", "_")
+                .replaceAll("\\s+", " ");
+        if (base.length() > 48) base = base.substring(0, 48).trim();
+        if (base.isEmpty()) base = "ListeningRoom_Cover";
+        return base;
+    }
+
+    private String saveCoverToGallery(byte[] rawBytes, android.graphics.Bitmap fallbackBitmap, String title) {
+        byte[] data = rawBytes;
+        String mime = "image/jpeg";
+        String ext = ".jpg";
+        if (data != null && data.length >= 12) {
+            if (data[0] == (byte) 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47) {
+                mime = "image/png";
+                ext = ".png";
+            } else if (data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+                    && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+                mime = "image/webp";
+                ext = ".webp";
+            }
+        } else if (fallbackBitmap != null && !fallbackBitmap.isRecycled()) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            boolean alpha = fallbackBitmap.hasAlpha();
+            if (!fallbackBitmap.compress(alpha ? android.graphics.Bitmap.CompressFormat.PNG
+                    : android.graphics.Bitmap.CompressFormat.JPEG, 95, out)) {
+                return null;
+            }
+            data = out.toByteArray();
+            if (alpha) {
+                mime = "image/png";
+                ext = ".png";
+            }
+        }
+        if (data == null || data.length < 128) return null;
+
+        android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length, bounds);
+        String dimSuffix = bounds.outWidth > 0 && bounds.outHeight > 0
+                ? " (" + bounds.outWidth + "×" + bounds.outHeight + ")" : "";
+
+        String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new java.util.Date());
+        String fileName = sanitizeCoverFileName(title) + "_" + stamp + ext;
+
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName);
+            values.put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime);
+            values.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_PICTURES + "/ListeningRoom");
+            values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 1);
+            android.net.Uri uri = getContentResolver().insert(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) return null;
+            try (java.io.OutputStream os = getContentResolver().openOutputStream(uri)) {
+                if (os == null) {
+                    getContentResolver().delete(uri, null, null);
+                    return null;
+                }
+                os.write(data);
+                os.flush();
+            } catch (Exception e) {
+                getContentResolver().delete(uri, null, null);
+                return null;
+            }
+            values.clear();
+            values.put(android.provider.MediaStore.Images.Media.IS_PENDING, 0);
+            getContentResolver().update(uri, values, null, null);
+            return "相册/ListeningRoom" + dimSuffix;
+        }
+
+        java.io.File baseDir = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_PICTURES);
+        java.io.File dir = new java.io.File(baseDir, "ListeningRoom");
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            java.io.File appPics = getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES);
+            if (appPics == null) return null;
+            dir = new java.io.File(appPics, "ListeningRoom");
+            if (!dir.isDirectory() && !dir.mkdirs()) return null;
+        }
+        java.io.File target = new java.io.File(dir, fileName);
+        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(target)) {
+            fos.write(data);
+            fos.flush();
+        } catch (Exception e) {
+            return null;
+        }
+        android.media.MediaScannerConnection.scanFile(
+                this, new String[] {target.getAbsolutePath()}, new String[] {mime}, null);
+        return target.getName() + dimSuffix;
     }
 
     Button pillBtn(String label, String icon, Runnable choose) {
@@ -279,7 +541,7 @@ abstract class UiKit extends ComponentActivity {
         LinearLayout entry = row();
         entry.setGravity(Gravity.CENTER_VERTICAL);
         entry.setMinimumHeight(dp(56));
-        entry.setPadding(dp(8), dp(4), dp(4), dp(4));
+        entry.setPadding(dp(8), dp(7), dp(4), dp(7));
         entry.setBackground(ListeningRoomColors.isLight() ? shapeWithStroke(SURFACE, BORDER, 1, 10) : shape(SURFACE, 10));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.bottomMargin = dp(4);
@@ -289,12 +551,13 @@ abstract class UiKit extends ComponentActivity {
         entry.addView(image);
         LinearLayout info = column();
         info.setPadding(dp(10), 0, dp(4), 0);
-        info.addView(single(title, 14, INK, true));
-        info.addView(single(detail, 12, MUTED, false));
+        info.addView(lines(title, 14, INK, true, 2));
+        if (detail != null && !detail.isEmpty()) info.addView(lines(detail, 12, MUTED, false, 2));
         entry.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         // The whole row is the target, so the gaps respond and the press shows on the row.
         entry.setFocusable(true);
         entry.setOnClickListener(v -> choose.run());
+        longPressToInspect(entry, "完整名称", () -> title, () -> detail);
         return entry;
     }
 
@@ -312,6 +575,42 @@ abstract class UiKit extends ComponentActivity {
         label.setSingleLine();
         label.setEllipsize(TextUtils.TruncateAt.END);
         return label;
+    }
+
+    TextView lines(String value, int size, int color, boolean strong, int maxLines) {
+        TextView label = text(value, size, color, strong);
+        label.setMaxLines(Math.max(1, maxLines));
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        if (maxLines > 1) label.setLineSpacing(dp(1), 1.05f);
+        return label;
+    }
+
+    TextView marquee(String value, int size, int color, boolean strong) {
+        TextView label = text(value, size, color, strong);
+        label.setSingleLine(true);
+        label.setEllipsize(TextUtils.TruncateAt.MARQUEE);
+        label.setMarqueeRepeatLimit(-1);
+        label.setHorizontallyScrolling(true);
+        label.setSelected(true);
+        return label;
+    }
+
+    static boolean isTextTruncated(TextView view) {
+        if (view == null) return false;
+        android.text.Layout layout = view.getLayout();
+        if (layout == null) return false;
+        int count = layout.getLineCount();
+        return count > 0 && layout.getEllipsisCount(count - 1) > 0;
+    }
+
+    void tapToExpand(TextView view, int collapsedLines) {
+        view.setOnClickListener(v -> {
+            boolean expanded = view.getMaxLines() == Integer.MAX_VALUE;
+            if (!expanded && !isTextTruncated(view)) return;
+            boolean next = !expanded;
+            view.setMaxLines(next ? Integer.MAX_VALUE : collapsedLines);
+            view.setEllipsize(next ? null : TextUtils.TruncateAt.END);
+        });
     }
 
     TextView text(String value, int size, int color, boolean strong) {
@@ -476,13 +775,59 @@ abstract class UiKit extends ComponentActivity {
         toast("已复制" + label + "：" + text);
     }
 
+    void showFullTextDialog(String label, String primary, String secondary) {
+        String titleText = primary == null ? "" : primary.trim();
+        if (titleText.isEmpty()) return;
+        String subText = secondary == null ? "" : secondary.trim();
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        LinearLayout body = column();
+        body.setPadding(dp(22), dp(14), dp(22), dp(8));
+        TextView main = text(titleText, 16, INK, true);
+        main.setLineSpacing(dp(2), 1.15f);
+        main.setTextIsSelectable(true);
+        body.addView(main);
+        if (!subText.isEmpty() && !subText.equals(titleText)) {
+            TextView sub = text(subText, 13, MUTED, false);
+            sub.setPadding(0, dp(10), 0, 0);
+            sub.setLineSpacing(dp(2), 1.12f);
+            sub.setTextIsSelectable(true);
+            body.addView(sub);
+        }
+        scroll.addView(body);
+        String heading = (label == null || label.trim().isEmpty()) ? "完整名称" : label.trim();
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(heading)
+                .setView(scroll)
+                .setPositiveButton("复制", (d, w) -> copyText(heading, titleText))
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    void longPressToInspect(View view, String label, java.util.function.Supplier<String> primary,
+            java.util.function.Supplier<String> secondary) {
+        view.setLongClickable(true);
+        view.setOnLongClickListener(v -> {
+            String main = primary == null ? "" : primary.get();
+            if (main == null || main.trim().isEmpty()) return false;
+            String sub = secondary == null ? "" : secondary.get();
+            v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+            showFullTextDialog(label, main, sub);
+            return true;
+        });
+    }
+
     void longPressToCopy(View view, String label, java.util.function.Supplier<String> value) {
         view.setLongClickable(true);
         view.setOnLongClickListener(v -> {
             String text = value.get();
             if (text == null || text.trim().isEmpty()) return false;
             v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
-            copyText(label, text);
+            boolean truncated = view instanceof TextView && isTextTruncated((TextView) view);
+            if (truncated || text.trim().length() > 16) {
+                showFullTextDialog(label, text, null);
+            } else {
+                copyText(label, text);
+            }
             return true;
         });
     }

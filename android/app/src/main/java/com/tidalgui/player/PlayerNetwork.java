@@ -27,7 +27,9 @@ public final class PlayerNetwork extends Application {
     static final String SCOPE_LYRICS = "lyrics";
     static final String SCOPE_OTHER = "other";
 
-    private static final String RELAY_HOST = extractHost(PlayerAccount.ORIGIN);
+    private static volatile String RELAY_HOST = extractHost(ServerProfiles.origin());
+
+    static void serverChanged() { RELAY_HOST = extractHost(ServerProfiles.origin()); }
 
     private static volatile Proxy configuredProxy;
     private static volatile boolean scopeTidal = true;
@@ -39,6 +41,8 @@ public final class PlayerNetwork extends Application {
 
     @Override public void onCreate() {
         super.onCreate();
+        ServerProfiles.init(this);
+        RELAY_HOST = extractHost(ServerProfiles.origin());
         configuredProxy = enabled(this) ? parse(endpoint(this)) : null;
         scopeTidal = scopeEnabled(this, SCOPE_TIDAL);
         scopeQobuz = scopeEnabled(this, SCOPE_QOBUZ);

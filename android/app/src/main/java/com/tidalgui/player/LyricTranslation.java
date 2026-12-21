@@ -211,18 +211,29 @@ final class LyricTranslation {
         Map<String, String> out = new HashMap<>();
         NeteaseClient netease = playback.netease();
         if (netease == null || wanted.isEmpty()) return out;
-        String title = DownloadTasks.fileTitle(track.title);
-        String mine = LyricsFill.simplified(DownloadTasks.nameKey(title, track.artist));
+        String origTitle = DownloadTasks.fileTitle(track.origTitle());
+        String origArtist = track.origArtist();
+        List<String> keys = new ArrayList<>();
+        String origKey = LyricsFill.simplified(DownloadTasks.nameKey(origTitle, origArtist));
+        if (origKey != null) keys.add(origKey);
+        String dispKey = LyricsFill.simplified(DownloadTasks.nameKey(DownloadTasks.fileTitle(track.title), track.artist));
+        if (dispKey != null && !keys.contains(dispKey)) keys.add(dispKey);
         long length = DownloadTasks.length(track);
         long id = 0;
         if (track.isNetease()) {
             id = track.id;
         } else {
             int checked = 0;
-            for (TidalClient.Track result : netease.search((title + " " + track.artist).trim(), 0)) {
+            for (TidalClient.Track result : netease.search((origTitle + " " + origArtist).trim(), 0)) {
                 if (checked++ >= 8) break;
                 boolean named = false;
-                for (String found : DownloadTasks.nameKeys(result)) named |= mine != null && mine.equals(LyricsFill.simplified(found));
+                for (String found : DownloadTasks.nameKeys(result)) {
+                    String sf = LyricsFill.simplified(found);
+                    if (sf != null && keys.contains(sf)) {
+                        named = true;
+                        break;
+                    }
+                }
                 if (named && DownloadTasks.sameLength(length, DownloadTasks.length(result))) {
                     id = result.id;
                     break;

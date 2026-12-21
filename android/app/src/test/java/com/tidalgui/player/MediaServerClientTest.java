@@ -38,4 +38,10 @@ public class MediaServerClientTest {
         assertEquals("http://5ifly.art:5244/dav/baidu/test.flac",
                 MediaServerClient.appendQualityParam("http://5ifly.art:5244/dav/baidu/test.flac", 3));
     }
+
+    @org.junit.Test public void foregroundRefreshChecksFreshProcessAndCoalescesRapidReturns() {
+        org.junit.Assert.assertTrue(MediaServerClient.shouldRefreshLibrary(100L, -1L));
+        org.junit.Assert.assertFalse(MediaServerClient.shouldRefreshLibrary(5099L, 100L));
+        org.junit.Assert.assertTrue(MediaServerClient.shouldRefreshLibrary(5100L, 100L));
+    }
 }

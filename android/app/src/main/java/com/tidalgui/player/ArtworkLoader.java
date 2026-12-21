@@ -18,21 +18,22 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
-import java.util.List;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicInteger;
 
 final class ArtworkLoader {
-    private static final long DISK_LIMIT = 48 * 1024 * 1024;
+    private final ExecutorService maintenance = Executors.newSingleThreadExecutor();
+    private ArtworkBudget budget;
+    private volatile int limitMb;
     private static final long MISSING_RETRY_MS = 5 * 60 * 1000;
     private static final long TOUCH_INTERVAL_MS = 60 * 60 * 1000;
     private final Context context;
-    private final File thumbnails;
-    private final ExecutorService localRows = Executors.newFixedThreadPool(3, task -> {
+
+    private static final long HEAP = Runtime.getRuntime().maxMemory();
+    private final ExecutorService localRows = Executors.newFixedThreadPool(HEAP <= (128L << 20) ? 1 : 2, task -> {
         Thread thread = new Thread(task, "artwork-local-grid");
         thread.setPriority(Thread.NORM_PRIORITY - 1);
         return thread;
@@ -42,24 +43,146 @@ final class ArtworkLoader {
         thread.setPriority(Thread.NORM_PRIORITY - 1);
         return thread;
     });
-    private final ExecutorService network = Executors.newFixedThreadPool(6);
+    private static java.util.concurrent.ThreadFactory background() {
+        java.util.concurrent.ThreadFactory owner = ServerProfiles.workers();
+        return command -> {
+            Thread worker = owner.newThread(command);
+            worker.setPriority(Thread.NORM_PRIORITY - 1);
+            return worker;
+        };
+    }
+    private final ExecutorService disk = Executors.newFixedThreadPool(2, background());
+    private final ExecutorService network = Executors.newFixedThreadPool(HEAP <= (128L << 20) ? 2 : 4, background());
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final AtomicInteger diskWrites = new AtomicInteger();
-    private final Map<String, List<ImageView>> pending = new HashMap<>();
+    private static final class Targets extends HashSet<ImageView> {
+        volatile boolean cancelled;
+        volatile okhttp3.Call request;
+
+        void cancel() {
+            cancelled = true;
+            if (request != null) request.cancel();
+            clear();
+        }
+    }
+    private final Map<String, Targets> pending = new HashMap<>();
     private final LruCache<String, Long> missing = new LruCache<>(1024);
     /** Name used to draw the generated cover when an image has no artwork. */
     private final java.util.WeakHashMap<ImageView, String> seeds = new java.util.WeakHashMap<>();
-    private final LruCache<String, Bitmap> cache = new LruCache<String, Bitmap>(24 * 1024 * 1024) {
+    private final LruCache<String, Bitmap> cache = new LruCache<String, Bitmap>(ArtworkBudget.memoryBytes(HEAP)) {
         @Override protected int sizeOf(String key, Bitmap bitmap) { return bitmap.getByteCount(); }
     };
 
     ArtworkLoader(Context context) {
         this.context = context.getApplicationContext();
-        thumbnails = new File(context.getCacheDir(), "local-artwork-v1");
+        maintenance.execute(() -> budget = new ArtworkBudget(StorageLocations.get(this.context, StorageLocations.ART).dirs));
+        limitMb = context.getSharedPreferences("artwork", Context.MODE_PRIVATE)
+                .getInt("limit_mb", ArtworkBudget.DEFAULT_MB);
+    }
+
+    void refreshStorage() {
+        maintenance.execute(() -> {
+            budget = new ArtworkBudget(StorageLocations.get(context, StorageLocations.ART).dirs);
+            budget.trim(limitMb);
+        });
+    }
+
+    int limitMb() { return limitMb; }
+
+    void setLimitMb(int mb) {
+        if (mb == limitMb) return;
+        limitMb = mb;
+        context.getSharedPreferences("artwork", Context.MODE_PRIVATE).edit().putInt("limit_mb", mb).apply();
+        maintenance.execute(() -> budget.trim(limitMb));
     }
 
     void load(ImageView image, String cover, int size) {
-        load(image, TidalClient.artwork(cover, size), size, "");
+        if (cover == null) cover = "";
+        int tier = ArtworkBudget.tier(size);
+        Uri uri = size >= 1000 ? highResCoverUri(cover) : TidalClient.artwork(cover, tier);
+        load(image, uri, tier, "", false, size == tier ? uri : TidalClient.artwork(cover, size), size);
+    }
+
+    static String highResCoverUrl(String cover) {
+        if (cover == null) return "";
+        String trimmed = cover.trim();
+        if (trimmed.isEmpty()) return "";
+        if (trimmed.matches("[0-9a-fA-F-]{36}")) {
+            return "https://resources.tidal.com/images/" + trimmed.replace('-', '/') + "/1280x1280.jpg";
+        }
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            if (trimmed.contains("/api/artwork/") || trimmed.contains("/artwork/m/")) {
+                if (!trimmed.contains("raw=1")) {
+                    return trimmed + (trimmed.contains("?") ? "&raw=1" : "?raw=1");
+                }
+                return trimmed;
+            }
+            if (trimmed.contains("126.net") || trimmed.contains("music.163.com")) {
+                int q = trimmed.indexOf('?');
+                return q > 0 ? trimmed.substring(0, q) : trimmed;
+            }
+            if (trimmed.contains("static.qobuz.com")) {
+                return trimmed.replaceAll("_(?:230|300|600)\\.jpg$", "_max.jpg");
+            }
+            if (trimmed.contains("resources.tidal.com/images/")) {
+                return trimmed.replaceAll("/\\d+x\\d+\\.jpg$", "/1280x1280.jpg");
+            }
+            return trimmed;
+        }
+        Uri fallback = TidalClient.artwork(trimmed, 1280);
+        return fallback == null ? "" : fallback.toString();
+    }
+
+    private static Uri highResCoverUri(String cover) {
+        String url = highResCoverUrl(cover);
+        return url.isEmpty() ? null : Uri.parse(url);
+    }
+
+    /**
+     * Fetches the highest-resolution original cover bytes available for saving to gallery.
+     * Must be called off the main thread.
+     */
+    byte[] fetchOriginalCoverBytes(TidalClient.Track track, String explicitCoverUrl) {
+        if (track != null && track.isLocal() && track.localUri != null) {
+            byte[] sidecar = siblingCoverBytes(context, track.localUri);
+            if (sidecar != null && sidecar.length >= 128) return sidecar;
+            byte[] dsd = dsdPicture(context, track.localUri);
+            if (dsd != null && dsd.length >= 128) return dsd;
+            android.media.MediaMetadataRetriever reader = new android.media.MediaMetadataRetriever();
+            try {
+                reader.setDataSource(context, track.localUri);
+                byte[] embedded = reader.getEmbeddedPicture();
+                if (embedded != null && embedded.length >= 128 && embedded.length <= 20 * 1024 * 1024) {
+                    return embedded;
+                }
+            } catch (Exception ignored) {
+            } finally {
+                try { reader.release(); } catch (Exception ignored) {}
+            }
+        }
+        String rawSource = (explicitCoverUrl != null && !explicitCoverUrl.trim().isEmpty())
+                ? explicitCoverUrl.trim()
+                : (track != null ? track.cover : "");
+        String urlStr = highResCoverUrl(rawSource);
+        if (urlStr.isEmpty() || PureLocal.on()) return null;
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) PlayerNetwork.open(new URL(urlStr));
+            String mediaAuth = MediaServerClient.authHeaderForUrl(context, urlStr);
+            if (mediaAuth != null && !mediaAuth.isEmpty()) {
+                connection.setRequestProperty("Authorization", mediaAuth);
+            }
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(15000);
+            if (connection.getResponseCode() >= 400) return null;
+            try (InputStream input = connection.getInputStream()) {
+                byte[] data = readLimited(input, 20 * 1024 * 1024);
+                return data != null && data.length >= 128 ? data : null;
+            }
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
     }
 
     /** Like {@link #load(ImageView, String, int)}, with {@code name} for the generated fallback. */
@@ -90,7 +213,8 @@ final class ArtworkLoader {
         if (track != null && track.isLocal()) {
             String revision = track.payload.optLong("scan_modified") + ":" + track.payload.optLong("scan_size");
             String cacheId = localCacheId(track);
-            load(image, track.localUri, size, cacheId == null ? revision : cacheId, cacheId != null);
+            load(image, track.localUri, ArtworkBudget.tier(size), cacheId == null ? revision : cacheId,
+                    cacheId != null, track.localUri, size);
         } else {
             load(image, track == null ? "" : track.cover, size);
         }
@@ -108,53 +232,207 @@ final class ArtworkLoader {
         return "album:" + raw.substring(0, slash) + "\n" + track.album;
     }
 
-    private void load(ImageView image, Uri uri, int size, String revision) {
-        load(image, uri, size, revision, false);
+    /** Keep the view only as a weak key, including while a list page is detached. */
+    private static final class Binding {
+        final Uri uri;
+        final int size;
+        final String key, previous, larger;
+        boolean loaded, diskMiss;
+
+        Binding(Uri uri, int size, String revision, boolean custom, Uri legacy, int requested) {
+            this.uri = uri;
+            this.size = size;
+            key = key(uri, size, revision, custom);
+            previous = requested == size || legacy == null ? null : key(legacy, requested, revision, custom);
+            larger = size > 320 ? null : key(uri, size * 2, revision, custom);
+        }
+
+        private static String key(Uri uri, int size, String revision, boolean custom) {
+            return custom ? revision + "\n" + size : uri + "\n" + size + "\n" + revision;
+        }
     }
 
-    private void load(ImageView image, Uri uri, int size, String revisionOrKey, boolean customKey) {
-        if (uri == null) {
-            if (!"".equals(image.getTag())) {
-                image.setTag("");
-                fallback(image);
+    private final Map<ImageView, Binding> bindings = new java.util.WeakHashMap<>();
+    private final ArtworkViewport viewport = new ArtworkViewport(main, this);
+    private boolean active = true;
+    private volatile boolean closed;
+
+    void setViewport(android.view.ViewGroup list) { viewport.setRoot(list); }
+
+    void setActive(boolean enabled) {
+        if (active == enabled || closed) return;
+        active = enabled;
+        viewport.active(enabled);
+        if (enabled) {
+            for (ImageView image : new ArrayList<>(bindings.keySet())) {
+                if (image != null && image.isAttachedToWindow()) attached(image);
             }
-            return;
+        } else {
+            cancelPending();
+            cache.trimToSize(cache.maxSize() / 2);
         }
-        String key = customKey ? (revisionOrKey + "\n" + size) : (uri + "\n" + size + "\n" + revisionOrKey);
-        if (key.equals(image.getTag())) return;
+    }
+
+    void trimMemory(int level) {
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+                || level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) cache.evictAll();
+        else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            cache.trimToSize(cache.maxSize() / 2);
+    }
+
+    private final android.view.View.OnAttachStateChangeListener attachment =
+            new android.view.View.OnAttachStateChangeListener() {
+        @Override public void onViewDetachedFromWindow(android.view.View view) {
+            ImageView image = (ImageView) view;
+            viewport.forget(image);
+            leaveRow(image);
+        }
+        @Override public void onViewAttachedToWindow(android.view.View view) {
+            attached((ImageView) view);
+        }
+    };
+
+    private void attached(ImageView image) {
+        if (!active || closed) return;
+        if (!row(image) || !viewport.defer(image)) request(image);
+    }
+
+    boolean row(ImageView image) {
+        Binding binding = bindings.get(image);
+        return binding != null && binding.size <= 320;
+    }
+
+    void leaveRow(ImageView image) {
+        Binding binding = bindings.get(image);
+        if (binding == null) return;
+        cancelRow(image);
+        // ScrollView retains earlier children. Let the bounded LRU own their bitmaps.
+        if (binding.loaded && binding.size <= 320 && binding.key.equals(image.getTag())) {
+            binding.loaded = false;
+            fallback(image);
+        }
+    }
+
+    void cancelRow(ImageView image) {
+        Binding binding = bindings.get(image);
+        if (binding == null) return;
+        Targets batch = pending.get(binding.key);
+        if (batch != null && batch.remove(image) && batch.isEmpty()) {
+            batch.cancel();
+            pending.remove(binding.key);
+        }
+    }
+
+    private void cancelPending() {
+        for (Targets batch : pending.values()) batch.cancel();
+        pending.clear();
+    }
+
+    private void load(ImageView image, Uri uri, int size, String revision, boolean custom, Uri legacy, int requested) {
+        if (closed) return;
+        Binding binding = uri == null ? null : new Binding(uri, size, revision, custom, legacy, requested);
+        String key = binding == null ? "" : binding.key;
+        Object old = image.getTag();
+        if (key.equals(old)) return;
+        cancelRow(image);
+        viewport.forget(image);
+        if (bindings.remove(image) != null) image.removeOnAttachStateChangeListener(attachment);
         image.setTag(key);
+        // Only the zoom dialog starts with a supplied thumbnail and no prior request.
+        if (!(old == null && size >= 1000 && image.getDrawable() instanceof android.graphics.drawable.BitmapDrawable))
+            fallback(image);
+        if (binding == null) return;
+        bindings.put(image, binding);
+        image.addOnAttachStateChangeListener(attachment);
+        if (image.isAttachedToWindow()) attached(image);
+    }
+
+    void request(ImageView image) {
+        Binding binding = bindings.get(image);
+        if (!active || closed || binding == null || binding.loaded || !binding.key.equals(image.getTag())) return;
+        String key = binding.key;
         Bitmap existing = cache.get(key);
         if (existing != null) {
+            binding.loaded = true;
             image.setImageBitmap(existing);
             return;
         }
-        fallback(image);
+        if (binding.diskMiss && PureLocal.on()) return;
         Long retryAfter = missing.get(key);
         if (retryAfter != null && retryAfter > SystemClock.elapsedRealtime()) return;
-        List<ImageView> waiting = pending.get(key);
+        Targets waiting = pending.get(key);
         if (waiting != null) {
             waiting.add(image);
             return;
         }
-        waiting = new ArrayList<>();
-        waiting.add(image);
-        pending.put(key, waiting);
+        Targets batch = new Targets();
+        batch.add(image);
+        pending.put(key, batch);
+        Uri uri = binding.uri;
+        int size = binding.size;
         boolean local = "content".equals(uri.getScheme());
-        ExecutorService executor = local ? (size <= 320 ? localRows : localDetails) : network;
-        executor.submit(() -> {
-            Bitmap bitmap = local ? localThumbnail(uri, size, key) : remoteArtwork(uri, size, key);
+        // Cache hits must never queue behind slow HTTP or local tag reads.
+        disk.submit(() -> {
+            if (batch.cancelled) return;
+            File file = thumbnailFile(key);
+            Bitmap saved = readRemoteThumbnail(file, size);
+            if (saved == null && binding.previous != null)
+                saved = readRemoteThumbnail(thumbnailFile(binding.previous), size);
+            if (saved == null && binding.larger != null && !batch.cancelled)
+                saved = readLargerThumbnail(binding.larger, size);
+            if (saved != null) {
+                deliver(key, batch, saved);
+                return;
+            }
             main.post(() -> {
-                List<ImageView> targets = pending.remove(key);
-                if (targets == null) return;
-                if (bitmap == null) {
-                    missing.put(key, SystemClock.elapsedRealtime() + MISSING_RETRY_MS);
-                    return;
-                }
-                cache.put(key, bitmap);
-                for (ImageView target : targets) {
-                    if (key.equals(target.getTag())) target.setImageBitmap(bitmap);
+                if (pending.get(key) != batch || closed) return;
+                if (local) {
+                    (size <= 320 ? localRows : localDetails).submit(() -> {
+                        if (!batch.cancelled) deliver(key, batch, localThumbnail(uri, size, key, file));
+                    });
+                } else if (PureLocal.on()) {
+                    pending.remove(key);
+                    for (ImageView target : batch) {
+                        Binding row = bindings.get(target);
+                        if (row != null) row.diskMiss = true;
+                    }
+                } else {
+                    network.submit(() -> {
+                        if (!batch.cancelled) deliver(key, batch, remoteArtwork(uri, size, file, batch));
+                    });
                 }
             });
+        });
+    }
+
+    private Bitmap readLargerThumbnail(String key, int size) {
+        Bitmap cached = cache.get(key);
+        if (cached != null) return scale(cached, size);
+        File file = thumbnailFile(key);
+        if (file == null || !file.isFile() || file.length() <= 0) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 2;
+        options.inPreferredConfig = Bitmap.Config.RGB_565;
+        return BitmapFactory.decodeFile(file.getPath(), options);
+    }
+
+    private void deliver(String key, Targets batch, Bitmap bitmap) {
+        if (batch.cancelled || closed) return;
+        main.post(() -> {
+            if (pending.get(key) != batch || closed) return;
+            pending.remove(key);
+            if (bitmap == null) {
+                missing.put(key, SystemClock.elapsedRealtime() + MISSING_RETRY_MS);
+                return;
+            }
+            cache.put(key, bitmap);
+            for (ImageView target : batch) {
+                Binding binding = bindings.get(target);
+                if (binding != null && binding.key.equals(key) && key.equals(target.getTag())) {
+                    binding.loaded = true;
+                    target.setImageBitmap(bitmap);
+                }
+            }
         });
     }
 
@@ -170,19 +448,9 @@ final class ArtworkLoader {
         }
     }
 
-    private Bitmap localThumbnail(Uri uri, int size, String key) {
-        File file = thumbnailFile(key);
-        if (file != null && file.isFile()) {
-            long now = System.currentTimeMillis();
-            if (file.length() == 0 && now - file.lastModified() < MISSING_RETRY_MS) return null;
-            BitmapFactory.Options opts = new BitmapFactory.Options();
-            if (size <= 320) opts.inPreferredConfig = Bitmap.Config.RGB_565;
-            Bitmap saved = BitmapFactory.decodeFile(file.getPath(), opts);
-            if (saved != null) {
-                if (now - file.lastModified() > TOUCH_INTERVAL_MS) file.setLastModified(now);
-                return saved;
-            }
-        }
+    private Bitmap localThumbnail(Uri uri, int size, String key, File file) {
+        if (file != null && file.isFile() && file.length() == 0
+                && System.currentTimeMillis() - file.lastModified() < MISSING_RETRY_MS) return null;
         if (key.startsWith("album:")) {
             byte[] sidecar = siblingCoverBytes(context, uri);
             if (sidecar != null) {
@@ -294,20 +562,29 @@ final class ArtworkLoader {
         if (size <= 320) options.inPreferredConfig = Bitmap.Config.RGB_565;
         Bitmap bitmap = BitmapFactory.decodeByteArray(cover, 0, cover.length, options);
         if (bitmap == null) return null;
-        int edge = Math.max(bitmap.getWidth(), bitmap.getHeight());
-        if (edge <= size) return bitmap;
-        Bitmap scaled = Bitmap.createScaledBitmap(bitmap,
-                Math.max(1, bitmap.getWidth() * size / edge),
-                Math.max(1, bitmap.getHeight() * size / edge), true);
+        Bitmap scaled = scale(bitmap, size);
         if (scaled != bitmap) bitmap.recycle();
         return scaled;
+    }
+
+    private static Bitmap scale(Bitmap bitmap, int size) {
+        int edge = Math.max(bitmap.getWidth(), bitmap.getHeight());
+        if (edge <= size) return bitmap;
+        return Bitmap.createScaledBitmap(bitmap, Math.max(1, bitmap.getWidth() * size / edge),
+                Math.max(1, bitmap.getHeight() * size / edge), true);
     }
 
     private File thumbnailFile(String key) {
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));
-            return new File(thumbnails, android.util.Base64.encodeToString(digest,
-                    android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING) + ".art");
+            String name = android.util.Base64.encodeToString(digest,
+                    android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING) + ".art";
+            StorageLocations locations = StorageLocations.get(context, StorageLocations.ART);
+            for (File dir : locations.dirs) {
+                File existing = new File(dir, name);
+                if (existing.isFile()) return existing;
+            }
+            return new File(locations.target, name);
         } catch (java.security.NoSuchAlgorithmException ignored) {
             return null;
         }
@@ -316,13 +593,16 @@ final class ArtworkLoader {
     private void saveThumbnail(File file, Bitmap bitmap) {
         File temporary = null;
         try {
+            File thumbnails = file.getParentFile();
             if (!thumbnails.isDirectory() && !thumbnails.mkdirs() && !thumbnails.isDirectory()) return;
             temporary = File.createTempFile("artwork-", ".tmp", thumbnails);
             try (FileOutputStream output = new FileOutputStream(temporary)) {
                 if (bitmap != null && !bitmap.compress(bitmap.hasAlpha() ? Bitmap.CompressFormat.PNG
                         : Bitmap.CompressFormat.JPEG, 86, output)) return;
             }
-            if (temporary.renameTo(file) && diskWrites.getAndIncrement() % 32 == 0) trimThumbnails();
+            boolean created = !file.exists();
+            long added = temporary.length() - file.length();
+            if (temporary.renameTo(file)) maintenance.execute(() -> budget.written(added, created, limitMb));
         } catch (Exception ignored) {
             // Disk caching is optional when storage is unavailable.
         } finally {
@@ -330,36 +610,48 @@ final class ArtworkLoader {
         }
     }
 
-    private synchronized void trimThumbnails() {
-        File[] files = thumbnails.listFiles((directory, name) -> name.endsWith(".art"));
-        if (files == null) return;
-        long size = 0;
-        for (File file : files) size += file.length();
-        if (size <= DISK_LIMIT && files.length <= 2400) return;
-        Arrays.sort(files, (left, right) -> Long.compare(left.lastModified(), right.lastModified()));
-        int count = files.length;
-        for (File file : files) {
-            if (size <= DISK_LIMIT && count <= 2400) break;
-            long length = file.length();
-            if (file.delete()) {
-                size -= length;
-                count--;
-            }
-        }
-    }
-
-    private Bitmap remoteArtwork(Uri uri, int size, String key) {
-        File cachedFile = thumbnailFile(key);
+    private Bitmap readRemoteThumbnail(File cachedFile, int size) {
         if (cachedFile != null && cachedFile.isFile() && cachedFile.length() > 0) {
             BitmapFactory.Options opts = new BitmapFactory.Options();
             if (size <= 320) opts.inPreferredConfig = Bitmap.Config.RGB_565;
             Bitmap saved = BitmapFactory.decodeFile(cachedFile.getPath(), opts);
-            if (saved != null) return saved;
+            if (saved != null) {
+                long now = System.currentTimeMillis();
+                if (now - cachedFile.lastModified() > TOUCH_INTERVAL_MS) cachedFile.setLastModified(now);
+                return saved;
+            }
         }
+        return null;
+    }
+
+    private static final okhttp3.OkHttpClient COVERS = MediaServerClient.HTTP.newBuilder()
+            .followRedirects(false).connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build();
+
+    static int coverWidth(int size) {
+        return size <= 160 ? 160 : size <= 320 ? 320 : size <= 640 ? 640 : 1200;
+    }
+
+    private Bitmap remoteArtwork(Uri uri, int size, File cachedFile, Targets batch) {
         if (PureLocal.on()) return null; // pure local mode: only covers already cached
         HttpURLConnection connection = null;
         try {
             String urlStr = uri.toString();
+            if (MediaServerClient.isMediaServerUrl(context,urlStr)
+                    && uri.getPath() != null && uri.getPath().startsWith("/artwork/m/")) {
+                Uri target = "1".equals(uri.getQueryParameter("raw")) ? uri :
+                        uri.buildUpon().appendQueryParameter("w",String.valueOf(coverWidth(size))).build();
+                okhttp3.Request request = new okhttp3.Request.Builder().url(target.toString()).build();
+                batch.request = COVERS.newCall(request);
+                if (batch.cancelled) return null;
+                try (okhttp3.Response response = batch.request.execute()) {
+                    if (!response.isSuccessful() || response.body() == null) return null;
+                    byte[] data = readResponse(response.body().byteStream(), response.body().contentLength(), size);
+                    Bitmap bmp = data == null || batch.cancelled ? null : thumbnail(data,Math.max(1,size));
+                    if (bmp != null && cachedFile != null) saveThumbnail(cachedFile,bmp);
+                    return bmp;
+                }
+            }
             connection = (HttpURLConnection) PlayerNetwork.open(new URL(urlStr));
             String mediaAuth = MediaServerClient.authHeaderForUrl(context, urlStr);
             if (mediaAuth != null && !mediaAuth.isEmpty()) {
@@ -368,8 +660,8 @@ final class ArtworkLoader {
             connection.setConnectTimeout(6000);
             connection.setReadTimeout(8000);
             try (InputStream input = connection.getInputStream()) {
-                byte[] data = readLimited(input, 8 * 1024 * 1024);
-                Bitmap bmp = data == null ? null : thumbnail(data, Math.max(1, size));
+                byte[] data = readResponse(input, connection.getContentLength(), size);
+                Bitmap bmp = data == null || batch.cancelled ? null : thumbnail(data, Math.max(1, size));
                 if (bmp != null && cachedFile != null) saveThumbnail(cachedFile, bmp);
                 return bmp;
             }
@@ -378,6 +670,17 @@ final class ArtworkLoader {
         } finally {
             if (connection != null) connection.disconnect();
         }
+    }
+
+    // Most cover responses advertise their size. Avoid growing and copying a
+    // ByteArrayOutputStream for each concurrent cover on a small player heap.
+    private static byte[] readResponse(InputStream input, long length, int size) throws java.io.IOException {
+        int limit = size >= 1000 ? 16 << 20 : 8 << 20;
+        if (length < 0) return readLimited(input, limit);
+        if (length == 0 || length > limit) return null;
+        byte[] data = new byte[(int) length];
+        new java.io.DataInputStream(input).readFully(data);
+        return data;
     }
 
     private static byte[] readLimited(InputStream input, int limit) throws java.io.IOException {
@@ -394,9 +697,18 @@ final class ArtworkLoader {
     }
 
     void close() {
+        closed = true;
+        active = false;
+        viewport.setRoot(null);
+        cancelPending();
+        for (ImageView image : bindings.keySet()) image.removeOnAttachStateChangeListener(attachment);
+        bindings.clear();
+        main.removeCallbacksAndMessages(null);
+        cache.evictAll();
         localRows.shutdownNow();
         localDetails.shutdownNow();
+        disk.shutdownNow();
+        maintenance.shutdown();
         network.shutdownNow();
-        pending.clear();
     }
 }

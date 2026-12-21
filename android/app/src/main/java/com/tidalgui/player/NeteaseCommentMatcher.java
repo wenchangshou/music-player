@@ -51,13 +51,13 @@ final class NeteaseCommentMatcher {
         static Target fromTrack(TidalClient.Track track) {
             if (track == null) return new Target("", "", "", "", 0, 0);
             if (track.isNetease()) {
-                return new Target(track.title, track.artist, track.album, "",
+                return new Target(track.origTitle(), track.origArtist(), track.origAlbum(), "",
                         DownloadTasks.length(track), track.id);
             }
             ClassicalMeta.NowPlayingInfo np = ClassicalMeta.nowPlayingInfo(track);
-            String cleanTitle = DownloadTasks.fileTitle(track.title);
+            String cleanTitle = DownloadTasks.fileTitle(track.origTitle());
             String composer = np.classical ? np.composer : track.payload.optString("composer", "");
-            return new Target(cleanTitle, track.artist, track.album, composer,
+            return new Target(cleanTitle, track.origArtist(), track.origAlbum(), composer,
                     DownloadTasks.length(track), 0);
         }
 
@@ -65,10 +65,13 @@ final class NeteaseCommentMatcher {
             if (obj == null) return new Target("", "", "", "", 0, 0);
             long id = obj.optLong("id");
             long neteaseId = NeteaseClient.owns(id) ? id : 0;
+            String origT = obj.optString("origTitle", obj.optString("orig_title", "")).trim();
+            String origA = obj.optString("origArtist", obj.optString("orig_artist", "")).trim();
+            String origAlb = obj.optString("origAlbum", obj.optString("orig_album", "")).trim();
             return new Target(
-                    DownloadTasks.fileTitle(obj.optString("title")),
-                    obj.optString("artist"),
-                    obj.optString("album"),
+                    DownloadTasks.fileTitle(origT.isEmpty() ? obj.optString("title") : origT),
+                    origA.isEmpty() ? obj.optString("artist") : origA,
+                    origAlb.isEmpty() ? obj.optString("album") : origAlb,
                     "",
                     Math.max(0L, obj.optLong("duration")),
                     neteaseId);

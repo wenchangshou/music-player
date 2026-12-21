@@ -45,7 +45,8 @@ final class DownloadTasks {
                 throw new QualityUnavailable("没有可保存的无损音源 · " + failure.getMessage());
             }
         }
-        return new Audio(audio.uri, audio.format, "最高可用 · " + audio.resolution, audio.dash);
+        return new Audio(audio.uri, audio.format, "最高可用 · " + audio.resolution, audio.dash,
+                audio.fallbackUri, audio.fallbackAuth);
     }
 
     private static boolean requiresLossless(int quality) {
@@ -58,7 +59,8 @@ final class DownloadTasks {
             @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
             @Override public Audio resolve(long track, int quality) throws Exception {
                 TidalClient.DownloadAudio audio = api.downloadAudio(track, PlaybackService.QUALITIES[quality]);
-                return new Audio(audio.uri, audio.extension, audio.resolution, audio.dash);
+                return new Audio(audio.uri, audio.extension, audio.resolution, audio.dash,
+                        audio.fallbackUri, audio.fallbackAuth);
             }
 
             @Override public JSONObject lyrics(long track) throws Exception {
@@ -83,7 +85,8 @@ final class DownloadTasks {
                 NeteaseClient.verifyDownloadQuality(audio, quality);
                 String resolution = NeteaseClient.levelName(audio.actualLevel);
                 if (audio.bitrate > 0) resolution += " · " + audio.bitrate / 1000 + " kbps";
-                return new Audio(audio.stream.uri, audio.format, resolution);
+                return new Audio(audio.stream.uri, audio.format, resolution, null,
+                        audio.downloadFallbackUri, audio.fallbackAuth);
             }
 
             @Override public JSONObject lyrics(long track) throws Exception {
@@ -106,7 +109,8 @@ final class DownloadTasks {
             if (quality == 3 && audio.bitDepth <= 16) {
                 throw new QualityUnavailable("这首歌在 Qobuz 上没有 Hi-Res 版本（最高 " + audio.resolution() + "）");
             }
-            return new Audio(audio.stream.uri, audio.format, "Qobuz · " + audio.resolution() + (audio.downgraded ? "（已降级）" : ""));
+            return new Audio(audio.stream.uri, audio.format, "Qobuz · " + audio.resolution() + (audio.downgraded ? "（已降级）" : ""),
+                    null, audio.downloadFallbackUri, audio.fallbackAuth);
         };
     }
 
@@ -162,15 +166,24 @@ final class DownloadTasks {
         final String format;
         final String resolution;
         final byte[] dash;
+        final Uri fallbackUri;
+        final String fallbackAuth;
+
         Audio(Uri uri, String format, String resolution) {
-            this(uri, format, resolution, null);
+            this(uri, format, resolution, null, null, null);
         }
 
         Audio(Uri uri, String format, String resolution, byte[] dash) {
+            this(uri, format, resolution, dash, null, null);
+        }
+
+        Audio(Uri uri, String format, String resolution, byte[] dash, Uri fallbackUri, String fallbackAuth) {
             this.dash = dash;
             this.uri = uri;
             this.format = format;
             this.resolution = resolution;
+            this.fallbackUri = fallbackUri;
+            this.fallbackAuth = fallbackAuth;
         }
     }
 
@@ -189,7 +202,7 @@ final class DownloadTasks {
         /** Album cover: a TIDAL image id or a NetEase image URL. */
         String cover = "";
         String resolution = "";
-        /** Server transfer stage (downloading / remuxing / tagging / uploading / resolving). */
+        /** Transfer or post-processing stage from the server. See DownloadProgress. */
         String stage = "";
         /** Server-reported real-time transfer rate in bytes/sec (0 when unavailable). */
         long speedBps;

@@ -14,9 +14,14 @@ import android.widget.TextView;
 import androidx.media3.common.util.UnstableApi;
 import org.json.JSONObject;
 import java.io.IOException;
+import static com.tidalgui.player.ListeningRoomColors.ACCENT;
 import static com.tidalgui.player.ListeningRoomColors.BG;
+import static com.tidalgui.player.ListeningRoomColors.BORDER;
+import static com.tidalgui.player.ListeningRoomColors.GOLD;
 import static com.tidalgui.player.ListeningRoomColors.INK;
 import static com.tidalgui.player.ListeningRoomColors.MUTED;
+import static com.tidalgui.player.ListeningRoomColors.RAISED;
+import static com.tidalgui.player.ListeningRoomColors.SURFACE;
 
 /** Part of {@link MainActivity}: SettingsScreens. */
 @UnstableApi
@@ -32,11 +37,16 @@ final class SettingsScreens {
 
     void tidalSettings() {
         boolean signedIn = ui.playback != null && ui.playback.client != null;
-        String status = ui.playback == null ? "播放服务正在启动" : signedIn ? "已登录" : "尚未登录";
+        boolean cloudShared = !signedIn && MediaServerClient.isCloudTidalReady(ui);
+        String status = ui.playback == null ? "播放服务正在启动"
+                : signedIn ? "本机已登录"
+                : cloudShared ? MediaServerClient.cloudTidalLabel(ui) : "尚未登录";
         String detail = ui.playback != null && !ui.playback.error.isEmpty() ? ui.playback.error
-                : signedIn ? "" : "用设备链接在 TIDAL 网页完成授权。";
+                : signedIn ? ""
+                : cloudShared ? "当前免登复用云端 TIDAL 账号；如需单独使用其他账号可在本机登录覆盖。"
+                : "用设备链接在 TIDAL 网页完成授权。";
         LinearLayout account = ui.panel("账号状态", detail.isEmpty() ? status : status + " · " + detail);
-        account.addView(ui.toolbar(ui.withIcon(ui.primary(signedIn ? "重新登录" : "设备链接登录",
+        account.addView(ui.toolbar(ui.withIcon(ui.primary(signedIn ? "重新登录" : cloudShared ? "本机单独登录" : "设备链接登录",
                 ui.loginFlow::login), "user", BG)));
         ui.section("其他方式");
         ui.content.addView(ui.menuRow("浏览器登录", "浏览器登录", ui.loginFlow::startBrowserLogin));
@@ -98,6 +108,7 @@ final class SettingsScreens {
             return;
         }
         ui.playback.setPureLocal(enabled);
+        ui.backStack.clear();
         ui.navigation.clear();
         if (enabled) {
             ui.homeSource = SearchSource.LOCAL;
@@ -142,7 +153,7 @@ final class SettingsScreens {
 
     void accountPanel() {
         android.content.SharedPreferences saved = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        String username = saved.getString("player_account", "");
+        String username = saved.getString(ServerProfiles.key("player_account"), "");
         if (username.isEmpty()) {
             LinearLayout box = ui.panel("账号", "登录账号后，系统将自动同步云端授权与多端状态。");
             box.addView(ui.toolbar(ui.withIcon(ui.primary("登录账号", this::playerAccountLogin), "user", BG)));
@@ -193,85 +204,485 @@ final class SettingsScreens {
                 .show();
     }
 
-    void settings() {
-        accountPanel();
-        pureLocalPanel();
-        themePanel();
-        directOutputPanel();
-        LinearLayout lan = ui.panel("局域网遥控", lanStatus());
-        lanRemoteControls(lan, false);
-        lan.addView(ui.menuRow("设备与连接", "管理播放器账号、配对与文件权限", () -> ui.open(Page.CONNECTIONS)));
+    // --- Modern Grouped Settings Primitives ---
 
-        String proxy = PlayerNetwork.endpoint(ui);
-        String scopeDesc = PlayerNetwork.scopeSummary(ui);
-        LinearLayout network = ui.panel("网络", PlayerNetwork.enabled(ui) && !proxy.isEmpty()
-                ? "当前生效范围：" + scopeDesc + "（其余服务及局域网直连）"
-                : "可按平台单独指定走代理或直连，例如仅 Qobuz 走代理、TIDAL 直连。");
-        android.widget.CheckBox proxyEnabled = new android.widget.CheckBox(ui);
-        proxyEnabled.setText("启用应用内代理");
-        proxyEnabled.setChecked(PlayerNetwork.enabled(ui));
-        proxyEnabled.setEnabled(!proxy.isEmpty());
-        proxyEnabled.setOnClickListener(view -> {
-            if (!PlayerNetwork.setEnabled(ui, proxyEnabled.isChecked())) {
-                proxyEnabled.setChecked(PlayerNetwork.enabled(ui));
-                ui.toast("代理设置保存失败");
-            } else {
+    private LinearLayout settingsGroup(String title) {
+        TextView header = ui.text(title, 12, MUTED, true);
+        header.setLetterSpacing(0.04f);
+        header.setPadding(ui.dp(12), ui.dp(14), ui.dp(12), ui.dp(6));
+        ui.content.addView(header);
+
+        LinearLayout card = ui.column();
+        card.setBackground(ui.shapeWithStroke(SURFACE, BORDER, 1, 14));
+        card.setClipToOutline(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = ui.dp(4);
+        ui.content.addView(card, lp);
+        return card;
+    }
+
+    private void maybeDivider(LinearLayout card) {
+        if (card.getChildCount() == 0) return;
+        View line = new View(ui);
+        line.setBackgroundColor(BORDER);
+        line.setAlpha(0.65f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, Math.max(1, ui.dp(1) / 2));
+        lp.setMarginStart(ui.dp(52));
+        lp.setMarginEnd(ui.dp(14));
+        card.addView(line, lp);
+    }
+
+    private android.widget.FrameLayout iconBadge(String icon, int tint) {
+        android.widget.FrameLayout badge = new android.widget.FrameLayout(ui);
+        badge.setBackground(ui.shape(RAISED, 8));
+        android.widget.ImageView iv = new android.widget.ImageView(ui);
+        iv.setImageDrawable(new PlayerIcon(icon, tint, ui.dp(15)));
+        android.widget.FrameLayout.LayoutParams ip = new android.widget.FrameLayout.LayoutParams(ui.dp(15), ui.dp(15));
+        ip.gravity = android.view.Gravity.CENTER;
+        badge.addView(iv, ip);
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(ui.dp(28), ui.dp(28));
+        bp.setMarginEnd(ui.dp(12));
+        badge.setLayoutParams(bp);
+        return badge;
+    }
+
+    private LinearLayout settingRow(LinearLayout card, String icon, int tint, String title,
+                                    String subtitle, String value, boolean highlightValue, Runnable onClick) {
+        maybeDivider(card);
+        LinearLayout row = ui.row();
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(ui.dp(subtitle == null || subtitle.isEmpty() ? 50 : 58));
+        row.setPadding(ui.dp(14), ui.dp(10), ui.dp(12), ui.dp(10));
+        row.addView(iconBadge(icon, tint));
+
+        LinearLayout textCol = ui.column();
+        textCol.addView(ui.single(title, 15, INK, false));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = ui.single(subtitle, 11, MUTED, false);
+            sub.setPadding(0, ui.dp(2), 0, 0);
+            textCol.addView(sub);
+        }
+        row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (value != null && !value.isEmpty()) {
+            TextView val = ui.single(value, 13, highlightValue ? GOLD : MUTED, highlightValue);
+            val.setMaxWidth(ui.dp(145));
+            val.setPadding(ui.dp(8), 0, ui.dp(4), 0);
+            row.addView(val);
+        }
+        android.widget.ImageView chevron = new android.widget.ImageView(ui);
+        chevron.setImageDrawable(new PlayerIcon("forward", MUTED, ui.dp(14)));
+        chevron.setAlpha(0.7f);
+        row.addView(chevron, new LinearLayout.LayoutParams(ui.dp(14), ui.dp(14)));
+
+        row.setFocusable(true);
+        row.setClickable(true);
+        row.setOnClickListener(v -> onClick.run());
+        card.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        return row;
+    }
+
+    private Switch settingSwitchRow(LinearLayout card, String icon, int tint, String title,
+                                    String subtitle, boolean checked, boolean enabled,
+                                    CompoundButton.OnCheckedChangeListener onChange) {
+        maybeDivider(card);
+        LinearLayout row = ui.row();
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(ui.dp(subtitle == null || subtitle.isEmpty() ? 50 : 58));
+        row.setPadding(ui.dp(14), ui.dp(8), ui.dp(12), ui.dp(8));
+        row.addView(iconBadge(icon, tint));
+
+        LinearLayout textCol = ui.column();
+        textCol.addView(ui.single(title, 15, enabled ? INK : MUTED, false));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView sub = ui.single(subtitle, 11, MUTED, false);
+            sub.setPadding(0, ui.dp(2), 0, 0);
+            textCol.addView(sub);
+        }
+        row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
+
+        Switch sw = new Switch(ui);
+        sw.setChecked(checked);
+        sw.setEnabled(enabled);
+        sw.setThumbTintList(new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{GOLD, MUTED}));
+        sw.setTrackTintList(new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{0x55C8A252, RAISED}));
+        sw.setOnCheckedChangeListener(onChange);
+        row.addView(sw, new LinearLayout.LayoutParams(-2, -2));
+        row.setOnClickListener(v -> { if (sw.isEnabled()) sw.toggle(); });
+        card.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        return sw;
+    }
+
+    private void settingSegmentRow(LinearLayout card, String icon, int tint, String title,
+                                   String[] options, int selected, UiKit.Choice onPick) {
+        maybeDivider(card);
+        LinearLayout row = ui.row();
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(ui.dp(50));
+        row.setPadding(ui.dp(14), ui.dp(8), ui.dp(12), ui.dp(8));
+        row.addView(iconBadge(icon, tint));
+        row.addView(ui.single(title, 15, INK, false), new LinearLayout.LayoutParams(0, -2, 1));
+
+        LinearLayout seg = ui.row();
+        seg.setBackground(ui.shape(RAISED, 10));
+        seg.setPadding(ui.dp(2), ui.dp(2), ui.dp(2), ui.dp(2));
+        for (int i = 0; i < options.length; i++) {
+            int idx = i;
+            boolean active = i == selected;
+            TextView opt = ui.single(options[i], 12, active ? BG : MUTED, active);
+            opt.setGravity(android.view.Gravity.CENTER);
+            opt.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6));
+            if (active) opt.setBackground(ui.shape(GOLD, 8));
+            opt.setOnClickListener(v -> { if (idx != selected) onPick.at(idx); });
+            seg.addView(opt);
+        }
+        row.addView(seg);
+        card.addView(row, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    private void buildAccountHeroCard() {
+        android.content.SharedPreferences saved = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
+        String username = saved.getString(ServerProfiles.key("player_account"), "");
+        boolean signedIn = !username.isEmpty();
+        boolean cloudActive = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
+
+        LinearLayout card = ui.row();
+        card.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        card.setBackground(ui.shapeWithStroke(SURFACE, BORDER, 1, 16));
+        card.setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14));
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
+        cp.topMargin = ui.dp(4);
+        cp.bottomMargin = ui.dp(4);
+
+        android.widget.FrameLayout avatar = new android.widget.FrameLayout(ui);
+        avatar.setBackground(ui.shapeWithStroke(RAISED, signedIn ? GOLD : BORDER, 1, 22));
+        if (signedIn) {
+            TextView init = ui.single(username.substring(0, 1).toUpperCase(java.util.Locale.ROOT), 17, GOLD, true);
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(-2, -2);
+            lp.gravity = android.view.Gravity.CENTER;
+            avatar.addView(init, lp);
+        } else {
+            android.widget.ImageView iv = new android.widget.ImageView(ui);
+            iv.setImageDrawable(new PlayerIcon("user", MUTED, ui.dp(20)));
+            android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(ui.dp(20), ui.dp(20));
+            lp.gravity = android.view.Gravity.CENTER;
+            avatar.addView(iv, lp);
+        }
+        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(ui.dp(44), ui.dp(44));
+        ap.setMarginEnd(ui.dp(12));
+        card.addView(avatar, ap);
+
+        LinearLayout info = ui.column();
+        info.addView(ui.single(signedIn ? username : "未登录账号", 16, INK, true));
+        String sub = !signedIn ? "登录以同步云端无损曲库与多端状态"
+                : cloudActive ? ("云端已连接 · " + MediaServerClient.hostLabel(ui))
+                : "已登录 · 本机曲库模式";
+        TextView subView = ui.single(sub, 12, cloudActive ? GOLD : MUTED, false);
+        subView.setPadding(0, ui.dp(2), 0, 0);
+        info.addView(subView);
+        card.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+        TextView btn = ui.single(signedIn ? "退出" : "登录", 12, signedIn ? MUTED : BG, true);
+        btn.setPadding(ui.dp(14), ui.dp(7), ui.dp(14), ui.dp(7));
+        btn.setBackground(signedIn ? ui.shapeWithStroke(RAISED, BORDER, 1, 16) : ui.shape(GOLD, 16));
+        btn.setOnClickListener(v -> {
+            if (signedIn) playerAccountLogout();
+            else playerAccountLogin();
+        });
+        card.addView(btn);
+        ui.content.addView(card, cp);
+    }
+
+    private void showScreensaverMenu() {
+        ActionSheet.show(ui, "播放屏保", new String[]{
+                "自动进入时间 · " + ui.screensaver.timeoutLabel(),
+                "屏保亮度模式 · " + ui.screensaver.brightnessLabel(),
+                "立即预览极简屏保"
+        }, which -> {
+            if (which == 0) ui.screensaver.chooseTimeout();
+            else if (which == 1) ui.screensaver.chooseBrightnessMode();
+            else ui.screensaver.enter();
+        });
+    }
+
+    private void chooseExportDirectory() { chooseExportDirectory(false); }
+
+    private void chooseExportDirectory(boolean classical) {
+        ui.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION), classical ? MainActivity.CLASSICAL_DOWNLOAD_DIRECTORY : MainActivity.DOWNLOAD_DIRECTORY);
+    }
+
+    private void showStorageMenu() {
+        Uri directory = MusicDownload.directory(ui);
+        boolean resumeLong = ui.playback == null || ui.playback.resumeLong;
+        java.util.List<String> opts = new java.util.ArrayList<>();
+        java.util.List<Runnable> acts = new java.util.ArrayList<>();
+        opts.add("管理标准音乐目录");
+        acts.add(() -> ui.importExport.chooseFolders(false));
+        opts.add("管理古典音乐目录");
+        acts.add(() -> ui.importExport.chooseFolders(true));
+        opts.add("同时下载数 · " + ui.downloadTasks.parallel() + " 首");
+        acts.add(ui.downloadScreens::chooseParallelDownloads);
+        opts.add("标准音乐导出目录" + (directory == null ? "（默认）" : ""));
+        acts.add(this::chooseExportDirectory);
+        opts.add("古典音乐导出目录");
+        acts.add(() -> chooseExportDirectory(true));
+        if (ui.getSharedPreferences("tidal", 0).contains(MusicDownload.CLASSICAL_DIRECTORY)) {
+            opts.add("古典导出跟随标准目录");
+            acts.add(() -> {
+                ui.getSharedPreferences("tidal", 0).edit().remove(MusicDownload.CLASSICAL_DIRECTORY).apply();
+                ui.render();
+            });
+        }
+        opts.add("古典音乐离线目录");
+        acts.add(() -> StorageLocations.choose(ui, StorageLocations.CLASSICAL));
+        opts.add("标准音乐离线目录");
+        acts.add(() -> StorageLocations.choose(ui, StorageLocations.AUDIO));
+        opts.add("封面缓存目录");
+        acts.add(() -> StorageLocations.choose(ui, StorageLocations.ART));
+        if (directory != null) {
+            opts.add("恢复默认下载目录");
+            acts.add(() -> {
+                ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).edit().remove(MusicDownload.DIRECTORY).apply();
+                ui.toast("已恢复默认下载目录");
+                ui.render();
+            });
+        }
+        opts.add("记住长曲目位置 · " + (resumeLong ? "已开启" : "已关闭"));
+        acts.add(() -> {
+            if (ui.playback != null) {
+                ui.playback.setResumeLong(!resumeLong);
+                ui.toast(!resumeLong ? "已开启记住长曲目位置" : "已关闭记住长曲目位置");
                 ui.render();
             }
         });
-        network.addView(proxyEnabled);
-        network.addView(ui.menuRow(
-                proxy.isEmpty() ? "应用内代理 · 未配置" : "应用内代理 · " + proxy,
-                proxy.isEmpty() ? "配置 HTTP / SOCKS5 代理及生效范围" : "生效范围：" + scopeDesc + "（点击配置）",
-                this::editAppProxy));
+        ActionSheet.show(ui, "目录与存储", opts.toArray(new String[0]), which -> {
+            if (which >= 0 && which < acts.size()) acts.get(which).run();
+        });
+    }
 
-        LinearLayout sound = ui.panel("播放设置", "");
-        toggle(sound, "无缝播放本地文件", ui.playback == null || ui.playback.gapless, (view, enabled) -> {
-            if (ui.playback != null) ui.playback.setGapless(enabled);
-        }).setEnabled(ui.playback != null);
-        toggle(sound, "记住长曲目播放位置", ui.playback == null || ui.playback.resumeLong, (view, enabled) -> {
-            if (ui.playback != null) ui.playback.setResumeLong(enabled);
-        }).setEnabled(ui.playback != null);
-        sound.addView(ui.text("适用于 10 分钟以上的本地歌曲。", 13, MUTED, false));
-        sound.addView(ui.menuRow("TIDAL 音质 · " + (ui.playback == null ? PlaybackService.QUALITY_NAMES[0]
-                : PlaybackService.QUALITY_NAMES[ui.playback.quality]), "选择 TIDAL 播放音质", ui.nowPlaying::chooseTidalQuality));
-        sound.addView(ui.menuRow("网易云音质 · " + (ui.playback == null ? "无损" : NeteaseClient.levelName(ui.playback.neteaseLevel)),
-                "选择网易云播放音质", ui.nowPlaying::chooseNeteaseQuality));
-        sound.addView(ui.menuRow("播放屏保 · " + ui.screensaver.timeoutLabel(),
-                "设置播放无操作自动进入极简屏保的等待时间", ui.screensaver::chooseTimeout));
-        sound.addView(ui.toolbar(ui.secondary("立即预览屏保", ui.screensaver::enter)));
-        sound.addView(ui.text("正在播放及屏保显示期间始终保持屏幕常亮不休眠；进入屏保后自动调暗亮度，上滑或点击右上角「退出」恢复。", 13, MUTED, false));
-        Uri directory = MusicDownload.directory(ui);
-        LinearLayout download = ui.panel("音乐与存储", "下载目录 · " + (directory == null ? "系统默认"
-                : android.provider.DocumentsContract.getTreeDocumentId(directory)));
-        download.addView(ui.menuRow("管理标准音乐目录", "添加或重新扫描标准音乐库文件夹", () -> ui.importExport.chooseFolders(false)));
-        download.addView(ui.menuRow("管理古典音乐目录", "添加或重新扫描古典音乐馆文件夹（独立源）", () -> ui.importExport.chooseFolders(true)));
-        download.addView(ui.menuRow("下载管理", "下载管理", () -> ui.open(Page.DOWNLOADS)));
-        download.addView(ui.menuRow("同时下载 · " + ui.downloadTasks.parallel() + " 首", "设置同时下载的歌曲数",
-                ui.downloadScreens::chooseParallelDownloads));
-        download.addView(ui.menuRow("选择下载目录", "选择下载目录", () ->
-                ui.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION), MainActivity.DOWNLOAD_DIRECTORY)));
-        if (directory != null) {
-            download.addView(ui.menuRow("恢复默认目录", "恢复默认下载目录", () -> {
-                ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).edit().remove(MusicDownload.DIRECTORY).apply();
-                ui.render();
-            }));
+    private void showOnlineQualityMenu() {
+        String tidalQ = ui.playback == null ? PlaybackService.QUALITY_NAMES[0]
+                : PlaybackService.QUALITY_NAMES[ui.playback.quality];
+        String neteaseQ = ui.playback == null ? "无损" : NeteaseClient.levelName(ui.playback.neteaseLevel);
+        ActionSheet.show(ui, "在线音源音质", new String[]{
+                "TIDAL 音质 · " + tidalQ,
+                "网易云音质 · " + neteaseQ
+        }, which -> {
+            if (which == 0) ui.nowPlaying.chooseTidalQuality();
+            else ui.nowPlaying.chooseNeteaseQuality();
+        });
+    }
+
+    private void chooseArtworkLimit() {
+        int[] sizes = ArtworkBudget.OPTIONS;
+        String[] labels = new String[sizes.length];
+        int selected = -1;
+        for (int i = 0; i < sizes.length; i++) {
+            labels[i] = ArtworkBudget.label(sizes[i]) + (sizes[i] == ArtworkBudget.DEFAULT_MB ? "（默认）" : "");
+            if (sizes[i] == ui.artwork.limitMb()) selected = i;
         }
-        ui.aiScreens.settingsPanel();
-        LinearLayout updates = ui.panel("应用更新", "当前版本 " + BuildConfig.VERSION_NAME);
-        ui.checkUpdateButton = ui.secondary("检查更新", this::checkUpdate);
-        updates.addView(ui.toolbar(ui.checkUpdateButton));
-        ui.updateStatus = ui.text("", 13, MUTED, false);
+        new AlertDialog.Builder(ui).setTitle("封面缓存上限")
+                .setSingleChoiceItems(labels, selected, (dialog, index) -> {
+                    dialog.dismiss();
+                    ui.artwork.setLimitMb(sizes[index]);
+                    ui.render();
+                }).setNegativeButton("取消", null).show();
+    }
+
+    void settings() {
+        boolean pure = PureLocal.on(ui);
+        boolean cloudAuth = !pure && MediaServerClient.isCloudAuthorized(ui);
+        boolean cloudActive = !pure && MediaServerClient.isActive(ui);
+
+        buildAccountHeroCard();
+
+        // 1. 曲库与音源
+        LinearLayout libGroup = settingsGroup("曲库与音源");
+        settingRow(libGroup, "cloud", ACCENT, "媒体服务器", MediaServerClient.hostLabel(ui), ServerProfiles.label(ui), true, () -> new ServerPicker(ui).show());
+        if (cloudAuth) {
+            int preferred = ui.getPreferences(0).getInt("library_start", -1);
+            String[] modes = {"本机优先", "云端优先", "混合歌曲", "沿用上次"};
+            settingRow(libGroup, "library", GOLD, "启动曲库", "混合模式在歌曲页合并本机与云端",
+                    modes[preferred < 0 ? 3 : preferred], true, () ->
+                    new AlertDialog.Builder(ui).setTitle("启动曲库").setItems(modes, (d,i) -> {
+                        ui.getPreferences(0).edit().putInt("library_start", i == 3 ? -1 : i).apply();
+                        if (i != 3 && (i != 0) != cloudActive) MediaServerClient.switchMode(ui, i != 0);
+                        else ui.render();
+                    }).show());
+            settingSegmentRow(libGroup, "library", GOLD, "曲库来源",
+                    new String[]{"本机", "云端"}, cloudActive ? 1 : 0, index -> {
+                        boolean wantCloud = index == 1;
+                        if (wantCloud != MediaServerClient.isActive(ui)) {
+                            MediaServerClient.switchMode(ui, wantCloud);
+                        }
+                    });
+        }
+        if (!cloudActive && CloudOfflineCache.totalCacheStats(ui).cachedCount > 0) {
+            settingRow(libGroup, "download", ACCENT, "已下载的云端音乐", "直接播放手机中的离线副本",
+                    "查看", true, () -> new DownloadCenter(ui).savedLibrary(null));
+        }
+        if (cloudActive) {
+            settingRow(libGroup, "spectrum", GOLD, "云端传输音质", null,
+                    MediaServerClient.qualityShortLabel(MediaServerClient.streamQuality(ui)), true,
+                    () -> MediaServerClient.showQualityDialog(ui));
+            CloudOfflineCache.Stats oc = CloudOfflineCache.totalCacheStats(ui);
+            settingRow(libGroup, "download", ACCENT, "下载管理",
+                    ServerDownloadPanel.available(ui) ? "手机离线与 " + ServerProfiles.label(ui) + " 服务器入库进度" : "队列、失败重试与离线音乐",
+                    oc.cachedCount > 0 ? oc.cachedCount + " 首" : "管理", oc.cachedCount > 0,
+                    () -> MediaServerClient.showOfflineCacheManager(ui));
+            settingRow(libGroup, "refresh", ACCENT, "同步云端曲库", "优先检查版本，只在曲库变化时下载索引",
+                    MediaServerClient.isSyncing() ? "同步中…" : "立即同步", MediaServerClient.isSyncing(),
+                    () -> MediaServerClient.syncWithUi(ui, true));
+            settingRow(libGroup, "refresh", MUTED, "重新下载完整曲库", "修复曲库缓存", "重建", false,
+                    () -> MediaServerClient.rebuildWithUi(ui));
+        } else {
+            if (ServerDownloadPanel.available(ui)) {
+                settingRow(libGroup, "download", ACCENT, "下载管理", "查看当前服务器的下载和入库进度",
+                        ServerProfiles.label(ui), true, () -> new QueuePanel(ui).show(true));
+            }
+            settingRow(libGroup, "folder", GOLD, "导入本地音乐", null, "目录 / 文件", false, ui.localScreens::importMenu);
+            settingRow(libGroup, "library", ACCENT, "本机曲库工具", null, "查重 / 歌词", false, ui.localScreens::libraryTools);
+            settingRow(libGroup, "note", GOLD, "更新古典曲库", null, "重扫目录", false, () -> {
+                if (ui.playback != null && ui.playback.localLibrary.hasClassicalFolders()) {
+                    ui.importExport.scanDirectories(ui.playback.localLibrary.classicalFolders());
+                } else {
+                    ui.importExport.pickFolder(true);
+                }
+            });
+        }
+        Uri exportDir = MusicDownload.directory(ui);
+        settingRow(libGroup, "folder", GOLD, "标准音乐导出目录",
+                exportDir == null ? "原文件导出 · 系统默认" : LocalMusicFiles.displayPath(exportDir),
+                "选择", false, this::chooseExportDirectory);
+        Uri classicalDir = MusicDownload.exportDirectory(ui, CloudMusicKind.CLASSICAL);
+        settingRow(libGroup, "folder", GOLD, "古典音乐导出目录",
+                classicalDir == null ? "系统默认 / 古典音乐" : LocalMusicFiles.displayPath(classicalDir) + " / 古典音乐",
+                "选择", false, () -> chooseExportDirectory(true));
+        settingRow(libGroup, "folder", GOLD, "标准音乐离线目录",
+                "离线下载与播放预取 · " + StorageLocations.get(ui, StorageLocations.AUDIO).label,
+                "选择", false, () -> StorageLocations.choose(ui, StorageLocations.AUDIO));
+        settingRow(libGroup, "folder", GOLD, "古典音乐离线目录",
+                "离线下载与播放预取 · " + StorageLocations.get(ui, StorageLocations.CLASSICAL).label,
+                "选择", false, () -> StorageLocations.choose(ui, StorageLocations.CLASSICAL));
+        settingRow(libGroup, "folder", GOLD, "封面缓存目录",
+                StorageLocations.get(ui, StorageLocations.ART).label, "选择", false,
+                () -> StorageLocations.choose(ui, StorageLocations.ART));
+        settingRow(libGroup, "folder", GOLD, "封面缓存上限", "本机和云端共用，按需占用空间",
+                ArtworkBudget.label(ui.artwork.limitMb()), true, this::chooseArtworkLimit);
+        settingSwitchRow(libGroup, "offline", MUTED, "纯本地模式", "仅播本机音乐，暂停联网与云端",
+                pure, ui.playback != null, (v, on) -> togglePureLocal(on));
+        if (pure) {
+            settingSwitchRow(libGroup, "devices", MUTED, "保留局域网遥控", "纯本地模式下仍可被局域网遥控",
+                    PureLocal.lan(ui), true, (v, keep) -> {
+                        if (ui.playback != null) ui.playback.setPureLocalLan(keep);
+                        else PureLocal.prefs(ui).edit().putBoolean(PureLocal.LAN, keep).apply();
+                    });
+        }
+
+        // 2. 音效与播放
+        LinearLayout audioGroup = settingsGroup("音效与播放");
+        String peqLabel = AudioPeq.shortLabel(ui);
+        settingRow(audioGroup, "spectrum", GOLD, "参数均衡器 (PEQ)", null,
+                peqLabel, !"PEQ".equals(peqLabel) && !peqLabel.contains("关"),
+                () -> AudioPeq.showDialog(ui));
+        DirectOutput direct = ui.playback == null ? null : ui.playback.directOutput;
+        DirectOutput.Status dacSt = direct != null ? direct.status() : null;
+        boolean dacOn = direct != null ? direct.isEnabled() : DirectOutput.isEnabled(ui);
+        String dacSub = (dacSt != null && dacSt.usbConnected)
+                ? ("已连接 " + dacSt.deviceName) : "绕过系统重采样，开启时旁路 PEQ";
+        settingSwitchRow(audioGroup, "note", GOLD, "USB DAC 源码直通", dacSub,
+                dacOn, ui.playback != null, (v, enabled) -> {
+                    if (ui.playback == null) return;
+                    ui.playback.setDirectOutput(enabled);
+                    DirectOutput.Status next = ui.playback.directOutput.status();
+                    ui.toast(enabled ? ("已开启源码直通 · " + next.headline) : "已关闭源码直通");
+                    ui.render();
+                });
+        settingSwitchRow(audioGroup, "play", ACCENT, "无缝播放", null,
+                ui.playback == null || ui.playback.gapless, ui.playback != null,
+                (v, on) -> { if (ui.playback != null) ui.playback.setGapless(on); });
+        if (ui.playback != null) {
+            settingSwitchRow(audioGroup, "shuffle", ACCENT, "智能续播 (Auto-DJ)", null,
+                    ui.playback.autoDj, true, (v, on) -> {
+                        if (ui.playback != null) {
+                            ui.playback.setAutoDj(on);
+                            ui.toast(on ? "已开启智能续播" : "已关闭智能续播");
+                        }
+                    });
+        }
+        settingRow(audioGroup, "screensaver", ACCENT, "播放屏保", null,
+                ui.screensaver.timeoutLabel(), false, this::showScreensaverMenu);
+
+        // 3. 发现与跨端
+        LinearLayout toolsGroup = settingsGroup("发现与工具");
+        if (ui.devices != null) {
+            boolean remote = ui.remoteScreens.remoteMode();
+            settingRow(toolsGroup, "devices", remote ? GOLD : ACCENT, "切换播放设备", null,
+                    remote ? ui.devices.targetName() : "本机", remote, ui.remoteScreens::showDevicePicker);
+        }
+        if (cloudActive && MediaServerClient.isLoggedIn(ui) && ui.activeLibrary() != null) {
+            settingRow(toolsGroup, "heart", GOLD, "今日听音室", null, "每日推荐", false,
+                    () -> ui.localScreens.openCloudHomeDiscoverDialog(ui.activeLibrary()));
+            settingRow(toolsGroup, "sources", ACCENT, "云端跨端中心", null, "接力 / 同步", false,
+                    () -> MediaServerClient.showHandoffDialog(ui));
+        }
+        settingRow(toolsGroup, "spectrum", ACCENT, "聆听统计", null, "", false, () -> ui.open(Page.STATS));
+        if (MediaServerClient.canDownload(ui) || !cloudActive) {
+            settingRow(toolsGroup, "download", ACCENT, "在线音源下载", null, "", false, () -> ui.open(Page.DOWNLOADS));
+        }
+
+        // 4. 外观与 AI
+        LinearLayout prefGroup = settingsGroup("外观与智能");
+        settingSegmentRow(prefGroup, "settings", GOLD, "外观主题",
+                new String[]{"暗色", "亮色"}, ListeningRoomColors.isLight() ? 1 : 0, index -> {
+                    boolean light = index == 1;
+                    if (light == ListeningRoomColors.isLight()) return;
+                    ListeningRoomColors.save(ui, light);
+                    ui.recreate();
+                });
+        String aiVal = AiProxy.usingLocal(ui) ? "自定义 AI"
+                : AiProxy.usingCloud(ui) ? "云端 AI" : "未配置";
+        settingRow(prefGroup, "info", GOLD, "AI 音乐助理", null,
+                aiVal, AiProxy.available(ui), ui.aiScreens::editSettings);
+
+        // 5. 高级与系统
+        LinearLayout advGroup = settingsGroup("高级与系统");
+        settingRow(advGroup, "folder", MUTED, "目录与存储", null, "目录 / 并发", false, this::showStorageMenu);
+        if (!pure) {
+            settingRow(advGroup, "sources", MUTED, "在线音源音质", null, "TIDAL / 网易云", false, this::showOnlineQualityMenu);
+        }
+        boolean lanRunning = ui.playback != null && !ui.playback.remoteLink().isEmpty();
+        settingRow(advGroup, "devices", lanRunning ? GOLD : MUTED, "局域网与多端连接", null,
+                lanRunning ? "已开启" : "未开启", lanRunning, () -> ui.open(Page.CONNECTIONS));
+        String proxy = PlayerNetwork.endpoint(ui);
+        boolean proxyOn = PlayerNetwork.enabled(ui) && !proxy.isEmpty();
+        settingRow(advGroup, "settings", proxyOn ? GOLD : MUTED, "应用内代理", null,
+                proxyOn ? PlayerNetwork.scopeSummary(ui) : "直连", proxyOn, this::editAppProxy);
+        settingRow(advGroup, "info", MUTED, "USB DAC 能力检测", null, "", false, this::showDirectOutputDiagnostics);
+
+        // 检查更新行（复用 updateStatus 实时反馈）
+        LinearLayout updRow = settingRow(advGroup, "refresh", ACCENT, "检查应用更新", null,
+                updateBusy ? "检查中…" : ("v" + BuildConfig.VERSION_NAME), false, this::checkUpdate);
+        ui.updateStatus = ui.text("", 12, GOLD, false);
+        ui.updateStatus.setPadding(ui.dp(54), 0, ui.dp(14), ui.dp(10));
         ui.updateStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        updates.addView(ui.updateStatus);
+        advGroup.addView(ui.updateStatus);
+        // Keep checkUpdateButton hooked cleanly for syncUpdateControls()
+        ui.checkUpdateButton = null;
+        updRow.setEnabled(!updateBusy);
         syncUpdateControls();
     }
 
     void connections() {
         android.content.SharedPreferences saved = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        String username = saved.getString("player_account", "");
+        String username = saved.getString(ServerProfiles.key("player_account"), "");
         LinearLayout account = ui.panel("播放器账号", username.isEmpty()
                 ? "登录后可查看和遥控同一账号的设备。" : username);
         if (username.isEmpty()) {
@@ -283,9 +694,9 @@ final class SettingsScreens {
             ui.relayStatus.setPadding(0, 0, 0, ui.dp(8));
             account.addView(ui.relayStatus);
             account.addView(ui.menuRow("我的设备", "查看并遥控同一账号的所有设备", () -> ui.open(Page.DEVICES)));
-            if (!PlayerAccount.ORIGIN.isEmpty()) {
+            if (!ServerProfiles.origin().isEmpty()) {
                 account.addView(ui.menuRow("网页遥控", "在浏览器打开多端遥控",
-                        () -> ui.loginFlow.openTidalBrowser(Uri.parse(PlayerAccount.ORIGIN))));
+                        () -> ui.loginFlow.openTidalBrowser(Uri.parse(ServerProfiles.origin()))));
             }
             toggle(account, "允许其他设备借用音乐账号", ui.playback != null && ui.playback.lendTidal, (view, enabled) -> {
                 if (ui.playback != null) ui.playback.setLendTidal(enabled);
@@ -313,8 +724,16 @@ final class SettingsScreens {
         storage.addView(ui.menuRow("管理古典音乐目录", "管理古典音乐馆扫描目录", () -> ui.importExport.chooseFolders(true)));
     }
 
+    private AlertDialog accountLogin;
+
+    void dismissAccountLogin() {
+        if (accountLogin != null) accountLogin.dismiss();
+        accountLogin = null;
+    }
+
     void playerAccountLogin() {
-        if (ui.playback == null) return;
+        if (ui.playback == null || ui.isFinishing() || ui.isDestroyed()
+                || (accountLogin != null && accountLogin.isShowing())) return;
         LinearLayout fields = ui.column();
         fields.setPadding(ui.dp(24), 0, ui.dp(24), 0);
         EditText username = new EditText(ui);
@@ -327,8 +746,13 @@ final class SettingsScreens {
         password.setSingleLine(true);
         fields.addView(username);
         fields.addView(password);
-        AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("登录播放器账号")
+        AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("登录 " + ServerProfiles.label(ui)).setMessage(MediaServerClient.hostLabel(ui))
                 .setView(fields).setNegativeButton("取消", null).setPositiveButton("登录", null).show();
+        accountLogin = dialog;
+        dialog.setOnDismissListener(d -> {
+            password.setText("");
+            if (accountLogin == dialog) accountLogin = null;
+        });
         Button submit = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
         submit.setOnClickListener(view -> {
             String name = username.getText().toString().trim();
@@ -347,10 +771,14 @@ final class SettingsScreens {
                         if (ui.isDestroyed() || ui.playback == null || !dialog.isShowing()) return;
                         try {
                             ui.playback.connectPlayerAccount(account);
+                            if (!PureLocal.on(ui) && MediaServerClient.isCloudAuthorized(ui)) {
+                                MediaServerClient.setActive(ui, true);
+                            }
                             ui.remoteScreens.syncDevices();
                             MediaServerClient.refreshPermissionsAsync(ui, () -> ui.runOnUiThread(() -> {
                                 if (!ui.isDestroyed()) ui.render();
                             }));
+                            MediaServerClient.backgroundRefreshIfStale(ui);
                             password.setText("");
                             dialog.dismiss();
                             ui.toast("已登录：" + name);
@@ -372,7 +800,7 @@ final class SettingsScreens {
     }
 
     void playerAccountLogout() {
-        String key = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).getString("relay_key", "");
+        String key = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).getString(ServerProfiles.key("relay_key"), "");
         new AlertDialog.Builder(ui).setTitle("退出播放器账号？")
                 .setNegativeButton("取消", null).setPositiveButton("退出", (dialog, button) ->
                     ui.worker.submit(() -> {

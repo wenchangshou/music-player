@@ -156,8 +156,8 @@ final class LyricsDialog {
         for (Line line : lines) {
             if (!grouped.isEmpty()) {
                 Line previous = grouped.get(grouped.size() - 1);
-                // A second line on the same timestamp is the translation.
-                if (previous.at == line.at && previous.translation.isEmpty() && !previous.text.equals(line.text)) {
+                // A second line on the same (or within 80ms) timestamp is the translation.
+                if (Math.abs(line.at - previous.at) <= 80 && previous.translation.isEmpty() && !previous.text.equals(line.text)) {
                     grouped.set(grouped.size() - 1, new Line(previous.at, previous.text, line.text));
                     continue;
                 }
@@ -179,7 +179,10 @@ final class LyricsDialog {
     private View row(Line line) {
         if (line.translation.isEmpty() || !showTranslation(body.getContext())) {
             TextView view = text(line.text);
-            view.setOnClickListener(ignored -> seek.at(line.at));
+            view.setOnClickListener(ignored -> {
+                seekSync(trackId, line.at);
+                seek.at(line.at);
+            });
             return view;
         }
         LinearLayout block = new LinearLayout(body.getContext());
@@ -196,7 +199,10 @@ final class LyricsDialog {
         translation.setPadding(0, dp(2), 0, dp(8));
         block.addView(main);
         block.addView(translation);
-        block.setOnClickListener(ignored -> seek.at(line.at));
+        block.setOnClickListener(ignored -> {
+            seekSync(trackId, line.at);
+            seek.at(line.at);
+        });
         return block;
     }
 
@@ -248,7 +254,16 @@ final class LyricsDialog {
         return btn;
     }
 
+    /** Explicit user seek: bypass backward hysteresis so tapping/scrubbing lands immediately. */
+    void seekSync(long currentTrack, long position) {
+        syncInternal(currentTrack, position, true);
+    }
+
     void sync(long currentTrack, long position) {
+        syncInternal(currentTrack, position, false);
+    }
+
+    private void syncInternal(long currentTrack, long position, boolean explicitSeek) {
         if (currentTrack != trackId) {
             if (dialog != null) dialog.dismiss();
             else if (changed != null) changed.run();
@@ -256,16 +271,16 @@ final class LyricsDialog {
         }
         int next = -1;
         while (next + 1 < lines.size() && lines.get(next + 1).at <= position) next++;
-        // Hysteresis: prevent jittering back to previous line due to small polling/clock jitter.
-        // Only allow stepping backward if position rewound significantly (> 450ms before active line).
-        if (active >= 0 && next < active && active < lines.size()) {
+        // Hysteresis: prevent jittering back to previous line due to polling/AudioTrack/Bluetooth clock jitter.
+        // Only step backward on normal playback if position rewound significantly (> 1500ms before active line).
+        if (!explicitSeek && active >= 0 && next < active && active < lines.size()) {
             long activeLineAt = lines.get(active).at;
-            if (position >= activeLineAt - 450) {
+            if (position >= activeLineAt - 1500L) {
                 return;
             }
         }
         if (next == active) return;
-        boolean opening = active < 0;
+        boolean opening = active < 0 || explicitSeek;
         if (active >= 0 && active + lineOffset < body.getChildCount()) style(body.getChildAt(active + lineOffset), false);
         active = next;
         if (active >= 0 && active + lineOffset < body.getChildCount()) {
@@ -303,15 +318,19 @@ final class LyricsDialog {
         return active ? ListeningRoomColors.LYRIC_TRANS_ACTIVE : ListeningRoomColors.LYRIC_TRANS_INACTIVE;
     }
 
-    /** Put the current line in the middle. The first placement waits until the lines have height. */
+    /** Put the current line in the middle AFTER font-size re-layout completes so the scroll never jumps. */
     private void center(View current, boolean jump) {
+        final int targetIdx = active + lineOffset;
         Runnable place = () -> {
+            if (!scroll.isAttachedToWindow() || body.indexOfChild(current) != targetIdx) return;
+            if (current.getHeight() <= 0 || scroll.getHeight() <= 0) return;
             int y = Math.max(0, current.getTop() - scroll.getHeight() / 2 + current.getHeight() / 2);
             if (jump) scroll.scrollTo(0, y);
             else scroll.smoothScrollTo(0, y);
         };
         if (current.getHeight() > 0 && scroll.getHeight() > 0) {
-            place.run();
+            // Defer one frame so the new active line's enlarged font height is laid out before measuring getTop().
+            scroll.post(place);
             return;
         }
         scroll.getViewTreeObserver().addOnGlobalLayoutListener(new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
@@ -323,7 +342,7 @@ final class LyricsDialog {
                 }
                 if (current.getHeight() == 0 || scroll.getHeight() == 0) return;
                 if (observer.isAlive()) observer.removeOnGlobalLayoutListener(this);
-                if (body.indexOfChild(current) == active) place.run();
+                place.run();
             }
         });
     }

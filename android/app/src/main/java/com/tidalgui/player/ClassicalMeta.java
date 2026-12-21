@@ -3,6 +3,7 @@ package com.tidalgui.player;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -53,6 +54,7 @@ final class ClassicalMeta {
             {"chopin", "肖邦 · Frédéric Chopin", "Frédéric Chopin", "Frederic Chopin", "F. Chopin", "Chopin", "肖邦", "萧邦"},
             {"liszt", "李斯特 · Franz Liszt", "Franz Liszt", "F. Liszt", "Liszt", "李斯特"},
             {"brahms", "勃拉姆斯 · Johannes Brahms", "Johannes Brahms", "J. Brahms", "Brahms", "勃拉姆斯", "布拉姆斯"},
+            {"tartini", "塔尔蒂尼 · Giuseppe Tartini", "Giuseppe Tartini", "塔尔蒂尼"},
             {"paganini", "帕格尼尼 · Niccolò Paganini", "Niccolò Paganini", "Niccolo Paganini", "Paganini", "帕格尼尼"},
             {"berlioz", "柏辽兹 · Hector Berlioz", "Hector Berlioz", "Berlioz", "柏辽兹", "白辽士"},
             {"wagner", "瓦格纳 · Richard Wagner", "Richard Wagner", "R. Wagner", "Wagner", "瓦格纳", "华格纳"},
@@ -64,20 +66,24 @@ final class ClassicalMeta {
             {"mahler", "马勒 · Gustav Mahler", "Gustav Mahler", "G. Mahler", "Mahler", "马勒"},
             {"strauss_r", "理查·施特劳斯 · Richard Strauss", "Richard Strauss", "R. Strauss", "理查·施特劳斯", "理查施特劳斯"},
             {"strauss_j", "小约翰·施特劳斯 · Johann Strauss II", "Johann Strauss II", "Johann Strauss Jr.", "Johann Strauß II", "小约翰·施特劳斯"},
-            {"tchaikovsky", "柴可夫斯基 · P.I. Tchaikovsky", "Pyotr Ilyich Tchaikovsky", "Peter Ilyich Tchaikovsky", "P.I. Tchaikovsky", "P. I. Tchaikovsky", "Tchaikovsky", "Tschaikowsky", "柴可夫斯基", "柴科夫斯基"},
+            {"tchaikovsky", "柴可夫斯基 · P.I. Tchaikovsky", "Pyotr Ilyich Tchaikovsky", "Peter Ilyich Tchaikovsky", "P.I. Tchaikovsky", "P. I. Tchaikovsky", "Tchaikovsky", "Tschaikowsky", "Tchaïkovski", "Tchaikovski", "柴可夫斯基", "柴科夫斯基"},
             {"rachmaninoff", "拉赫玛尼诺夫 · Sergei Rachmaninoff", "Sergei Rachmaninoff", "Sergei Rachmaninov", "S. Rachmaninoff", "Rachmaninoff", "Rachmaninov", "拉赫玛尼诺夫", "拉赫曼尼诺夫"},
             {"mussorgsky", "穆索尔斯基 · Modest Mussorgsky", "Modest Mussorgsky", "Mussorgsky", "穆索尔斯基"},
             {"rimsky", "里姆斯基-科萨科夫 · N. Rimsky-Korsakov", "Nikolai Rimsky-Korsakov", "Rimsky-Korsakov", "里姆斯基-科萨科夫"},
             {"scriabin", "斯克里亚宾 · Alexander Scriabin", "Alexander Scriabin", "Scriabin", "斯克里亚宾"},
             {"prokofiev", "普罗科菲耶夫 · Sergei Prokofiev", "Sergei Prokofiev", "Prokofiev", "普罗科菲耶夫", "普罗高菲夫"},
-            {"shostakovich", "肖斯塔科维奇 · Dmitri Shostakovich", "Dmitri Shostakovich", "D. Shostakovich", "Shostakovich", "肖斯塔科维奇", "萧斯塔高维契"},
+            {"shostakovich", "肖斯塔科维奇 · Dmitri Shostakovich", "Dmitri Shostakovich", "D. Shostakovich", "Shostakovich", "Shostakovitch", "肖斯塔科维奇", "萧斯塔高维契"},
+            {"tormis", "托尔米斯 · Veljo Tormis", "Veljo Tormis", "V. Tormis", "Tormis", "托尔米斯", "托爾米斯", "托米斯"},
             {"stravinsky", "斯特拉文斯基 · Igor Stravinsky", "Igor Stravinsky", "Stravinsky", "斯特拉文斯基", "史特拉汶斯基"},
-            {"dvorak", "德沃夏克 · Antonín Dvořák", "Antonín Dvořák", "Antonin Dvorak", "Dvořák", "Dvorak", "德沃夏克", "德弗札克"},
+            {"dvorak", "德沃夏克 · Antonín Dvořák", "Antonín Dvořák", "Antonin Dvorak", "Dvořák", "Dvorák", "Dvořak", "Dvorak", "德沃夏克", "德弗札克"},
+            {"field", "约翰·菲尔德 · John Field", "John Field", "Field, John", "约翰·菲尔德", "约翰菲尔德", "約翰·菲爾德"},
+            {"bruch", "马克斯·布鲁赫 · Max Bruch", "Max Bruch", "Bruch, Max", "马克斯·布鲁赫", "马克斯布鲁赫", "馬克斯·布魯赫"},
             {"smetana", "斯美塔那 · Bedřich Smetana", "Bedřich Smetana", "Bedrich Smetana", "Smetana", "斯美塔那"},
             {"janacek", "雅纳切克 · Leoš Janáček", "Leoš Janáček", "Leos Janacek", "Janáček", "Janacek", "雅纳切克"},
             {"bartok", "巴托克 · Béla Bartók", "Béla Bartók", "Bela Bartok", "Bartók", "Bartok", "巴托克"},
             {"grieg", "格里格 · Edvard Grieg", "Edvard Grieg", "Grieg", "格里格", "葛利格"},
             {"sibelius", "西贝柳斯 · Jean Sibelius", "Jean Sibelius", "Sibelius", "西贝柳斯"},
+            {"einaudi", "埃伊纳乌迪 · Ludovico Einaudi", "Ludovico Einaudi", "Einaudi", "埃伊纳乌迪"},
             {"elgar", "埃尔加 · Edward Elgar", "Edward Elgar", "Sir Edward Elgar", "Elgar", "埃尔加", "艾尔加"},
             {"holst", "霍尔斯特 · Gustav Holst", "Gustav Holst", "Holst", "霍尔斯特"},
             {"vaughan_williams", "沃恩·威廉斯 · R. Vaughan Williams", "Ralph Vaughan Williams", "Vaughan Williams", "沃恩·威廉斯"},
@@ -93,6 +99,8 @@ final class ClassicalMeta {
             {"he_zhanhao", "何占豪 / 陈钢", "何占豪", "He Zhanhao"}
     };
 
+    private static final Pattern REHEARSAL = Pattern.compile(
+            "(?i)[（(\\[][^()（）\\[\\]]*(?:\\brehearsals?\\b|排练|排練)[^()（）\\[\\]]*[）)\\]]");
     private static final Pattern SPACES = Pattern.compile("\\s+");
     private static final Map<String, String[]> ALIAS_LOOKUP = new HashMap<>();
     /** Pre-folded (alias, key, display, canonical) tuples built once at class load — zero allocations per track. */
@@ -113,9 +121,10 @@ final class ClassicalMeta {
         }
     }
 
+    private static final Pattern CHOIR_PATTERN = Pattern.compile("(?i)Choir|Chorus|\\bChor\\b|\\bChorale\\b|Singverein|合唱团");
     private static final Pattern ENSEMBLE_PATTERN = Pattern.compile(
             "Orchestr|Philharmoni|Symphon|Sinfoni|Quartet|Quartett|Quintet|Trio|Ensemble|Chamber|Choir|"
-                    + "\\bChor\\b|Chorus|Consort|Kammer|Staatskapelle|Gewandhaus|Academy of| Cappella|Solisten|"
+                    + "\\bBay Brass\\b|Consort|Kammer|Staatskapelle|Gewandhaus|Academy of| Cappella|Solisten|"
                     + "交响乐团|爱乐|管弦乐团|室内乐团|民族乐团|四重奏|五重奏|三重奏|合唱团|合奏团|古乐团",
             Pattern.CASE_INSENSITIVE);
 
@@ -127,7 +136,8 @@ final class ClassicalMeta {
             "\\b(Karajan|Abbado|Bernstein|Kleiber|Furtw[äa]ngler|Celibidache|B[öo]hm|Solti|Haitink|Jansons|"
                     + "Rattle|Dudamel|Nelsons|Chailly|Muti|Barenboim|Ozawa|Szell|Walter|Klemperer|Toscanini|"
                     + "Mravinsky|Kondrashin|Svetlanov|Gergiev|Currentzis|Harnoncourt|Gardiner|Herreweghe|"
-                    + "Koopman|Savall|Boulez|Wand|Blomstedt|Thielemann|M[äa]kel[äa]|Petrenko|Salonen)\\b"
+                    + "Koopman|Savall|Boulez|Wand|Blomstedt|Thielemann|M[äa]kel[äa]|Petrenko|Salonen|Hans Graf|Michael Tilson Thomas)\\b"
+                    + "|汉斯·格拉夫"
                     + "|卡拉扬|阿巴多|伯恩斯坦|克莱伯|富特文格勒|切利比达克|伯姆|索尔蒂|海廷克|杨松斯|拉特尔|杜达梅尔|"
                     + "穆蒂|巴伦博伊姆|小泽征尔|塞尔|瓦尔特|克伦佩勒|托斯卡尼尼|久石让|余隆|吕嘉",
             Pattern.CASE_INSENSITIVE);
@@ -188,7 +198,7 @@ final class ClassicalMeta {
             Pattern.CASE_INSENSITIVE);
     private static final Pattern WORK_FORM = Pattern.compile(
             "(?i)\\b(symphony|concerto|sonata|quartet|quintet|suite|partita|mass|requiem|opera|oratorio|"
-                    + "cantata|op\\.?\\s*\\d|bwv|hwv|\\brv\\b|k\\.?\\s*\\d+)\\b|交响|协奏|奏鸣|组曲|弥撒|安魂|歌剧");
+                    + "ou?verture\\s+(?:no|nr)\\.?\\s*\\d+|cantata|op\\.?\\s*\\d|bwv|hwv|\\brv\\b|k\\.?\\s*\\d+)\\b|交响|协奏|奏鸣|组曲|弥撒|安魂|歌剧");
     private static final Pattern GENERIC_DISC = Pattern.compile(
             "(?i)^(cd|disc|disk)\\s*\\d+$|^第?\\s*\\d+\\s*碟$");
     private static final Pattern INTERIOR_DANCE = Pattern.compile(
@@ -235,7 +245,7 @@ final class ClassicalMeta {
                 return true;
             }
             String composer = p.optString("composer").trim();
-            if (!composer.isEmpty() && matchKnownComposer(composer) != null) {
+            if ((!composer.isEmpty() && taggedComposer(composer) != null) || verifiedAlbumComposer(track.album) != null) {
                 // Guard against pop songs sampling classical composers when genre explicitly says Pop/Hip-Hop/Rock.
                 String genre = p.optString("genre").toLowerCase(Locale.ROOT);
                 if (!genre.contains("pop") && !genre.contains("hip-hop") && !genre.contains("rap") && !genre.contains("rock")) {
@@ -247,16 +257,92 @@ final class ClassicalMeta {
     }
 
     private static String[] matchKnownComposer(String candidate) {
+        return matchKnownComposer(candidate, false);
+    }
+
+    private static String[] matchKnownComposer(String candidate, boolean requireSingle) {
         if (candidate == null || candidate.trim().isEmpty()) return null;
         String f = fold(candidate);
         String[] exact = ALIAS_LOOKUP.get(f);
         if (exact != null) return exact;
         String lower = " " + f + " ";
+        String[] match = null;
         for (int i = 0; i < SUBSTRING_ALIASES.size(); i++) {
             String[] entry = SUBSTRING_ALIASES.get(i);
             if (containsToken(lower, entry[0])) {
-                return new String[]{entry[1], entry[2], entry[3]};
+                if (match != null && !entry[1].equals(match[0])) return null;
+                if (match == null) match = new String[]{entry[1], entry[2], entry[3]};
+                if (!requireSingle) return match;
             }
+        }
+        return match;
+    }
+
+    // Keep this conductor out of the general artist-to-composer lookup.
+    private static final String[] TILSON_THOMAS = {
+            "tilson_thomas", "迈克尔·蒂尔森·托马斯 · Michael Tilson Thomas", "Michael Tilson Thomas"
+    };
+
+    private static String[] taggedComposer(String name) {
+        if (name.equalsIgnoreCase("Michael Tilson Thomas") || name.equals("迈克尔·蒂尔森·托马斯")) return TILSON_THOMAS;
+        return matchKnownComposer(name);
+    }
+
+    private static String[] verifiedAlbumComposer(String album) {
+        switch (asciiFold(album).trim()) {
+            case "grace: the music of michael tilson thomas": return TILSON_THOMAS;
+            case "rubinstein collection, vol. 49: chopin: nocturnes": return ALIAS_LOOKUP.get("chopin");
+            case "dvorak in prague: a celebration":
+            case "dvorak in prague: a celebration (remastered)": return ALIAS_LOOKUP.get("dvorak");
+            default: return null;
+        }
+    }
+
+    private static final String LISZT_SCHUMANN = "Liszt: Sonata in B Minor, Schumann: Kreisleriana, Arabesque";
+    private static final String RACHMANINOFF_PROKOFIEV = "Rachmaninoff & Prokofiev: Cello Sonatas";
+    private static final Pattern RELEASE_NUMBER = Pattern.compile(
+            "(?i)\\b(op(?:us)?|s)\\.?\\s*(\\d+[a-z]?)\\b(\\s*[-–—]\\s*\\d+)?");
+
+    private static final Pattern ALBUM_PARTS = Pattern.compile("[&/;；|–—]|\\s-\\s");
+
+    /** A number in "A: Work, Op. 1 & B: Work" is not a shared catalogue number. */
+    private static boolean hasMultipleComposerPrefixes(String album) {
+        album = album.replace('：', ':');
+        if (album.indexOf(':') == album.lastIndexOf(':')) return false;
+        String composer = null;
+        for (String part : ALBUM_PARTS.split(album)) {
+            int colon = part.indexOf(':');
+            if (colon <= 0) continue;
+            String[] known = matchKnownComposer(part.substring(0, colon), true);
+            if (known == null) continue;
+            if (composer != null && !composer.equals(known[0])) return true;
+            composer = known[0];
+        }
+        return false;
+    }
+
+    private static boolean isMixedRelease(String album) {
+        return LISZT_SCHUMANN.equalsIgnoreCase(album.trim()) || RACHMANINOFF_PROKOFIEV.equalsIgnoreCase(album.trim());
+    }
+
+    private static String[] mixedReleaseComposer(String album, String work, String title) {
+        if (!isMixedRelease(album)) return null;
+        String code = "";
+        for (String text : new String[]{work, title}) {
+            Matcher hit = RELEASE_NUMBER.matcher(text);
+            while (hit.find()) {
+                if (hit.group(3) != null) return null; // A range does not identify a single work.
+                String current = ("s".equalsIgnoreCase(hit.group(1)) ? "s" : "op") + hit.group(2);
+                if (!code.isEmpty() && !code.equals(current)) return null;
+                code = current;
+            }
+        }
+        if (LISZT_SCHUMANN.equalsIgnoreCase(album.trim())) {
+            if (code.equals("s178")) return ALIAS_LOOKUP.get("liszt");
+            if (code.equals("op16") || code.equals("op18")) return ALIAS_LOOKUP.get("schumann");
+        } else {
+            if (code.equals("op19")) return ALIAS_LOOKUP.get("rachmaninoff");
+            if (code.equals("op119")) return ALIAS_LOOKUP.get("prokofiev");
         }
         return null;
     }
@@ -282,6 +368,7 @@ final class ClassicalMeta {
         final String movement;
         final String conductor;
         final String ensemble;
+        final List<String> soloists;
         final String performerLine;
         final String discSubtitle;
         final boolean multiMovementCandidate;
@@ -294,12 +381,12 @@ final class ClassicalMeta {
                    String conductor, String ensemble, String performerLine, String discSubtitle,
                    boolean multiMovementCandidate) {
             this(composerKey, composer, workKey, work, movement, conductor, ensemble, performerLine,
-                    discSubtitle, multiMovementCandidate, 0, false);
+                    discSubtitle, multiMovementCandidate, 0, false, Collections.emptyList());
         }
 
         ParsedWork(String composerKey, String composer, String workKey, String work, String movement,
                    String conductor, String ensemble, String performerLine, String discSubtitle,
-                   boolean multiMovementCandidate, int movementIndex, boolean movementOnly) {
+                   boolean multiMovementCandidate, int movementIndex, boolean movementOnly, List<String> soloists) {
             this.composerKey = composerKey;
             this.composer = composer;
             this.workKey = workKey;
@@ -307,6 +394,7 @@ final class ClassicalMeta {
             this.movement = movement;
             this.conductor = conductor;
             this.ensemble = ensemble;
+            this.soloists = soloists;
             this.performerLine = performerLine;
             this.discSubtitle = discSubtitle;
             this.multiMovementCandidate = multiMovementCandidate;
@@ -316,7 +404,7 @@ final class ClassicalMeta {
 
         ParsedWork rebound(String composerKey, String composer, String workKey, String work, boolean multiMovement) {
             return new ParsedWork(composerKey, composer, workKey, work, movement, conductor, ensemble,
-                    performerLine, discSubtitle, multiMovement, movementIndex, false);
+                    performerLine, discSubtitle, multiMovement, movementIndex, false, soloists);
         }
     }
 
@@ -363,36 +451,22 @@ final class ClassicalMeta {
         // 2. Determine Composer
         String composerKey = "";
         String composer = "";
-        String[] fromTitle = matchKnownComposer(rawTitle + " ; " + track.album);
-        if (!tagComposer.isEmpty()) {
-            String firstComposer = LocalLibrary.splitArtists(tagComposer).isEmpty()
-                    ? tagComposer : LocalLibrary.splitArtists(tagComposer).get(0);
-            String[] known = matchKnownComposer(firstComposer);
-            if (known != null && fromTitle != null && !fromTitle[0].equals(known[0])) {
-                composerKey = fromTitle[0];
-                composer = fromTitle[1];
-            } else if (known != null) {
-                composerKey = known[0];
-                composer = known[1];
-            } else if (fromTitle != null) {
-                composerKey = fromTitle[0];
-                composer = fromTitle[1];
-            } else {
-                composerKey = fold(firstComposer);
-                composer = firstComposer.trim();
-            }
-        } else if (!prefixComposer.isEmpty()) {
+        if (!tagComposer.isEmpty() && !tagComposer.equalsIgnoreCase("unknown")
+                && !tagComposer.equalsIgnoreCase("unknown composer") && !tagComposer.equals("未知作曲家")) {
+            List<String> names = LocalLibrary.splitArtists(tagComposer);
+            String firstComposer = names.isEmpty() ? tagComposer : names.get(0);
+            String[] known = taggedComposer(firstComposer);
+            composerKey = known == null ? fold(firstComposer) : known[0];
+            composer = known == null ? firstComposer.trim() : known[1];
+        } else {
             String[] known = matchKnownComposer(prefixComposer);
+            if (known == null) known = verifiedAlbumComposer(track.album);
+            if (known == null) known = mixedReleaseComposer(track.album, tagWork, rawTitle);
+            if (known == null) known = matchKnownComposer(track.artist + " ; " + p.optString("album_artist"));
+            if (known == null) known = matchKnownComposer(track.album, true);
             if (known != null) {
                 composerKey = known[0];
                 composer = known[1];
-            }
-        }
-        if (composer.isEmpty()) {
-            String[] fromCredits = matchKnownComposer(track.artist + " ; " + p.optString("album_artist") + " ; " + track.album);
-            if (fromCredits != null) {
-                composerKey = fromCredits[0];
-                composer = fromCredits[1];
             }
         }
 
@@ -465,10 +539,11 @@ final class ClassicalMeta {
         }
 
         // 4. Separate Performers (Conductors, Ensembles, Soloists)
-        String conductor = tagConductor;
-        String ensemble = tagEnsemble;
         List<String> soloists = new ArrayList<>();
         Set<String> seenPerformers = new LinkedHashSet<>();
+        // Reserve explicit roles before classifying the same names in the free-form artist credit.
+        String conductor = taggedPerformers(tagConductor, seenPerformers);
+        String ensemble = taggedPerformers(tagEnsemble, seenPerformers);
 
         String rawCredits = track.artist;
         String albumArtist = p.optString("album_artist").trim();
@@ -485,12 +560,12 @@ final class ClassicalMeta {
             String key = fold(clean);
             if (!seenPerformers.add(key)) continue;
 
-            if (ENSEMBLE_PATTERN.matcher(credit).find()) {
+            if (CHOIR_PATTERN.matcher(credit).find() || ENSEMBLE_PATTERN.matcher(credit).find()) {
                 if (ensemble.isEmpty()) ensemble = clean;
-                else if (!fold(ensemble).contains(key)) ensemble += " / " + clean;
+                else ensemble += " / " + clean;
             } else if (CONDUCTOR_HINT.matcher(credit).find() || KNOWN_CONDUCTORS.matcher(clean).find()) {
                 if (conductor.isEmpty()) conductor = clean;
-                else if (!fold(conductor).contains(key)) conductor += " / " + clean;
+                else conductor += " / " + clean;
             } else {
                 soloists.add(clean);
             }
@@ -499,15 +574,15 @@ final class ClassicalMeta {
         StringBuilder perf = new StringBuilder();
         for (String s : soloists) {
             if (perf.length() > 0) perf.append(" · ");
-            perf.append(s);
+            perf.append(displayPerformer(s));
         }
         if (!conductor.isEmpty() && !perf.toString().contains(conductor)) {
             if (perf.length() > 0) perf.append(" · ");
-            perf.append(conductor);
+            perf.append(displayPerformer(conductor));
         }
         if (!ensemble.isEmpty() && !perf.toString().contains(ensemble)) {
             if (perf.length() > 0) perf.append(" · ");
-            perf.append(ensemble);
+            perf.append(displayPerformer(ensemble));
         }
         if (perf.length() == 0 && !track.artist.isEmpty()) {
             perf.append(track.artist.trim());
@@ -515,7 +590,7 @@ final class ClassicalMeta {
 
         String workKey = buildWorkKey(composerKey, work);
         return new ParsedWork(composerKey, composer, workKey, work, movement,
-                conductor, ensemble, perf.toString(), discSubtitle, multiMovement, movementIndex, movementOnly);
+                conductor, ensemble, perf.toString(), discSubtitle, multiMovement, movementIndex, movementOnly, soloists);
     }
 
     /** @return {index, unused} when the whole title is a movement label, otherwise null. Index 0 means unnumbered tempo. */
@@ -592,6 +667,28 @@ final class ClassicalMeta {
         return ROLE_SUFFIX.matcher(credit).replaceFirst("").trim();
     }
 
+    private static String taggedPerformers(String raw, Set<String> seen) {
+        if (raw.isEmpty()) return "";
+        List<String> names = new ArrayList<>();
+        for (String part : SLASH_SPLIT.split(raw)) {
+            for (String credit : splitClassicalCredits(part)) {
+                String name = stripRoleAnnotation(credit);
+                if (!name.isEmpty() && seen.add(fold(name))) names.add(name);
+            }
+        }
+        return String.join(" / ", names);
+    }
+
+    private static String displayPerformer(String name) {
+        switch (fold(name)) {
+            case "emanuel ax": return "艾克斯 · " + name;
+            case "seiji ozawa": return "小泽征尔 · " + name;
+            case "hans graf": return "汉斯·格拉夫 · " + name;
+            case "phoenix chorale": return "凤凰合唱团 · " + name;
+            default: return name;
+        }
+    }
+
     /**
      * Canonical work key so two recordings of the same piece (even with slight wording differences like
      * "Symphony No. 5 in C minor, Op. 67" vs "Symphony No. 5, Op. 67") merge under one Work!
@@ -636,6 +733,7 @@ final class ClassicalMeta {
         final long totalDurationSeconds;
         final List<TidalClient.Track> tracks = new ArrayList<>();
         final List<String> movementLabels = new ArrayList<>();
+        final List<PerformerEntry> contributors = new ArrayList<>();
 
         PerformanceEntry(String key, String album, String performerLine, String year, String label, int disc,
                          long totalDurationSeconds) {
@@ -652,9 +750,17 @@ final class ClassicalMeta {
             return tracks.isEmpty() ? null : tracks.get(0);
         }
 
+        boolean rehearsal() {
+            return key.endsWith("\0rehearsal");
+        }
+
         String editionMeta() {
             StringBuilder sb = new StringBuilder();
-            if (!year.isEmpty()) sb.append(year);
+            if (rehearsal()) sb.append("排练录音");
+            if (!year.isEmpty()) {
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append("标签年份 ").append(year);
+            }
             if (!label.isEmpty()) {
                 if (sb.length() > 0) sb.append(" · ");
                 sb.append(label);
@@ -664,6 +770,113 @@ final class ClassicalMeta {
                 sb.append(album);
             }
             return sb.toString();
+        }
+    }
+
+    // "Violin Concerto No. 4, Op. 8 No. 4: II. Largo" contains three numbers.
+    // Only use a movement marker at the start of a section, never an album track number.
+    private static final Pattern SECTION_NUMBER = Pattern.compile(
+            "(?i)(?:^|:|\\s[-–—])\\s*(?:([ivx]+|\\d{1,2})[.、:)]|第([一二三四五六七八九十]|\\d{1,2})乐章)");
+
+    /** Zero means absent, -1 means incompatible metadata. Neither authorizes a complete cycle. */
+    static int explicitMovementNumber(TidalClient.Track track, String label) {
+        int found = 0;
+        for (String raw : new String[]{track.payload.optString("part"), track.payload.optString("movementLabel"),
+                label, track.title, track.rawOrigTitle()}) {
+            String value = Normalizer.normalize(raw, Normalizer.Form.NFKC);
+            Matcher marker = SECTION_NUMBER.matcher(value);
+            while (marker.find()) {
+                if (marker.start() == 0 && marker.group(1) != null && Character.isDigit(marker.group(1).charAt(0))
+                        && CATALOGUE_CODE.matcher(value).find()) continue;
+                String token = marker.group(1) == null ? marker.group(2) : marker.group(1);
+                int n = Character.isDigit(token.charAt(0)) ? Integer.parseInt(token)
+                        : ROMAN_INDEX.getOrDefault(token.toLowerCase(Locale.ROOT), CN_INDEX.getOrDefault(token, 0));
+                if (n <= 0 || found > 0 && found != n) return -1;
+                found = n;
+            }
+        }
+        return found;
+    }
+
+    /**
+     * Match a pair of performances by musical identity, never by track position.
+     * A split movement, a repeated title or a conflicting number is left for manual selection.
+     */
+    static final class MovementAlignment {
+        final int[] rightForLeft;
+        final int[] leftForRight;
+        int matched;
+
+        MovementAlignment(PerformanceEntry left, PerformanceEntry right) {
+            this(left.movementLabels, right.movementLabels, left.tracks, right.tracks);
+        }
+
+        MovementAlignment(List<String> left, List<String> right) {
+            this(left, right, Collections.emptyList(), Collections.emptyList());
+        }
+
+        private MovementAlignment(List<String> left, List<String> right, List<TidalClient.Track> leftTracks,
+                                  List<TidalClient.Track> rightTracks) {
+            MovementIndex a = new MovementIndex(left, leftTracks);
+            MovementIndex b = new MovementIndex(right, rightTracks);
+            rightForLeft = new int[left.size()];
+            leftForRight = new int[right.size()];
+            Arrays.fill(rightForLeft, -1);
+            Arrays.fill(leftForRight, -1);
+            for (int i = 0; i < left.size(); i++) {
+                int number = a.numbers[i];
+                if (number == 0 || a.byNumber.get(number) != i) continue;
+                Integer j = b.byNumber.get(number);
+                if (j != null && j >= 0) pair(i, j);
+            }
+            for (int i = 0; i < left.size(); i++) {
+                if (rightForLeft[i] >= 0 || !a.unique(i)) continue;
+                Integer j = b.byName.get(a.names[i]);
+                if (j == null || j < 0 || leftForRight[j] >= 0 || !b.unique(j)) continue;
+                if (a.numbers[i] == 0 || b.numbers[j] == 0) pair(i, j);
+            }
+        }
+
+        private void pair(int i, int j) {
+            rightForLeft[i] = j;
+            leftForRight[j] = i;
+            matched++;
+        }
+    }
+
+    private static final class MovementIndex {
+        final int[] numbers;
+        final String[] names;
+        final Map<Integer, Integer> byNumber = new HashMap<>();
+        final Map<String, Integer> byName = new HashMap<>();
+
+        MovementIndex(List<String> labels, List<TidalClient.Track> tracks) {
+            numbers = new int[labels.size()];
+            names = new String[labels.size()];
+            for (int i = 0; i < labels.size(); i++) {
+                String label = labels.get(i);
+                int[] head = movementHead(label);
+                int number = head == null ? 0 : head[0];
+                if (i < tracks.size()) {
+                    int explicit = explicitMovementNumber(tracks.get(i), label);
+                    if (explicit < 0 || explicit > 0 && number > 0 && number != explicit) {
+                        names[i] = "";
+                        continue;
+                    }
+                    if (explicit > 0) number = explicit;
+                }
+                if (number > 0) byNumber.put(number, byNumber.containsKey(number) ? -1 : i);
+                numbers[i] = number;
+                String name = NON_ALNUM.matcher(asciiFold(number > 0 ? movementBody(label) : label))
+                        .replaceAll(" ").trim();
+                if (!name.isEmpty()) byName.put(name, byName.containsKey(name) ? -1 : i);
+                names[i] = name;
+            }
+        }
+
+        boolean unique(int i) {
+            return !names[i].isEmpty() && byName.get(names[i]) == i
+                    && (numbers[i] == 0 || byNumber.get(numbers[i]) == i);
         }
     }
 
@@ -692,6 +905,36 @@ final class ClassicalMeta {
                 if (p.sample() != null) return p.sample();
             }
             return null;
+        }
+
+        PerformanceEntry recordingBy(String performerKey) {
+            if (performerKey != null) {
+                for (PerformanceEntry p : performances) {
+                    for (PerformerEntry entry : p.contributors) {
+                        if (performerKey.equals(entry.key)) return p;
+                    }
+                }
+            }
+            return null;
+        }
+
+        boolean hasMultipleMovements() {
+            for (PerformanceEntry p : performances) {
+                if (p.tracks.size() > 1) return true;
+            }
+            return false;
+        }
+
+        String movementCountLabel() {
+            if (performances.isEmpty()) return "";
+            int min = Integer.MAX_VALUE;
+            int max = 0;
+            for (PerformanceEntry p : performances) {
+                min = Math.min(min, p.tracks.size());
+                max = Math.max(max, p.tracks.size());
+            }
+            if (min != max) return min + "–" + max + " 轨";
+            return max > 1 ? max + " 乐章" : "单轨";
         }
 
         List<TidalClient.Track> primaryTracks() {
@@ -760,23 +1003,29 @@ final class ClassicalMeta {
      * Movement-only titles ("II. Largo") are not works. Within one album side, a movement index that
      * restarts (III then I) begins the next work, so shared tempo names stay inside their own concerto.
      */
-    private static void refineMovementGroups(List<TidalClient.Track> tracks, Map<Long, ParsedWork> parsedMap) {
+    private static void refineMovementGroups(List<TidalClient.Track> tracks, Map<Long, ParsedWork> parsedMap,
+                                             Map<TidalClient.Track, String> editions) {
         List<ParsedWork> parallel = new ArrayList<>(tracks.size());
         for (TidalClient.Track t : tracks) parallel.add(parsedMap.get(t.id));
-        refineMovementGroups(tracks, parallel);
+        refineMovementGroups(tracks, parallel, editions);
         for (int i = 0; i < tracks.size(); i++) {
             if (parallel.get(i) != null) parsedMap.put(tracks.get(i).id, parallel.get(i));
         }
     }
 
     static void refineMovementGroups(List<TidalClient.Track> tracks, List<ParsedWork> parsed) {
+        refineMovementGroups(tracks, parsed, Collections.emptyMap());
+    }
+
+    private static void refineMovementGroups(List<TidalClient.Track> tracks, List<ParsedWork> parsed,
+                                             Map<TidalClient.Track, String> editions) {
         if (tracks == null || parsed == null || tracks.isEmpty()) return;
         Map<String, List<Integer>> byDisc = new LinkedHashMap<>();
         for (int i = 0; i < tracks.size() && i < parsed.size(); i++) {
             ParsedWork pw = parsed.get(i);
             if (pw == null || !pw.movementOnly) continue;
             TidalClient.Track t = tracks.get(i);
-            String key = fold(t.album) + "\0" + fold(t.payload.optString("album_artist"));
+            String key = fold(t.album) + "\0" + fold(t.payload.optString("album_artist")) + editions.getOrDefault(t, "");
             List<Integer> list = byDisc.get(key);
             if (list == null) {
                 list = new ArrayList<>();
@@ -814,7 +1063,8 @@ final class ClassicalMeta {
             }
             if (clusters.isEmpty()) continue;
             TidalClient.Track sample = tracks.get(clusters.get(0)[0]);
-            String albumKey = fold(sample.album) + "\0" + fold(sample.payload.optString("album_artist"));
+            String albumKey = fold(sample.album) + "\0" + fold(sample.payload.optString("album_artist"))
+                    + editions.getOrDefault(sample, "");
             List<int[]> store = byAlbum.get(albumKey);
             if (store == null) {
                 store = new ArrayList<>();
@@ -957,7 +1207,13 @@ final class ClassicalMeta {
     /** "Requiem (Introitus)" on an album that names one catalogue work joins that work. */
     private static String adoptAlbumCatalogue(String work, String album) {
         if (work == null || work.isEmpty() || album == null || album.isEmpty()) return work == null ? "" : work;
-        if (CATALOGUE_CODE.matcher(work).find()) return work;
+        // Only the Mozart sonata on this release carries K. 454.
+        if (album.trim().equalsIgnoreCase("Tartini: Violin Sonata \"Devil's Trill\" - Mozart: Violin Sonata, K. 454")) {
+            String tartini = "Violin Sonata in G Minor \"Devil's Trill\"";
+            if (tartini.equalsIgnoreCase(work) || (tartini + ", K. 454").equalsIgnoreCase(work)) return tartini + ", B. g5";
+            return work;
+        }
+        if (CATALOGUE_CODE.matcher(work).find() || hasMultipleComposerPrefixes(album)) return work;
         if (java.util.regex.Pattern.compile(
                 "(?i)\\b(?:op|bwv|kv?|rv|hwv|woo|h|s|d)\\.?\\s*\\d+[a-z]?\\s*[-–—]\\s*\\d+").matcher(album).find()) {
             return work;
@@ -994,7 +1250,7 @@ final class ClassicalMeta {
     }
 
     private static String cleanAlbumTitle(String album) {
-        if (album == null) return "";
+        if (album == null || hasMultipleComposerPrefixes(album)) return "";
         String trimmed = album.trim();
         int colon = trimmed.indexOf(':');
         if (colon < 0) colon = trimmed.indexOf('：');
@@ -1007,15 +1263,21 @@ final class ClassicalMeta {
 
     /** Builds the complete Classical 4D catalogue from a list of library tracks. */
     static Catalogue buildCatalogue(List<TidalClient.Track> allTracks) {
-        return buildCatalogue(allTracks, false);
+        return buildCatalogue(allTracks, false, null);
     }
 
     /** Builds the Classical 4D catalogue from tracks already belonging to the standalone Classical source. */
     static Catalogue buildCatalogueFromClassicalTracks(List<TidalClient.Track> classicalOnly) {
-        return buildCatalogue(classicalOnly, true);
+        return buildCatalogueFromClassicalTracks(classicalOnly, null);
     }
 
-    private static Catalogue buildCatalogue(List<TidalClient.Track> allTracks, boolean assumeAllClassical) {
+    static Catalogue buildCatalogueFromClassicalTracks(List<TidalClient.Track> classicalOnly,
+                                                       ClassicalRelease.Directory releases) {
+        return buildCatalogue(classicalOnly, true, releases);
+    }
+
+    private static Catalogue buildCatalogue(List<TidalClient.Track> allTracks, boolean assumeAllClassical,
+                                            ClassicalRelease.Directory releases) {
         Catalogue cat = new Catalogue();
         if (allTracks == null || allTracks.isEmpty()) return cat;
 
@@ -1050,15 +1312,20 @@ final class ClassicalMeta {
             }
         }
         if (cat.classicalTracks.isEmpty()) return cat;
-        refineMovementGroups(cat.classicalTracks, parsedMap);
+        Map<TidalClient.Track, String> editions = releases == null
+                ? Collections.emptyMap() : releases.editionSuffixes(cat.classicalTracks);
+        refineMovementGroups(cat.classicalTracks, parsedMap, editions);
 
-        // Propagate album-level composer when individual movements lack composer credit
+        // Don't silently assign the first composer's name to every untagged work on a compilation.
         Map<String, String[]> albumFallbackComposer = new HashMap<>();
+        Set<String> mixedAlbums = new LinkedHashSet<>();
         for (TidalClient.Track t : cat.classicalTracks) {
             ParsedWork pw = parsedMap.get(t.id);
             if (pw != null && !pw.composerKey.isEmpty() && !t.album.isEmpty()) {
-                String albumKey = (t.album + "\0" + t.payload.optString("album_artist")).toLowerCase(Locale.ROOT);
-                albumFallbackComposer.putIfAbsent(albumKey, new String[]{pw.composerKey, pw.composer});
+                String albumKey = (t.album + "\0" + t.payload.optString("album_artist")).toLowerCase(Locale.ROOT)
+                        + editions.getOrDefault(t, "");
+                String[] first = albumFallbackComposer.putIfAbsent(albumKey, new String[]{pw.composerKey, pw.composer});
+                if (first != null && !first[0].equals(pw.composerKey)) mixedAlbums.add(albumKey);
             }
         }
 
@@ -1069,9 +1336,11 @@ final class ClassicalMeta {
             String compKey = pw.composerKey;
             String compName = pw.composer;
             if (compKey.isEmpty() && !t.album.isEmpty()) {
-                String albumKey = (t.album + "\0" + t.payload.optString("album_artist")).toLowerCase(Locale.ROOT);
+                String albumKey = (t.album + "\0" + t.payload.optString("album_artist")).toLowerCase(Locale.ROOT)
+                        + editions.getOrDefault(t, "");
                 String[] fb = albumFallbackComposer.get(albumKey);
-                if (fb != null) {
+                if (fb != null && !mixedAlbums.contains(albumKey) && !isMixedRelease(t.album)
+                        && !hasMultipleComposerPrefixes(t.album)) {
                     compKey = fb[0];
                     compName = fb[1];
                     pw = pw.rebound(compKey, compName, retargetComposer(pw.workKey, compKey), pw.work,
@@ -1108,8 +1377,9 @@ final class ClassicalMeta {
                     .compile("(?i)\\((?:19|20)\\d{2}\\s+(?:version|recording)\\)")
                     .matcher(t.title == null ? "" : t.title);
             if (edition.find()) version = "\0" + edition.group().toLowerCase(java.util.Locale.ROOT);
+            if (REHEARSAL.matcher(t.title == null ? "" : t.title).find()) version += "\0rehearsal";
             String perfKey = (albumName.isEmpty() ? t.payload.optString("album_artist") : albumName)
-                    .toLowerCase(java.util.Locale.ROOT) + version;
+                    .toLowerCase(java.util.Locale.ROOT) + editions.getOrDefault(t, "") + version;
             Map<String, List<TidalClient.Track>> perfs = workPerfTracks.computeIfAbsent(pw.workKey, k -> new LinkedHashMap<>());
             perfs.computeIfAbsent(perfKey, k -> new ArrayList<>()).add(t);
         }
@@ -1125,21 +1395,21 @@ final class ClassicalMeta {
                 TidalClient.Track first = memberTracks.get(0);
                 ParsedWork pw = parsedMap.get(first.id);
                 long dur = 0;
-                String year = "";
-                String label = "";
+                ClassicalRelease.Tags tags = new ClassicalRelease.Tags();
                 for (TidalClient.Track mt : memberTracks) {
-                    dur += Math.max(0, mt.payload.optLong("duration"));
-                    if (year.isEmpty()) year = mt.payload.optString("year");
-                    if (label.isEmpty()) label = mt.payload.optString("label");
+                    // A partial sum would make an incompletely tagged recording look faster.
+                    long seconds = mt.payload.optLong("duration");
+                    dur = seconds > 0 && dur >= 0 ? dur + seconds : -1;
+                    tags.add(mt);
                 }
                 PerformanceEntry perf = new PerformanceEntry(
                         e.getKey(),
                         first.album,
                         pw.performerLine,
-                        year,
-                        label,
+                        tags.year(),
+                        tags.label(),
                         first.payload.optInt("disc_number", first.payload.optInt("volumeNumber", 0)),
-                        dur
+                        Math.max(0, dur)
                 );
                 for (int i = 0; i < memberTracks.size(); i++) {
                     TidalClient.Track mt = memberTracks.get(i);
@@ -1152,23 +1422,28 @@ final class ClassicalMeta {
                 }
                 work.performances.add(perf);
 
-                // Register Conductors & Ensembles
-                addPerformerRole(cat, performerWorkSeen, pw.conductor, "指挥", work, memberTracks);
-                addPerformerRole(cat, performerWorkSeen, pw.ensemble, "乐团", work, memberTracks);
-                if (pw.conductor.isEmpty() && pw.ensemble.isEmpty() && !pw.performerLine.isEmpty()) {
-                    addPerformerRole(cat, performerWorkSeen, pw.performerLine, "演绎", work, memberTracks);
+                // Keep soloists navigable even when the recording also lists a conductor and orchestra.
+                addPerformerRole(cat, performerWorkSeen, pw.conductor, "指挥", work, perf);
+                addPerformerRole(cat, performerWorkSeen, pw.ensemble, "乐团", work, perf);
+                for (String soloist : pw.soloists) {
+                    addPerformerRole(cat, performerWorkSeen, soloist, "演绎", work, perf);
+                }
+                if (perf.contributors.isEmpty() && !pw.performerLine.isEmpty()) {
+                    addPerformerRole(cat, performerWorkSeen, pw.performerLine, "演绎", work, perf);
                 }
             }
+            work.performances.sort((a, b) -> Boolean.compare(a.rehearsal(), b.rehearsal()));
         }
 
         // Build Classical Albums list
         Map<String, LocalLibrary.LocalGroup> albumGroups = new LinkedHashMap<>();
         for (TidalClient.Track t : cat.classicalTracks) {
             LocalLibrary.LocalGroup g = LocalLibrary.groupFor(t, 1);
-            LocalLibrary.LocalGroup existing = albumGroups.get(g.key);
+            String groupKey = g.key + editions.getOrDefault(t, "");
+            LocalLibrary.LocalGroup existing = albumGroups.get(groupKey);
             if (existing == null) {
-                existing = new LocalLibrary.LocalGroup(g.key, g.label, g.detail, 1);
-                albumGroups.put(g.key, existing);
+                existing = new LocalLibrary.LocalGroup(groupKey, g.label, g.detail, 1);
+                albumGroups.put(groupKey, existing);
                 cat.albums.add(existing);
             }
             existing.members.add(t);
@@ -1200,7 +1475,7 @@ final class ClassicalMeta {
 
     private static void addPerformerRole(Catalogue cat, Map<String, Set<String>> seenWorks,
                                          String rawNames, String role, WorkEntry work,
-                                         List<TidalClient.Track> tracks) {
+                                         PerformanceEntry recording) {
         if (rawNames == null || rawNames.trim().isEmpty()) return;
         for (String item : SLASH_SPLIT.split(rawNames)) {
             String name = item.trim();
@@ -1208,15 +1483,16 @@ final class ClassicalMeta {
             String key = fold(name);
             PerformerEntry entry = cat.performerByKey.get(key);
             if (entry == null) {
-                entry = new PerformerEntry(key, name, role);
+                String resolvedRole = "乐团".equals(role) && CHOIR_PATTERN.matcher(name).find() ? "合唱团" : role;
+                entry = new PerformerEntry(key, displayPerformer(name), resolvedRole);
                 cat.performerByKey.put(key, entry);
                 cat.performers.add(entry);
             }
+            if (recording.contributors.contains(entry)) continue;
+            recording.contributors.add(entry);
             Set<String> ws = seenWorks.computeIfAbsent(key, k -> new LinkedHashSet<>());
             if (ws.add(work.key)) entry.works.add(work);
-            for (TidalClient.Track t : tracks) {
-                if (!entry.tracks.contains(t)) entry.tracks.add(t);
-            }
+            entry.tracks.addAll(recording.tracks);
         }
     }
 
@@ -1418,6 +1694,7 @@ final class ClassicalMeta {
         COMPOSER_META.put("corelli", new String[]{ERA_BAROQUE, "1653–1713"});
         COMPOSER_META.put("pachelbel", new String[]{ERA_BAROQUE, "1653–1706"});
         COMPOSER_META.put("purcell", new String[]{ERA_BAROQUE, "1659–1695"});
+        COMPOSER_META.put("tartini", new String[]{ERA_BAROQUE, "1692–1770"});
         COMPOSER_META.put("vivaldi", new String[]{ERA_BAROQUE, "1678–1741"});
         COMPOSER_META.put("telemann", new String[]{ERA_BAROQUE, "1681–1767"});
         COMPOSER_META.put("bach", new String[]{ERA_BAROQUE, "1685–1750"});
@@ -1427,6 +1704,7 @@ final class ClassicalMeta {
         COMPOSER_META.put("haydn", new String[]{ERA_CLASSICAL, "1732–1809"});
         COMPOSER_META.put("mozart", new String[]{ERA_CLASSICAL, "1756–1791"});
         COMPOSER_META.put("beethoven", new String[]{ERA_CLASSICAL, "1770–1827"});
+        COMPOSER_META.put("field", new String[]{ERA_ROMANTIC, "1782–1837"});
         COMPOSER_META.put("paganini", new String[]{ERA_ROMANTIC, "1782–1840"});
         COMPOSER_META.put("rossini", new String[]{ERA_ROMANTIC, "1792–1868"});
         COMPOSER_META.put("schubert", new String[]{ERA_ROMANTIC, "1797–1828"});
@@ -1470,6 +1748,7 @@ final class ClassicalMeta {
         COMPOSER_META.put("shostakovich", new String[]{ERA_MODERN, "1906–1975"});
         COMPOSER_META.put("messiaen", new String[]{ERA_MODERN, "1908–1992"});
         COMPOSER_META.put("britten", new String[]{ERA_MODERN, "1913–1976"});
+        COMPOSER_META.put("tormis", new String[]{ERA_MODERN, "1930–2017"});
         COMPOSER_META.put("part", new String[]{ERA_MODERN, "1935–"});
         COMPOSER_META.put("he_zhanhao", new String[]{ERA_MODERN, "1933–"});
         COMPOSER_META.put("he-zhanhao", new String[]{ERA_MODERN, "1933–"});
@@ -1488,6 +1767,7 @@ final class ClassicalMeta {
         COMPOSER_META.put("einaudi", new String[]{ERA_MODERN, "1955–"});
         COMPOSER_META.put("max-richter", new String[]{ERA_MODERN, "1966–"});
         COMPOSER_META.put("bruch", new String[]{ERA_ROMANTIC, "1838–1920"});
+        COMPOSER_META.put("tilson_thomas", new String[]{ERA_MODERN, "1944–2026"});
         COMPOSER_META.put("boccherini", new String[]{ERA_CLASSICAL, "1743–1805"});
         COMPOSER_META.put("tartini", new String[]{ERA_BAROQUE, "1692–1770"});
     }
@@ -1644,7 +1924,7 @@ final class ClassicalMeta {
         String year = perf.year != null ? perf.year.trim() : "";
         if (!year.isEmpty() && !base.isEmpty()) return year + " · " + base;
         if (!base.isEmpty()) return base;
-        if (!year.isEmpty()) return year + " 录音";
+        if (!year.isEmpty()) return "标签年份 " + year;
         return "版本 " + index;
     }
 }

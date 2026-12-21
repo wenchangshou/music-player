@@ -145,7 +145,7 @@ final class RemoteTidal {
         TidalClient[] tidal = {null};
         NeteaseClient[] neteaseApi = {null};
         Tidal login = () -> {
-            if (tidal[0] == null) tidal[0] = main.run(() -> playback.client);
+            if (tidal[0] == null) tidal[0] = main.run(playback::tidal);
             if (tidal[0] == null) throw new IOException("此设备尚未登录 TIDAL");
             return tidal[0];
         };
@@ -176,12 +176,16 @@ final class RemoteTidal {
                     .put("title", command.optString("title", "网易云歌单")), TidalClient.Collection.Kind.PLAYLIST);
             plans.add(new DownloadPreview.Plan("网易云", neteaseLogin.get().playlistTracks(item, DownloadScreens.PLAYLIST_LIMIT), null));
         } else if (albums != null) {
-            if (albums.length() < 1 || albums.length() > DownloadScreens.ARTIST_ALBUM_LIMIT) {
-                throw new IOException("每次可下载 1–" + DownloadScreens.ARTIST_ALBUM_LIMIT + " 张专辑");
+            if (albums.length() < 1) {
+                throw new IOException("请至少选择 1 张专辑");
             }
             List<TidalClient.Collection> items = new ArrayList<>();
+            java.util.Set<String> seenIds = new java.util.HashSet<>();
             for (int i = 0; i < albums.length(); i++) {
-                String id = albums.getString(i);
+                Object entry = albums.get(i);
+                String id = entry instanceof JSONObject ? ((JSONObject) entry).optString("id") : String.valueOf(entry);
+                if (id == null || id.trim().isEmpty() || !seenIds.add(id.trim())) continue;
+                id = id.trim();
                 if (qobuz) {
                     items.add(qobuzAlbum(id));
                     continue;
@@ -191,6 +195,7 @@ final class RemoteTidal {
                 items.add(new TidalClient.Collection(new JSONObject().put("id", id).put("title", "专辑"),
                         TidalClient.Collection.Kind.ALBUM));
             }
+            if (items.isEmpty()) throw new IOException("没有找到可下载的专辑");
             plans.addAll(DownloadScreens.albumPlans(items, netease || qobuz ? null : login.get(),
                     netease ? neteaseLogin.get() : null, qobuz ? qobuzLogin.get() : null));
         } else {
@@ -398,7 +403,7 @@ final class RemoteTidal {
                         resolve = DownloadTasks.qobuz(main.run(playback::qobuz));
                     } else {
                         if (tidal == null) {
-                            TidalClient api = main.run(() -> playback.client);
+                            TidalClient api = main.run(playback::tidal);
                             tidal = api == null ? null : DownloadTasks.tidal(api);
                         }
                         resolve = tidal;
@@ -471,7 +476,7 @@ final class RemoteTidal {
         TidalClient tidal() {
             if (!tidalRead) {
                 tidalRead = true;
-                try { tidal = main.run(() -> playback.client); } catch (Exception ignored) {}
+                try { tidal = main.run(playback::tidal); } catch (Exception ignored) {}
             }
             return tidal;
         }

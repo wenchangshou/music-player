@@ -74,6 +74,10 @@ final class AiChatScreens {
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(ui.dp(52), ui.dp(52), Gravity.END | Gravity.BOTTOM);
         params.setMargins(0, 0, ui.dp(18), ui.dp(18));
         stage.addView(fab, params);
+        if (ui.page == Page.SEARCH && ui.searchSource == SearchSource.LOCAL && !ui.remoteScreens.remoteMode()) {
+            ui.searchAssistant = fab;
+            ui.updateSearchControls();
+        }
         // The last row must scroll above the floating action so its own controls stay reachable.
         ui.content.setPadding(ui.content.getPaddingLeft(), ui.content.getPaddingTop(), ui.content.getPaddingRight(),
                 ui.content.getPaddingBottom() + params.height + params.bottomMargin);
@@ -488,7 +492,7 @@ final class AiChatScreens {
     }
 
     private TidalClient tidal() throws java.io.IOException {
-        TidalClient api = ui.playback == null ? null : ui.playback.client;
+        TidalClient api = ui.playback == null ? null : ui.playback.tidal();
         if (api == null) throw new java.io.IOException("尚未登录 TIDAL");
         return api;
     }

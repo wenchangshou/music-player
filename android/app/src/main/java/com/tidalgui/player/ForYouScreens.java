@@ -39,8 +39,12 @@ final class ForYouScreens {
 
     private String shelvesKey = "";
     private List<Recommender.Shelf> shelves = new ArrayList<>();
-    private boolean shelvesBusy;
-    private final Set<String> titleRequests = new HashSet<>();
+    private String pendingShelves;
+    private LocalLibrary shelvesLibrary;
+    private String shelvesAccount;
+    private java.lang.ref.WeakReference<LinearLayout> shelvesTarget;
+    private final java.util.Map<String, java.lang.ref.WeakReference<TextView>> titleRequests = new java.util.HashMap<>();
+    private final java.util.Map<String, String> titles = new java.util.HashMap<>();
 
     ForYouScreens(MainActivity ui) {
         this.ui = ui;
@@ -167,69 +171,114 @@ final class ForYouScreens {
 
     // --- 首页「为你推荐」 ---
 
-    /** Adds the home shelves; computed off the main thread and cached until the hour slot, day, library or log changes. */
-    void homeShelves(LocalLibrary library) {
+    /** Refresh just this block. A late recommendation must never rebuild an unrelated page. */
+    void homeShelves(LocalLibrary library, String account) {
         if (library == null || library.size() == 0) return;
+        if (library != shelvesLibrary || !account.equals(shelvesAccount)) {
+            shelvesLibrary = library;
+            shelvesAccount = account;
+            shelvesKey = "";
+            pendingShelves = null;
+            shelves = new ArrayList<>();
+        }
         long now = System.currentTimeMillis();
         TimeZone zone = TimeZone.getDefault();
         Recommender.Bucket bucket = Recommender.bucket(ListeningStats.hourOf(now, zone));
-        String key = String.format(Locale.ROOT, "%s|%tF|%d|%d", bucket.name, now, library.size(), ListeningLog.get(ui).sizeIfLoaded());
-        if (!key.equals(shelvesKey) && !shelvesBusy) {
-            shelvesBusy = true;
-            ui.worker.execute(() -> {
-                List<TidalClient.Track> tracks = library.search("", null);
-                List<ListeningLog.Entry> entries = ListeningLog.get(ui).entries();
-                List<Recommender.Shelf> computed = new ArrayList<>();
-                Recommender.Shelf now2 = Recommender.forNow(tracks, entries, System.currentTimeMillis(), zone, SHELF_ALBUMS);
-                if (now2.albums.size() >= 3) computed.add(now2);
-                Recommender.Shelf old = Recommender.longUnplayed(tracks, entries, System.currentTimeMillis(), 30, SHELF_ALBUMS);
-                if (old.albums.size() >= 2) computed.add(old);
-                String doneKey = String.format(Locale.ROOT, "%s|%tF|%d|%d", bucket.name, System.currentTimeMillis(),
-                        library.size(), ListeningLog.get(ui).sizeIfLoaded());
-                ui.handler.post(() -> {
-                    shelvesBusy = false;
-                    shelves = computed;
-                    shelvesKey = doneKey;
-                    if (!ui.isDestroyed() && ui.page == Page.HOME && !computed.isEmpty()) ui.render();
-                });
-            });
+        long revision = library.revision();
+        String key = shelfKey(bucket, now, revision);
+        LinearLayout target = ui.column();
+        ui.content.addView(target);
+        shelvesTarget = new java.lang.ref.WeakReference<>(target);
+        if (key.equals(shelvesKey)) {
+            pendingShelves = null;
+            drawShelves(target, bucket, now);
+            return;
         }
+        if (key.equals(pendingShelves)) return;
+        pendingShelves = key;
+        ServerProfiles.Profile owner = ServerProfiles.current();
+        ui.worker.execute(() -> {
+            List<TidalClient.Track> tracks = library.search("", null);
+            List<ListeningLog.Entry> entries = ListeningLog.get(ui).entries();
+            List<Recommender.Shelf> computed = new ArrayList<>();
+            Recommender.Shelf now2 = Recommender.forNow(tracks, entries, now, zone, SHELF_ALBUMS);
+            if (now2.albums.size() >= 3) computed.add(now2);
+            if (Thread.currentThread().isInterrupted() || !owner.active()) return;
+            if (entries.size() >= 4) { // At least two plays per album and two distinct albums.
+                Recommender.Shelf old = Recommender.longUnplayed(tracks, entries, now, 30, SHELF_ALBUMS);
+                if (old.albums.size() >= 2) computed.add(old);
+            }
+            ui.handler.post(() -> {
+                if (ui.isDestroyed() || ui.isFinishing() || pendingShelves != key || !owner.active()) return;
+                pendingShelves = null;
+                if (shelvesLibrary != library || library.revision() != revision) return;
+                shelves = computed;
+                shelvesKey = shelfKey(bucket, now, revision);
+                LinearLayout current = shelvesTarget.get();
+                if (ui.page == Page.HOME && ui.activeLibrary() == library && current != null
+                        && current.getParent() == ui.content) drawShelves(current, bucket, now);
+            });
+        });
+    }
+
+    private String shelfKey(Recommender.Bucket bucket, long now, long revision) {
+        return String.format(Locale.ROOT, "%s|%tF|%d|%d", bucket.name, now, revision, ListeningLog.get(ui).sizeIfLoaded());
+    }
+
+    private void drawShelves(LinearLayout target, Recommender.Bucket bucket, long now) {
         for (Recommender.Shelf shelf : shelves) {
             List<LocalLibrary.LocalGroup> groups = new ArrayList<>();
             for (List<TidalClient.Track> album : shelf.albums) {
                 LocalLibrary.LocalGroup group = LocalLibrary.groupFor(album.get(0), 1);
-                group.members.addAll(album);
+                group.members.add(album.get(0));
                 groups.add(group);
             }
-            ui.homeScreens.groupShelf(shelfTitle(shelf, bucket, now), null, groups);
+            TextView heading = ui.homeScreens.groupShelf(target, shelf.title, null, groups,
+                    "home-recommend-" + shelf.title, true);
+            if (heading != null && !shelf.title.equals("好久没听")) shelfTitle(heading, shelf, bucket, now);
         }
     }
 
-    /** AI title for the 「此刻」 shelf when one was written today; asks for one in the background when online. */
-    private String shelfTitle(Recommender.Shelf shelf, Recommender.Bucket bucket, long now) {
-        if (shelf.title.equals("好久没听")) return shelf.title;
-        String key = AiNotes.cacheKey("shelf", String.format(Locale.ROOT, "%tF", now), bucket.name + "|" + shelf.personal);
-        String cached = AiNotes.read(ui, key);
-        if (cached != null) return bucket.name + " · " + cached;
-        if (AiProxy.available(ui) && titleRequests.add(key)) {
-            ui.worker.execute(() -> {
+    /** Title disk reads and optional generation stay off the first-paint path. */
+    private void shelfTitle(TextView heading, Recommender.Shelf shelf, Recommender.Bucket bucket, long now) {
+        String source = ServerProfiles.origin() + (shelvesLibrary == ui.playback.mediaServerLibrary
+                ? "|cloud|" + shelvesAccount : "|local");
+        String key = AiNotes.cacheKey("shelf", String.format(Locale.ROOT, "%tF", now),
+                source + "|" + bucket.name + "|" + shelf.personal);
+        String known = titles.get(key);
+        if (known != null) {
+            heading.setText(known);
+            return;
+        }
+        if (titleRequests.put(key, new java.lang.ref.WeakReference<>(heading)) != null) return;
+        ui.worker.execute(() -> {
+            String title = AiNotes.read(ui, key);
+            boolean generate = title == null && ServerProfiles.current().active() && !PureLocal.on(ui) && AiProxy.available(ui);
+            if (generate) {
                 try {
                     JSONObject request = new JSONObject()
                             .put("messages", new JSONArray().put(new JSONObject().put("role", "user")
                                     .put("content", Recommender.shelfTitlePrompt(shelf, bucket))))
                             .put("temperature", 0.8).put("max_tokens", 60);
-                    String title = Recommender.parseShelfTitle(AiProxy.chat(ui, request).optString("content"));
-                    if (title == null) return;
-                    AiNotes.write(ui, key, title);
-                    ui.handler.post(() -> {
-                        if (!ui.isDestroyed() && ui.page == Page.HOME) ui.render();
-                    });
+                    title = Recommender.parseShelfTitle(AiProxy.chat(ui, request).optString("content"));
+                    if (title != null) AiNotes.write(ui, key, title);
                 } catch (Exception ignored) {
                     // Keep the plain title.
                 }
+            }
+            String result = title == null ? null : bucket.name + " · " + title;
+            ui.handler.post(() -> {
+                if (ui.isDestroyed() || ui.isFinishing()) return;
+                TextView current = titleRequests.remove(key).get();
+                if (result == null) {
+                    // A failed online attempt should not send another prompt on every visit.
+                    if (generate) titles.put(key, shelf.title);
+                    return;
+                }
+                titles.put(key, result);
+                if (current != null && current.isAttachedToWindow()) current.setText(result);
             });
-        }
-        return shelf.title;
+        });
     }
 
     // --- 曲库自然语言搜索 ---
@@ -352,8 +401,8 @@ final class ForYouScreens {
      * download. Shown once per album, online and signed in to TIDAL only.
      */
     void downloadRecommendations() {
-        if (ui.remoteScreens.remoteMode() || ui.playback == null || ui.playback.client == null || !AiProxy.available(ui)) return;
-        TidalClient api = ui.playback.client;
+        TidalClient api = ui.playback == null ? null : ui.playback.tidal();
+        if (ui.remoteScreens.remoteMode() || api == null || !AiProxy.available(ui)) return;
         List<DownloadTasks.Job> jobs = ui.downloadTasks.snapshot();
         Recommender.FinishedAlbum done = Recommender.latestFinished(jobs, dlHandled());
         if (done == null) return;

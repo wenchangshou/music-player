@@ -125,9 +125,45 @@ final class TidalClient {
         boolean isQobuz() { return QobuzClient.owns(id); }
         boolean needsTidal() { return !isLocal() && !isNetease() && !isQobuz() && !isWebdav() && !isSmb(); }
 
+        /** Raw untranslated original fields synced from cloud server (empty when untranslated). */
+        String rawOrigTitle() { return payload.optString("orig_title", "").trim(); }
+        String rawOrigArtist() { return payload.optString("orig_artist", "").trim(); }
+        String rawOrigAlbum() { return payload.optString("orig_album", "").trim(); }
+
+        /** Untranslated original names for external matching (lyrics, comments, AI); falls back to display names. */
+        String origTitle() {
+            String o = rawOrigTitle();
+            return o.isEmpty() ? (title == null ? "" : title) : o;
+        }
+        String origArtist() {
+            String o = rawOrigArtist();
+            return o.isEmpty() ? (artist == null ? "" : artist) : o;
+        }
+        String origAlbum() {
+            String o = rawOrigAlbum();
+            return o.isEmpty() ? (album == null ? "" : album) : o;
+        }
+
+        /** Formats original + Chinese display name for AI prompts so translated names never mislead the model. */
+        static String withOrigLabel(String display, String rawOrig) {
+            String d = display == null ? "" : display.trim();
+            String o = rawOrig == null ? "" : rawOrig.trim();
+            if (o.isEmpty() || o.equalsIgnoreCase(d)) return d;
+            if (d.isEmpty()) return o;
+            return o + "（译名：" + d + "）";
+        }
+
+    }
+
+    static boolean homeArtwork(String url, String origin) {
+        if (!ServerProfiles.HOME.equals(origin) || url == null) return false;
+        return url.startsWith(origin + "/artwork/m/") || url.startsWith(origin + "/api/artwork/");
     }
 
     static Uri artwork(String cover, int size) {
+        // The configured Home server uses HTTP with a DNS name, not a LAN literal.
+        if (cover != null && cover.startsWith("http://") && homeArtwork(cover, ServerProfiles.origin()))
+            return Uri.parse(cover);
         if (!cover.matches("[0-9a-fA-F-]{36}")) return NeteaseClient.sizedMedia(cover, size);
         return Uri.parse("https://resources.tidal.com/images/" + cover.replace('-', '/')
                 + "/" + size + "x" + size + ".jpg");
@@ -140,27 +176,97 @@ final class TidalClient {
         final Kind kind;
         final String subtitle;
         final String albumArtist;
+        final String year;
         final int volumes;
         final String qualityLabel;
+        final String qualityTier;
+        final String audioMode;
+        final int bitDepth;
+        final int sampleRate;
+        final int trackCount;
+        final boolean explicit;
+        final List<AlbumEditions.Edition> editions;
+        final String specSummary;
 
         String displaySubtitle() {
-            if (qualityLabel.isEmpty()) return subtitle;
-            return subtitle.isEmpty() ? qualityLabel : subtitle + " · " + qualityLabel;
+            String spec = editions.size() > 1 && !specSummary.isEmpty() ? specSummary : qualityLabel;
+            if (spec.isEmpty()) return subtitle;
+            return subtitle.isEmpty() ? spec : subtitle + " · " + spec;
+        }
+
+        Collection withEditions(String cleanTitle, String mergedCover, String mergedYear,
+                                List<AlbumEditions.Edition> mergedEditions, String summary) {
+            String sub = albumArtist.isEmpty() ? mergedYear
+                    : mergedYear.isEmpty() ? albumArtist : albumArtist + " · " + mergedYear;
+            return new Collection(id, cleanTitle, mergedCover, kind, sub, albumArtist, mergedYear, volumes,
+                    qualityLabel, qualityTier, audioMode, bitDepth, sampleRate, trackCount, explicit,
+                    java.util.Collections.unmodifiableList(new ArrayList<>(mergedEditions)),
+                    summary == null ? "" : summary);
+        }
+
+        Collection selectEdition(AlbumEditions.Edition ed) {
+            if (ed == null || ed.id.isEmpty()) return this;
+            String useYear = ed.year.isEmpty() ? year : ed.year;
+            String useCover = ed.cover.isEmpty() ? cover : ed.cover;
+            String sub = albumArtist.isEmpty() ? useYear
+                    : useYear.isEmpty() ? albumArtist : albumArtist + " · " + useYear;
+            return new Collection(ed.id, title, useCover, kind, sub, albumArtist, useYear, volumes,
+                    ed.qualityLabel, ed.qualityTier, ed.audioMode, ed.bitDepth, ed.sampleRate,
+                    ed.trackCount > 0 ? ed.trackCount : trackCount, ed.explicit, editions, specSummary);
         }
 
         static String catalogueQuality(JSONObject data) {
+            if (QobuzClient.ownsCollection(data.optString("id"))) {
+                int bd = data.optInt("maximum_bit_depth", data.optInt("bitDepth", 0));
+                double srKhz = data.optDouble("maximum_sampling_rate", 0);
+                int sr = srKhz > 0 ? (int) Math.round(srKhz * 1000) : data.optInt("sampleRate", 0);
+                boolean hires = data.optBoolean("hires") || data.optBoolean("hires_streamable") || bd > 16 || sr > 48000;
+                return AlbumEditions.formatQobuzQuality(bd, sr, hires, data.optBoolean("streamable", true));
+            }
             JSONObject metadata = data.optJSONObject("mediaMetadata");
             JSONArray tags = metadata == null ? null : metadata.optJSONArray("tags");
+            JSONArray modes = data.optJSONArray("audioModes");
             String quality = data.optString("audioQuality", "");
-            boolean lossless = "LOSSLESS".equals(quality);
-            if ("HI_RES_LOSSLESS".equals(quality) || "HIRES_LOSSLESS".equals(quality)) return "Max";
+            String ver = data.optString("version", "").toLowerCase(java.util.Locale.ROOT);
+            boolean lossless = "LOSSLESS".equalsIgnoreCase(quality);
+            boolean max = "HI_RES_LOSSLESS".equalsIgnoreCase(quality) || "HIRES_LOSSLESS".equalsIgnoreCase(quality);
+            boolean atmos = ver.contains("dolby atmos");
+            boolean s360 = ver.contains("360 reality");
             for (int i = 0; tags != null && i < tags.length(); i++) {
                 String tag = tags.optString(i);
-                if ("HIRES_LOSSLESS".equals(tag) || "HI_RES_LOSSLESS".equals(tag)) return "Max";
-                lossless |= "LOSSLESS".equals(tag);
+                if ("HIRES_LOSSLESS".equalsIgnoreCase(tag) || "HI_RES_LOSSLESS".equalsIgnoreCase(tag)) max = true;
+                else if ("LOSSLESS".equalsIgnoreCase(tag)) lossless = true;
+                else if ("DOLBY_ATMOS".equalsIgnoreCase(tag)) atmos = true;
+                else if ("SONY_360RA".equalsIgnoreCase(tag)) s360 = true;
             }
+            for (int i = 0; modes != null && i < modes.length(); i++) {
+                String mode = modes.optString(i);
+                if ("DOLBY_ATMOS".equalsIgnoreCase(mode)) atmos = true;
+                else if ("SONY_360RA".equalsIgnoreCase(mode)) s360 = true;
+            }
+            if (max) return "Max";
             if (lossless) return "High";
-            if ("HIGH".equals(quality) || "LOW".equals(quality)) return "Low";
+            if (atmos) return "Dolby Atmos";
+            if (s360) return "360 Audio";
+            if ("HIGH".equalsIgnoreCase(quality) || "LOW".equalsIgnoreCase(quality)) return "Low";
+            return "";
+        }
+
+        private static String catalogueTier(JSONObject data, String label) {
+            if (QobuzClient.ownsCollection(data.optString("id"))) {
+                int bd = data.optInt("maximum_bit_depth", data.optInt("bitDepth", 0));
+                double srKhz = data.optDouble("maximum_sampling_rate", 0);
+                int sr = srKhz > 0 ? (int) Math.round(srKhz * 1000) : data.optInt("sampleRate", 0);
+                if (sr > 96000) return "27";
+                if (bd > 16 || sr > 48000 || data.optBoolean("hires")) return "7";
+                if (bd >= 16 || label.startsWith("CD")) return "6";
+                return "";
+            }
+            if ("Max".equals(label)) return "HI_RES_LOSSLESS";
+            if ("High".equals(label)) return "LOSSLESS";
+            if ("Dolby Atmos".equals(label)) return "DOLBY_ATMOS";
+            if ("360 Audio".equals(label)) return "SONY_360RA";
+            if ("Low".equals(label)) return "LOW".equalsIgnoreCase(data.optString("audioQuality")) ? "LOW" : "HIGH";
             return "";
         }
 
@@ -176,22 +282,63 @@ final class TidalClient {
             }
         }
 
+        private Collection(String id, String title, String cover, Kind kind, String subtitle,
+                           String albumArtist, String year, int volumes, String qualityLabel,
+                           String qualityTier, String audioMode, int bitDepth, int sampleRate,
+                           int trackCount, boolean explicit, List<AlbumEditions.Edition> editions,
+                           String specSummary) {
+            this.id = id;
+            this.title = title;
+            this.cover = cover;
+            this.kind = kind;
+            this.subtitle = subtitle;
+            this.albumArtist = albumArtist;
+            this.year = year;
+            this.volumes = volumes;
+            this.qualityLabel = qualityLabel;
+            this.qualityTier = qualityTier;
+            this.audioMode = audioMode;
+            this.bitDepth = bitDepth;
+            this.sampleRate = sampleRate;
+            this.trackCount = trackCount;
+            this.explicit = explicit;
+            this.editions = editions;
+            this.specSummary = specSummary;
+        }
+
         Collection(JSONObject data, Kind kind) throws JSONException {
             this.kind = kind;
-            qualityLabel = kind == Kind.ALBUM && !QobuzClient.ownsCollection(data.optString("id"))
-                    ? catalogueQuality(data) : "";
+            qualityLabel = kind == Kind.ALBUM ? catalogueQuality(data) : "";
+            qualityTier = kind == Kind.ALBUM ? catalogueTier(data, qualityLabel) : "";
+            audioMode = "Dolby Atmos".equals(qualityLabel) ? "DOLBY_ATMOS"
+                    : "360 Audio".equals(qualityLabel) ? "SONY_360RA" : "STEREO";
+            bitDepth = Math.max(0, data.optInt("maximum_bit_depth", data.optInt("bitDepth", 0)));
+            double srKhz = data.optDouble("maximum_sampling_rate", 0);
+            sampleRate = srKhz > 0 ? (int) Math.round(srKhz * 1000) : Math.max(0, data.optInt("sampleRate", 0));
+            trackCount = Math.max(0, data.optInt("numberOfTracks", data.optInt("tracks_count", data.optInt("trackCount", 0))));
+            explicit = data.optBoolean("explicit", data.optBoolean("parental_warning", false));
+            specSummary = qualityLabel;
             if (kind == Kind.MIX) {
                 id = data.getString("id");
                 String name = data.optString("title");
                 title = name.isEmpty() ? "Mix" : name;
                 subtitle = data.optString("subTitle", data.optString("subtitle"));
                 albumArtist = "";
+                year = "";
                 volumes = 1;
                 cover = mixImage(data);
+                editions = java.util.Collections.emptyList();
                 return;
             }
             id = data.getString(kind == Kind.PLAYLIST ? "uuid" : "id");
-            title = data.getString(kind == Kind.ARTIST ? "name" : "title");
+            String rawTitle = data.getString(kind == Kind.ARTIST ? "name" : "title");
+            String ver = data.isNull("version") ? "" : data.optString("version").trim();
+            if (kind == Kind.ALBUM && !ver.isEmpty() && !"null".equalsIgnoreCase(ver)
+                    && !AlbumEditions.isPureAudioSpecTag(ver)
+                    && !rawTitle.toLowerCase(java.util.Locale.ROOT).contains(ver.toLowerCase(java.util.Locale.ROOT))) {
+                rawTitle = rawTitle + " (" + ver + ")";
+            }
+            title = rawTitle;
             String date = data.optString("releaseDate");
             JSONObject artist = data.optJSONObject("artist");
             JSONArray artists = data.optJSONArray("artists");
@@ -199,7 +346,7 @@ final class TidalClient {
             String author = artist == null ? "" : artist.optString("name");
             albumArtist = author;
             volumes = data.optInt("numberOfVolumes", 1);
-            String year = date.matches("[0-9]{4}.*") ? date.substring(0, 4) : "";
+            year = date.matches("[0-9]{4}.*") ? date.substring(0, 4) : "";
             subtitle = author.isEmpty() ? year : year.isEmpty() ? author : author + " · " + year;
             if (kind == Kind.PLAYLIST) {
                 cover = data.isNull("squareImage") ? data.optString("image") : data.optString("squareImage");
@@ -207,6 +354,9 @@ final class TidalClient {
                 cover = kind == Kind.ARTIST && data.isNull("picture")
                         ? data.optString("selectedAlbumCoverFallback") : data.optString(kind == Kind.ARTIST ? "picture" : "cover");
             }
+            editions = kind == Kind.ALBUM
+                    ? java.util.Collections.singletonList(AlbumEditions.Edition.fromCollection(this))
+                    : java.util.Collections.emptyList();
         }
     }
 
@@ -218,15 +368,29 @@ final class TidalClient {
         final int bitDepth;
         final int sampleRate;
         final int bitrate;
+        /** Optional cloud proxy stream URL used automatically if direct CDN is unreachable. */
+        final Uri fallbackUri;
+        final String fallbackAuth;
 
         Stream(Uri uri, byte[] dash, String format, String quality, int bitDepth, int sampleRate, int bitrate) {
+            this(uri, dash, format, quality, bitDepth, sampleRate, bitrate, null, null);
+        }
+
+        Stream(Uri uri, byte[] dash, String format, String quality, int bitDepth, int sampleRate, int bitrate,
+               Uri fallbackUri, String fallbackAuth) {
             this.uri = uri;
             this.dash = dash;
-            this.format = format;
-            this.quality = quality;
+            this.format = format == null ? "" : format;
+            this.quality = quality == null ? "" : quality;
             this.bitDepth = Math.max(0, bitDepth);
             this.sampleRate = Math.max(0, sampleRate);
             this.bitrate = Math.max(0, bitrate);
+            this.fallbackUri = fallbackUri;
+            this.fallbackAuth = fallbackAuth;
+        }
+
+        Stream withFallback(Uri fallbackUri, String fallbackAuth) {
+            return new Stream(uri, dash, format, quality, bitDepth, sampleRate, bitrate, fallbackUri, fallbackAuth);
         }
 
         static Stream tidal(Uri uri, byte[] dash, JSONObject data, String format) {
@@ -235,33 +399,62 @@ final class TidalClient {
         }
     }
 
+    private final String sessionKey = ServerProfiles.key("session");
     private volatile Session session;
     private final android.content.SharedPreferences preferences;
 
-    /** Sends TIDAL API requests to another device of the player account, which is signed in. */
+    /** Sends TIDAL API requests to another device or the cloud server, which is signed in. */
     interface Proxy {
         String request(String method, String path, String form) throws Exception;
     }
 
+    interface Fallback {
+        Uri uri(long trackId, String quality, boolean download);
+        String auth();
+    }
+
     private final Proxy proxy;
+    private final boolean cloudShared;
+    private final boolean cloudHiRes;
+    private final String cloudAccountTag;
+    private final Fallback cloudFallback;
 
     TidalClient(Session session, android.content.SharedPreferences preferences) {
         this.session = session;
         this.preferences = preferences;
         proxy = null;
+        cloudShared = false;
+        cloudHiRes = false;
+        cloudAccountTag = "";
+        cloudFallback = null;
     }
 
     /** A client without a TIDAL login of its own: every request is answered by the controlled device. */
     TidalClient(Proxy proxy) {
+        this(proxy, false, false, "", null);
+    }
+
+    private TidalClient(Proxy proxy, boolean cloudShared, boolean cloudHiRes, String cloudAccountTag, Fallback cloudFallback) {
         session = null;
         preferences = null;
         this.proxy = proxy;
+        this.cloudShared = cloudShared;
+        this.cloudHiRes = cloudHiRes;
+        this.cloudAccountTag = cloudAccountTag == null ? "" : cloudAccountTag;
+        this.cloudFallback = cloudFallback;
+    }
+
+    static TidalClient cloud(Proxy proxy, boolean hiRes, String accountTag, Fallback fallback) {
+        return new TidalClient(proxy, true, hiRes, accountTag, fallback);
     }
 
     boolean proxied() { return proxy != null; }
+    boolean cloudShared() { return cloudShared; }
+    boolean canStreamLocally() { return !proxied() || cloudShared; }
 
     String catalogueAccount(String lendingDevice) {
         Session account = session;
+        if (cloudShared) return "cloud:" + cloudAccountTag;
         return proxied() ? "device:" + lendingDevice : account.userId + ":" + account.country;
     }
 
@@ -299,7 +492,7 @@ final class TidalClient {
                 || !session.country.equals(account.country) || !session.hiresToken.equals(account.hiresToken)
                 || session.hiresExpiresAt != account.hiresExpiresAt) {
             synchronized (preferences) {
-                preferences.edit().putString("session", account.toJson()).apply();
+                preferences.edit().putString(sessionKey, account.toJson()).apply();
             }
             session = account;
         }
@@ -307,6 +500,7 @@ final class TidalClient {
     }
 
     boolean hasHiResSession() {
+        if (cloudShared) return cloudHiRes;
         Session account = session;
         return account != null && !account.hiresToken.isEmpty() && account.hiresExpiresAt > System.currentTimeMillis() / 1000;
     }
@@ -320,7 +514,7 @@ final class TidalClient {
         }
         session = withHiRes(current, account);
         synchronized (preferences) {
-            preferences.edit().putString("session", session.toJson()).apply();
+            preferences.edit().putString(sessionKey, session.toJson()).apply();
         }
     }
 
@@ -333,6 +527,7 @@ final class TidalClient {
      */
     private synchronized String hiresAccess(boolean force) {
         Session current = session;
+        if (current == null) return "";
         long now = System.currentTimeMillis() / 1000;
         if (!force && !current.hiresToken.isEmpty() && current.hiresExpiresAt > now + 60) return current.hiresToken;
         if (!current.brokered || current.browserAuth || current.refreshToken.isEmpty() || now < hiresRetryAt) {
@@ -341,9 +536,9 @@ final class TidalClient {
         try {
             Session renewed = DeviceLogin.hires(current);
             synchronized (preferences) {
-                JSONObject stored = new JSONObject(preferences.getString("session", "{}"));
+                JSONObject stored = new JSONObject(preferences.getString(sessionKey, "{}"));
                 if (current.token.equals(stored.optString("token"))) {
-                    preferences.edit().putString("session", renewed.toJson()).apply();
+                    preferences.edit().putString(sessionKey, renewed.toJson()).apply();
                 }
             }
             session = renewed;
@@ -372,9 +567,9 @@ final class TidalClient {
         if (hasHiResSession() && current.userId.equals(renewed.userId)
                 && current.country.equalsIgnoreCase(renewed.country)) renewed = withHiRes(renewed, current);
         synchronized (preferences) {
-            JSONObject stored = new JSONObject(preferences.getString("session", "{}"));
+            JSONObject stored = new JSONObject(preferences.getString(sessionKey, "{}"));
             if (current.token.equals(stored.optString("token"))) {
-                preferences.edit().putString("session", renewed.toJson()).apply();
+                preferences.edit().putString(sessionKey, renewed.toJson()).apply();
             }
         }
         session = renewed;
@@ -625,7 +820,11 @@ final class TidalClient {
     }
 
     List<Collection> artistAlbums(String id) throws Exception {
-        return readCollections(get("artists/" + Uri.encode(id) + "/albums?limit=30"), Collection.Kind.ALBUM);
+        List<Collection> all = new ArrayList<>(artistReleases(id, false));
+        try {
+            all.addAll(artistReleases(id, true));
+        } catch (Exception ignored) {}
+        return AlbumEditions.collapse(all);
     }
 
     Collection artist(String id) throws Exception {
@@ -638,15 +837,31 @@ final class TidalClient {
     }
 
     List<Collection> artistReleases(String id, boolean singles) throws Exception {
-        String path = "artists/" + Uri.encode(id) + "/albums?limit=50"
+        String path = "artists/" + Uri.encode(id) + "/albums?limit=100"
                 + (singles ? "&filter=EPSANDSINGLES" : "");
         List<Collection> releases = new ArrayList<>();
-        for (int offset = 0; offset < 300 && !Thread.currentThread().isInterrupted(); offset += 50) {
-            List<Collection> page = readCollections(get(path + "&offset=" + offset), Collection.Kind.ALBUM);
-            releases.addAll(page);
-            if (page.size() < 50) break;
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (int offset = 0; offset < 5000 && !Thread.currentThread().isInterrupted(); ) {
+            JSONObject data = get(path + "&offset=" + offset);
+            JSONArray rawItems = data.optJSONArray("items");
+            int rawCount = rawItems == null ? 0 : rawItems.length();
+            int total = data.optInt("totalNumberOfItems", 0);
+            int added = 0;
+            for (int i = 0; i < rawCount; i++) {
+                JSONObject item = rawItems.optJSONObject(i);
+                if (item == null) continue;
+                JSONObject favorite = item.optJSONObject("item");
+                Collection col = new Collection(favorite == null ? item : favorite, Collection.Kind.ALBUM);
+                if (seen.add(col.id)) {
+                    releases.add(col);
+                    added++;
+                }
+            }
+            if (rawCount < 100 || added == 0) break;
+            offset += rawCount;
+            if (total > 0 && offset >= total) break;
         }
-        return releases;
+        return AlbumEditions.collapse(releases);
     }
 
     List<Collection> similarArtists(String id) throws Exception {
@@ -658,12 +873,24 @@ final class TidalClient {
         final String extension;
         final String resolution;
         final byte[] dash;
+        final Uri fallbackUri;
+        final String fallbackAuth;
 
         DownloadAudio(Uri uri, String extension, String resolution, byte[] dash) {
+            this(uri, extension, resolution, dash, null, null);
+        }
+
+        DownloadAudio(Uri uri, String extension, String resolution, byte[] dash, Uri fallbackUri, String fallbackAuth) {
             this.uri = uri;
             this.extension = extension;
             this.resolution = resolution;
             this.dash = dash;
+            this.fallbackUri = fallbackUri;
+            this.fallbackAuth = fallbackAuth;
+        }
+
+        DownloadAudio withFallback(Uri fallbackUri, String fallbackAuth) {
+            return new DownloadAudio(uri, extension, resolution, dash, fallbackUri, fallbackAuth);
         }
     }
 
@@ -699,7 +926,11 @@ final class TidalClient {
             }
             throw error;
         }
-        return decodeDownload(data, quality);
+        DownloadAudio resolved = decodeDownload(data, quality);
+        if (cloudFallback != null) {
+            return resolved.withFallback(cloudFallback.uri(id, quality, true), cloudFallback.auth());
+        }
+        return resolved;
     }
 
     private static boolean losslessRequest(String quality) {
@@ -772,7 +1003,7 @@ final class TidalClient {
             JSONObject favorite = item.optJSONObject("item");
             collections.add(new Collection(favorite == null ? item : favorite, kind));
         }
-        return collections;
+        return kind == Collection.Kind.ALBUM ? AlbumEditions.collapse(collections) : collections;
     }
 
     List<Track> collectionTracks(Collection collection, int offset) throws Exception {
@@ -939,6 +1170,7 @@ final class TidalClient {
         }
         byte[] manifest = Base64.decode(data.getString("manifest"), Base64.DEFAULT);
         String body = new String(manifest, StandardCharsets.UTF_8);
+        Stream resolved;
         switch (data.getString("manifestMimeType")) {
             case "application/vnd.tidal.bts":
                 JSONObject bts = new JSONObject(body);
@@ -951,15 +1183,21 @@ final class TidalClient {
                 }
                 String format = bts.isNull("codecs") ? "" : bts.optString("codecs");
                 if (format.isEmpty() && !bts.isNull("mimeType")) format = bts.optString("mimeType");
-                return Stream.tidal(uri, null, data, format);
+                resolved = Stream.tidal(uri, null, data, format);
+                break;
             case "application/dash+xml":
                 if (body.contains("ContentProtection")) {
                     throw new IOException("该音频流已加密");
                 }
-                return Stream.tidal(null, manifest, data, "");
+                resolved = Stream.tidal(null, manifest, data, "");
+                break;
             default:
                 throw new IOException("暂不支持该音频流格式");
         }
+        if (cloudFallback != null) {
+            return resolved.withFallback(cloudFallback.uri(id, quality, false), cloudFallback.auth());
+        }
+        return resolved;
     }
 
     private JSONObject get(String path) throws Exception {
@@ -977,7 +1215,7 @@ final class TidalClient {
         }
     }
 
-    private static final class HttpError extends IOException {
+    static final class HttpError extends IOException {
         final int status;
 
         HttpError(int status, String message) {

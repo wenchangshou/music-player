@@ -25,7 +25,6 @@ final class ListeningLog {
     static final long MIN_PLAY_SECONDS = 3;
     private static final long KEEP_DAYS = 400;
     private static final ExecutorService WRITER = Executors.newSingleThreadExecutor();
-    private static ListeningLog instance;
 
     static final class Entry {
         final long at;          // start, epoch millis
@@ -127,15 +126,16 @@ final class ListeningLog {
     private List<Entry> entries;
 
     private ListeningLog(Context context) {
-        File dir = new File(context.getFilesDir(), "listening");
+        File dir = new File(context.getFilesDir(), ServerProfiles.key("listening"));
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
         file = new File(dir, "log.jsonl");
     }
 
     static synchronized ListeningLog get(Context context) {
-        if (instance == null) instance = new ListeningLog(context.getApplicationContext());
-        return instance;
+        ServerProfiles.Profile profile = ServerProfiles.current();
+        if (profile.listening == null) profile.listening = new ListeningLog(context.getApplicationContext());
+        return profile.listening;
     }
 
     /** All entries, oldest first (loaded once, then kept in memory). */

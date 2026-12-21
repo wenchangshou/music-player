@@ -111,9 +111,10 @@ final class AlbumViews {
     /** Up to three cards from {@code from} to {@code to}, padded so the columns line up. */
     LinearLayout gridRow(List<Item> items, int from, int to) {
         LinearLayout gridRow = ui.row();
+        gridRow.setBaselineAligned(false);
         gridRow.setPadding(0, 0, 0, ui.dp(6));
         for (int column = 0; column < 3; column++) {
-            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, 1);
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -1, 1);
             if (column > 0) cell.leftMargin = ui.dp(6);
             int at = from + column;
             gridRow.addView(at < to ? card(items.get(at)) : new View(ui), cell);
@@ -143,15 +144,24 @@ final class AlbumViews {
     }
 
     LinearLayout card(Item item) {
+        return card(item, false);
+    }
+
+    LinearLayout card(Item item, boolean compact) {
         LinearLayout card = ui.column();
         card.setBackground(ui.shape(SURFACE, 8));
         card.setPadding(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(6));
         card.setOnClickListener(v -> item.open.run());
+        ui.longPressToInspect(card, "专辑信息", () -> item.title, () -> item.detail);
         card.addView(cover(item), new LinearLayout.LayoutParams(-1, -2));
-        TextView title = ui.single(item.title, 12, INK, true);
+        TextView title = ui.lines(item.title, 12, INK, true, compact ? 2 : 3);
         title.setPadding(0, ui.dp(5), 0, 0);
         card.addView(title);
-        card.addView(ui.single(item.detail, 10, MUTED, false));
+        if (!item.detail.isEmpty()) {
+            TextView detail = ui.lines(item.detail, 10, MUTED, false, compact ? 1 : 2);
+            detail.setPadding(0, ui.dp(2), 0, 0);
+            card.addView(detail);
+        }
         return card;
     }
 
@@ -159,19 +169,22 @@ final class AlbumViews {
     LinearLayout row(Item item) {
         LinearLayout row = ui.row();
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(ui.dp(6), ui.dp(6), ui.dp(6), ui.dp(6));
+        row.setPadding(ui.dp(6), ui.dp(7), ui.dp(6), ui.dp(7));
         row.setBackground(ui.shape(SURFACE, 10));
         row.setOnClickListener(v -> item.open.run());
+        ui.longPressToInspect(row, "专辑信息", () -> item.title, () -> item.detail);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.bottomMargin = ui.dp(4);
         row.setLayoutParams(params);
         row.addView(cover(item), new LinearLayout.LayoutParams(ui.dp(56), ui.dp(56)));
         LinearLayout info = ui.column();
         info.setPadding(ui.dp(12), 0, ui.dp(4), 0);
-        info.addView(ui.single(item.title, 15, INK, true));
-        TextView detail = ui.single(item.detail, 12, MUTED, false);
-        detail.setPadding(0, ui.dp(3), 0, 0);
-        info.addView(detail);
+        info.addView(ui.lines(item.title, 14, INK, true, 3));
+        if (!item.detail.isEmpty()) {
+            TextView detail = ui.lines(item.detail, 12, MUTED, false, 2);
+            detail.setPadding(0, ui.dp(3), 0, 0);
+            info.addView(detail);
+        }
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         return row;
     }
@@ -215,7 +228,7 @@ final class AlbumViews {
             }
 
             @Override public void onLongPress(MotionEvent event) {
-                ui.zoomCover(cover, item.large);
+                ui.zoomCover(cover, item.large, item.title, null, null);
             }
 
             @Override public boolean onFling(MotionEvent start, MotionEvent end, float velocityX, float velocityY) {
@@ -227,13 +240,13 @@ final class AlbumViews {
         });
         cover.setOnTouchListener((view, event) -> gestures.onTouchEvent(event));
 
-        TextView title = ui.text(item.title, 18, INK, true);
+        TextView title = ui.lines(item.title, 18, INK, true, 4);
         title.setGravity(Gravity.CENTER);
-        title.setMaxLines(2);
-        title.setEllipsize(TextUtils.TruncateAt.END);
         title.setPadding(ui.dp(8), ui.dp(12), ui.dp(8), 0);
+        ui.tapToExpand(title, 4);
+        ui.longPressToInspect(title, "专辑信息", () -> item.title, () -> item.detail);
         stage.addView(title, new LinearLayout.LayoutParams(-1, -2));
-        TextView detail = ui.single(item.detail, 13, MUTED, false);
+        TextView detail = ui.lines(item.detail, 13, MUTED, false, 2);
         detail.setGravity(Gravity.CENTER);
         detail.setPadding(ui.dp(8), ui.dp(4), ui.dp(8), 0);
         stage.addView(detail, new LinearLayout.LayoutParams(-1, -2));

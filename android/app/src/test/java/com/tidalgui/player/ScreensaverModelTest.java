@@ -46,16 +46,19 @@ public class ScreensaverModelTest {
         assertEquals("3 分钟", ScreensaverModel.labelForSeconds(180));
     }
 
-    @Test public void dimsBrightnessSoftlyForPaperPoster() {
+    @Test public void dimsBrightnessSoftlyForDarkCanvas() {
         float mid = ScreensaverModel.dimmedBrightness(180);
-        assertTrue(mid >= 0.08f && mid <= 0.48f);
+        assertTrue(mid >= 0.32f && mid <= 0.85f);
 
         float low = ScreensaverModel.dimmedBrightness(8);
-        assertTrue(low <= 8 / 255f + 0.0001f);
+        assertTrue(low <= 0.0801f);
         assertTrue(low >= 0.02f);
 
         float highPrecision = ScreensaverModel.dimmedBrightness(2048);
-        assertTrue(highPrecision >= 0.08f && highPrecision <= 0.48f);
+        assertTrue(highPrecision >= 0.32f && highPrecision <= 0.85f);
+
+        float floatScale = ScreensaverModel.brightnessForMode(ScreensaverModel.BRIGHTNESS_AUTO, 0.72f, 18);
+        assertTrue(floatScale >= 0.55f && floatScale <= 0.70f);
     }
 
     @Test public void extractsFocalPigmentFromCoverIncludingMonochromeWithRedSplash() {
@@ -248,7 +251,7 @@ public class ScreensaverModelTest {
     }
 
     @Test public void computesBrightnessPresetsCorrectly() {
-        assertEquals(ScreensaverModel.BRIGHTNESS_AUTO, ScreensaverModel.normalizeBrightnessMode(-1));
+        assertEquals(ScreensaverModel.BRIGHTNESS_SYSTEM, ScreensaverModel.normalizeBrightnessMode(-1));
         assertEquals(ScreensaverModel.BRIGHTNESS_NIGHT, ScreensaverModel.normalizeBrightnessMode(2));
         assertEquals("夜间极暗", ScreensaverModel.brightnessLabel(ScreensaverModel.BRIGHTNESS_NIGHT));
 
@@ -258,7 +261,8 @@ public class ScreensaverModelTest {
         float sysB = ScreensaverModel.brightnessForMode(ScreensaverModel.BRIGHTNESS_SYSTEM, 180);
 
         assertTrue(softB > autoB);
-        assertEquals(0.04f, nightB, 0.0001f);
+        assertTrue(autoB > nightB);
+        assertEquals(0.10f, nightB, 0.0001f);
         assertEquals(-1f, sysB, 0.0001f);
     }
 }

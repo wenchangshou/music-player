@@ -56,10 +56,12 @@ final class QobuzClient {
     static final String OAUTH_REDIRECT = PLAY + "/discover";
     private static final Pattern SEED = Pattern.compile("[a-z]\\.initialSeed\\(\"([\\w=]+)\",window\\.utimezone\\.([a-z]+)\\)");
 
+    private final Context appContext;
     private final SharedPreferences prefs;
 
     QobuzClient(Context context) {
-        prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        appContext = context.getApplicationContext();
+        prefs = appContext.getSharedPreferences(ServerProfiles.key(PREFS), Context.MODE_PRIVATE);
     }
 
     // --- 编号 ---
@@ -81,11 +83,20 @@ final class QobuzClient {
 
     // --- 账号 ---
 
-    boolean signedIn() { return !prefs.getString("token", "").isEmpty(); }
+    boolean ownSignedIn() { return !prefs.getString("token", "").isEmpty(); }
 
-    String catalogueAccount() { return PageCache.sessionTag(prefs.getString("token", "")); }
+    boolean cloudShared() { return !ownSignedIn() && MediaServerClient.isCloudQobuzReady(appContext); }
+
+    boolean signedIn() { return ownSignedIn() || cloudShared(); }
+
+    String catalogueAccount() {
+        if (ownSignedIn()) return PageCache.sessionTag(prefs.getString("token", ""));
+        if (cloudShared()) return "cloud:" + MediaServerClient.origin(appContext) + ":" + MediaServerClient.username(appContext);
+        return "";
+    }
 
     String accountLabel() {
+        if (!ownSignedIn() && cloudShared()) return MediaServerClient.cloudQobuzLabel(appContext);
         String label = prefs.getString("label", "");
         String country = prefs.getString("country", "");
         return prefs.getString("name", "") + (label.isEmpty() ? "" : " · " + label) + (country.isEmpty() ? "" : " · " + country);
@@ -292,9 +303,26 @@ final class QobuzClient {
     }
 
     List<TidalClient.Collection> artistAlbums(String id) throws Exception {
-        JSONObject artist = call("artist/get", true, "artist_id", nativeCollection(id), "extra", "albums", "limit", "100");
-        JSONObject albums = artist.optJSONObject("albums");
-        return collections(albums == null ? null : albums.optJSONArray("items"), TidalClient.Collection.Kind.ALBUM);
+        String nativeId = nativeCollection(id);
+        List<TidalClient.Collection> all = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (int offset = 0; offset < 5000 && !Thread.currentThread().isInterrupted(); offset += 100) {
+            JSONObject artist = call("artist/get", true, "artist_id", nativeId,
+                    "extra", "albums", "limit", "100", "offset", String.valueOf(offset));
+            JSONObject albums = artist.optJSONObject("albums");
+            JSONArray rawItems = albums == null ? null : albums.optJSONArray("items");
+            int rawLen = rawItems == null ? 0 : rawItems.length();
+            int total = albums == null ? 0 : albums.optInt("total", 0);
+            int added = 0;
+            for (TidalClient.Collection col : rawCollections(rawItems, TidalClient.Collection.Kind.ALBUM)) {
+                if (seen.add(col.id)) {
+                    all.add(col);
+                    added++;
+                }
+            }
+            if (rawLen < 100 || added == 0 || (total > 0 && offset + rawLen >= total)) break;
+        }
+        return AlbumEditions.collapse(all);
     }
 
     List<TidalClient.Collection> favoriteAlbums() throws Exception {
@@ -401,6 +429,11 @@ final class QobuzClient {
     }
 
     static List<TidalClient.Collection> collections(JSONArray items, TidalClient.Collection.Kind kind) throws Exception {
+        List<TidalClient.Collection> result = rawCollections(items, kind);
+        return kind == TidalClient.Collection.Kind.ALBUM ? AlbumEditions.collapse(result) : result;
+    }
+
+    private static List<TidalClient.Collection> rawCollections(JSONArray items, TidalClient.Collection.Kind kind) throws Exception {
         List<TidalClient.Collection> result = new ArrayList<>();
         if (items == null) return result;
         for (int i = 0; i < items.length(); i++) {
@@ -422,11 +455,21 @@ final class QobuzClient {
                 }
                 default: {
                     String title = c.optString("title");
-                    String version = c.optString("version").trim();
-                    if (!version.isEmpty() && !"null".equals(version) && !title.contains(version)) title += " (" + version + ")";
+                    String version = c.isNull("version") ? "" : c.optString("version").trim();
+                    if (!version.isEmpty() && !"null".equalsIgnoreCase(version)
+                            && !AlbumEditions.isPureAudioSpecTag(version)
+                            && !title.toLowerCase(Locale.ROOT).contains(version.toLowerCase(Locale.ROOT))) {
+                        title += " (" + version + ")";
+                    }
                     data.put("id", id).put("title", title).put("cover", image(c.optJSONObject("image")))
                             .put("releaseDate", c.optString("release_date_original"))
-                            .put("numberOfVolumes", Math.max(1, c.optInt("media_count", 1)));
+                            .put("numberOfVolumes", Math.max(1, c.optInt("media_count", 1)))
+                            .put("maximum_bit_depth", c.optInt("maximum_bit_depth", 0))
+                            .put("maximum_sampling_rate", c.optDouble("maximum_sampling_rate", 0))
+                            .put("hires", c.optBoolean("hires") || c.optBoolean("hires_streamable"))
+                            .put("streamable", c.optBoolean("streamable", true))
+                            .put("tracks_count", c.optInt("tracks_count", 0))
+                            .put("parental_warning", c.optBoolean("parental_warning"));
                     JSONObject artist = c.optJSONObject("artist");
                     if (artist != null) data.put("artist", new JSONObject().put("name", artist.optString("name")));
                 }
@@ -454,8 +497,14 @@ final class QobuzClient {
         final int bitDepth;
         final int sampleRate;
         final boolean downgraded;
+        final Uri downloadFallbackUri;
+        final String fallbackAuth;
 
         Audio(Uri uri, JSONObject reply, int requestedFormat) {
+            this(uri, reply, requestedFormat, null, null, null);
+        }
+
+        Audio(Uri uri, JSONObject reply, int requestedFormat, Uri playFallbackUri, Uri downloadFallbackUri, String fallbackAuth) {
             String mime = reply.isNull("mime_type") ? "" : reply.optString("mime_type").toLowerCase(Locale.ROOT);
             format = mime.contains("flac") ? "flac" : mime.contains("mpeg") ? "mp3" : mime.replaceFirst(".*/", "");
             bitDepth = reply.optInt("bit_depth");
@@ -467,7 +516,9 @@ final class QobuzClient {
             if ("flac".equals(format)) {
                 quality = bitDepth > 16 || sampleRate > 48000 ? "HI_RES_LOSSLESS" : "LOSSLESS";
             }
-            stream = new TidalClient.Stream(uri, null, format, quality, bitDepth, sampleRate, 0);
+            this.downloadFallbackUri = downloadFallbackUri;
+            this.fallbackAuth = fallbackAuth;
+            stream = new TidalClient.Stream(uri, null, format, quality, bitDepth, sampleRate, 0, playFallbackUri, fallbackAuth);
         }
 
         String resolution() {
@@ -479,6 +530,20 @@ final class QobuzClient {
     /** The stream for a track; tries the candidate secrets and remembers the one Qobuz accepts. */
     Audio audio(long trackId, int formatId) throws Exception {
         if (!signedIn()) throw new IOException("请先在设置中登录 Qobuz");
+        if (cloudShared()) {
+            long id = nativeId(trackId);
+            JSONObject res = MediaServerClient.cloudQobuzProxy(appContext, "track/getFileUrl",
+                    "track_id", String.valueOf(id), "format_id", String.valueOf(formatId));
+            String url = res.optString("url");
+            if (url.isEmpty() || res.optBoolean("sample")) {
+                throw new DownloadTasks.QualityUnavailable("Qobuz 当前区域未返回完整版音频流");
+            }
+            int qTier = MediaServerClient.qTierForQobuzFormat(formatId);
+            Uri playFallback = MediaServerClient.cloudOnlineStreamUri(appContext, trackId, qTier, false);
+            Uri dlFallback = MediaServerClient.cloudOnlineStreamUri(appContext, trackId, qTier, true);
+            String auth = MediaServerClient.cloudAuthHeader(appContext);
+            return new Audio(Uri.parse(url), res, formatId, playFallback, dlFallback, auth);
+        }
         IOException last = null;
         for (String secret : candidateSecrets()) {
             String ts = String.valueOf(System.currentTimeMillis() / 1000);
@@ -519,26 +584,30 @@ final class QobuzClient {
 
     /** Step-by-step check on this device's network, each step reported as soon as it finishes. */
     void diagnose(Report out) {
-        try {
-            if (prefs.getString("app_id", "").isEmpty() || System.currentTimeMillis() - prefs.getLong("scraped_at", 0) > 3600_000) {
-                out.line("✓ 抓取网页播放器：" + scrape());
-            } else {
-                out.line("✓ 网页播放器密钥（1 小时内已抓取）：" + prefs.getString("bundle", "") + " · app_id " + prefs.getString("app_id", ""));
+        if (cloudShared()) {
+            out.line("✓ 模式：" + accountLabel() + "（鉴权走云端，音频直连 CDN 优先、失败自动回退云端）");
+        } else {
+            try {
+                if (prefs.getString("app_id", "").isEmpty() || System.currentTimeMillis() - prefs.getLong("scraped_at", 0) > 3600_000) {
+                    out.line("✓ 抓取网页播放器：" + scrape());
+                } else {
+                    out.line("✓ 网页播放器密钥（1 小时内已抓取）：" + prefs.getString("bundle", "") + " · app_id " + prefs.getString("app_id", ""));
+                }
+            } catch (Exception e) {
+                out.line("✗ 抓取网页播放器：" + readable(e));
+                return;
             }
-        } catch (Exception e) {
-            out.line("✗ 抓取网页播放器：" + readable(e));
-            return;
-        }
-        if (!signedIn()) {
-            out.line("· 尚未登录 Qobuz，后续步骤跳过");
-            return;
-        }
-        try {
-            JSONObject user = call("user/get", true, "user_id", prefs.getString("user_id", ""));
-            saveUser(prefs.getString("token", ""), user);
-            out.line("✓ 账号：" + accountLabel() + (prefs.getBoolean("hires", false) ? " · 支持 Hi-Res" : ""));
-        } catch (Exception e) {
-            out.line("· 账号信息读取失败（不影响播放）：" + readable(e));
+            if (!signedIn()) {
+                out.line("· 尚未登录 Qobuz，后续步骤跳过");
+                return;
+            }
+            try {
+                JSONObject user = call("user/get", true, "user_id", prefs.getString("user_id", ""));
+                saveUser(prefs.getString("token", ""), user);
+                out.line("✓ 账号：" + accountLabel() + (prefs.getBoolean("hires", false) ? " · 支持 Hi-Res" : ""));
+            } catch (Exception e) {
+                out.line("· 账号信息读取失败（不影响播放）：" + readable(e));
+            }
         }
         List<TidalClient.Track> found;
         try {
@@ -553,9 +622,18 @@ final class QobuzClient {
         for (int i = 0; i < FORMATS.length; i++) {
             try {
                 Audio audio = audio(id, FORMATS[i]);
-                String head = head(audio.stream.uri);
-                out.line("✓ " + FORMAT_NAMES[i] + "：实际 " + audio.resolution()
-                        + (audio.downgraded ? "（已降级）" : "") + " · 文件头 " + head);
+                try {
+                    String head = head(audio.stream.uri);
+                    out.line("✓ " + FORMAT_NAMES[i] + "：实际 " + audio.resolution()
+                            + (audio.downgraded ? "（已降级）" : "") + " · CDN 直连正常 (" + head + ")");
+                } catch (Exception directErr) {
+                    if (cloudShared() && audio.stream.fallbackUri != null) {
+                        out.line("✓ " + FORMAT_NAMES[i] + "：实际 " + audio.resolution()
+                                + " · 本机 CDN 直连受限，将自动走云端代理");
+                    } else {
+                        throw directErr;
+                    }
+                }
             } catch (Exception e) {
                 out.line("✗ " + FORMAT_NAMES[i] + "：" + readable(e));
             }
@@ -600,6 +678,9 @@ final class QobuzClient {
 
     /** GET with the parameters in the query, or POST with them as a form body. */
     private JSONObject request(String path, boolean auth, boolean post, String... params) throws Exception {
+        if (auth && !post && cloudShared()) {
+            return MediaServerClient.cloudQobuzProxy(appContext, path, params);
+        }
         String appId = appId();
         StringBuilder query = new StringBuilder("app_id=").append(appId);
         for (int i = 0; i + 1 < params.length; i += 2) {

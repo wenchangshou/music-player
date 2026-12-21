@@ -10,6 +10,7 @@ import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -54,7 +55,6 @@ import static com.tidalgui.player.ListeningRoomColors.SURFACE;
 final class MediaServerClient {
     static final String DEFAULT_ORIGIN = "https://stream.5ifly.art";
     private static final String LEGACY_DEFAULT_ORIGIN = "https://music.zoolon.com.cn:8443";
-    private static final String PREFS = "media_server";
     private static final String KEY_ORIGIN = "origin";
     private static final String KEY_ACTIVE = "active";
     private static final String KEY_SYNCED_REV = "synced_rev";
@@ -74,32 +74,81 @@ final class MediaServerClient {
     private static final String KEY_ALLOW_AI = "allow_ai";
     private static final String KEY_CLOUD_AI_CONFIGURED = "cloud_ai_configured";
     private static final String KEY_CLOUD_AI_MODEL = "cloud_ai_model";
+    private static final String KEY_CLOUD_TIDAL_READY = "cloud_tidal_ready";
+    private static final String KEY_CLOUD_TIDAL_USER = "cloud_tidal_user";
+    private static final String KEY_CLOUD_TIDAL_COUNTRY = "cloud_tidal_country";
+    private static final String KEY_CLOUD_TIDAL_HIRES = "cloud_tidal_hires";
+    private static final String KEY_CLOUD_QOBUZ_READY = "cloud_qobuz_ready";
+    private static final String KEY_CLOUD_QOBUZ_LABEL = "cloud_qobuz_label";
+    private static final String KEY_CLOUD_QOBUZ_HIRES = "cloud_qobuz_hires";
+    private static final String KEY_CLOUD_NETEASE_READY = "cloud_netease_ready";
+    private static final String KEY_CLOUD_NETEASE_NICK = "cloud_netease_nick";
     private static final String KEY_MIGRATED_STREAM_V2 = "migrated_stream_5ifly_v1";
     private static final MediaType JSON_TYPE = MediaType.get("application/json; charset=utf-8");
 
-    private static volatile String activeCustomHost = "stream.5ifly.art";
-    private static volatile String cachedOrigin = DEFAULT_ORIGIN;
-    private static volatile String cachedToken = "";
-    private static final AtomicBoolean syncing = new AtomicBoolean(false);
-    private static volatile String syncStatusMessage = "";
-    private static volatile String lastSyncError = "";
-    private static volatile String autoSyncedOrigin = "";
-    private static volatile long lastPermsRefreshMs = 0L;
-    private static volatile long lastBgSyncMs = 0L;
+    // A slow server must never hold the class monitor used for preconnect on the UI thread.
+    static final class State {
+        volatile String activeCustomHost = "stream.5ifly.art";
+        volatile String cachedOrigin;
+        volatile String cachedToken = "";
+        volatile boolean cachedCloudNeteaseReady = false;
+        final AtomicBoolean syncing = new AtomicBoolean(false);
+        volatile String syncStatusMessage = "";
+        volatile String lastSyncError = "";
+        volatile String autoSyncedOrigin = "";
+        volatile long lastPermsRefreshMs = 0L;
+        volatile long lastLibrarySuccessMs = -1L;
+        long lastConnect;
+        final long[] warmedId = new long[2], warmedAt = new long[2];
+        final Object ON_DEMAND_SYNC_LOCK = new Object();
+        long lastOnDemandSyncMs = 0L;
+        // A refresh must not roll back a tap whose write is queued or failed offline.
+        final java.util.concurrent.ConcurrentMap<Long, Boolean> pendingLikes =
+                new java.util.concurrent.ConcurrentHashMap<>();
+        final Object syncLock = new Object();
+        volatile boolean manual, leaving;
+        volatile Thread syncThread;
+        volatile okhttp3.Call syncCall;
 
-    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
+        State(String origin) { cachedOrigin = origin; }
+
+        void checkActive() throws java.io.InterruptedIOException {
+            if (leaving || !ServerProfiles.current().active()) {
+                throw new java.io.InterruptedIOException("已切换服务器");
+            }
+        }
+
+        Response execute(okhttp3.Call call) throws IOException {
+            if (Thread.currentThread() == syncThread) {
+                syncCall = call; // retained through response body parsing
+                checkActive();
+            }
+            return call.execute();
+        }
+
+        void leave() {
+            leaving = true;
+            okhttp3.Call call = syncCall;
+            if (call != null) call.cancel();
+        }
+    }
+
+    static State state() { return ServerProfiles.current().media; }
+
+    static final OkHttpClient HTTP = new OkHttpClient.Builder()
+            .connectionPool(new okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
             .proxy(java.net.Proxy.NO_PROXY)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build();
 
-    private static final OkHttpClient HTTP_AI = new OkHttpClient.Builder()
+    private static final OkHttpClient HTTP_AI = HTTP.newBuilder()
             .proxy(java.net.Proxy.NO_PROXY)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(55, TimeUnit.SECONDS)
             .build();
 
-    private static final OkHttpClient HTTP_NO_REDIRECT = new OkHttpClient.Builder()
+    private static final OkHttpClient HTTP_NO_REDIRECT = HTTP.newBuilder()
             .proxy(java.net.Proxy.NO_PROXY)
             .followRedirects(false)
             .followSslRedirects(false)
@@ -113,21 +162,52 @@ final class MediaServerClient {
         }
     }
 
-    static final class ResolvedStream {
-        final String url;
-        final String authHeader;
-        final String userAgent;
-        final boolean directCdn;
+    private MediaServerClient() {}
 
-        ResolvedStream(String url, String authHeader, String userAgent, boolean directCdn) {
-            this.url = url;
-            this.authHeader = authHeader;
-            this.userAgent = userAgent;
-            this.directCdn = directCdn;
-        }
+    private static final OkHttpClient WARM = HTTP_NO_REDIRECT.newBuilder()
+            .callTimeout(8, TimeUnit.SECONDS).build();
+    private static final java.util.concurrent.ThreadPoolExecutor WARM_QUEUE =
+            new java.util.concurrent.ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(2),
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+
+
+    static synchronized void preconnect(Context context) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (state().lastConnect != 0 && now-state().lastConnect < 60000) return;
+        state().lastConnect = now;
+        Context app = context.getApplicationContext();
+        WARM_QUEUE.execute(ServerProfiles.scoped(() -> {
+            if (PureLocal.on(app) || !isActive(app)) return;
+            try (Response response = WARM.newCall(new Request.Builder().url(origin(app)+"/health").build()).execute()) {
+                // Closing the small response returns this connection to the shared pool.
+            } catch (IOException ignored) {}
+        }));
     }
 
-    private MediaServerClient() {}
+    static synchronized void warmNext(Context context, TidalClient.Track track, boolean download) {
+        if (track == null || track.id >= 0 || !track.isWebdav()) return;
+        int slot = download ? 1 : 0;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (track.id == state().warmedId[slot] && now - state().warmedAt[slot] < 90000) return;
+        state().warmedId[slot] = track.id;
+        state().warmedAt[slot] = now;
+        Context app = context.getApplicationContext();
+        WARM_QUEUE.execute(ServerProfiles.scoped(() -> {
+            if (PureLocal.on(app) || !isMediaServerStreamUrl(app,track.webdavUrl)
+                    || (download && !canDownload(app))) return;
+            String url = origin(app) + "/api/warm-link";
+            String auth = authHeaderForUrl(app,url);
+            if (auth == null) return;
+            try {
+                JSONObject body = new JSONObject().put("id",track.id).put("download",download);
+                Request req = new Request.Builder().url(url).header("Authorization",auth)
+                        .header("User-Agent",browserUserAgent()).header("X-Client-ID",clientId(app))
+                        .post(RequestBody.create(body.toString(),JSON_TYPE)).build();
+                try (Response ignored = WARM.newCall(req).execute()) {}
+            } catch (Exception ignored) { /* Optional on older servers. */ }
+        }));
+    }
 
     static String browserUserAgent() {
         String rel = Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "13";
@@ -135,7 +215,7 @@ final class MediaServerClient {
     }
 
     static String clientId(Context context) {
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         String cid = prefs.getString(KEY_CLIENT_ID, "");
         if (cid == null || cid.isEmpty()) {
             cid = "apk_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
@@ -149,13 +229,13 @@ final class MediaServerClient {
     }
 
     static String token(Context context) {
-        String tok = accountPrefs(context).getString("relay_key", "");
-        cachedToken = tok == null ? "" : tok.trim();
-        return cachedToken;
+        String tok = accountPrefs(context).getString(ServerProfiles.key("relay_key"), "");
+        state().cachedToken = tok == null ? "" : tok.trim();
+        return state().cachedToken;
     }
 
     static String username(Context context) {
-        String u = accountPrefs(context).getString("player_account", "");
+        String u = accountPrefs(context).getString(ServerProfiles.key("player_account"), "");
         return u == null ? "" : u.trim();
     }
 
@@ -165,20 +245,20 @@ final class MediaServerClient {
 
     static boolean isCloudAuthorized(Context context) {
         if (context == null || !isLoggedIn(context)) return false;
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
         return prefs.getBoolean(KEY_IS_ADMIN, false) || prefs.getBoolean(KEY_ALLOW_CLOUD_LIBRARY, false);
     }
 
     static boolean isAdmin(Context context) {
         if (context == null) return true;
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         return prefs.getBoolean(KEY_IS_ADMIN, true);
     }
 
     static boolean canDownload(Context context) {
         if (context == null) return true;
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         if (!isLoggedIn(context)) return true;
         if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
         if (prefs.getBoolean(KEY_IS_ADMIN, false)) return true;
@@ -187,7 +267,7 @@ final class MediaServerClient {
 
     static boolean isSourceAllowed(Context context, SearchSource source) {
         if (source == null || source == SearchSource.LOCAL || context == null) return true;
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         if (!isLoggedIn(context)) return true;
         if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
         if (prefs.getBoolean(KEY_IS_ADMIN, false)) return true;
@@ -197,27 +277,211 @@ final class MediaServerClient {
         return true;
     }
 
+    static boolean isCloudTidalReady(Context context) {
+        if (context == null || PureLocal.on(context) || !isLoggedIn(context)
+                || !isSourceAllowed(context, SearchSource.TIDAL)) return false;
+        return context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getBoolean(KEY_CLOUD_TIDAL_READY, false);
+    }
+
+    static boolean cloudTidalHiRes(Context context) {
+        if (!isCloudTidalReady(context)) return false;
+        return context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getBoolean(KEY_CLOUD_TIDAL_HIRES, false);
+    }
+
+    static String cloudTidalLabel(Context context) {
+        if (!isCloudTidalReady(context)) return "";
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
+        String user = prefs.getString(KEY_CLOUD_TIDAL_USER, "").trim();
+        String country = prefs.getString(KEY_CLOUD_TIDAL_COUNTRY, "").trim();
+        StringBuilder out = new StringBuilder("云端共享");
+        if (!user.isEmpty()) out.append(" · ").append(user);
+        if (!country.isEmpty()) out.append(" · ").append(country);
+        return out.toString();
+    }
+
+    static boolean isCloudQobuzReady(Context context) {
+        if (context == null || PureLocal.on(context) || !isLoggedIn(context)
+                || !isSourceAllowed(context, SearchSource.QOBUZ)) return false;
+        return context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getBoolean(KEY_CLOUD_QOBUZ_READY, false);
+    }
+
+    static String cloudQobuzLabel(Context context) {
+        if (!isCloudQobuzReady(context)) return "";
+        String lbl = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getString(KEY_CLOUD_QOBUZ_LABEL, "").trim();
+        return lbl.isEmpty() ? "云端共享" : "云端共享 · " + lbl;
+    }
+
+    static boolean isCloudNeteaseReady(Context context) {
+        if (context == null || PureLocal.on(context) || !isLoggedIn(context)
+                || !isSourceAllowed(context, SearchSource.NETEASE)) return false;
+        boolean ready = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getBoolean(KEY_CLOUD_NETEASE_READY, false);
+        state().cachedCloudNeteaseReady = ready;
+        return ready;
+    }
+
+    static boolean isCloudNeteaseReadyCached() {
+        return state().cachedCloudNeteaseReady && !PureLocal.on() && !state().cachedToken.isEmpty();
+    }
+
+    static String cloudNeteaseLabel(Context context) {
+        if (!isCloudNeteaseReady(context)) return "";
+        String nick = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getString(KEY_CLOUD_NETEASE_NICK, "").trim();
+        return nick.isEmpty() ? "云端共享" : "云端共享 · " + nick;
+    }
+
+    static String cloudAuthHeader(Context context) {
+        String tok = context == null ? state().cachedToken : token(context);
+        return tok == null || tok.isEmpty() ? "" : "Bearer " + tok;
+    }
+
+    static String cloudOriginCached() {
+        return state().cachedOrigin == null || state().cachedOrigin.isEmpty() ? DEFAULT_ORIGIN : state().cachedOrigin;
+    }
+
+    static int qTierForTidalQuality(String quality) {
+        if ("HI_RES_LOSSLESS".equals(quality)) return 3;
+        if ("LOSSLESS".equals(quality)) return 0;
+        if ("HIGH".equals(quality)) return 1;
+        return 2;
+    }
+
+    static int qTierForQobuzFormat(int formatId) {
+        if (formatId >= 7) return 3;
+        if (formatId == 6) return 0;
+        return 1;
+    }
+
+    static int qTierForNeteaseLevel(String level) {
+        if ("jymaster".equals(level) || "sky".equals(level) || "jyeffect".equals(level) || "hires".equals(level)) return 3;
+        if ("lossless".equals(level)) return 0;
+        if ("exhigh".equals(level) || "higher".equals(level)) return 1;
+        return 2;
+    }
+
+    static Uri cloudOnlineStreamUri(Context context, long trackId, int qTier, boolean download) {
+        String base = context == null ? cloudOriginCached() : origin(context);
+        String tok = context == null ? state().cachedToken : token(context);
+        if (base == null || base.isEmpty() || tok == null || tok.isEmpty() || trackId <= 0) return null;
+        StringBuilder sb = new StringBuilder(base).append("/api/stream/").append(trackId).append("?q=").append(qTier);
+        if (download) sb.append("&raw=1&download=1");
+        return Uri.parse(sb.toString());
+    }
+
+    static final class CloudTidalReply {
+        final int status;
+        final String body;
+
+        CloudTidalReply(int status, String body) {
+            this.status = status;
+            this.body = body == null ? "" : body;
+        }
+    }
+
+    static CloudTidalReply cloudTidalProxy(Context context, String method, String path, String form) throws IOException {
+        if (context == null || !isLoggedIn(context)) {
+            throw new IOException("请先登录播放器账号");
+        }
+        String base = origin(context);
+        String tok = token(context);
+        JSONObject payload = new JSONObject();
+        try {
+            payload.put("method", method == null ? "GET" : method);
+            payload.put("path", path == null ? "" : path);
+            if (form != null) payload.put("form", form);
+        } catch (org.json.JSONException impossible) {
+            throw new IOException("构造云端 TIDAL 请求失败");
+        }
+        Request req = new Request.Builder()
+                .url(base + "/api/cloud/tidal")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + tok)
+                .header("X-Client-ID", clientId(context))
+                .post(RequestBody.create(payload.toString(), JSON_TYPE))
+                .build();
+        try (Response resp = HTTP.newCall(req).execute()) {
+            int code = resp.code();
+            String raw = resp.body() == null ? "" : resp.body().string();
+            if (!resp.isSuccessful()) {
+                String msg = "云端 TIDAL 请求失败 (HTTP " + code + ")";
+                try {
+                    String err = new JSONObject(raw).optString("error", "").trim();
+                    if (!err.isEmpty()) msg = err;
+                } catch (Exception ignored) {}
+                throw new IOException(msg);
+            }
+            try {
+                JSONObject obj = new JSONObject(raw);
+                return new CloudTidalReply(obj.optInt("status", 200), obj.optString("body", ""));
+            } catch (org.json.JSONException bad) {
+                throw new IOException("云端 TIDAL 返回格式无效");
+            }
+        }
+    }
+
+    static JSONObject cloudQobuzProxy(Context context, String path, String... params) throws IOException {
+        if (context == null || !isLoggedIn(context)) {
+            throw new QobuzClient.ApiError(401, "请先登录播放器账号");
+        }
+        String base = origin(context);
+        String tok = token(context);
+        JSONObject payload = new JSONObject();
+        JSONObject p = new JSONObject();
+        try {
+            for (int i = 0; i + 1 < params.length; i += 2) {
+                p.put(params[i], params[i + 1]);
+            }
+            payload.put("path", path == null ? "" : path);
+            payload.put("params", p);
+        } catch (org.json.JSONException impossible) {
+            throw new QobuzClient.ApiError(400, "构造云端 Qobuz 请求失败");
+        }
+        Request req = new Request.Builder()
+                .url(base + "/api/cloud/qobuz")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + tok)
+                .header("X-Client-ID", clientId(context))
+                .post(RequestBody.create(payload.toString(), JSON_TYPE))
+                .build();
+        try (Response resp = HTTP.newCall(req).execute()) {
+            int code = resp.code();
+            String raw = resp.body() == null ? "" : resp.body().string();
+            if (!resp.isSuccessful()) {
+                String msg = "云端 Qobuz 请求失败 (HTTP " + code + ")";
+                try {
+                    String err = new JSONObject(raw).optString("error", "").trim();
+                    if (!err.isEmpty()) msg = err;
+                } catch (Exception ignored) {}
+                throw new QobuzClient.ApiError(code, msg);
+            }
+            try {
+                return new JSONObject(raw);
+            } catch (org.json.JSONException bad) {
+                throw new QobuzClient.ApiError(502, "云端 Qobuz 返回格式无效");
+            }
+        }
+    }
+
     static boolean isCloudAiAllowed(Context context) {
         if (context == null || !isLoggedIn(context)) return false;
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return false;
         return prefs.getBoolean(KEY_IS_ADMIN, false) || prefs.getBoolean(KEY_ALLOW_AI, false);
     }
 
     static boolean isCloudAiAvailable(Context context) {
         if (!isCloudAiAllowed(context)) return false;
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         return prefs.getBoolean(KEY_CLOUD_AI_CONFIGURED, false);
     }
 
     static String cloudAiModel(Context context) {
         if (context == null) return "";
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_CLOUD_AI_MODEL, "");
+        return context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getString(KEY_CLOUD_AI_MODEL, "");
     }
 
     static void markCloudAiUnauthorized(Context context) {
         if (context == null) return;
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_ALLOW_AI, false)
                 .putBoolean(KEY_CLOUD_AI_CONFIGURED, false)
                 .apply();
@@ -225,7 +489,7 @@ final class MediaServerClient {
 
     static void markCloudAiUnconfigured(Context context) {
         if (context == null) return;
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).edit()
                 .putBoolean(KEY_CLOUD_AI_CONFIGURED, false)
                 .apply();
     }
@@ -246,7 +510,7 @@ final class MediaServerClient {
             boolean allowed = obj.optBoolean("allowed", isCloudAiAllowed(context));
             boolean configured = allowed && obj.optBoolean("configured", false);
             String model = configured ? obj.optString("model", "").trim() : "";
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).edit()
                     .putBoolean(KEY_ALLOW_AI, allowed)
                     .putBoolean(KEY_CLOUD_AI_CONFIGURED, configured)
                     .putString(KEY_CLOUD_AI_MODEL, model)
@@ -334,6 +598,25 @@ final class MediaServerClient {
             ed.putBoolean(KEY_ALLOW_QOBUZ, admin);
             ed.putBoolean(KEY_ALLOW_NETEASE, admin);
         }
+        JSONObject streaming = obj.optJSONObject("streaming");
+        if (streaming != null) {
+            boolean allowTidal = admin || perms == null || perms.optBoolean("allowTidal", admin);
+            boolean allowQobuz = admin || perms == null || perms.optBoolean("allowQobuz", admin);
+            boolean allowNetease = admin || perms == null || perms.optBoolean("allowNetease", admin);
+            boolean tidalReady = allowTidal && streaming.optBoolean("tidal", false);
+            boolean qobuzReady = allowQobuz && streaming.optBoolean("qobuz", false);
+            boolean neteaseReady = allowNetease && streaming.optBoolean("netease", false);
+            ed.putBoolean(KEY_CLOUD_TIDAL_READY, tidalReady)
+                    .putString(KEY_CLOUD_TIDAL_USER, tidalReady ? streaming.optString("tidalUser", "") : "")
+                    .putString(KEY_CLOUD_TIDAL_COUNTRY, tidalReady ? streaming.optString("tidalCountry", "") : "")
+                    .putBoolean(KEY_CLOUD_TIDAL_HIRES, tidalReady && streaming.optBoolean("tidalHiRes", false))
+                    .putBoolean(KEY_CLOUD_QOBUZ_READY, qobuzReady)
+                    .putString(KEY_CLOUD_QOBUZ_LABEL, qobuzReady ? streaming.optString("qobuzLabel", "") : "")
+                    .putBoolean(KEY_CLOUD_QOBUZ_HIRES, qobuzReady && streaming.optBoolean("qobuzHiRes", false))
+                    .putBoolean(KEY_CLOUD_NETEASE_READY, neteaseReady)
+                    .putString(KEY_CLOUD_NETEASE_NICK, neteaseReady ? streaming.optString("neteaseNickname", "") : "");
+            state().cachedCloudNeteaseReady = neteaseReady;
+        }
         if (!allowCloud) {
             ed.putBoolean(KEY_ACTIVE, false);
         }
@@ -342,10 +625,12 @@ final class MediaServerClient {
 
     /** Automatically inherit cloud media authorization when the unified player account signs in. */
     static void onCloudAccountConnected(Context context, JSONObject loginResponse) {
+        ServerProfiles.current().audioCache.clear();
+        CloudOfflineCache.cancelPrefetch();
         if (context == null) return;
         String base = origin(context);
-        cachedToken = loginResponse != null ? loginResponse.optString("key", "").trim() : token(context);
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        state().cachedToken = loginResponse != null ? loginResponse.optString("key", "").trim() : token(context);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         String prevUser = prefs.getString(KEY_USERNAME, "");
         String nextUser = loginResponse != null ? loginResponse.optString("username", username(context)).trim() : username(context);
         SharedPreferences.Editor ed = prefs.edit()
@@ -357,17 +642,21 @@ final class MediaServerClient {
         }
         savePermissionsFromJson(ed, loginResponse);
         ed.apply();
-        lastSyncError = "";
-        autoSyncedOrigin = "";
+        state().lastSyncError = "";
+        state().autoSyncedOrigin = "";
     }
 
     /** Clear cloud media state when the unified player account signs out. */
     static void onCloudAccountDisconnected(Context context) {
+        ServerProfiles.current().audioCache.clear();
+        CloudOfflineCache.cancelPrefetch();
         if (context == null) return;
-        cachedToken = "";
-        lastSyncError = "";
-        autoSyncedOrigin = "";
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        state().cachedToken = "";
+        state().pendingLikes.clear();
+        state().cachedCloudNeteaseReady = false;
+        state().lastSyncError = "";
+        state().autoSyncedOrigin = "";
+        context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_ACTIVE, false)
                 .remove(KEY_TOKEN)
@@ -383,6 +672,15 @@ final class MediaServerClient {
                 .remove(KEY_ALLOW_AI)
                 .remove(KEY_CLOUD_AI_CONFIGURED)
                 .remove(KEY_CLOUD_AI_MODEL)
+                .remove(KEY_CLOUD_TIDAL_READY)
+                .remove(KEY_CLOUD_TIDAL_USER)
+                .remove(KEY_CLOUD_TIDAL_COUNTRY)
+                .remove(KEY_CLOUD_TIDAL_HIRES)
+                .remove(KEY_CLOUD_QOBUZ_READY)
+                .remove(KEY_CLOUD_QOBUZ_LABEL)
+                .remove(KEY_CLOUD_QOBUZ_HIRES)
+                .remove(KEY_CLOUD_NETEASE_READY)
+                .remove(KEY_CLOUD_NETEASE_NICK)
                 .apply();
     }
 
@@ -399,16 +697,21 @@ final class MediaServerClient {
         try (Response resp = HTTP.newCall(req).execute()) {
             if (!resp.isSuccessful() || resp.body() == null) return;
             JSONObject obj = new JSONObject(resp.body().string());
-            SharedPreferences.Editor ed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
+            state().checkActive();
+            SharedPreferences.Editor ed = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).edit();
             if (obj.optBoolean("authenticated", false)) {
                 savePermissionsFromJson(ed, obj);
             } else {
+                state().cachedCloudNeteaseReady = false;
                 ed.putBoolean(KEY_ACTIVE, false)
                         .putBoolean(KEY_PERMS_LOADED, true)
                         .putBoolean(KEY_IS_ADMIN, false)
                         .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
                         .putBoolean(KEY_ALLOW_AI, false)
-                        .putBoolean(KEY_CLOUD_AI_CONFIGURED, false);
+                        .putBoolean(KEY_CLOUD_AI_CONFIGURED, false)
+                        .putBoolean(KEY_CLOUD_TIDAL_READY, false)
+                        .putBoolean(KEY_CLOUD_QOBUZ_READY, false)
+                        .putBoolean(KEY_CLOUD_NETEASE_READY, false);
             }
             ed.apply();
             if (isCloudAiAllowed(context)) {
@@ -419,12 +722,12 @@ final class MediaServerClient {
 
     static void refreshPermissionsAsync(Context context, Runnable onDone) {
         if (context == null) return;
-        lastPermsRefreshMs = System.currentTimeMillis();
+        state().lastPermsRefreshMs = System.currentTimeMillis();
         final Context appCtx = context.getApplicationContext();
-        new Thread(() -> {
+        new Thread(ServerProfiles.scoped(() -> {
             refreshPermissions(appCtx);
-            if (onDone != null) onDone.run();
-        }, "cloud-media-perms").start();
+            if (onDone != null && ServerProfiles.current().active() && !state().leaving) onDone.run();
+        }), "cloud-media-perms").start();
     }
 
     /**
@@ -433,47 +736,66 @@ final class MediaServerClient {
      */
     @UnstableApi
     static void backgroundRefreshIfStale(MainActivity ui) {
-        if (ui == null || PureLocal.on(ui) || !isLoggedIn(ui)) return;
+        if (ui == null || state().leaving || PureLocal.on(ui) || !isLoggedIn(ui)) return;
         long now = System.currentTimeMillis();
-        if (now - lastPermsRefreshMs >= 5 * 60_000L) {
+        if (now - state().lastPermsRefreshMs >= 5 * 60_000L) {
             boolean beforeCloud = isCloudAuthorized(ui);
             boolean beforeDl = canDownload(ui);
             boolean beforeAi = isCloudAiAvailable(ui);
+            boolean beforeTidal = isCloudTidalReady(ui);
+            boolean beforeQobuz = isCloudQobuzReady(ui);
+            boolean beforeNetease = isCloudNeteaseReady(ui);
             refreshPermissionsAsync(ui, () -> {
                 boolean afterCloud = isCloudAuthorized(ui);
                 boolean afterDl = canDownload(ui);
                 boolean afterAi = isCloudAiAvailable(ui);
-                if (afterCloud != beforeCloud || afterDl != beforeDl || afterAi != beforeAi) {
+                boolean afterTidal = isCloudTidalReady(ui);
+                boolean afterQobuz = isCloudQobuzReady(ui);
+                boolean afterNetease = isCloudNeteaseReady(ui);
+                if (afterCloud != beforeCloud || afterDl != beforeDl || afterAi != beforeAi
+                        || afterTidal != beforeTidal || afterQobuz != beforeQobuz || afterNetease != beforeNetease) {
                     ui.runOnUiThread(() -> {
                         if (!ui.isDestroyed()) ui.render();
                     });
                 }
             });
         }
-        if (isActive(ui) && ui.playback != null && ui.playback.mediaServerLibrary != null
-                && !isSyncing() && (now - lastBgSyncMs >= 10 * 60_000L || ui.playback.mediaServerLibrary.size() == 0)) {
-            lastBgSyncMs = now;
-            final Context appCtx = ui.getApplicationContext();
+        if (isActive(ui) && ui.playback != null && ui.playback.mediaServerLibrary != null && !isSyncing()) {
             final LocalLibrary target = ui.playback.mediaServerLibrary;
-            if (!syncing.compareAndSet(false, true)) return;
-            ui.worker.submit(() -> {
-                try {
-                    int n = performSync(appCtx, target, false);
-                    target.popularSize();
-                    target.cachedPopularGroups(1);
-                    if (ui.classicalScreens != null) ui.classicalScreens.catalogue(target);
-                    lastSyncError = "";
-                    if (n > 0) {
-                        ui.runOnUiThread(() -> {
-                            if (!ui.isDestroyed()) ui.render();
-                        });
+            if (!target.isReady()) {
+                // Wait for the local disk cache to finish loading before deciding whether a network sync is needed!
+                // Otherwise target.size()==0 would send knownRev="" and re-download the entire library on every cold start.
+                target.whenReady(() -> ui.handler.post(() -> {
+                    if (ui.started && !ui.isDestroyed()) backgroundRefreshIfStale(ui);
+                }));
+                return;
+            }
+            // Each switch has its own generation. Never suppress its first check
+            // with the timestamp from a previous visit to this server.
+            if (shouldRefreshLibrary(SystemClock.elapsedRealtime(), state().lastLibrarySuccessMs)) {
+                final Context appCtx = ui.getApplicationContext();
+                if (!state().syncing.compareAndSet(false, true)) return;
+                state().manual = false;
+                ui.worker.submit(() -> {
+                    try {
+                        long before = target.revision();
+                        performSync(appCtx, target, false);
+                        state().lastLibrarySuccessMs = SystemClock.elapsedRealtime();
+                        state().lastSyncError = "";
+                        if (target.revision() != before) {
+                            target.popularSize();
+                            target.cachedPopularGroups(1);
+                            ui.runOnUiThread(() -> {
+                                if (!ui.isDestroyed() && ui.activeLibrary() == target) ui.render();
+                            });
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        state().syncing.set(false);
+                        state().syncStatusMessage = "";
                     }
-                } catch (Exception ignored) {
-                } finally {
-                    syncing.set(false);
-                    syncStatusMessage = "";
-                }
-            });
+                });
+            }
         }
     }
 
@@ -497,7 +819,8 @@ final class MediaServerClient {
         String model = Build.MODEL != null ? Build.MODEL.trim() : "Android";
         Context appCtx = service.getApplicationContext();
         int finalRelIdx = relIdx;
-        new Thread(() -> {
+        boolean playingNow = service.isPlaying();
+        new Thread(ServerProfiles.scoped(() -> {
             try {
                 JSONObject body = new JSONObject()
                         .put("op", "handoff")
@@ -509,32 +832,18 @@ final class MediaServerClient {
                         .put("queueIds", qIds)
                         .put("index", finalRelIdx)
                         .put("positionMs", posMs)
-                        .put("playing", false)
+                        .put("playing", playingNow)
                         .put("deviceName", "Android · " + model);
                 postControl(appCtx, body);
             } catch (Exception ignored) {}
-        }, "cloud-handoff-bg").start();
+        }), "cloud-handoff-bg").start();
     }
 
     static boolean isMediaServerUrl(Context context, String rawUrl) {
         if (rawUrl == null || rawUrl.isEmpty()) return false;
-        String base = context != null ? origin(context) : cachedOrigin;
-        if (base != null && !base.isEmpty() && rawUrl.startsWith(base + "/")) {
-            return true;
-        }
-        try {
-            URI u = URI.create(rawUrl);
-            String host = u.getHost();
-            String path = u.getPath();
-            if (host == null || path == null) return false;
-            String low = host.toLowerCase(Locale.ROOT);
-            boolean hostMatch = low.equals(activeCustomHost)
-                    || low.equals("stream.5ifly.art")
-                    || low.equals("music.zoolon.com.cn");
-            return hostMatch && (path.startsWith("/api/") || path.startsWith("/artwork/"));
-        } catch (Exception ignored) {
-            return false;
-        }
+        String base = ServerProfiles.origin();
+        // Never attach the selected server's credentials to a saved URL from a different profile.
+        return base != null && !base.isEmpty() && rawUrl.startsWith(base + "/");
     }
 
     static boolean isMediaServerStreamUrl(Context context, String rawUrl) {
@@ -542,8 +851,11 @@ final class MediaServerClient {
     }
 
     static String authHeaderForUrl(Context context, String rawUrl) {
-        if (!isMediaServerUrl(context, rawUrl)) return null;
-        String tok = context != null ? token(context) : cachedToken;
+        ServerProfiles.Profile owner = ServerProfiles.current();
+        if (rawUrl == null || !rawUrl.startsWith(owner.origin + "/")) return null;
+        String tok = context == null ? owner.media.cachedToken
+                : accountPrefs(context).getString("relay_key" + owner.suffix, "").trim();
+        if (!owner.active() || owner.media.leaving) return null;
         return (tok != null && !tok.isEmpty()) ? ("Bearer " + tok) : null;
     }
 
@@ -586,17 +898,17 @@ final class MediaServerClient {
     }
 
     static String origin(Context context) {
-        String configured = !PlayerAccount.ORIGIN.isEmpty() ? PlayerAccount.ORIGIN : DEFAULT_ORIGIN;
+        String configured = !ServerProfiles.origin().isEmpty() ? ServerProfiles.origin() : DEFAULT_ORIGIN;
         try {
             String clean = normalizeOrigin(configured);
             URI u = URI.create(clean);
-            if (u.getHost() != null) activeCustomHost = u.getHost().toLowerCase(Locale.ROOT);
-            cachedOrigin = clean;
+            if (u.getHost() != null) state().activeCustomHost = u.getHost().toLowerCase(Locale.ROOT);
+            state().cachedOrigin = clean;
             if (context != null) token(context);
             return clean;
         } catch (Exception ignored) {
-            activeCustomHost = "stream.5ifly.art";
-            cachedOrigin = DEFAULT_ORIGIN;
+            state().activeCustomHost = "stream.5ifly.art";
+            state().cachedOrigin = DEFAULT_ORIGIN;
             return DEFAULT_ORIGIN;
         }
     }
@@ -635,17 +947,19 @@ final class MediaServerClient {
                 || low.endsWith(".uc.cn")
                 || low.equals("baidupcs.com")
                 || low.endsWith(".baidupcs.com")
-                || low.equals(activeCustomHost);
+                || low.equals(state().activeCustomHost);
     }
 
     static int streamQuality(Context context) {
-        int q = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_STREAM_QUALITY, 3);
+        int q = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getInt(KEY_STREAM_QUALITY, 3);
         return (q == 3 || q == 0 || q == 1) ? q : 3;
     }
 
     static void setStreamQuality(Context context, int q) {
+        ServerProfiles.current().audioCache.clear();
+        CloudOfflineCache.cancelPrefetch();
         int clean = (q == 3 || q == 0 || q == 1) ? q : 3;
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE)
                 .edit()
                 .putInt(KEY_STREAM_QUALITY, clean)
                 .apply();
@@ -675,17 +989,7 @@ final class MediaServerClient {
         return url;
     }
 
-    /**
-     * Resolves a media server stream URL while safely handling OpenList / WebDAV HTTP 302 redirects:
-     * - Sends Authorization: Bearer ONLY to the media server (never leaked to 115 / AliyunOSS CDNs!)
-     * - When the media server returns 302 Location, hands the direct cloud-CDN URL to ExoPlayer with
-     *   zero auth header and browser UA so all audio bytes + seeks bypass the VPS completely.
-     */
-    static ResolvedStream resolvePlaybackStream(Context context, String rawUrl) throws IOException {
-        return resolvePlaybackStream(context, rawUrl, false);
-    }
-
-    static ResolvedStream resolvePlaybackStream(Context context, String rawUrl, boolean forDownload) throws IOException {
+    static Request.Builder streamRequest(Context context, String rawUrl, boolean forDownload) {
         String streamUrl = resolveStreamUrl(context, rawUrl);
         if (forDownload) {
             if (!streamUrl.contains("raw=1")) streamUrl += (streamUrl.contains("?") ? "&raw=1" : "?raw=1");
@@ -695,44 +999,30 @@ final class MediaServerClient {
         String ua = browserUserAgent();
         Request.Builder rb = new Request.Builder()
                 .url(streamUrl)
-                .header("User-Agent", ua)
-                .header("Range", "bytes=0-1");
+                .header("User-Agent", ua);
         if (auth != null && !auth.isEmpty()) {
             rb.header("Authorization", auth);
         }
         rb.header("X-Client-ID", clientId(context));
 
-        try (Response resp = HTTP_NO_REDIRECT.newCall(rb.build()).execute()) {
-            int code = resp.code();
-            if (code == 401) {
-                throw new AuthRequiredException("播放器账号登录已失效，请在「设置」重新登录");
+        return rb;
+    }
+
+    static void checkStreamAccess(Context context, int code, boolean forDownload) throws IOException {
+        if (code == 401) {
+            throw new AuthRequiredException("播放器账号登录已失效，请在「设置」重新登录");
+        }
+        if (code == 403) {
+            SharedPreferences.Editor ed = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).edit()
+                    .putBoolean(KEY_PERMS_LOADED, true);
+            if (forDownload) {
+                ed.putBoolean(KEY_ALLOW_DOWNLOAD, false).apply();
+                throw new IOException("当前账号未获下载授权，请联系管理员在云端开启");
             }
-            if (code == 403) {
-                SharedPreferences.Editor ed = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                        .putBoolean(KEY_PERMS_LOADED, true);
-                if (forDownload) {
-                    ed.putBoolean(KEY_ALLOW_DOWNLOAD, false).apply();
-                    throw new IOException("当前账号未获下载授权，请联系管理员在云端开启");
-                }
-                ed.putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
-                        .putBoolean(KEY_ACTIVE, false)
-                        .apply();
-                throw new IOException("当前账号未获云端媒体授权，请联系管理员在云端开启");
-            }
-            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                String loc = resp.header("Location");
-                if (loc != null && !loc.trim().isEmpty()) {
-                    String directUrl = loc.trim();
-                    if (directUrl.startsWith("/")) {
-                        directUrl = origin(context) + directUrl;
-                    }
-                    return new ResolvedStream(directUrl, null, ua, true);
-                }
-            }
-            if (code >= 400) {
-                throw new IOException("媒体服务返回 HTTP " + code);
-            }
-            return new ResolvedStream(streamUrl, auth, ua, false);
+            ed.putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
+                    .putBoolean(KEY_ACTIVE, false)
+                    .apply();
+            throw new IOException("当前账号未获云端媒体授权，请联系管理员在云端开启");
         }
     }
 
@@ -793,14 +1083,6 @@ final class MediaServerClient {
                 throw new AuthRequiredException("播放器账号登录已失效，请在「设置 › 设备与连接」重新登录");
             }
             if (code == 403) {
-                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                        .putBoolean(KEY_PERMS_LOADED, true)
-                        .putBoolean(KEY_ALLOW_CLOUD_LIBRARY, false)
-                        .putBoolean(KEY_ACTIVE, false)
-                        .apply();
-                throw new IOException("当前账号未获云端媒体授权，请联系管理员在云端开启");
-            }
-            if (code == 403) {
                 throw new IOException("当前云端账号无权限保存歌词（需管理员权限）");
             }
             if (!resp.isSuccessful()) {
@@ -851,10 +1133,10 @@ final class MediaServerClient {
             String key = obj.optString("key", "").trim();
             String acctName = obj.optString("username", cleanUser).trim();
             URI u = URI.create(cleanOrigin);
-            if (u.getHost() != null) activeCustomHost = u.getHost().toLowerCase(Locale.ROOT);
-            cachedOrigin = cleanOrigin;
-            cachedToken = key;
-            SharedPreferences.Editor loginEd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            if (u.getHost() != null) state().activeCustomHost = u.getHost().toLowerCase(Locale.ROOT);
+            state().cachedOrigin = cleanOrigin;
+            state().cachedToken = key;
+            SharedPreferences.Editor loginEd = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE)
                     .edit()
                     .putString(KEY_ORIGIN, cleanOrigin)
                     .putString(KEY_USERNAME, acctName)
@@ -869,8 +1151,8 @@ final class MediaServerClient {
     static void clearSession(Context context) {
         String oldOrigin = origin(context);
         String oldTok = token(context);
-        cachedToken = "";
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        state().cachedToken = "";
+        context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE)
                 .edit()
                 .remove(KEY_TOKEN)
                 .remove(KEY_SYNCED_REV)
@@ -882,7 +1164,7 @@ final class MediaServerClient {
                 .remove(KEY_ALLOW_NETEASE)
                 .apply();
         if (!oldTok.isEmpty()) {
-            new Thread(() -> {
+            new Thread(ServerProfiles.scoped(() -> {
                 try {
                     Request req = new Request.Builder()
                             .url(oldOrigin + "/account/logout")
@@ -891,41 +1173,41 @@ final class MediaServerClient {
                             .build();
                     try (Response ignored = HTTP.newCall(req).execute()) {}
                 } catch (Exception ignored) {}
-            }, "media-server-logout").start();
+            }), "media-server-logout").start();
         }
     }
 
     static boolean isActive(Context context) {
         return isCloudAuthorized(context)
-                && context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_ACTIVE, false);
+                && context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getBoolean(KEY_ACTIVE, false);
     }
 
     static void setActive(Context context, boolean active) {
-        origin(context); // refresh activeCustomHost
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        origin(context); // refresh state().activeCustomHost
+        context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_ACTIVE, active)
                 .apply();
     }
 
     static int standardSourcesCount(Context context) {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_STD_SOURCES, 0);
+        return context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getInt(KEY_STD_SOURCES, 0);
     }
 
     static int classicalSourcesCount(Context context) {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_CLS_SOURCES, 0);
+        return context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).getInt(KEY_CLS_SOURCES, 0);
     }
 
     static boolean isSyncing() {
-        return syncing.get();
+        return state().syncing.get();
     }
 
     static String statusMessage() {
-        return syncStatusMessage;
+        return state().syncStatusMessage;
     }
 
     static String lastError() {
-        return lastSyncError;
+        return state().lastSyncError;
     }
 
     @UnstableApi
@@ -944,84 +1226,113 @@ final class MediaServerClient {
         }
         if (isActive(ui) == toCloudMedia) return;
         setActive(ui, toCloudMedia);
+        ui.backStack.clear();
         ui.localPlaylist = null;
         ui.localGroup = null;
+        ui.localGroupTrail.clear();
         ui.localSmart = null;
-        ui.localFolder = "";
+        ui.localFolder = null;
         if (ui.localTab == LibraryScreens.FOLDER_TAB && toCloudMedia) {
             ui.localTab = 1; // Land cleanly on Albums tab when switching from local folder tree
         }
         ui.classicalScreens.resetDetail();
+        ui.classicalScreens.clearSearch();
         ui.toast(toCloudMedia ? "已切换至云端曲库" : "已切换至本机曲库");
-        if (toCloudMedia) {
-            autoSyncedOrigin = origin(ui);
+        LocalLibrary target = ui.playback == null ? null : ui.playback.mediaServerLibrary;
+        if (toCloudMedia && target != null && target.isReady() && target.size() == 0) {
             syncWithUi(ui, false);
-        } else {
-            ui.render();
+            return;
         }
+        ui.render();
+        if (toCloudMedia) backgroundRefreshIfStale(ui);
     }
 
     @UnstableApi
-    static void syncWithUi(MainActivity ui, boolean forceFull) {
+    static void syncWithUi(MainActivity ui, boolean manual) {
+        syncWithUi(ui, manual, false);
+    }
+
+    @UnstableApi
+    static void rebuildWithUi(MainActivity ui) {
+        new AlertDialog.Builder(ui).setTitle("重新下载完整曲库？")
+                .setMessage("将重新下载全部曲目索引，适用于修复缓存。不会重新扫描服务器或下载音乐文件。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("重新下载", (dialog, which) -> syncWithUi(ui, true, true)).show();
+    }
+
+    @UnstableApi
+    private static void syncWithUi(MainActivity ui, boolean manual, boolean forceFull) {
+        if (state().leaving || ui.isDestroyed()) return;
         if (ui.playback == null || ui.playback.mediaServerLibrary == null) {
             ui.render();
             return;
         }
-        if (!syncing.compareAndSet(false, true)) {
+        final LocalLibrary target = ui.playback.mediaServerLibrary;
+        if (!target.isReady()) {
+            target.whenReady(() -> ui.handler.post(() -> {
+                if (!ui.isDestroyed() && ui.playback != null && ui.playback.mediaServerLibrary == target)
+                    syncWithUi(ui, manual, forceFull);
+            }));
+            return;
+        }
+        if (!state().syncing.compareAndSet(false, true)) {
+            if (manual) ui.toast("曲库正在同步");
             ui.render();
             return;
         }
-        autoSyncedOrigin = origin(ui);
-        lastSyncError = "";
-        syncStatusMessage = "正在同步媒体服务 (" + hostLabel(ui) + ")…";
+        state().manual = manual;
+        state().autoSyncedOrigin = origin(ui);
+        state().lastSyncError = "";
+        state().syncStatusMessage = "正在同步媒体服务 (" + hostLabel(ui) + ")…";
         ui.render();
 
         final Context appCtx = ui.getApplicationContext();
-        final LocalLibrary target = ui.playback.mediaServerLibrary;
         ui.worker.submit(() -> {
             try {
-                int syncedCount = performSync(appCtx, target, forceFull);
-                // Pre-warm popular albums & 4D classical catalogue off the UI thread so render() takes <5ms!
-                target.popularSize();
-                target.cachedPopularGroups(1);
-                if (ui.classicalScreens != null) {
-                    ui.classicalScreens.catalogue(target);
+                long before = target.revision();
+                String[] summary = {""};
+                int syncedCount = performSync(appCtx, target, forceFull, summary);
+                boolean changed = target.revision() != before;
+                if (changed) {
+                    target.popularSize();
+                    target.cachedPopularGroups(1);
                 }
-                syncing.set(false);
-                syncStatusMessage = "";
-                lastSyncError = "";
+                state().syncing.set(false);
+                state().syncStatusMessage = "";
+                state().lastSyncError = "";
+                state().lastLibrarySuccessMs = SystemClock.elapsedRealtime();
                 ui.runOnUiThread(() -> {
-                    if (ui.isDestroyed()) return;
-                    if (forceFull && syncedCount >= 0) {
-                        ui.toast("媒体服务已同步 · 共 " + target.size() + " 首曲目");
+                    if (ui.isDestroyed() || (!manual && ui.activeLibrary() != target)) return;
+                    if (manual) {
+                        ui.toast((!summary[0].isEmpty() ? summary[0] : !changed && syncedCount == 0 ? "曲库已是最新" : "曲库已同步")
+                                + " · " + target.size() + " 首");
                     }
                     ui.render();
                 });
             } catch (AuthRequiredException authErr) {
-                syncing.set(false);
-                syncStatusMessage = "";
-                lastSyncError = authErr.getMessage() != null ? authErr.getMessage() : "请登录流媒体独立账号";
+                state().syncing.set(false);
+                state().syncStatusMessage = "";
+                state().lastSyncError = authErr.getMessage() != null ? authErr.getMessage() : "请登录流媒体独立账号";
                 ui.runOnUiThread(() -> {
                     if (ui.isDestroyed()) return;
-                    ui.toast(lastSyncError);
+                    ui.toast(state().lastSyncError);
                     ui.render();
                     showSettingsDialog(ui);
                 });
             } catch (Exception err) {
-                syncing.set(false);
-                syncStatusMessage = "";
-                lastSyncError = err.getMessage() != null ? err.getMessage() : "连接媒体服务失败";
+                state().syncing.set(false);
+                state().syncStatusMessage = "";
+                state().lastSyncError = err.getMessage() != null ? err.getMessage() : "连接媒体服务失败";
                 ui.runOnUiThread(() -> {
                     if (ui.isDestroyed()) return;
-                    ui.toast("媒体服务同步失败：" + lastSyncError);
+                    ui.toast("媒体服务同步失败：" + state().lastSyncError);
                     ui.render();
                 });
             }
         });
     }
 
-    private static final Object ON_DEMAND_SYNC_LOCK = new Object();
-    private static long lastOnDemandSyncMs = 0L;
+
 
     /**
      * A remote controller asked for a cloud song this device has not synced yet (the library
@@ -1029,21 +1340,47 @@ final class MediaServerClient {
      * again. Several misses in a row share one sync.
      */
     static void syncForMissingTrack(Context context, LocalLibrary target) throws Exception {
-        synchronized (ON_DEMAND_SYNC_LOCK) {
+        synchronized (state().ON_DEMAND_SYNC_LOCK) {
             long now = SystemClock.elapsedRealtime();
-            if (lastOnDemandSyncMs != 0L && now - lastOnDemandSyncMs < 5000L) return;
+            if (state().lastOnDemandSyncMs != 0L && now - state().lastOnDemandSyncMs < 5000L) return;
             performSync(context, target, false);
-            lastOnDemandSyncMs = SystemClock.elapsedRealtime();
+            state().lastOnDemandSyncMs = SystemClock.elapsedRealtime();
         }
     }
 
+    static boolean shouldRefreshLibrary(long now, long lastSuccess) {
+        return lastSuccess < 0 || now - lastSuccess >= 5000L;
+    }
+
     static int performSync(Context context, LocalLibrary target, boolean forceFull) throws Exception {
-        refreshPermissions(context);
-        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return performSync(context,target,forceFull,new String[]{""});
+    }
+
+    private static int performSync(Context context, LocalLibrary target, boolean forceFull, String[] summary) throws Exception {
+        State owner = state();
+        synchronized (owner.syncLock) {
+            owner.checkActive();
+            owner.syncThread = Thread.currentThread();
+            try {
+                return loadSnapshot(context, target, forceFull, summary);
+            } finally {
+                owner.syncCall = null;
+                owner.syncThread = null;
+            }
+        }
+    }
+
+    private static int loadSnapshot(Context context, LocalLibrary target, boolean forceFull, String[] summary) throws Exception {
+        // The library endpoint enforces access. Avoid serial bootstrap and AI requests on refresh.
+        if (System.currentTimeMillis() - state().lastPermsRefreshMs >= 5 * 60_000L)
+            refreshPermissionsAsync(context, null);
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
         String base = origin(context);
         String tok = token(context);
-        String knownRev = (!forceFull && target.size() > 0) ? prefs.getString(KEY_SYNCED_REV, "") : "";
-        String url = base + "/api/mobile-library" + (knownRev.isEmpty() ? "" : "?rev=" + Uri.encode(knownRev));
+        String saved = prefs.getString(KEY_SYNCED_REV, "");
+        // A process killed before a deferred snapshot write may have newer preferences.
+        String knownRev = !forceFull && saved.equals(target.mobileRevision()) ? saved : "";
+        String url = base + "/api/mobile-library" + (knownRev.isEmpty() ? "" : "?rev=" + Uri.encode(knownRev) + "&delta=1");
 
         Request.Builder rb = new Request.Builder()
                 .url(url)
@@ -1053,8 +1390,16 @@ final class MediaServerClient {
             rb.header("Authorization", "Bearer " + tok);
         }
 
-        String bodyText;
-        try (Response response = HTTP.newCall(rb.build()).execute()) {
+        int stdSrc = 0;
+        int clsSrc = 0;
+        String rev = "";
+        boolean upToDate = false;
+        MobileDelta patch = new MobileDelta();
+        List<TidalClient.Track> loaded = new ArrayList<>();
+        Map<String, List<Long>> playlists = new LinkedHashMap<>();
+
+        try (Response response = state().execute(HTTP.newCall(rb.build()))) {
+            state().checkActive();
             if (response.code() == 401) {
                 throw new AuthRequiredException("播放器账号登录已失效，请重新登录");
             }
@@ -1069,90 +1414,227 @@ final class MediaServerClient {
             if (!response.isSuccessful() || response.body() == null) {
                 throw new IOException("HTTP " + response.code());
             }
-            bodyText = response.body().string();
+            // Stream-parse directly with JsonReader: avoids allocating a giant multi-MB JSON String + JSONTokener.
+            try (android.util.JsonReader reader = new android.util.JsonReader(
+                    new java.io.BufferedReader(response.body().charStream(), 32768))) {
+                reader.beginObject();
+                while (reader.hasNext()) {
+                    String field = reader.nextName();
+                    switch (field) {
+                        case "standardSources": stdSrc = reader.nextInt(); break;
+                        case "classicalSources": clsSrc = reader.nextInt(); break;
+                        case "revision": rev = reader.nextString(); break;
+                        case "upToDate": upToDate = reader.nextBoolean(); break;
+                        case "playlistsUnchanged": patch.listsUnchanged = reader.nextBoolean(); break;
+                        case "delta": patch.delta = reader.nextBoolean(); break;
+                        case "baseRevision": patch.base = reader.nextString(); break;
+                        case "total": patch.total = reader.nextInt(); break;
+                        case "idsHash": patch.idsHash = reader.nextString(); break;
+                        case "removed":
+                            patch.hasRemoved = true;
+                            reader.beginArray();
+                            while (reader.hasNext()) patch.removed.add(reader.nextLong());
+                            reader.endArray();
+                            break;
+                        case "positions":
+                            patch.hasPositions = true;
+                            reader.beginArray();
+                            while (reader.hasNext()) patch.positions.add(reader.nextInt());
+                            reader.endArray();
+                            break;
+                        case "order":
+                            patch.order = new ArrayList<>();
+                            reader.beginArray();
+                            while (reader.hasNext()) patch.order.add(reader.nextLong());
+                            reader.endArray();
+                            break;
+                        case "upserts":
+                        case "tracks":
+                            if (field.equals("tracks")) patch.hasFull = true;
+                            else patch.hasUpserts = true;
+                            reader.beginArray();
+                            while (reader.hasNext()) {
+                                TidalClient.Track t = readMobileTrack(reader, base);
+                                if (t != null) loaded.add(t);
+                            }
+                            reader.endArray();
+                            break;
+                        case "playlists":
+                            patch.hasPlaylists = true;
+                            reader.beginObject();
+                            while (reader.hasNext()) {
+                                String plName = reader.nextName();
+                                List<Long> idList = new ArrayList<>();
+                                reader.beginArray();
+                                while (reader.hasNext()) idList.add(reader.nextLong());
+                                reader.endArray();
+                                playlists.put(plName, idList);
+                            }
+                            reader.endObject();
+                            break;
+                        default:
+                            reader.skipValue();
+                            break;
+                    }
+                }
+                reader.endObject();
+                MobileDelta.check(reader.peek() == android.util.JsonToken.END_DOCUMENT);
+            } catch (IOException | IllegalStateException | NumberFormatException malformed) {
+                if (knownRev.isEmpty()) throw malformed;
+                response.close();
+                state().checkActive();
+                return loadSnapshot(context, target, true, summary);
+            }
         }
 
-        JSONObject root = new JSONObject(bodyText);
-        int stdSrc = root.optInt("standardSources", 0);
-        int clsSrc = root.optInt("classicalSources", 0);
-        String rev = root.optString("revision", "");
-        if (root.optBoolean("upToDate", false) && target.size() > 0) {
+        try {
+            MobileDelta.check(!rev.isEmpty());
+            if (upToDate) {
+                MobileDelta.check(!patch.delta && !knownRev.isEmpty() && knownRev.equals(rev));
+                if (rev.startsWith("d1-")) MobileDelta.check(patch.total==target.size());
+            } else if (patch.delta) {
+                MobileDelta.check(!knownRev.isEmpty() && patch.base.equals(knownRev)
+                        && rev.startsWith("d1-") && !rev.equals(knownRev));
+                loaded = patch.merge(target.mobileBase(knownRev),loaded);
+                summary[0] = patch.inserted + patch.updated + patch.removed.size() == 0
+                        ? "已同步歌单或排序"
+                        : "增量同步 · 新增 " + patch.inserted + " · 更新 " + patch.updated + " · 删除 " + patch.removed.size();
+            } else {
+                MobileDelta.check(patch.hasFull && !patch.hasUpserts);
+                if (rev.startsWith("d1-")) {
+                    MobileDelta.check(patch.hasPlaylists);
+                    patch.verify(loaded);
+                }
+                java.util.HashSet<Long> ids = new java.util.HashSet<>();
+                for (TidalClient.Track track : loaded) MobileDelta.check(track.id!=0 && ids.add(track.id));
+                summary[0] = "已完整同步";
+            }
+        } catch (IOException mismatch) {
+            if (knownRev.isEmpty()) throw mismatch;
+            state().checkActive();
+            return loadSnapshot(context, target, true, summary);
+        }
+        state().checkActive();
+        migratePlaylists(context, target);
+        if (upToDate) {
+            pullPlaylists(context, target);
             prefs.edit().putInt(KEY_STD_SOURCES, stdSrc).putInt(KEY_CLS_SOURCES, clsSrc).apply();
             return 0;
         }
 
-        JSONArray arr = root.optJSONArray("tracks");
-        List<TidalClient.Track> loaded = new ArrayList<>(arr == null ? 0 : arr.length());
-        if (arr != null) {
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject item = arr.optJSONObject(i);
-                if (item == null) continue;
-                long id = item.getLong("id");
-                String title = item.optString("title", "未知曲目");
-                String artistName = item.optString("artist", "");
-                String albumTitle = item.optString("album", "");
-                String coverPath = item.optString("cover", "");
-                String fullCover = coverPath.startsWith("http") ? coverPath
-                        : (coverPath.isEmpty() ? "" : base + (coverPath.startsWith("/") ? coverPath : "/" + coverPath));
-                String codec = item.optString("codec", "FLAC");
-
-                JSONObject payload = new JSONObject();
-                payload.put("id", id);
-                payload.put("title", title);
-                payload.put("artist", new JSONObject().put("name", artistName));
-                JSONObject albumObj = new JSONObject().put("title", albumTitle);
-                if (!fullCover.isEmpty()) albumObj.put("cover", fullCover);
-                payload.put("album", albumObj);
-                payload.put("webdav_url", base + "/api/stream/" + id);
-                payload.put("file_name", title + "." + codec.toLowerCase(Locale.ROOT));
-                payload.put("duration", item.optInt("duration", 0));
-                payload.put("lossless", item.optBoolean("lossless", true));
-                payload.put("classical", item.optBoolean("classical", false));
-                payload.put("codec", codec);
-
-                if (item.has("album_artist")) payload.put("album_artist", item.optString("album_artist"));
-                if (item.has("genre")) payload.put("genre", item.optString("genre"));
-                if (item.has("country")) payload.put("country", item.optString("country"));
-                if (item.has("year")) payload.put("year", item.optString("year"));
-                if (item.has("track_number")) payload.put("track_number", item.optString("track_number"));
-                if (item.has("disc_number")) payload.put("disc_number", item.optString("disc_number"));
-                if (item.optInt("sampleRate", 0) > 0) payload.put("sampleRate", item.optInt("sampleRate"));
-                if (item.optInt("bitDepth", 0) > 0) payload.put("bitDepth", item.optInt("bitDepth"));
-                if (item.optInt("bitrate", 0) > 0) payload.put("bitrate", item.optInt("bitrate"));
-                if (item.optBoolean("hasLyrics", false)) {
-                    payload.put("lrc_url", base + "/api/lyrics/" + id + ".lrc");
-                }
-                for (String k : new String[]{"composer", "work", "part", "conductor", "ensemble", "disc_subtitle"}) {
-                    if (item.has(k)) payload.put(k, item.optString(k));
-                }
-                loaded.add(new TidalClient.Track(payload));
-            }
+        state().checkActive();
+        target.replaceMediaServerSnapshot(loaded, patch.delta && patch.listsUnchanged ? null : playlists,
+                rev, patch.delta ? patch : null);
+        if (!patch.delta || patch.updated > 0 || !patch.removed.isEmpty()) {
+            ServerProfiles.current().audioCache.clear();
+            CloudOfflineCache.cancelPrefetch();
         }
-
-        Map<String, List<Long>> playlists = new LinkedHashMap<>();
-        JSONObject plObj = root.optJSONObject("playlists");
-        if (plObj != null) {
-            Iterator<String> keys = plObj.keys();
-            while (keys.hasNext()) {
-                String name = keys.next();
-                JSONArray ids = plObj.optJSONArray(name);
-                if (ids == null) continue;
-                List<Long> idList = new ArrayList<>(ids.length());
-                for (int i = 0; i < ids.length(); i++) idList.add(ids.optLong(i));
-                playlists.put(name, idList);
-            }
-        }
-
-        target.replaceMediaServerSnapshot(loaded, playlists);
+        state().checkActive();
         prefs.edit()
                 .putString(KEY_SYNCED_REV, rev)
                 .putInt(KEY_STD_SOURCES, stdSrc)
                 .putInt(KEY_CLS_SOURCES, clsSrc)
                 .apply();
         try {
-            syncProfileInternal(context, target, null);
+            if (patch.delta) pullPlaylists(context, target);
+            else syncProfileInternal(context, target, null);
         } catch (Exception ignored) {}
         return loaded.size();
+    }
+
+    private static TidalClient.Track readMobileTrack(android.util.JsonReader reader, String base) throws Exception {
+        long id = 0L;
+        String title = "未知曲目";
+        String artistName = "";
+        String albumTitle = "";
+        String coverPath = "";
+        String codec = "FLAC";
+        int duration = 0;
+        boolean lossless = true;
+        boolean classical = false;
+        boolean hasLyrics = false;
+        JSONObject payload = new JSONObject();
+
+        reader.beginObject();
+        while (reader.hasNext()) {
+            String k = reader.nextName();
+            if (reader.peek() == android.util.JsonToken.NULL) {
+                reader.nextNull();
+                continue;
+            }
+            switch (k) {
+                case "id": id = reader.nextLong(); break;
+                case "title": title = reader.nextString(); break;
+                case "artist": artistName = reader.nextString(); break;
+                case "album": albumTitle = reader.nextString(); break;
+                case "cover": coverPath = reader.nextString(); break;
+                case "codec": codec = reader.nextString(); break;
+                case "duration": duration = reader.nextInt(); break;
+                case "lossless": lossless = reader.nextBoolean(); break;
+                case "classical": classical = reader.nextBoolean(); break;
+                case "hasLyrics": hasLyrics = reader.nextBoolean(); break;
+                case "sampleRate":
+                case "bitDepth":
+                case "bitrate": {
+                    int v = reader.nextInt();
+                    if (v > 0) payload.put(k, v);
+                    break;
+                }
+                case "origNames": payload.put("orig_names", reader.nextString()); break;
+                case "origTitle": payload.put("orig_title", reader.nextString()); break;
+                case "origArtist":
+                case "orig_artist": payload.put("orig_artist", reader.nextString()); break;
+                case "origAlbum":
+                case "orig_album": payload.put("orig_album", reader.nextString()); break;
+                case "origAlbumArtist":
+                case "orig_album_artist": payload.put("orig_album_artist", reader.nextString()); break;
+                case "albumArtist": payload.put("album_artist", reader.nextString()); break;
+                case "label":
+                    if (reader.peek() == android.util.JsonToken.STRING) payload.put(k, reader.nextString());
+                    else reader.skipValue();
+                    break;
+                case "folder": payload.put("cloud_folder", reader.nextString()); break;
+                case "isCue": payload.put("is_cue", reader.nextBoolean()); break;
+                case "album_artist":
+                case "genre":
+                case "country":
+                case "year":
+                case "track_number":
+                case "disc_number":
+                case "pinyin":
+                case "composer":
+                case "work":
+                case "part":
+                case "conductor":
+                case "ensemble":
+                case "disc_subtitle":
+                    payload.put(k, reader.nextString());
+                    break;
+                default:
+                    reader.skipValue();
+                    break;
+            }
+        }
+        reader.endObject();
+
+        String fullCover = coverPath.startsWith("http") ? coverPath
+                : (coverPath.isEmpty() ? "" : base + (coverPath.startsWith("/") ? coverPath : "/" + coverPath));
+        payload.put("id", id);
+        payload.put("title", title);
+        payload.put("artist", new JSONObject().put("name", artistName));
+        JSONObject albumObj = new JSONObject().put("title", albumTitle);
+        if (!fullCover.isEmpty()) albumObj.put("cover", fullCover);
+        payload.put("album", albumObj);
+        payload.put("webdav_url", base + "/api/stream/" + id);
+        payload.put("file_name", title + "." + codec.toLowerCase(Locale.ROOT));
+        payload.put("duration", duration);
+        payload.put("lossless", lossless);
+        payload.put("classical", classical);
+        payload.put("codec", codec);
+        if (hasLyrics) {
+            payload.put("lrc_url", base + "/api/lyrics/" + id + ".lrc");
+        }
+        return new TidalClient.Track(payload);
     }
 
     /** Global 1-tap pill placed in the top app bar for instant switching between On-Device and Cloud libraries. */
@@ -1187,12 +1669,29 @@ final class MediaServerClient {
         return btn;
     }
 
-    /** Slim global status bar shown directly under the app header only while Cloud mode is active. */
+    /**
+     * Slim global alert strip: only shown while actively syncing, unauthenticated, or on error.
+     * Normal cloud status, quality, and PEQ controls live in Settings to keep library headers uncluttered.
+     */
     @UnstableApi
     static LinearLayout globalCloudStrip(MainActivity ui) {
         if (!isActive(ui)) return null;
+        boolean authed = isLoggedIn(ui);
+        // Auto-sync at most once per origin when signed in and cache is empty
+        String curOrigin = origin(ui);
+        if (authed && ui.playback != null && ui.playback.mediaServerLibrary != null
+                && ui.playback.mediaServerLibrary.isReady()
+                && ui.playback.mediaServerLibrary.size() == 0
+                && !isSyncing() && lastError().isEmpty()
+                && !curOrigin.equals(state().autoSyncedOrigin)) {
+            state().autoSyncedOrigin = curOrigin;
+            ui.handler.post(() -> syncWithUi(ui, false));
+        }
+        boolean showAlert = (isSyncing() && !statusMessage().isEmpty()) || !authed || !lastError().isEmpty();
+        if (!showAlert) return null;
+
         LinearLayout wrap = ui.column();
-        wrap.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(6));
+        wrap.setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(4));
 
         LinearLayout strip = ui.row();
         strip.setGravity(Gravity.CENTER_VERTICAL);
@@ -1201,53 +1700,32 @@ final class MediaServerClient {
         bg.setCornerRadius(ui.dp(10));
         bg.setStroke(ui.dp(1), RAISED);
         strip.setBackground(bg);
-        strip.setPadding(ui.dp(10), ui.dp(3), ui.dp(4), ui.dp(3));
+        strip.setPadding(ui.dp(10), ui.dp(4), ui.dp(8), ui.dp(4));
 
         String label;
         int color;
-        String user = username(ui);
-        boolean authed = isLoggedIn(ui);
         if (isSyncing()) {
             label = statusMessage().isEmpty() ? "正在同步云端曲库…" : statusMessage();
             color = ACCENT;
         } else if (!authed) {
-            label = "未登录 · 点此登录 " + hostLabel(ui);
+            label = "未登录 · 点此在设置中登录 " + hostLabel(ui);
             color = GOLD;
-        } else if (!lastError().isEmpty()) {
-            label = "连接异常 · " + lastError();
-            color = GOLD;
+            strip.setOnClickListener(v -> ui.open(Page.SETTINGS));
         } else {
-            label = "☁️ " + (user.isEmpty() ? "" : (user + " · ")) + hostLabel(ui);
+            label = "云端连接异常 · " + lastError();
             color = GOLD;
+            strip.setOnClickListener(v -> syncWithUi(ui, true));
         }
         TextView hostText = ui.single(label, 12, color, false);
         strip.addView(hostText, new LinearLayout.LayoutParams(0, -2, 1));
-
-        Button qBtn = ui.action(qualityShortLabel(streamQuality(ui)), "切换云端传输音质档位", () -> showQualityDialog(ui));
-        qBtn.setTextSize(12);
-        Button eqBtn = ui.action(AudioPeq.shortLabel(ui), "10 段参数均衡器 (PEQ)", () -> AudioPeq.showDialog(ui));
-        eqBtn.setTextSize(12);
-        strip.addView(qBtn);
-        strip.addView(eqBtn);
         wrap.addView(strip);
-
-        // Auto-sync at most once per origin when signed in and cache is empty
-        String curOrigin = origin(ui);
-        if (authed && ui.playback != null && ui.playback.mediaServerLibrary != null
-                && ui.playback.mediaServerLibrary.isReady()
-                && ui.playback.mediaServerLibrary.size() == 0
-                && !isSyncing() && lastError().isEmpty()
-                && !curOrigin.equals(autoSyncedOrigin)) {
-            autoSyncedOrigin = curOrigin;
-            ui.handler.post(() -> syncWithUi(ui, false));
-        }
         return wrap;
     }
 
     @UnstableApi
     static void showHandoffDialog(MainActivity ui) {
         CloudOfflineCache.Stats cacheStats = CloudOfflineCache.totalCacheStats(ui);
-        String cacheItem = "云端离线缓存中心（已缓存 " + cacheStats.cachedCount + " 首 · "
+        String cacheItem = "下载管理（已下载 " + cacheStats.cachedCount + " 首 · "
                 + android.text.format.Formatter.formatShortFileSize(ui, cacheStats.bytes) + "）";
         String[] choices = new String[]{
                 "从云端接力续播（拉取 Web / 其他设备进度）",
@@ -1286,7 +1764,7 @@ final class MediaServerClient {
         Context appCtx = context.getApplicationContext();
         String dev = android.os.Build.MODEL != null && !android.os.Build.MODEL.isEmpty()
                 ? android.os.Build.MODEL : "Android 播放器";
-        BG_SYNC.submit(() -> {
+        BG_SYNC.submit(ServerProfiles.scoped(() -> {
             try {
                 postControl(appCtx, new JSONObject()
                         .put("op", "listening-stats")
@@ -1295,36 +1773,313 @@ final class MediaServerClient {
                         .put("playedMs", track.payload != null ? Math.max(0L, track.payload.optLong("duration", 0L) * 1000L) : 0L)
                         .put("device", dev));
             } catch (Exception ignored) {}
-        });
+        }));
     }
+
+
 
     static void pushFavoriteToggleAsync(Context context, long trackId, boolean liked) {
         if (context == null || trackId >= 0 || !isLoggedIn(context)) return;
         Context appCtx = context.getApplicationContext();
-        BG_SYNC.submit(() -> {
+        state().pendingLikes.put(trackId, liked);
+        BG_SYNC.submit(ServerProfiles.scoped(() -> {
             try {
                 JSONArray arr = new JSONArray().put(trackId);
                 JSONObject req = new JSONObject().put("op", "profile-sync");
                 req.put(liked ? "favoritesAdd" : "favoritesRemove", arr);
                 postControl(appCtx, req);
+                state().pendingLikes.remove(trackId, liked);
             } catch (Exception ignored) {}
-        });
+        }));
+    }
+
+    // Older clients stored cloud edits on the phone until the next profile sync.
+    private static void migratePlaylists(Context context, LocalLibrary library) throws Exception {
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
+        String key = "playlist_migrated:" + origin(context) + ":" + username(context);
+        if (prefs.getBoolean(key, false) || !library.isReady()) return;
+        Map<String, List<Long>> old = library.snapshotPlaylists();
+        old.remove(CloudPlaylists.LIKES);
+        if (!old.isEmpty() && !prefs.getString(KEY_SYNCED_REV, "").isEmpty()) {
+            JSONObject res = postControl(context, new JSONObject().put("op", "profile-sync")
+                    .put("playlists", new JSONObject(old)));
+            if (res.optJSONObject("playlists") == null) throw new IOException("未能同步旧歌单");
+        }
+        prefs.edit().putBoolean(key, true).apply();
+    }
+
+    private static void pullPlaylists(Context context, LocalLibrary lib) throws Exception {
+        long before = lib.revision();
+        Map<Long, Boolean> edits = new LinkedHashMap<>(state().pendingLikes);
+        JSONObject profile = postControl(context, new JSONObject().put("op", "profile-sync"));
+        JSONArray likes = profile.optJSONArray("favorites");
+        List<Long> ids = null;
+        if (likes != null) {
+            java.util.LinkedHashSet<Long> favorites = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < likes.length(); i++) favorites.add(likes.optLong(i));
+            for (Map.Entry<Long, Boolean> edit : edits.entrySet()) {
+                if (edit.getValue()) favorites.add(edit.getKey());
+                else favorites.remove(edit.getKey());
+            }
+            ids = new ArrayList<>(favorites);
+        }
+        applyPlaylists(lib, profile, ids, before);
+    }
+
+    @UnstableApi
+    static void editPlaylist(MainActivity ui, String name, List<TidalClient.Track> tracks, boolean remove) {
+        if (ui.playback == null || PureLocal.on(ui) || !isActive(ui)) {
+            ui.toast("请先连接云端曲库");
+            return;
+        }
+        Context ctx = ui.getApplicationContext();
+        LocalLibrary lib = ui.playback.mediaServerLibrary;
+        String account = token(ctx);
+        String base = origin(ctx);
+        List<TidalClient.Track> items = new ArrayList<>(tracks);
+        BG_SYNC.submit(ServerProfiles.scoped(() -> {
+            try {
+                synchronized (state().syncLock) {
+                    if (!base.equals(origin(ctx)) || !account.equals(token(ctx)) || !lib.isReady())
+                        throw new IOException("请重新打开云端曲库");
+                    migratePlaylists(ctx, lib);
+                    JSONObject request = CloudPlaylists.request(name, items, remove);
+                    JSONObject res = postControl(ctx, request);
+                    if (!res.optBoolean("ok")) throw new IOException(res.optString("error", "服务器未确认"));
+                    if ("library".equals(request.optString("op"))) {
+                        for (TidalClient.Track t : items) lib.remove(name, t.id);
+                    } else {
+                        if (remove && CloudPlaylists.LIKES.equals(name))
+                            for (TidalClient.Track t : items) lib.remove(name, t.id);
+                        applyPlaylists(lib, res, null);
+                    }
+                }
+                ui.runOnUiThread(() -> {
+                    if (ui.playback == null || ui.isDestroyed()) return;
+                    if (remove && items.isEmpty() && name.equals(ui.localPlaylist) && ui.activeLibrary() == lib)
+                        ui.localPlaylist = null;
+                    ui.playback.libraryIngested();
+                    ui.render();
+                    ui.toast(name == null ? "云端歌单已刷新" : remove ? "已移除" : items.isEmpty() ? "已创建云端歌单" : "已加入「" + name + "」");
+                });
+            } catch (Exception e) {
+                ui.runOnUiThread(() -> ui.toast("云端歌单同步失败：" + e.getMessage()));
+            }
+        }));
+    }
+
+    /**
+     * Shows a confirmation dialog asking whether to also delete underlying disk/cloud files,
+     * then deletes cloud library track(s) or album via {@code library -> delete-tracks/delete-album}.
+     */
+    @UnstableApi
+    static void confirmDeleteCloudItems(MainActivity ui, List<TidalClient.Track> tracks,
+                                        boolean isAlbum, String title, Runnable onDeleted) {
+        if (ui == null || ui.isDestroyed() || tracks == null || tracks.isEmpty()) return;
+        if (!isAdmin(ui)) {
+            ui.toast("仅管理员账号可删除云端曲库条目");
+            return;
+        }
+        List<Long> ids = new ArrayList<>();
+        for (TidalClient.Track t : tracks) {
+            if (t != null && t.id < 0) ids.add(t.id);
+        }
+        if (ids.isEmpty()) return;
+
+        boolean isCueSingle = !isAlbum && tracks.size() == 1
+                && tracks.get(0).payload != null
+                && tracks.get(0).payload.optBoolean("is_cue", false);
+
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(18), ui.dp(12), ui.dp(18), ui.dp(6));
+        String label = (title == null || title.trim().isEmpty()) ? (isAlbum ? "此专辑" : "此曲目") : title.trim();
+        TextView msg = ui.text(
+                (isAlbum ? "确定从云端曲库删除专辑「" + label + "」（共 " + ids.size() + " 首）？"
+                        : "确定从云端曲库删除歌曲「" + label + "」？"),
+                14, INK, true);
+        box.addView(msg);
+
+        CheckBox cb = new CheckBox(ui);
+        cb.setText("同时删除服务器磁盘 / 网盘上的源文件");
+        cb.setTextColor(INK);
+        cb.setTextSize(13.5f);
+        cb.setChecked(false);
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
+        cp.topMargin = ui.dp(10);
+        box.addView(cb, cp);
+
+        TextView hint = ui.text("", 12, MUTED, false);
+        hint.setPadding(ui.dp(4), ui.dp(4), ui.dp(4), 0);
+        if (isCueSingle) {
+            cb.setEnabled(false);
+            hint.setText("该曲目属于整轨 CUE 分轨，删除单曲不会删除共享整轨源文件；如需删除源文件请删除整张专辑。");
+        } else {
+            hint.setText("不勾选时仅从曲库索引移除，保留原始音频文件（重新扫描可恢复）。");
+            cb.setOnCheckedChangeListener((buttonView, checked) -> {
+                hint.setText(checked
+                        ? "⚠️ 将永久删除对应音频源文件（以及关联的 .cue / .lrc），无法撤销！"
+                        : "不勾选时仅从曲库索引移除，保留原始音频文件（重新扫描可恢复）。");
+                hint.setTextColor(checked ? 0xFFF87171 : MUTED);
+            });
+        }
+        box.addView(hint);
+
+        new AlertDialog.Builder(ui)
+                .setTitle(isAlbum ? "删除云端专辑" : "删除云端歌曲")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认删除", (d, w) -> {
+                    boolean deleteFiles = cb.isEnabled() && cb.isChecked();
+                    Context appCtx = ui.getApplicationContext();
+                    ui.toast("正在删除…");
+                    BG_SYNC.submit(ServerProfiles.scoped(() -> {
+                        try {
+                            JSONArray idArr = new JSONArray();
+                            for (Long id : ids) idArr.put(id);
+                            JSONObject req = new JSONObject()
+                                    .put("op", "library")
+                                    .put("action", isAlbum ? "delete-album" : "delete-tracks")
+                                    .put("ids", idArr)
+                                    .put("title", label)
+                                    .put("deleteFiles", deleteFiles);
+                            JSONObject res = postControl(appCtx, req);
+                            int removed = res.optInt("removed", ids.size());
+                            int delFiles = res.optInt("deletedFiles", 0);
+                            int skippedCue = res.optInt("skippedSharedCueFiles", 0);
+                            if (ui.playback != null && ui.playback.mediaServerLibrary != null) {
+                                LocalLibrary cloudLib = ui.playback.mediaServerLibrary;
+                                for (Long id : ids) cloudLib.remove(null, id);
+                            }
+                            StringBuilder sb = new StringBuilder("已从曲库移除 ").append(removed).append(" 首");
+                            if (deleteFiles) {
+                                if (delFiles > 0) sb.append("，删除 ").append(delFiles).append(" 个源文件");
+                                if (skippedCue > 0) sb.append("（保留 ").append(skippedCue).append(" 个共享 CUE 整轨）");
+                            }
+                            ui.runOnUiThread(() -> {
+                                if (ui.playback != null) ui.playback.libraryIngested();
+                                ui.toast(sb.toString());
+                                if (onDeleted != null) onDeleted.run();
+                            });
+                        } catch (Exception e) {
+                            ui.runOnUiThread(() -> ui.toast("删除失败：" + (e.getMessage() != null ? e.getMessage() : "网络错误")));
+                        }
+                    }));
+                })
+                .show();
+    }
+
+    /**
+     * Shows a confirmation dialog asking whether to also delete on-device local audio file(s)
+     * via {@link LocalLibrary#deleteFile(long)}, or only remove them from the local library index.
+     */
+    @UnstableApi
+    static void confirmDeleteLocalItems(MainActivity ui, LocalLibrary owner, List<TidalClient.Track> tracks,
+                                        boolean isAlbum, String title, Runnable onDeleted) {
+        if (ui == null || ui.isDestroyed() || owner == null || tracks == null || tracks.isEmpty()) return;
+        List<TidalClient.Track> items = new ArrayList<>();
+        boolean anyDeletable = false;
+        for (TidalClient.Track t : tracks) {
+            if (t != null && t.isLocal()) {
+                items.add(t);
+                if (owner.deletable(t)) anyDeletable = true;
+            }
+        }
+        if (items.isEmpty()) return;
+
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(18), ui.dp(12), ui.dp(18), ui.dp(6));
+        String label = (title == null || title.trim().isEmpty()) ? (isAlbum ? "此专辑" : "此曲目") : title.trim();
+        box.addView(ui.text(
+                (isAlbum ? "确定从本机音乐库移除专辑「" + label + "」（共 " + items.size() + " 首）？"
+                        : "确定从本机音乐库移除歌曲「" + label + "」？"),
+                14, INK, true));
+
+        CheckBox cb = new CheckBox(ui);
+        cb.setText("同时删除手机存储中的原始音频文件");
+        cb.setTextColor(INK);
+        cb.setTextSize(13.5f);
+        cb.setChecked(false);
+        cb.setEnabled(anyDeletable);
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
+        cp.topMargin = ui.dp(10);
+        box.addView(cb, cp);
+
+        TextView hint = ui.text(
+                anyDeletable
+                        ? "不勾选时仅从音乐库列表移除，保留手机上的原始音频文件。"
+                        : "当前目录未授予写入删除权限，仅支持从音乐库索引移除。",
+                12, MUTED, false);
+        hint.setPadding(ui.dp(4), ui.dp(4), ui.dp(4), 0);
+        if (anyDeletable) {
+            cb.setOnCheckedChangeListener((buttonView, checked) -> {
+                hint.setText(checked
+                        ? "⚠️ 将永久删除手机本地音频文件，操作不可撤销！"
+                        : "不勾选时仅从音乐库列表移除，保留手机上的原始音频文件。");
+                hint.setTextColor(checked ? 0xFFF87171 : MUTED);
+            });
+        }
+        box.addView(hint);
+
+        new AlertDialog.Builder(ui)
+                .setTitle(isAlbum ? "删除本机专辑" : "删除本机歌曲")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认删除", (d, w) -> {
+                    boolean deleteFiles = cb.isEnabled() && cb.isChecked();
+                    ui.worker.submit(() -> {
+                        int removed = 0;
+                        int deletedFiles = 0;
+                        String lastErr = null;
+                        for (TidalClient.Track t : items) {
+                            if (deleteFiles && owner.deletable(t)) {
+                                try {
+                                    owner.deleteFile(t.id);
+                                    deletedFiles++;
+                                    removed++;
+                                } catch (Exception e) {
+                                    lastErr = e.getMessage();
+                                    owner.remove(null, t.id);
+                                    removed++;
+                                }
+                            } else {
+                                owner.remove(null, t.id);
+                                removed++;
+                            }
+                        }
+                        final int fRemoved = removed;
+                        final int fDel = deletedFiles;
+                        final String fErr = lastErr;
+                        ui.runOnUiThread(() -> {
+                            if (ui.playback != null) {
+                                for (TidalClient.Track t : items) ui.playback.fileDeleted(t.id);
+                            }
+                            String msg = "已移除 " + fRemoved + " 首"
+                                    + (deleteFiles ? ("，删除 " + fDel + " 个本机文件") : "（保留原文件）")
+                                    + (fErr != null ? (" · 部分失败：" + fErr) : "");
+                            ui.toast(msg);
+                            if (onDeleted != null) onDeleted.run();
+                        });
+                    });
+                })
+                .show();
     }
 
     private static JSONObject syncProfileInternal(Context context, LocalLibrary cloudLib, List<TidalClient.Track> recentHistory)
             throws Exception {
+        synchronized (state().syncLock) {
+            state().checkActive();
+            return syncProfileLocked(context, cloudLib, recentHistory);
+        }
+    }
+
+    private static JSONObject syncProfileLocked(Context context, LocalLibrary cloudLib, List<TidalClient.Track> recentHistory)
+            throws Exception {
+        migratePlaylists(context, cloudLib);
         Map<String, List<Long>> snap = cloudLib.snapshotPlaylists();
         JSONArray favAdd = new JSONArray();
         List<Long> likes = snap.get("我喜欢的");
         if (likes != null) {
             for (Long id : likes) if (id != null && id < 0) favAdd.put(id);
-        }
-        JSONObject plObj = new JSONObject();
-        for (Map.Entry<String, List<Long>> e : snap.entrySet()) {
-            if ("我喜欢的".equals(e.getKey())) continue;
-            JSONArray ids = new JSONArray();
-            for (Long id : e.getValue()) if (id != null && id < 0) ids.put(id);
-            plObj.put(e.getKey(), ids);
         }
         JSONArray histArr = new JSONArray();
         if (recentHistory != null) {
@@ -1344,7 +2099,6 @@ final class MediaServerClient {
         JSONObject req = new JSONObject()
                 .put("op", "profile-sync")
                 .put("favoritesAdd", favAdd)
-                .put("playlists", plObj)
                 .put("history", histArr)
                 .put("device", dev);
         JSONObject res = postControl(context, req);
@@ -1354,22 +2108,32 @@ final class MediaServerClient {
         if (rf != null) {
             for (int i = 0; i < rf.length(); i++) mergedFavs.add(rf.optLong(i));
         }
+        applyPlaylists(cloudLib, res, mergedFavs);
+        return res;
+    }
+
+    private static void applyPlaylists(LocalLibrary cloudLib, JSONObject res, List<Long> mergedFavs) throws IOException {
+        applyPlaylists(cloudLib, res, mergedFavs, -1);
+    }
+
+    private static void applyPlaylists(LocalLibrary cloudLib, JSONObject res, List<Long> mergedFavs, long expectedRevision) throws IOException {
         Map<String, List<Long>> mergedPls = new LinkedHashMap<>();
         JSONObject rpl = res.optJSONObject("playlists");
-        if (rpl != null) {
-            java.util.Iterator<String> keys = rpl.keys();
-            while (keys.hasNext()) {
-                String k = keys.next();
-                JSONArray arr = rpl.optJSONArray(k);
-                List<Long> list = new ArrayList<>();
-                if (arr != null) {
-                    for (int i = 0; i < arr.length(); i++) list.add(arr.optLong(i));
-                }
-                mergedPls.put(k, list);
+        if (rpl == null) throw new IOException("未收到云端歌单");
+        java.util.Iterator<String> keys = rpl.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            JSONArray arr = rpl.optJSONArray(k);
+            List<Long> list = new ArrayList<>();
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) list.add(arr.optLong(i));
             }
+            mergedPls.put(k, list);
         }
-        cloudLib.mergeSyncedProfile(mergedFavs, mergedPls);
-        return res;
+        synchronized (cloudLib) {
+            if (expectedRevision < 0 || cloudLib.revision() == expectedRevision)
+                cloudLib.mergeSyncedProfile(mergedFavs, mergedPls);
+        }
     }
 
     @UnstableApi
@@ -1404,121 +2168,7 @@ final class MediaServerClient {
 
     @UnstableApi
     static void showOfflineCacheManager(MainActivity ui) {
-        Context appCtx = ui.getApplicationContext();
-        CloudOfflineCache.Stats total = CloudOfflineCache.totalCacheStats(appCtx);
-        LocalLibrary cloudLib = ui.playback != null ? ui.playback.mediaServerLibrary : null;
-        List<CloudOfflineCache.CachedAlbumInfo> albums = CloudOfflineCache.listCachedAlbums(appCtx, cloudLib);
-
-        android.widget.ScrollView scroll = new android.widget.ScrollView(ui);
-        LinearLayout root = new LinearLayout(ui);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = ui.dp(16);
-        root.setPadding(pad, ui.dp(10), pad, ui.dp(8));
-        scroll.addView(root);
-
-        TextView summary = new TextView(ui);
-        summary.setText("已离线缓存 " + total.cachedCount + " 首无损曲目 · 占用 "
-                + android.text.format.Formatter.formatShortFileSize(ui, total.bytes)
-                + " · 空间上限：" + CloudOfflineCache.maxBytesLabel(appCtx));
-        summary.setTextSize(13);
-        summary.setPadding(0, 0, 0, ui.dp(8));
-        root.addView(summary);
-
-        android.widget.CheckBox wifiCb = new android.widget.CheckBox(ui);
-        wifiCb.setText("仅在 Wi-Fi 下执行离线缓存下载");
-        wifiCb.setChecked(CloudOfflineCache.wifiOnly(appCtx));
-        wifiCb.setOnCheckedChangeListener((b, chk) -> CloudOfflineCache.setWifiOnly(appCtx, chk));
-        root.addView(wifiCb);
-
-        android.widget.Button quotaBtn = new android.widget.Button(ui);
-        quotaBtn.setText("调整离线缓存上限（当前：" + CloudOfflineCache.maxBytesLabel(appCtx) + "）");
-        quotaBtn.setOnClickListener(v -> {
-            final long GB = 1024L * 1024L * 1024L;
-            final long[] vals = new long[]{GB, 4 * GB, 8 * GB, 16 * GB, 0L};
-            final String[] labels = new String[]{"1 GB", "4 GB", "8 GB", "16 GB", "不限制"};
-            new AlertDialog.Builder(ui)
-                    .setTitle("离线缓存空间上限（超出自动按最久未播清理）")
-                    .setItems(labels, (d, idx) -> {
-                        CloudOfflineCache.setMaxBytes(appCtx, vals[idx]);
-                        ui.toast("已将离线缓存上限设为 " + labels[idx]);
-                        quotaBtn.setText("调整离线缓存上限（当前：" + labels[idx] + "）");
-                    })
-                    .show();
-        });
-        root.addView(quotaBtn);
-
-        if (albums.isEmpty()) {
-            TextView empty = new TextView(ui);
-            empty.setText("\n暂无已缓存的云端专辑。进入任意云端专辑页点击「离线缓存」即可下载无损副本。");
-            empty.setTextSize(12.5f);
-            root.addView(empty);
-        } else {
-            TextView hdr = new TextView(ui);
-            hdr.setText("\n已离线专辑（" + albums.size() + " 张，无网可直接点播）：");
-            hdr.setTextSize(13);
-            hdr.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-            root.addView(hdr);
-
-            for (CloudOfflineCache.CachedAlbumInfo alb : albums) {
-                LinearLayout row = new LinearLayout(ui);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(0, ui.dp(6), 0, ui.dp(6));
-
-                LinearLayout info = new LinearLayout(ui);
-                info.setOrientation(LinearLayout.VERTICAL);
-                TextView t1 = new TextView(ui);
-                t1.setText(alb.album);
-                t1.setTextSize(13.5f);
-                t1.setMaxLines(1);
-                TextView t2 = new TextView(ui);
-                t2.setText((alb.artist.isEmpty() ? "" : alb.artist + " · ")
-                        + alb.tracks.size() + " 首 · "
-                        + android.text.format.Formatter.formatShortFileSize(ui, alb.bytes));
-                t2.setTextSize(11.5f);
-                info.addView(t1);
-                info.addView(t2);
-                row.addView(info, new LinearLayout.LayoutParams(0, -2, 1f));
-
-                android.widget.Button playBtn = new android.widget.Button(ui);
-                playBtn.setText("播");
-                playBtn.setMinimumWidth(0);
-                playBtn.setMinWidth(ui.dp(44));
-                playBtn.setOnClickListener(v -> {
-                    if (ui.playback != null && !alb.tracks.isEmpty()) {
-                        ui.playback.replaceQueue(alb.tracks, 0, false, 0L);
-                        ui.toast("离线无损播放：" + alb.album);
-                        ui.open(Page.PLAYER);
-                    }
-                });
-                android.widget.Button delBtn = new android.widget.Button(ui);
-                delBtn.setText("删");
-                delBtn.setMinimumWidth(0);
-                delBtn.setMinWidth(ui.dp(44));
-                delBtn.setOnClickListener(v -> {
-                    int n = CloudOfflineCache.removeTracks(appCtx, alb.tracks);
-                    ui.toast("已清除「" + alb.album + "」的 " + n + " 首离线缓存");
-                    root.removeView(row);
-                    ui.render();
-                });
-                row.addView(playBtn);
-                row.addView(delBtn);
-                root.addView(row);
-            }
-        }
-
-        AlertDialog.Builder dlg = new AlertDialog.Builder(ui)
-                .setTitle("离线缓存管理中心")
-                .setView(scroll)
-                .setNegativeButton("关闭", null);
-        if (total.cachedCount > 0) {
-            dlg.setPositiveButton("清空全部离线缓存", (d, w) -> {
-                int n = CloudOfflineCache.clearAll(appCtx);
-                ui.toast("已清空 " + n + " 首离线缓存");
-                ui.render();
-            });
-        }
-        dlg.show();
+        new DownloadCenter(ui).open();
     }
 
     @UnstableApi
@@ -1710,7 +2360,7 @@ final class MediaServerClient {
                 .header("X-Client-ID", clientId(context))
                 .post(okhttp3.RequestBody.create(body.toString(), okhttp3.MediaType.parse("application/json; charset=utf-8")));
         if (!tok.isEmpty()) rb.header("Authorization", "Bearer " + tok);
-        try (Response resp = HTTP.newCall(rb.build()).execute()) {
+        try (Response resp = state().execute(HTTP.newCall(rb.build()))) {
             String raw = resp.body() != null ? resp.body().string() : "{}";
             JSONObject obj = new JSONObject(raw.isEmpty() ? "{}" : raw);
             if (!resp.isSuccessful()) {
@@ -1802,5 +2452,140 @@ final class MediaServerClient {
             builder.setPositiveButton("账号管理", (dialog, which) -> ui.open(Page.CONNECTIONS));
         }
         builder.show();
+    }
+
+    /** Fetch custom user tags for a cloud entity key (e.g. {@code album:<groupKey>}). */
+    static List<String> fetchAlbumTags(Context context, String entityKey) throws IOException {
+        List<String> out = new ArrayList<>();
+        if (context == null || entityKey == null || entityKey.isEmpty() || !isLoggedIn(context)) return out;
+        try {
+            JSONObject res = library(context, new JSONObject()
+                    .put("action", "local-tags")
+                    .put("subOp", "get")
+                    .put("entityKey", entityKey));
+            JSONArray arr = res.optJSONArray("tags");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String t = arr.optString(i, "").trim();
+                    if (!t.isEmpty()) out.add(t);
+                }
+            }
+        } catch (org.json.JSONException ignored) {}
+        return out;
+    }
+
+    /** Add or remove a custom user tag for a cloud entity key. */
+    static List<String> mutateAlbumTag(Context context, String entityKey, String tag, boolean add) throws IOException {
+        List<String> out = new ArrayList<>();
+        if (context == null || entityKey == null || entityKey.isEmpty() || tag == null || tag.trim().isEmpty()) return out;
+        try {
+            JSONObject res = library(context, new JSONObject()
+                    .put("action", "local-tags")
+                    .put("subOp", add ? "add" : "remove")
+                    .put("entityKey", entityKey)
+                    .put("tag", tag.trim()));
+            JSONArray arr = res.optJSONArray("tags");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    String t = arr.optString(i, "").trim();
+                    if (!t.isEmpty()) out.add(t);
+                }
+            }
+        } catch (org.json.JSONException ignored) {}
+        return out;
+    }
+
+    /** Fetch clickable album credits (label, conductor, ensemble, producer, composer, etc.). */
+    static JSONArray fetchAlbumCredits(Context context, List<TidalClient.Track> tracks) throws IOException {
+        if (context == null || tracks == null || tracks.isEmpty() || !isLoggedIn(context)) return new JSONArray();
+        try {
+            JSONArray ids = new JSONArray();
+            int limit = Math.min(tracks.size(), 60);
+            for (int i = 0; i < limit; i++) {
+                TidalClient.Track t = tracks.get(i);
+                if (t != null && t.id != 0) ids.put(t.id);
+            }
+            JSONObject res = library(context, new JSONObject()
+                    .put("action", "album-credits")
+                    .put("trackIds", ids));
+            JSONArray arr = res.optJSONArray("credits");
+            return arr != null ? arr : new JSONArray();
+        } catch (org.json.JSONException ignored) {
+            return new JSONArray();
+        }
+    }
+
+    /** Fetch matching tracks & albums for a clicked credit role/value. */
+    static JSONObject fetchCreditWorks(Context context, String field, String value) throws IOException {
+        if (context == null || field == null || value == null || !isLoggedIn(context)) return new JSONObject();
+        try {
+            return library(context, new JSONObject()
+                    .put("action", "credit-works")
+                    .put("field", field)
+                    .put("value", value));
+        } catch (org.json.JSONException ignored) {
+            return new JSONObject();
+        }
+    }
+
+    /** Fetch alternate editions/versions of the same album in the cloud library. */
+    static JSONArray fetchAlbumVersions(Context context, String album, String artist, String groupId) throws IOException {
+        if (context == null || album == null || album.trim().isEmpty() || !isLoggedIn(context)) return new JSONArray();
+        try {
+            JSONObject res = library(context, new JSONObject()
+                    .put("action", "album-versions")
+                    .put("subOp", "list")
+                    .put("album", album.trim())
+                    .put("artist", artist == null ? "" : artist.trim())
+                    .put("group", groupId == null ? "" : groupId));
+            JSONArray arr = res.optJSONArray("versions");
+            return arr != null ? arr : new JSONArray();
+        } catch (org.json.JSONException ignored) {
+            return new JSONArray();
+        }
+    }
+
+    /** Fetch Roon-style Home Discover magazine payload (KPIs, continue listening, blind-box unplayed albums). */
+    static JSONObject fetchHomeDiscover(Context context, long seed) throws IOException {
+        if (context == null || !isLoggedIn(context)) return new JSONObject();
+        try {
+            return library(context, new JSONObject().put("action", "home-discover").put("seed", seed));
+        } catch (org.json.JSONException ignored) {
+            return new JSONObject();
+        }
+    }
+
+    /** Fetch dynamic smart playlists list. */
+    static JSONArray fetchSmartPlaylists(Context context) throws IOException {
+        if (context == null || !isLoggedIn(context)) return new JSONArray();
+        try {
+            JSONObject res = library(context, new JSONObject().put("action", "smart-playlists"));
+            JSONArray arr = res.optJSONArray("playlists");
+            return arr != null ? arr : new JSONArray();
+        } catch (org.json.JSONException ignored) {
+            return new JSONArray();
+        }
+    }
+
+    /** Fetch tracks inside a smart dynamic playlist. */
+    static JSONArray fetchSmartPlaylistTracks(Context context, String smartId) throws IOException {
+        if (context == null || smartId == null || smartId.isEmpty() || !isLoggedIn(context)) return new JSONArray();
+        try {
+            JSONObject res = library(context, new JSONObject().put("action", "smart-playlist-tracks").put("id", smartId));
+            JSONArray arr = res.optJSONArray("tracks");
+            return arr != null ? arr : new JSONArray();
+        } catch (org.json.JSONException ignored) {
+            return new JSONArray();
+        }
+    }
+
+    /** Instant cross-category search supporting pinyin initials and full-text lyrics FTS. */
+    static JSONObject quickSearch(Context context, String query) throws IOException {
+        if (context == null || query == null || query.trim().isEmpty() || !isLoggedIn(context)) return new JSONObject();
+        try {
+            return library(context, new JSONObject().put("action", "quick-search").put("query", query.trim()));
+        } catch (org.json.JSONException ignored) {
+            return new JSONObject();
+        }
     }
 }

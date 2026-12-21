@@ -67,11 +67,12 @@ final class ListeningGuide {
         if (track == null) return false;
         String genre = track.payload.optString("genre");
         if (!genre.isEmpty() && GENRE.matcher(genre).find()) return true;
-        String people = track.artist + " " + track.payload.optString("album_artist");
-        String names = track.title + " " + track.album;
+        String people = track.artist + " " + track.rawOrigArtist() + " " + track.payload.optString("album_artist");
+        String names = track.title + " " + track.rawOrigTitle() + " " + track.album + " " + track.rawOrigAlbum()
+                + " " + track.payload.optString("orig_names");
         String note = intro == null ? "" : intro;
         if (CATALOGUE.matcher(names).find() || COMPOSER.matcher(names + " " + people).find()
-                || PERFORMER.matcher(people + " " + track.album).find()) return true;
+                || PERFORMER.matcher(people + " " + track.album + " " + track.rawOrigAlbum()).find()) return true;
         if (!note.isEmpty() && (COMPOSER.matcher(note).find() || CATALOGUE.matcher(note).find())) return true;
         // A form word alone ("Nocturne") is weaker: only when the genre does not say otherwise.
         return genre.isEmpty() && (FORM.matcher(names).find() || FORM.matcher(note).find());
@@ -166,9 +167,12 @@ final class ListeningGuide {
     }
 
     static String songPrompt(TidalClient.Track track, long seconds, String intro) {
+        String titleLabel = TidalClient.Track.withOrigLabel(track.title, track.rawOrigTitle());
+        String artistLabel = TidalClient.Track.withOrigLabel(track.artist, track.rawOrigArtist());
+        String albumLabel = TidalClient.Track.withOrigLabel(track.album, track.rawOrigAlbum());
         return "你是一位懂编曲与录音制作的音乐导赏人，擅长用通俗而专业的语言陪伴听众逐段聆听。\n"
-                + "曲目：" + track.title + "\n艺人：" + (track.artist.isEmpty() ? "未知" : track.artist)
-                + "\n专辑：" + track.album
+                + "曲目：" + titleLabel + "\n艺人：" + (artistLabel.isEmpty() ? "未知" : artistLabel)
+                + "\n专辑：" + albumLabel
                 + (track.payload.optString("genre").isEmpty() ? "" : "\n流派：" + track.payload.optString("genre"))
                 + "\n这条录音时长：" + clock(seconds) + "（" + seconds + " 秒）\n"
                 + (intro == null || intro.isEmpty() ? "" : "曲目附带的介绍（仅供参考）：" + intro + "\n")
@@ -184,9 +188,12 @@ final class ListeningGuide {
     }
 
     static String classicalPrompt(TidalClient.Track track, long seconds, String intro) {
+        String titleLabel = TidalClient.Track.withOrigLabel(track.title, track.rawOrigTitle());
+        String artistLabel = TidalClient.Track.withOrigLabel(track.artist, track.rawOrigArtist());
+        String albumLabel = TidalClient.Track.withOrigLabel(track.album, track.rawOrigAlbum());
         return "你是一位古典音乐导赏人，擅长用通俗而专业的语言陪伴听众逐段聆听。\n"
-                + "曲目：" + track.title + "\n演奏者：" + (track.artist.isEmpty() ? "未知" : track.artist)
-                + "\n专辑：" + track.album
+                + "曲目：" + titleLabel + "\n演奏者：" + (artistLabel.isEmpty() ? "未知" : artistLabel)
+                + "\n专辑：" + albumLabel
                 + (track.payload.optString("genre").isEmpty() ? "" : "\n流派：" + track.payload.optString("genre"))
                 + "\n这条录音时长：" + clock(seconds) + "（" + seconds + " 秒）\n"
                 + (intro == null || intro.isEmpty() ? "" : "曲目附带的介绍（仅供参考）：" + intro + "\n")

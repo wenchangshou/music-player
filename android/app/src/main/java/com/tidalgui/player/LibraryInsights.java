@@ -189,6 +189,7 @@ final class LibraryInsights {
         MOST("最常听", "近 90 天播放最多的 100 首"),
         FORGOTTEN("很久没听", "听过、但 60 天没再听的歌"),
         UNPLAYED("从没听过", "曲库里还没播放过的歌"),
+        HIRES("Hi-Res / DSD", "24-bit / 88.2kHz+ 与 DSD 高解析母带"),
         LOSSLESS("无损", "FLAC、WAV 等无损文件");
 
         final String title;
@@ -232,6 +233,20 @@ final class LibraryInsights {
                 for (ListeningLog.Entry entry : log) heard.add(entry.id);
                 for (TidalClient.Track track : library) if (!heard.contains(track.id)) result.add(track);
                 Collections.sort(result, (a, b) -> Long.compare(b.payload.optLong("scan_modified"), a.payload.optLong("scan_modified")));
+                break;
+            }
+            case HIRES: {
+                for (TidalClient.Track track : library) {
+                    int sr = track.payload.optInt("sampleRate", 0);
+                    int bd = track.payload.optInt("bitDepth", 0);
+                    String codec = track.payload.optString("codec", "").toUpperCase(java.util.Locale.ROOT);
+                    if (codec.contains("DSD") || codec.equals("DSF") || codec.equals("DFF") || sr > 48000 || bd >= 24) {
+                        result.add(track);
+                    }
+                }
+                Collections.sort(result, (a, b) -> Integer.compare(
+                        b.payload.optInt("sampleRate", 0) + b.payload.optInt("bitDepth", 0) * 1000,
+                        a.payload.optInt("sampleRate", 0) + a.payload.optInt("bitDepth", 0) * 1000));
                 break;
             }
             default:

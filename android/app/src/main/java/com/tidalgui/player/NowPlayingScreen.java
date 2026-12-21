@@ -46,6 +46,7 @@ final class NowPlayingScreen {
     TextView composerLabel;
     TextView movementLabel;
     Button outputButton;
+    Button eqButton;
 
     void buildMini() {
         ui.mini = ui.column();
@@ -74,8 +75,8 @@ final class NowPlayingScreen {
         LinearLayout info = ui.column();
         info.setGravity(Gravity.CENTER_VERTICAL);
         info.setPadding(ui.dp(8), 0, 0, 0);
-        ui.miniTitle = ui.single("", 14, INK, true);
-        ui.miniArtist = ui.single("", 12, MUTED, false);
+        ui.miniTitle = ui.marquee("", 14, INK, true);
+        ui.miniArtist = ui.marquee("", 12, MUTED, false);
         track.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public void onInitializeAccessibilityNodeInfo(View host, android.view.accessibility.AccessibilityNodeInfo node) {
                 super.onInitializeAccessibilityNodeInfo(host, node);
@@ -177,10 +178,8 @@ final class NowPlayingScreen {
         ui.playerHeading.setEllipsize(TextUtils.TruncateAt.END);
         headerCol.addView(ui.playerHeading);
 
-        ui.playerSubHeading = ui.text("", 10, MUTED, false);
+        ui.playerSubHeading = ui.marquee("", 10, MUTED, false);
         ui.playerSubHeading.setGravity(Gravity.CENTER);
-        ui.playerSubHeading.setSingleLine();
-        ui.playerSubHeading.setEllipsize(TextUtils.TruncateAt.END);
         ui.longPressToCopy(ui.playerSubHeading, "专辑名", this::currentAlbumText);
         headerCol.addView(ui.playerSubHeading);
         top.addView(headerCol, new LinearLayout.LayoutParams(0, -2, 1));
@@ -318,15 +317,17 @@ final class NowPlayingScreen {
         composerLabel.setPadding(0, 0, ui.dp(8), ui.dp(2));
         composerLabel.setOnClickListener(v -> openPlayingComposer());
 
-        ui.title = ui.single("", 20, INK, true);
+        ui.title = ui.lines("", 19, INK, true, 3);
+        ui.tapToExpand(ui.title, 3);
         ui.longPressToCopy(ui.title, "歌曲名", () -> textOf(ui.title));
 
-        movementLabel = ui.single("", 13, GOLD, true);
+        movementLabel = ui.lines("", 13, GOLD, true, 2);
         movementLabel.setVisibility(View.GONE);
         movementLabel.setPadding(0, ui.dp(2), ui.dp(8), 0);
+        ui.tapToExpand(movementLabel, 2);
         ui.longPressToCopy(movementLabel, "乐章名", () -> textOf(movementLabel));
 
-        ui.subtitle = ui.single("", 12, ACCENT, false);
+        ui.subtitle = ui.lines("", 12, ACCENT, false, 2);
         ui.subtitle.setCompoundDrawablePadding(ui.dp(4));
         ui.subtitle.setPadding(0, ui.dp(4), ui.dp(8), ui.dp(2));
         ui.subtitle.setMinimumHeight(ui.dp(28));
@@ -334,7 +335,7 @@ final class NowPlayingScreen {
             if (ui.remoteScreens.hasPlayingArtist()) ui.remoteScreens.openPlayingArtist();
         });
         ui.longPressToCopy(ui.subtitle, "演奏家", () -> textOf(ui.subtitle));
-        ui.playerAlbum = ui.single("", 12, ACCENT, false);
+        ui.playerAlbum = ui.lines("", 12, ACCENT, false, 2);
         ui.playerAlbum.setVisibility(View.GONE);
         ui.playerAlbum.setPadding(0, ui.dp(2), ui.dp(8), ui.dp(4));
         ui.playerAlbum.setMinimumHeight(ui.dp(28));
@@ -358,7 +359,14 @@ final class NowPlayingScreen {
             if (ui.playback != null && ui.playback.current() != null) {
                 TidalClient.Track cur = ui.playback.current();
                 if (cur.isLocal() || cur.isWebdav() || cur.isNetease()) {
-                    ui.activeLibrary().toggleLike(cur);
+                    LocalLibrary owner = favoriteLibrary(cur);
+                    owner.toggleLike(cur);
+                    if (owner == ui.playback.mediaServerLibrary && cur.isWebdav()
+                            && MediaServerClient.isMediaServerStreamUrl(ui, cur.webdavUrl)
+                            && owner.liked(cur.id) && !PureLocal.on(ui) && CloudOfflineCache.saveLikes(ui)
+                            && !CloudOfflineCache.isCachedRecently(ui, cur)) {
+                        CloudOfflineCache.enqueue(ui, java.util.Collections.singletonList(cur), false);
+                    }
                     ui.playback.libraryChanged();
                     updatePlayer();
                 } else ui.changeFavorite(cur, !ui.favoriteIds.contains(cur.id));
@@ -412,24 +420,52 @@ final class NowPlayingScreen {
 
         ui.seek = new SeekBar(ui);
         ui.seek.setMax(1000);
-        ui.seek.setProgressTintList(ColorStateList.valueOf(GOLD));
-        ui.seek.setProgressBackgroundTintList(ColorStateList.valueOf(ListeningRoomColors.TRACK_BG));
-        ui.seek.setThumbTintList(ColorStateList.valueOf(GOLD));
+        ui.seek.setProgressDrawable(buildSeekTrackDrawable());
+        ui.seek.setThumb(buildSeekThumbDrawable());
+        ui.seek.setThumbOffset(ui.dp(10));
+        ui.seek.setSplitTrack(false);
         ui.seek.setContentDescription("播放进度");
-        ui.seek.setMinimumHeight(ui.dp(40));
-        ui.seek.setPadding(ui.dp(4), 0, ui.dp(4), 0);
-        LinearLayout.LayoutParams seekLayout = new LinearLayout.LayoutParams(-1, ui.dp(40));
+        ui.seek.setMinimumHeight(ui.dp(52));
+        ui.seek.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10));
+        ui.seek.setOnTouchListener((v, ev) -> {
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN && v.getParent() != null) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+            }
+            return false;
+        });
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            ui.seek.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                if (r - l > 0 && b - t > 0) {
+                    v.setSystemGestureExclusionRects(java.util.Collections.singletonList(
+                            new android.graphics.Rect(0, 0, r - l, b - t)));
+                }
+            });
+        }
+        LinearLayout.LayoutParams seekLayout = new LinearLayout.LayoutParams(-1, ui.dp(52));
         seekLayout.topMargin = ui.dp(4);
+        seekLayout.setMarginStart(ui.dp(12));
+        seekLayout.setMarginEnd(ui.dp(12));
         body.addView(ui.seek, seekLayout);
         ui.seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                if (fromUser && !ui.dragging && (ui.remoteScreens.remoteMode()
+                if (!fromUser) return;
+                long dur = currentDurationMs();
+                if (dur > 0 && time != null) {
+                    long previewMs = dur * value / bar.getMax();
+                    String previewText = UiKit.formatTime(previewMs);
+                    if (!TextUtils.equals(time.getText(), previewText)) time.setText(previewText);
+                }
+                if (!ui.dragging && (ui.remoteScreens.remoteMode()
                         || ui.playback != null && ui.playback.player.isCurrentMediaItemSeekable())) {
                     seekTo(bar);
                 }
             }
-            @Override public void onStartTrackingTouch(SeekBar bar) { ui.dragging = true; }
+            @Override public void onStartTrackingTouch(SeekBar bar) {
+                ui.dragging = true;
+                if (time != null) time.setTextColor(GOLD);
+            }
             @Override public void onStopTrackingTouch(SeekBar bar) {
+                if (time != null) time.setTextColor(MUTED);
                 seekTo(bar);
                 ui.dragging = false;
             }
@@ -437,7 +473,7 @@ final class NowPlayingScreen {
 
         LinearLayout timing = ui.row();
         timing.setGravity(Gravity.CENTER_VERTICAL);
-        timing.setPadding(ui.dp(4), 0, ui.dp(4), 0);
+        timing.setPadding(ui.dp(16), 0, ui.dp(16), 0);
         time = ui.text("0:00", 10, MUTED, false);
         timing.addView(time, new LinearLayout.LayoutParams(-2, -2));
 
@@ -490,15 +526,18 @@ final class NowPlayingScreen {
         ui.playerLyrics = new Button(ui);
         spectrumButton = null;
         outputButton = ui.secondary(remote ? ui.devices.targetName() : "输出", this::showOutputDevicePicker);
+        eqButton = ui.secondary(AudioPeq.shortLabel(ui), () -> AudioPeq.showDialog(ui));
         ui.playerQueueBtn = ui.secondary("队列", () -> ui.open(Page.QUEUE));
         Button notes = ui.secondary("手札", ui.aiScreens::showNotes);
         for (Button action : new Button[]{ui.withIcon(outputButton, "devices", MUTED),
+                ui.withIcon(eqButton, "eq", MUTED),
                 ui.withIcon(ui.playerQueueBtn, "queue", MUTED), ui.withIcon(notes, "note", MUTED)}) {
             action.setSingleLine();
             action.setEllipsize(TextUtils.TruncateAt.END);
             action.setMinimumHeight(ui.dp(48));
+            action.setPadding(ui.dp(6), action.getPaddingTop(), ui.dp(6), action.getPaddingBottom());
             LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, 1);
-            if (extras.getChildCount() > 0) cell.setMarginStart(ui.dp(6));
+            if (extras.getChildCount() > 0) cell.setMarginStart(ui.dp(5));
             extras.addView(action, cell);
         }
         updateOutputButton();
@@ -645,11 +684,19 @@ final class NowPlayingScreen {
     void zoomPlayingCover() {
         if (ui.cover == null) return;
         if (ui.remoteScreens.remoteMode()) {
-            ui.zoomCover(ui.cover, null);
+            RemoteDevices.Track rt = ui.devices != null && ui.devices.state != null ? ui.devices.state.current() : null;
+            String rtTitle = rt == null ? "" : (!rt.album.isEmpty() ? rt.album : rt.title);
+            String rtCover = rt == null ? "" : rt.cover;
+            ui.zoomCover(ui.cover,
+                    rtCover.isEmpty() ? null : image -> ui.artwork.load(image, rtCover, 1280, rtTitle),
+                    rtTitle, null, rtCover);
             return;
         }
         TidalClient.Track track = ui.playback == null ? null : ui.playback.current();
-        ui.zoomCover(ui.cover, track == null ? null : image -> ui.artwork.load(image, track, 1280));
+        String title = track == null ? "" : (!track.album.isEmpty() ? track.album : track.title);
+        ui.zoomCover(ui.cover,
+                track == null ? null : image -> ui.artwork.load(image, track, 1280),
+                title, track, track == null ? null : track.cover);
     }
 
     final SpectrumStage spectrum;
@@ -734,6 +781,49 @@ final class NowPlayingScreen {
             return;
         }
         if (ui.page == Page.PLAYER) ui.goBack();
+    }
+
+    private long pendingSeekMs = -1L;
+    private long pendingSeekUntilMs = 0L;
+    private static final long SEEK_HOLD_MS = 1800L;
+
+    private android.graphics.drawable.Drawable buildSeekTrackDrawable() {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(ui.dp(3));
+        bg.setColor(ListeningRoomColors.TRACK_BG);
+        bg.setSize(-1, ui.dp(6));
+
+        GradientDrawable fill = new GradientDrawable();
+        fill.setShape(GradientDrawable.RECTANGLE);
+        fill.setCornerRadius(ui.dp(3));
+        fill.setColor(GOLD);
+        fill.setSize(-1, ui.dp(6));
+
+        android.graphics.drawable.ClipDrawable clip = new android.graphics.drawable.ClipDrawable(
+                fill, Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL);
+        android.graphics.drawable.LayerDrawable layers = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[]{bg, clip});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        return layers;
+    }
+
+    private android.graphics.drawable.Drawable buildSeekThumbDrawable() {
+        GradientDrawable thumb = new GradientDrawable();
+        thumb.setShape(GradientDrawable.OVAL);
+        thumb.setColor(GOLD);
+        thumb.setStroke(ui.dp(2), BG);
+        thumb.setSize(ui.dp(20), ui.dp(20));
+        return thumb;
+    }
+
+    private long currentDurationMs() {
+        if (ui.remoteScreens.remoteMode()) {
+            RemoteDevices.State state = ui.devices.state;
+            return state == null ? 0L : Math.max(0L, state.durationMs);
+        }
+        return ui.playback == null || ui.playback.loading ? 0L : Math.max(0L, ui.playback.player.getDuration());
     }
 
     void showPlayerDetails() {
@@ -857,12 +947,9 @@ final class NowPlayingScreen {
     private void openPlayingComposer() {
         if (ui.remoteScreens.remoteMode() || ui.playback == null || ui.playback.current() == null) return;
         TidalClient.Track cur = ui.playback.current();
-        if (!cur.isLocal()) return;
         ClassicalMeta.ParsedWork pw = ClassicalMeta.parse(cur);
         if (pw.composerKey.isEmpty()) return;
-        ui.classicalScreens.resetDetail();
-        ui.classicalScreens.composerKey = pw.composerKey;
-        ui.open(Page.CLASSICAL);
+        ui.openClassicalComposer(pw.composerKey);
     }
 
     void releaseFacts(LinearLayout body, JSONObject payload) {
@@ -1085,14 +1172,24 @@ final class NowPlayingScreen {
         if (ui.remoteScreens.remoteMode()) {
             RemoteDevices.State state = ui.devices.state;
             if (state == null || !state.seekable || state.durationMs <= 0) return;
+            long targetMs = state.durationMs * bar.getProgress() / bar.getMax();
+            pendingSeekMs = targetMs;
+            pendingSeekUntilMs = android.os.SystemClock.uptimeMillis() + SEEK_HOLD_MS;
+            if (ui.lyrics != null && state.current() != null) ui.lyrics.seekSync(state.current().id, targetMs);
             try {
-                ui.devices.send(new JSONObject().put("op", "seek").put("ms", state.durationMs * bar.getProgress() / bar.getMax()));
+                ui.devices.send(new JSONObject().put("op", "seek").put("ms", targetMs));
             } catch (org.json.JSONException ignored) {}
             return;
         }
         if (ui.playback == null || ui.playback.loading || !ui.playback.player.isCurrentMediaItemSeekable()) return;
         long duration = ui.playback.player.getDuration();
-        if (duration > 0) ui.playback.player.seekTo(duration * bar.getProgress() / bar.getMax());
+        if (duration > 0) {
+            long targetMs = duration * bar.getProgress() / bar.getMax();
+            pendingSeekMs = targetMs;
+            pendingSeekUntilMs = android.os.SystemClock.uptimeMillis() + SEEK_HOLD_MS;
+            if (ui.lyrics != null && ui.playback.current() != null) ui.lyrics.seekSync(ui.playback.current().id, targetMs);
+            ui.playback.player.seekTo(targetMs);
+        }
     }
 
     void toggle() {
@@ -1247,6 +1344,12 @@ final class NowPlayingScreen {
         if (ui.visibleTrack != (current == null ? Long.MIN_VALUE : current.id)) {
             ui.visibleTrack = current == null ? Long.MIN_VALUE : current.id;
             ui.artwork.load(ui.cover, current, 640);
+            ui.title.setMaxLines(3);
+            ui.title.setEllipsize(TextUtils.TruncateAt.END);
+            if (movementLabel != null) {
+                movementLabel.setMaxLines(2);
+                movementLabel.setEllipsize(TextUtils.TruncateAt.END);
+            }
         }
         if (composerLabel != null) {
             boolean showComp = npInfo.classical && !npInfo.composer.isEmpty();
@@ -1305,7 +1408,7 @@ final class NowPlayingScreen {
         ui.favorite.setVisibility(View.VISIBLE);
         ui.favorite.setEnabled(current != null && !ui.favoriteBusy);
         boolean liked = current != null && (current.isLocal() || current.isWebdav() || current.isNetease()
-                ? ui.activeLibrary().liked(current.id) : ui.favoriteIds.contains(current.id));
+                ? favoriteLibrary(current).liked(current.id) : ui.favoriteIds.contains(current.id));
         ui.favorite.setImageDrawable(new PlayerIcon(liked ? "heart-filled" : "heart", liked ? 0xffff7a90 : MUTED, ui.dp(18)));
         ui.favorite.setContentDescription(liked ? "取消收藏" : "收藏歌曲");
         playIcon(ui.play, playing);
@@ -1332,6 +1435,7 @@ final class NowPlayingScreen {
 
     /** Updates the Now Playing "输出" button to reflect active USB DAC Bit-Perfect, pinned device, or remote target. */
     void updateOutputButton() {
+        updateEqButton();
         if (outputButton == null) return;
         boolean remote = ui.remoteScreens.remoteMode();
         if (remote) {
@@ -1352,6 +1456,17 @@ final class NowPlayingScreen {
         int tint = st.active ? GOLD : (direct.selectedDeviceId() != DirectOutput.AUTO_DEVICE_ID ? ACCENT : MUTED);
         outputButton.setTextColor(st.active ? GOLD : (direct.selectedDeviceId() != DirectOutput.AUTO_DEVICE_ID ? ACCENT : INK));
         ui.withIcon(outputButton, "devices", tint);
+    }
+
+    void updateEqButton() {
+        if (eqButton == null) return;
+        boolean bypassed = DirectOutput.shouldBypassDsp(ui);
+        boolean active = !bypassed && (AudioPeq.isEnabled(ui) || AudioPeq.isAiMode(ui));
+        eqButton.setText(AudioPeq.shortLabel(ui));
+        int textColor = bypassed ? MUTED : (active ? GOLD : INK);
+        int iconTint = bypassed ? MUTED : (active ? GOLD : MUTED);
+        eqButton.setTextColor(textColor);
+        ui.withIcon(eqButton, "eq", iconTint);
     }
 
     /**
@@ -1471,6 +1586,16 @@ final class NowPlayingScreen {
         button.setContentDescription(playing ? "暂停" : "播放");
     }
 
+    private long applyPendingSeekHold(long reportedMs) {
+        if (pendingSeekMs < 0L) return reportedMs;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now > pendingSeekUntilMs || Math.abs(reportedMs - pendingSeekMs) <= 1500L) {
+            pendingSeekMs = -1L;
+            return reportedMs;
+        }
+        return pendingSeekMs;
+    }
+
     void updatePosition() {
         updateSleep();
         updateStageTabs();
@@ -1478,34 +1603,36 @@ final class NowPlayingScreen {
         if (ui.remoteScreens.remoteMode()) {
             RemoteDevices.State state = ui.devices.state;
             long duration = state == null ? 0 : state.durationMs;
-            long elapsed = state == null ? 0 : state.position();
+            long elapsed = state == null ? 0 : applyPendingSeekHold(state.position());
             setMiniProgress(elapsed, duration);
             if (ui.seek == null) return;
             ui.seek.setEnabled(state != null && state.seekable && duration > 0);
-            if (!ui.dragging) ui.seek.setProgress(duration == 0 ? 0 : (int) (elapsed * 1000 / duration));
+            if (!ui.dragging) {
+                ui.seek.setProgress(duration == 0 ? 0 : (int) (elapsed * 1000 / duration));
+                String elapsedText = UiKit.formatTime(elapsed);
+                if (!TextUtils.equals(time.getText(), elapsedText)) time.setText(elapsedText);
+            }
             RemoteDevices.Track playing = state == null ? null : state.current();
-            if (ui.lyrics != null) ui.lyrics.sync(playing == null ? Long.MIN_VALUE : playing.id, elapsed);
-            String elapsedText = UiKit.formatTime(elapsed);
+            if (ui.lyrics != null && !ui.dragging) ui.lyrics.sync(playing == null ? Long.MIN_VALUE : playing.id, elapsed);
             String totalText = UiKit.formatTime(duration);
-            if (!TextUtils.equals(time.getText(), elapsedText)) time.setText(elapsedText);
             if (!TextUtils.equals(ui.total.getText(), totalText)) ui.total.setText(totalText);
             return;
         }
         if (ui.playback == null) return;
         long duration = ui.playback.loading ? 0 : Math.max(0, ui.playback.player.getDuration());
-        long elapsed = ui.playback.playbackPosition();
+        long elapsed = applyPendingSeekHold(ui.playback.playbackPosition());
         setMiniProgress(elapsed, duration);
-        if (ui.lyrics != null && ui.playback.current() != null) {
+        if (ui.lyrics != null && ui.playback.current() != null && !ui.dragging) {
             ui.lyrics.sync(ui.playback.current().id, elapsed);
         }
         if (ui.seek == null) return;
         ui.seek.setEnabled(duration > 0 && ui.playback.player.isCurrentMediaItemSeekable());
         if (!ui.dragging) {
             ui.seek.setProgress(duration == 0 ? 0 : (int) (elapsed * 1000 / duration));
+            String elapsedText = UiKit.formatTime(elapsed);
+            if (!TextUtils.equals(time.getText(), elapsedText)) time.setText(elapsedText);
         }
-        String elapsedText = UiKit.formatTime(elapsed);
         String totalText = UiKit.formatTime(duration);
-        if (!TextUtils.equals(time.getText(), elapsedText)) time.setText(elapsedText);
         if (!TextUtils.equals(ui.total.getText(), totalText)) ui.total.setText(totalText);
     }
 
@@ -1531,5 +1658,11 @@ final class NowPlayingScreen {
             // Keep the weighted space between the time labels at the end of the queue.
             ui.playerNextTrack.setVisibility(label.isEmpty() ? View.INVISIBLE : View.VISIBLE);
         }
+    }
+
+    private LocalLibrary favoriteLibrary(TidalClient.Track track) {
+        if (track.isLocal()) return ui.playback.localLibrary;
+        if (track.isWebdav() && track.webdavUrl.contains("/api/stream/")) return ui.playback.mediaServerLibrary;
+        return ui.activeLibrary();
     }
 }

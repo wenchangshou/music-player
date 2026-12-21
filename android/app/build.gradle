@@ -29,8 +29,8 @@ android {
         buildConfigField 'String', 'TIDAL_RELAY_ORIGIN', groovy.json.JsonOutput.toJson(relayOrigin)
         minSdk 23
         targetSdk 36
-        versionCode 163
-        versionName '0.7.53'
+        versionCode 206
+        versionName '0.7.96'
         testInstrumentationRunner "com.tidalgui.player.PlaybackSmoke"
     }
 }
@@ -39,6 +39,7 @@ dependencies {
     coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.1.5'
     implementation 'androidx.activity:activity:1.11.0'
     implementation 'androidx.media3:media3-exoplayer:1.8.0'
+    implementation 'androidx.media3:media3-datasource-okhttp:1.8.0'
     implementation 'androidx.media3:media3-exoplayer-dash:1.8.0'
     implementation 'androidx.media3:media3-session:1.8.0'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'

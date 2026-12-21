@@ -43,15 +43,20 @@ final class QobuzScreens {
         }
         ui.homeScreens.searchLink(SearchSource.QOBUZ);
         ui.homeScreens.homeNote(qobuz.accountLabel());
-        ui.content.addView(ui.toolbar(ui.secondary("测试连接", this::diagnose),
-                ui.secondary("退出登录", () -> new AlertDialog.Builder(ui).setTitle("退出 Qobuz？")
-                        .setPositiveButton("退出", (d, w) -> {
-                            qobuz.signOut();
-                            favorites = new ArrayList<>();
-                            releases = new ArrayList<>();
-                            shelvesFor = null;
-                            ui.render();
-                        }).setNegativeButton("取消", null).show())));
+        if (qobuz.ownSignedIn()) {
+            ui.content.addView(ui.toolbar(ui.secondary("测试连接", this::diagnose),
+                    ui.secondary("退出登录", () -> new AlertDialog.Builder(ui).setTitle("退出 Qobuz？")
+                            .setPositiveButton("退出", (d, w) -> {
+                                qobuz.signOut();
+                                favorites = new ArrayList<>();
+                                releases = new ArrayList<>();
+                                shelvesFor = null;
+                                ui.render();
+                            }).setNegativeButton("取消", null).show())));
+        } else {
+            ui.content.addView(ui.toolbar(ui.secondary("测试连接", this::diagnose),
+                    ui.secondary("在本机单独登录", this::login)));
+        }
         loadShelves(qobuz);
         if (loading && favorites.isEmpty() && releases.isEmpty()) {
             ui.homeScreens.homeNote("正在读取收藏和新碟…");

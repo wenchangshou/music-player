@@ -1,5 +1,6 @@
 package com.tidalgui.player;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -24,6 +25,154 @@ public class ClassicalMetaTest {
                 .put("artist", new JSONObject().put("name", artist))
                 .put("album", new JSONObject().put("title", album));
         return new TidalClient.Track(data);
+    }
+
+    @Test
+    public void composerAliasesNeedFullNamesAndPreserveEstablishedKeys() throws Exception {
+        for (String[] row : new String[][]{
+                {"field", "1782–1837", "John Field", "约翰·菲尔德", "Field, John"},
+                {"bruch", "1838–1920", "Max Bruch", "马克斯·布鲁赫", "Bruch, Max"},
+                {"shostakovich", "1906–1975", "Dimitri Shostakovitch", "肖斯塔科维奇"},
+                {"tormis", "1930–2017", "Veljo Tormis", "Tormis", "托尔米斯", "托爾米斯", "托米斯"},
+                {"dvorak", "1841–1904", "Antonín Dvorák", "Dvořák", "Dvorak"},
+                {"tchaikovsky", "1840–1893", "Pyotr Illitch Tchaïkovski", "Tchaikovski", "Tchaikovsky"},
+                {"saint_saens", "1835–1921", "Saint-Saëns", "Saint-Saens"}
+        }) {
+            for (int i = 2; i < row.length; i++) {
+                TidalClient.Track t = track(-2, "Prelude", "Pianist", "Recital", 1, 1);
+                t.payload.put("composer", row[i]);
+                ClassicalMeta.ParsedWork pw = ClassicalMeta.parse(t);
+                assertEquals(row[i], row[0], pw.composerKey);
+                assertEquals(row[1], ClassicalMeta.composerProfile(pw.composerKey, pw.composer).years);
+            }
+        }
+        for (String raw : new String[]{"Field Recordings", "John Fielding", "Max Bruchner",
+                "Ian Bousfield", "Academy of St Martin in the Fields"}) {
+            assertEquals("", ClassicalMeta.parse(track(-3, "Prelude", raw, "Recital", 1, 1)).composerKey);
+        }
+    }
+
+    @Test
+    public void verifiedAlbumCreditsNeverReplaceAnotherComposer() throws Exception {
+        for (String[] row : new String[][]{
+                {"Grace: The Music of Michael Tilson Thomas", "Bay Brass", "tilson_thomas"},
+                {"Rubinstein Collection, Vol. 49: Chopin: Nocturnes", "Arthur Rubinstein", "chopin"},
+                {"Dvorák in Prague: A Celebration", "Seiji Ozawa", "dvorak"},
+                {"Dvořák in Prague: A Celebration (Remastered)", "Rudolf Firkusny", "dvorak"},
+                {"Dvorák: Piano Trios", "Emanuel Ax", "dvorak"}
+        }) {
+            TidalClient.Track t = track(-4, "Prelude", row[1], row[0], 1, 1);
+            assertEquals(row[2], ClassicalMeta.parse(t).composerKey);
+            t.payload.put("composer", "Mozart");
+            assertEquals("mozart", ClassicalMeta.parse(t).composerKey);
+            t.payload.put("composer", "Caroline Shaw");
+            assertEquals("caroline shaw", ClassicalMeta.parse(t).composerKey);
+        }
+        TidalClient.Track conductor = track(-5, "Adagio", "Michael Tilson Thomas", "Mahler: Symphony No. 7", 1, 1);
+        assertEquals("mahler", ClassicalMeta.parse(conductor).composerKey);
+        TidalClient.Track mixed = track(-6, "Variations", "Soloist",
+                "Dvorák: Cello Concerto / Tchaikovsky: Variations on a Rococo Theme", 1, 1);
+        assertEquals("", ClassicalMeta.parse(mixed).composerKey);
+        mixed.payload.put("composer", "Tchaikovsky");
+        assertEquals("tchaikovsky", ClassicalMeta.parse(mixed).composerKey);
+    }
+
+    @Test
+    public void tormisOvertureStaysSeparateFromAllFourMovementsOfShostakovichTen() throws Exception {
+        String symphony = "Shostakovich: Symphony No. 10 in E Minor, Op. 93";
+        String overture = "Tormis: Overture No. 2";
+        String album = symphony + " & " + overture;
+        String[] movements = {"I. Moderato", "II. Allegro", "III. Allegretto", "IV. Andante - Allegro"};
+        List<TidalClient.Track> tracks = new java.util.ArrayList<>();
+        for (int i = 0; i < movements.length; i++) {
+            tracks.add(track(-1 - i, symphony + ": " + movements[i], "Orchestra", album, 1, i + 1));
+        }
+        TidalClient.Track finalTrack = track(-5, overture, "Orchestra", album, 1, 5);
+        tracks.add(finalTrack);
+        ClassicalMeta.ParsedWork parsed = ClassicalMeta.parse(finalTrack);
+        assertEquals("tormis", parsed.composerKey);
+        assertEquals("托尔米斯 · Veljo Tormis", parsed.composer);
+        assertEquals("Overture No. 2", parsed.work);
+        assertFalse(parsed.movementOnly);
+        assertFalse(parsed.multiMovementCandidate);
+        assertEquals("tormis::title:overture no 2", parsed.workKey);
+        ClassicalMeta.Catalogue cat = ClassicalMeta.buildCatalogueFromClassicalTracks(tracks);
+        assertEquals(2, cat.composers.size());
+        assertEquals(2, cat.works.size());
+        assertEquals(tracks.subList(0, 4), cat.workByKey.get("shostakovich::cat:op93").primaryTracks());
+        assertEquals(Arrays.asList(finalTrack), cat.workByKey.get(parsed.workKey).primaryTracks());
+    }
+
+    @Test
+    public void mixedComposerPrefixesDoNotPassOneComposersNumberToAnother() throws Exception {
+        for (String separator : new String[]{" & ", " / ", "; ", "；", " | ", " – ", " — ", " - "}) {
+            String album = "肖斯塔科维奇：Symphony No. 10, Op. 93" + separator + "Veljo Tormis: Winter Song";
+            TidalClient.Track piece = track(-1, "Tormis: Winter Song", "Orchestra", album, 1, 5);
+            assertEquals(separator, "tormis::title:winter song", ClassicalMeta.parse(piece).workKey);
+            TidalClient.Track unknown = track(-2, "Short Piece", "Orchestra", album, 1, 6);
+            ClassicalMeta.Catalogue cat = ClassicalMeta.buildCatalogueFromClassicalTracks(Arrays.asList(piece, unknown));
+            assertEquals(1, cat.composerByKey.get("tormis").trackCount);
+        }
+        TidalClient.Track plain = track(-3, "Overture", "Orchestra", "Suite", 1, 1);
+        assertTrue(ClassicalMeta.parse(plain).movementOnly);
+    }
+
+    @Test
+    public void tartiniAndMozartRetainDistinctSonataNumbers() throws Exception {
+        String album = "Tartini: Violin Sonata \"Devil's Trill\" - Mozart: Violin Sonata, K. 454";
+        TidalClient.Track first = track(-1, "II. Allegro", "Violinist", album, 1, 2);
+        first.payload.put("composer", "Giuseppe Tartini").put("work", "Violin Sonata in G Minor \"Devil's Trill\", K. 454");
+        assertEquals("tartini", ClassicalMeta.parse(first).composerKey);
+        assertTrue(ClassicalMeta.parse(first).work.endsWith("B. g5"));
+        first.payload.put("composer", "Mozart").put("work", "Violin Sonata in B-Flat Major, K. 454");
+        assertTrue(ClassicalMeta.parse(first).work.endsWith("K. 454"));
+    }
+
+    @Test
+    public void mixedReleaseComposerRequiresMatchingAlbumAndUnambiguousNumber() throws Exception {
+        String piano = "Liszt: Sonata in B Minor, Schumann: Kreisleriana, Arabesque";
+        String cello = "Rachmaninoff & Prokofiev: Cello Sonatas";
+        for (String[] row : new String[][]{
+                {piano, "《钢琴奏鸣曲》b小调 S. 178", "liszt"},
+                {piano, "Kreisleriana, Op. 16, No. 2", "schumann"},
+                {piano, "Arabesque in C Major, Op. 18 (Leicht und zart)", "schumann"},
+                {cello, "Cello Sonata in G minor, Op. 19: II. Allegro", "rachmaninoff"},
+                {cello, "《大提琴奏鸣曲》C大调 Op.119", "prokofiev"}
+        }) {
+            String artist = row[0].equals(piano) ? "陈萨" : "Emanuel Ax";
+            TidalClient.Track t = track(-8, row[1], artist, row[0], 1, 1);
+            assertEquals(row[2], ClassicalMeta.parse(t).composerKey);
+            TidalClient.Track movement = track(-9, "II. Adagio", artist, row[0], 1, 2);
+            movement.payload.put("work", row[1]);
+            assertEquals(row[2], ClassicalMeta.parse(movement).composerKey);
+            movement.payload.put("composer", "Clara Wieck");
+            assertEquals("clara wieck", ClassicalMeta.parse(movement).composerKey);
+        }
+        for (String[] row : new String[][]{
+                {cello, "Sonata, Op. 19", "Sonata, Op. 119"},
+                {cello, "", "Op. 190"}, {cello, "", "Op. 19a"},
+                {piano, "", "Op. 19"}, {"Other album", "", "S. 178"}
+        }) {
+            TidalClient.Track t = track(-8, row[2], "Soloist", row[0], 1, 1);
+            t.payload.put("work", row[1]);
+            assertEquals("", ClassicalMeta.parse(t).composerKey);
+        }
+    }
+
+    @Test
+    public void explicitAndInferredPerformerRolesKeepStableKeysAndAvoidDuplicates() throws Exception {
+        TidalClient.Track t = track(-7, "Prelude",
+                "Emanuel Ax / Alex Doe / Aurora / Phoenix Chorale / Hans Graf / Seiji Ozawa", "Recital", 1, 1);
+        t.payload.put("composer", "Mozart").put("conductor", "Alex Doe").put("ensemble", "Aurora / Phoenix Chorale");
+        assertEquals(Arrays.asList("Emanuel Ax"), ClassicalMeta.parse(t).soloists);
+        ClassicalMeta.Catalogue cat = ClassicalMeta.buildCatalogueFromClassicalTracks(Arrays.asList(t));
+        assertEquals(6, cat.performers.size());
+        assertEquals("指挥", cat.performerByKey.get("alex doe").role);
+        assertEquals("乐团", cat.performerByKey.get("aurora").role);
+        assertEquals("合唱团", cat.performerByKey.get("phoenix chorale").role);
+        assertEquals("指挥", cat.performerByKey.get("hans graf").role);
+        assertEquals("艾克斯 · Emanuel Ax", cat.performerByKey.get("emanuel ax").name);
+        assertEquals("小泽征尔 · Seiji Ozawa", cat.performerByKey.get("seiji ozawa").name);
     }
 
     @Test
@@ -75,6 +224,58 @@ public class ClassicalMetaTest {
         assertEquals(2, symphony5.performances.get(0).tracks.size());
         assertEquals("I. Allegro con brio", symphony5.performances.get(0).movementLabels.get(0));
         assertEquals("1. Allegro con brio", symphony5.performances.get(1).movementLabels.get(0));
+    }
+
+    @Test
+    public void pairsMovementsAcrossMissingAndReorderedTracksWithoutRelyingOnPosition() {
+        ClassicalMeta.MovementAlignment alignment = new ClassicalMeta.MovementAlignment(
+                Arrays.asList("I. Allegro", "II. Adagio", "III. Presto", "Prélude"),
+                Arrays.asList("第三乐章 急板", "1. Allegro con brio", "Prelude", "Gigue"));
+        assertEquals(3, alignment.matched);
+        assertArrayEquals(new int[]{1, -1, 0, 2}, alignment.rightForLeft);
+        assertArrayEquals(new int[]{2, 0, 3, -1}, alignment.leftForRight);
+    }
+
+    @Test
+    public void ambiguousOrConflictingMovementsRemainAvailableForManualSelection() {
+        ClassicalMeta.MovementAlignment alignment = new ClassicalMeta.MovementAlignment(
+                Arrays.asList("I. Allegro", "II. Adagio", "Presto", "Presto", "IV. Finale", "V. Gigue"),
+                Arrays.asList("I. Allegro", "I. Coda", "III. Adagio", "Presto", "Gigue", "Gavotte"));
+        assertEquals(1, alignment.matched);
+        assertArrayEquals(new int[]{-1, -1, -1, -1, -1, 4}, alignment.rightForLeft);
+        assertArrayEquals(new int[]{-1, -1, -1, -1, 5, -1}, alignment.leftForRight);
+    }
+
+    @Test
+    public void durationAndTrackCountsAccountForIncompleteEditionMetadata() throws Exception {
+        TidalClient.Track excerpt = track(-30, "Symphony No. 5, Op. 67: II. Andante", "Beethoven", "A", 1, 1);
+        TidalClient.Track first = track(-31, "Symphony No. 5, Op. 67: I. Allegro", "Beethoven", "B", 1, 1);
+        TidalClient.Track second = track(-32, "Symphony No. 5, Op. 67: II. Andante", "Beethoven", "B", 1, 2);
+        second.payload.remove("duration");
+        ClassicalMeta.WorkEntry work = ClassicalMeta.buildCatalogue(Arrays.asList(excerpt, first, second))
+                .works.get(0);
+        assertTrue(work.hasMultipleMovements());
+        assertEquals("1–2 轨", work.movementCountLabel());
+        for (ClassicalMeta.PerformanceEntry p : work.performances) {
+            assertEquals(p.tracks.size() == 2 ? 0 : 420, p.totalDurationSeconds);
+        }
+    }
+
+    @Test
+    public void soloistNavigationFindsTheirRecordingAlongsideConductorAndEnsemble() throws Exception {
+        TidalClient.Track one = track(-40, "Piano Concerto No. 20, K. 466: I. Allegro", "First Artist", "Album A", 1, 1);
+        TidalClient.Track two = track(-41, "Piano Concerto No. 20, K. 466: I. Allegro", "Second Artist", "Album B", 1, 1);
+        one.payload.put("composer", "Mozart");
+        two.payload.put("composer", "Mozart").put("conductor", "Conductor B").put("ensemble", "Ensemble B");
+        ClassicalMeta.Catalogue catalogue = ClassicalMeta.buildCatalogue(Arrays.asList(one, two));
+        ClassicalMeta.WorkEntry work = catalogue.works.get(0);
+        ClassicalMeta.PerformanceEntry selected = work.recordingBy("second artist");
+        assertEquals("Album B", selected.album);
+        assertEquals(3, selected.contributors.size());
+        assertEquals(selected, work.recordingBy("conductor b"));
+        assertEquals(selected, work.recordingBy("ensemble b"));
+        assertEquals(work, catalogue.performerByKey.get("second artist").works.get(0));
+        assertEquals(Arrays.asList(two), catalogue.performerByKey.get("second artist").tracks);
     }
 
     @Test
@@ -281,5 +482,17 @@ public class ClassicalMetaTest {
             if (work.title.contains(needle)) return work;
         }
         throw new AssertionError("missing work " + needle);
+    }
+
+    @Test
+    public void bonusRehearsalDoesNotExtendTheMainRecording() throws Exception {
+        String title = "Beethoven: Symphony No. 5 in C minor, Op. 67: I. Allegro con brio";
+        TidalClient.Track first = track(-1, title, "Bruno Walter", "Symphony No. 5", 1, 1);
+        TidalClient.Track extra = track(-2, title + " (Bruno Walter in Rehearsal)", "Bruno Walter", "Symphony No. 5", 1, 7);
+        ClassicalMeta.Catalogue cat = ClassicalMeta.buildCatalogueFromClassicalTracks(Arrays.asList(extra, first));
+        assertEquals(1, cat.works.size());
+        assertEquals(2, cat.works.get(0).performances.size());
+        assertEquals(first, cat.works.get(0).performances.get(0).sample());
+        assertTrue(cat.works.get(0).performances.get(1).rehearsal());
     }
 }

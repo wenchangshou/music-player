@@ -18,6 +18,7 @@ import java.io.File;
 import android.database.Cursor;
 
 final class MusicDownload {
+    static final String CLASSICAL_DIRECTORY = "classical_download_directory";
     static final String DIRECTORY = "download_directory";
 
     private MusicDownload() {}
@@ -69,17 +70,45 @@ final class MusicDownload {
         String[] path = location(job, extension);
         // Title, artist, album, numbers, year and cover go into the file as it is written.
         AudioTags tags = new AudioTags(job, job.cover.isEmpty() ? null : coverFor(job.cover));
-        if (audio.dash != null) return new Transfer(0, saveDash(context, directory, audio.dash, path, progress, tags));
+        boolean hasFallback = audio.fallbackUri != null;
+        try {
+            if (audio.dash != null) {
+                return new Transfer(0, saveDash(context, directory, audio.dash, path, progress, tags));
+            }
+            return saveUri(context, job, audio.uri, null, hasFallback ? 8_000 : 12_000,
+                    directory, path, extension, progress, tags);
+        } catch (IOException directFailure) {
+            if (!hasFallback || isUserCancelled(directFailure)) throw directFailure;
+            // Direct CDN unreachable from this device (e.g. no VPN): seamlessly fall back to cloud proxy stream.
+            return saveUri(context, job, audio.fallbackUri, audio.fallbackAuth, 15_000,
+                    directory, path, extension, progress, tags);
+        }
+    }
+
+    static boolean isUserCancelled(Throwable error) {
+        if (Thread.currentThread().isInterrupted()) return true;
+        String msg = error == null ? null : error.getMessage();
+        return msg != null && msg.contains("下载已取消");
+    }
+
+    private static Transfer saveUri(Context context, DownloadTasks.Job job, Uri uri, String authHeader,
+                                    int connectTimeoutMs, Uri directory, String[] path, String extension,
+                                    Progress progress, AudioTags tags) throws IOException {
         if (directory != null) {
-            return new Transfer(0, saveToDirectory(context.getContentResolver(), directory, audio.uri, path, extension, progress, tags));
+            return new Transfer(0, saveToDirectory(context.getContentResolver(), directory, uri, authHeader,
+                    connectTimeoutMs, path, extension, progress, tags));
         }
         if (Build.VERSION.SDK_INT >= 29) {
             // Saved by the app rather than the system downloader, so the file can be tagged.
-            return new Transfer(0, saveToDownloads(context.getContentResolver(), audio.uri, path, extension, progress, tags));
+            return new Transfer(0, saveToDownloads(context.getContentResolver(), uri, authHeader,
+                    connectTimeoutMs, path, extension, progress, tags));
         }
-        DownloadManager.Request request = new DownloadManager.Request(audio.uri)
+        DownloadManager.Request request = new DownloadManager.Request(uri)
                 .setTitle(job.title).setDescription(job.source)
                 .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+        if (authHeader != null && !authHeader.isEmpty()) {
+            request.addRequestHeader("Authorization", authHeader);
+        }
         String folder = path[0] + "/" + path[1];
         File base = Build.VERSION.SDK_INT >= 29
                 ? Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
@@ -120,16 +149,19 @@ final class MusicDownload {
 
     /** Download into Download/艺人/专辑/ through MediaStore, tagging it on the way. */
     @android.annotation.TargetApi(29)
-    private static Uri saveToDownloads(ContentResolver resolver, Uri audio, String[] path, String extension,
-                                       Progress progress, AudioTags tags) throws IOException {
+    private static Uri saveToDownloads(ContentResolver resolver, Uri audio, String authHeader, int connectTimeoutMs,
+                                       String[] path, String extension, Progress progress, AudioTags tags) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(audio.toString()));
         Uri target = null;
         boolean complete = false;
         try {
-            connection.setConnectTimeout(12_000);
-            connection.setReadTimeout(20_000);
+            connection.setConnectTimeout(connectTimeoutMs);
+            connection.setReadTimeout(25_000);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestProperty("Accept-Encoding", "identity");
+            if (authHeader != null && !authHeader.isEmpty()) {
+                connection.setRequestProperty("Authorization", authHeader);
+            }
             int status = connection.getResponseCode();
             if (status != 200) throw new IOException("下载服务器返回 HTTP " + status);
             String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
@@ -351,12 +383,37 @@ final class MusicDownload {
         return null;
     }
 
+    private static Uri parentFolder(ContentResolver resolver, Uri tree, Uri root, String[] path) throws IOException {
+        Uri parent = root;
+        for (String component : path[0].split("/")) parent = folder(resolver, tree, parent, component);
+        return folder(resolver, tree, parent, path[1]);
+    }
+
+    static Uri exportDirectory(Context ctx, CloudMusicKind kind) {
+        if (kind == CloudMusicKind.STANDARD) return directory(ctx);
+        String saved = ctx.getSharedPreferences("tidal", Context.MODE_PRIVATE).getString(CLASSICAL_DIRECTORY, "");
+        return saved.isEmpty() ? directory(ctx) : Uri.parse(saved);
+    }
+
+    // Only sanitized individual components enter the nested export path.
+    static String[] cloudPath(TidalClient.Track t) {
+        CloudMusicKind kind = CloudMusicKind.of(t);
+        String artist = component(t.payload.optString("album_artist", t.artist), "未知艺人");
+        String album = component(t.album, "单曲");
+        if (kind == CloudMusicKind.STANDARD) return new String[]{kind.label + "/" + artist, album};
+        ClassicalMeta.ParsedWork parsed = ClassicalMeta.parse(t);
+        String composer = component(parsed.composer, "未知作曲家");
+        String work = component(parsed.work, album);
+        String version = component(album + " · " + (parsed.performerLine.isEmpty() ? artist : parsed.performerLine), album);
+        return new String[]{kind.label + "/" + composer + "/" + work, version};
+    }
+
     /** Whether the album folder already has {@code name}, wherever this download is stored. */
     private static boolean exists(Context context, Uri directory, String[] path, String name) throws IOException {
         ContentResolver resolver = context.getContentResolver();
         if (directory != null) {
             Uri root = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory));
-            Uri parent = folder(resolver, directory, folder(resolver, directory, root, path[0]), path[1]);
+            Uri parent = parentFolder(resolver, directory, root, path);
             Uri listing = DocumentsContract.buildChildDocumentsUriUsingTree(directory, DocumentsContract.getDocumentId(parent));
             try (Cursor cursor = resolver.query(listing, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
                     null, null, null)) {
@@ -384,7 +441,7 @@ final class MusicDownload {
         ContentResolver resolver = context.getContentResolver();
         if (directory != null) {
             Uri root = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory));
-            Uri parent = folder(resolver, directory, folder(resolver, directory, root, path[0]), path[1]);
+            Uri parent = parentFolder(resolver, directory, root, path);
             Uri document = DocumentsContract.createDocument(resolver, parent, mime, name);
             if (document == null) throw new IOException("无法创建 " + name);
             try (OutputStream output = resolver.openOutputStream(document, "w")) {
@@ -417,19 +474,15 @@ final class MusicDownload {
     }
 
     /** Save an already-opened cloud media stream directly to the user's download directory. */
-    static Uri saveRawStream(Context context, String rawArtist, String rawAlbum, String rawName,
+    static Uri saveRawStream(Context context, Uri directory, String[] path, String rawName,
                              String extension, InputStream input) throws IOException {
-        String artist = component(rawArtist == null ? "" : rawArtist, "云端曲库");
-        String album = component(rawAlbum == null ? "" : rawAlbum, "单曲");
         String fileName = component(rawName == null ? "" : rawName, "未知歌曲") + "." + extension;
-        String[] path = new String[]{artist, album, fileName};
         String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
         if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
-        Uri directory = directory(context);
         ContentResolver resolver = context.getContentResolver();
         if (directory != null) {
             Uri root = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory));
-            Uri parent = folder(resolver, directory, folder(resolver, directory, root, path[0]), path[1]);
+            Uri parent = parentFolder(resolver, directory, root, path);
             Uri existing = child(resolver, directory, parent, fileName, false);
             if (existing != null) return existing;
             Uri document = DocumentsContract.createDocument(resolver, parent, mime, fileName);
@@ -506,15 +559,11 @@ final class MusicDownload {
     }
 
     /** Save companion text/lyrics next to a downloaded cloud track. Never throws. */
-    static void saveRawCompanion(Context context, String rawArtist, String rawAlbum, String rawName,
+    static void saveRawCompanion(Context context, Uri dir, String[] path, String rawName,
                                  String ext, byte[] data) {
         if (data == null || data.length == 0) return;
         try {
-            String artist = component(rawArtist == null ? "" : rawArtist, "云端曲库");
-            String album = component(rawAlbum == null ? "" : rawAlbum, "单曲");
             String fileName = component(rawName == null ? "" : rawName, "未知歌曲") + "." + ext;
-            String[] path = new String[]{artist, album, fileName};
-            Uri dir = directory(context);
             if (!exists(context, dir, path, fileName)) {
                 write(context, dir, path, fileName, "application/octet-stream", data);
             }
@@ -593,17 +642,21 @@ final class MusicDownload {
         return created;
     }
 
-    private static Uri saveToDirectory(ContentResolver resolver, Uri directory, Uri audio,
-                                       String[] path, String extension, Progress progress, AudioTags tags) throws IOException {
+    private static Uri saveToDirectory(ContentResolver resolver, Uri directory, Uri audio, String authHeader,
+                                       int connectTimeoutMs, String[] path, String extension, Progress progress,
+                                       AudioTags tags) throws IOException {
         Uri root = DocumentsContract.buildDocumentUriUsingTree(directory, DocumentsContract.getTreeDocumentId(directory));
         HttpURLConnection connection = (HttpURLConnection) PlayerNetwork.open(new URL(audio.toString()));
         Uri document = null;
         boolean complete = false;
         try {
-            connection.setConnectTimeout(12_000);
-            connection.setReadTimeout(20_000);
+            connection.setConnectTimeout(connectTimeoutMs);
+            connection.setReadTimeout(25_000);
             connection.setInstanceFollowRedirects(false);
             connection.setRequestProperty("Accept-Encoding", "identity");
+            if (authHeader != null && !authHeader.isEmpty()) {
+                connection.setRequestProperty("Authorization", authHeader);
+            }
             int status = connection.getResponseCode();
             if (status != 200) throw new IOException("下载服务器返回 HTTP " + status);
             Uri parent = folder(resolver, directory, folder(resolver, directory, root, path[0]), path[1]);

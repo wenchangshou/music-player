@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -105,7 +106,7 @@ final class RemoteLibrary {
                         .put("playlists", new JSONArray(library.playlists()));
             }
             case "classical":
-                return classicalResponse(library, input, query);
+                return classicalResponse(library, input, query, ClassicalRelease.directory(player));
             case "autodj": {
                 boolean enabled = input.getBoolean("enabled");
                 return main.run(() -> {
@@ -139,7 +140,9 @@ final class RemoteLibrary {
                 List<TidalClient.Track> without = new ArrayList<>();
                 String term = query.toLowerCase(java.util.Locale.ROOT);
                 for (TidalClient.Track track : library.withoutLyrics()) {
-                    if (term.isEmpty() || (track.title + " " + track.artist + " " + track.album)
+                    if (term.isEmpty() || (track.title + " " + track.artist + " " + track.album + " "
+                            + track.rawOrigTitle() + " " + track.rawOrigArtist() + " " + track.rawOrigAlbum() + " "
+                            + track.payload.optString("orig_names"))
                             .toLowerCase(java.util.Locale.ROOT).contains(term)) without.add(track);
                 }
                 int start = Math.min(offset, without.size());
@@ -262,6 +265,10 @@ final class RemoteLibrary {
                 boolean withTracks = input.has("tracks");
                 JSONArray entries = input.getJSONArray(withTracks ? "tracks" : "ids");
                 if (entries.length() < 1 || entries.length() > 500) throw new IOException("每次可播放 1–500 首歌曲");
+                boolean orderedCycle = input.optBoolean("orderedCycle");
+                JSONArray ids = orderedCycle && withTracks && input.has("ids") ? input.getJSONArray("ids") : null;
+                if (ids != null && ids.length() != entries.length()) throw new IOException("整套曲目数量不一致");
+                HashSet<Long> seen = orderedCycle ? new HashSet<>() : null;
                 int requested = Math.max(0, Math.min(entries.length() - 1, input.optInt("index", input.optInt("start", 0))));
                 Map<Long, TidalClient.Track> known = PureLocal.on(player) ? knownTracks(player, main) : null;
                 List<TidalClient.Track> tracks = new ArrayList<>();
@@ -269,15 +276,26 @@ final class RemoteLibrary {
                 for (int i = 0; i < entries.length(); i++) {
                     JSONObject sent = withTracks ? entries.getJSONObject(i) : null;
                     long trackId = sent == null ? entries.getLong(i) : sent.getLong("id");
-                    TidalClient.Track track = resolve(player, main, trackId, sent, known, true);
+                    if (orderedCycle && (!seen.add(trackId) || ids != null && ids.getLong(i) != trackId)) {
+                        throw new IOException("整套曲目重复或顺序不一致");
+                    }
+                    // A cycle needs every movement. Validate before changing the queue or playback modes.
+                    TidalClient.Track track = resolve(player, main, trackId, sent, known, !orderedCycle);
+                    if (orderedCycle && (track == null || track.id != trackId)) throw new IOException("整套录音缺少乐章");
                     if (track == null) continue;
                     if (i < requested) beforeStart++;
                     tracks.add(track);
                 }
                 if (tracks.isEmpty()) throw new IOException("未找到可播放曲目");
                 int start = Math.min(beforeStart, tracks.size() - 1);
+                long position = Math.max(0, input.optLong("position"));
+                boolean shuffle = input.optBoolean("shuffle");
                 return main.run(() -> {
-                    player.replaceQueue(tracks, start, input.optBoolean("shuffle"));
+                    if (orderedCycle) player.playOrderedCycle(tracks);
+                    else {
+                        if (!shuffle && player.shuffle) player.toggleShuffle();
+                        player.replaceQueue(tracks, start, shuffle, position);
+                    }
                     return player.remoteSnapshot();
                 });
             }
@@ -299,7 +317,9 @@ final class RemoteLibrary {
                 case "qobuz-collections": {
                     TidalClient.Collection.Kind kind = TidalClient.Collection.Kind.valueOf(input.getString("kind"));
                     List<TidalClient.Collection> collections = qobuz.collections(query, kind, offset);
-                    return collections(collections, collections.size() >= 40 ? offset + collections.size() : -1);
+                    int rawEst = 0;
+                    for (TidalClient.Collection c : collections) rawEst += Math.max(1, c.editions.size());
+                    return collections(collections, rawEst >= 40 ? offset + rawEst : -1);
                 }
                 case "qobuz-collection": {
                     TidalClient.Collection.Kind kind = TidalClient.Collection.Kind.valueOf(input.getString("kind"));
@@ -373,7 +393,9 @@ final class RemoteLibrary {
                 if ("tidal-collections".equals(action)) {
                     List<TidalClient.Collection> collections = api.collections(query, kind, offset,
                             kind == TidalClient.Collection.Kind.PLAYLIST && query.isEmpty());
-                    return collections(collections, collections.size() == 40 ? offset + 40 : -1);
+                    int rawEst = 0;
+                    for (TidalClient.Collection c : collections) rawEst += Math.max(1, c.editions.size());
+                    return collections(collections, rawEst >= 40 ? offset + 40 : -1);
                 }
                 String collectionId = bounded(input, "collection", 100);
                 if (!collectionId.matches("[A-Za-z0-9-]+")) throw new IOException("无效收藏标识");
@@ -473,8 +495,17 @@ final class RemoteLibrary {
         JSONArray items = new JSONArray();
         for (TidalClient.Collection item : result) {
             android.net.Uri cover = item.cover.isEmpty() ? null : TidalClient.artwork(item.cover, 320);
-            items.put(new JSONObject().put("id", item.id).put("title", item.title).put("kind", item.kind.name())
-                    .put("subtitle", item.displaySubtitle()).put("cover", cover == null ? "" : cover.toString()));
+            JSONObject row = new JSONObject().put("id", item.id).put("title", item.title).put("kind", item.kind.name())
+                    .put("artist", item.albumArtist).put("year", item.year)
+                    .put("subtitle", item.displaySubtitle()).put("cover", cover == null ? "" : cover.toString())
+                    .put("qualityLabel", item.qualityLabel).put("qualityTier", item.qualityTier)
+                    .put("specSummary", item.specSummary).put("editionCount", item.editions.size());
+            if (!item.editions.isEmpty()) {
+                JSONArray eds = new JSONArray();
+                for (AlbumEditions.Edition ed : item.editions) eds.put(ed.toJson());
+                row.put("editions", eds);
+            }
+            items.put(row);
         }
         return new JSONObject().put("collections", items).put("next", next);
     }
@@ -489,7 +520,84 @@ final class RemoteLibrary {
         return new JSONObject().put("tracks", items).put("next", next);
     }
 
-    private static JSONObject classicalResponse(LocalLibrary library, JSONObject input, String query) throws Exception {
+    private static JSONObject classicalPerformer(ClassicalMeta.PerformerEntry p) throws Exception {
+        TidalClient.Track sample = p.sample();
+        return new JSONObject()
+                .put("key", p.key)
+                .put("name", p.name)
+                .put("role", p.role)
+                .put("workCount", p.works.size())
+                .put("trackCount", p.tracks.size())
+                .put("cover", sample == null ? "" : "/api/artwork/" + sample.id);
+    }
+
+    // Use the same edition key for detail links, performer lists and album cards.
+    // Different recordings can have exactly the same published album title.
+    static String classicalAlbumKey(ClassicalMeta.PerformanceEntry p, ClassicalRelease disc) {
+        return disc == null ? p.album : "release:" + disc.id;
+    }
+
+    private static JSONObject classicalRecording(ClassicalMeta.PerformanceEntry p, ClassicalRelease disc) throws Exception {
+        TidalClient.Track sample = p.sample();
+        JSONArray credits = new JSONArray();
+        for (ClassicalMeta.PerformerEntry contributor : p.contributors) {
+            credits.put(new JSONObject().put("name", contributor.name).put("role", contributor.role)
+                    .put("key", contributor.key));
+        }
+        return new JSONObject()
+                .put("recordingKey", p.key)
+                .put("albumKey", classicalAlbumKey(p, disc))
+                .put("releaseId", disc == null ? "" : disc.id)
+                .put("rehearsal", p.rehearsal())
+                .put("credits", credits)
+                .put("album", p.album)
+                .put("performerLine", p.performerLine)
+                .put("year", p.year)
+                .put("label", disc != null && p.label.isEmpty() ? disc.label : p.label)
+                .put("duration", p.totalDurationSeconds)
+                .put("cover", sample == null ? "" : "/api/artwork/" + sample.id);
+    }
+
+    private static JSONObject classicalWorkDetail(ClassicalMeta.WorkEntry work, ClassicalRelease.Directory releases) throws Exception {
+        JSONArray perfs = new JSONArray();
+        for (ClassicalMeta.PerformanceEntry p : work.performances) {
+            JSONArray pTracks = new JSONArray();
+            for (int i = 0; i < p.tracks.size(); i++) {
+                JSONObject tj = PlaybackService.remoteTrack(p.tracks.get(i));
+                tj.put("movementLabel", p.movementLabels.get(i));
+                pTracks.put(tj);
+            }
+            perfs.put(classicalRecording(p, releases.match(p))
+                    .put("editionMeta", p.editionMeta())
+                    .put("tracks", pTracks));
+        }
+        return new JSONObject()
+                .put("key", work.key)
+                .put("title", work.title)
+                .put("composer", work.composer)
+                .put("composerKey", work.composerKey)
+                .put("performances", perfs);
+    }
+
+    private static JSONObject classicalResponse(LocalLibrary library, JSONObject input, String query,
+                                                ClassicalRelease.Directory releases) throws Exception {
+        String workKey = bounded(input, "workKey", 1024);
+        String albumKey = workKey.isEmpty() ? bounded(input, "albumKey", 1024) : "";
+        java.util.LinkedHashSet<String> workKeys = null;
+        if (workKey.isEmpty() && albumKey.isEmpty() && input.has("workKeys")) {
+            JSONArray requested = input.optJSONArray("workKeys");
+            JSONObject empty = new JSONObject().put("workDetails", new JSONArray());
+            if (requested == null || requested.length() < 1 || requested.length() > 16) return empty;
+            workKeys = new java.util.LinkedHashSet<>();
+            for (int i = 0; i < requested.length(); i++) {
+                Object raw = requested.opt(i);
+                if (!(raw instanceof String)) return empty;
+                String key = ((String) raw).trim();
+                if (key.isEmpty() || key.length() > 1024) return empty;
+                workKeys.add(key);
+            }
+        }
+        boolean compact = input.optBoolean("compact");
         List<TidalClient.Track> classicalOnly = library.classicalTracks();
         String needle = query == null ? "" : query.trim().toLowerCase(java.util.Locale.ROOT);
         if (!needle.isEmpty()) {
@@ -502,53 +610,48 @@ final class RemoteLibrary {
             }
             classicalOnly = filtered;
         }
-        ClassicalMeta.Catalogue cat = ClassicalMeta.buildCatalogueFromClassicalTracks(classicalOnly);
-        String workKey = bounded(input, "workKey", 200);
+        ClassicalMeta.Catalogue cat = ClassicalMeta.buildCatalogueFromClassicalTracks(classicalOnly, releases);
         if (!workKey.isEmpty()) {
             ClassicalMeta.WorkEntry work = cat.workByKey.get(workKey);
             if (work == null) throw new IOException("未找到该古典作品");
-            JSONArray perfs = new JSONArray();
-            for (ClassicalMeta.PerformanceEntry p : work.performances) {
-                JSONArray pTracks = new JSONArray();
-                for (int i = 0; i < p.tracks.size(); i++) {
-                    JSONObject tj = PlaybackService.remoteTrack(p.tracks.get(i));
-                    tj.put("movementLabel", p.movementLabels.get(i));
-                    pTracks.put(tj);
-                }
-                TidalClient.Track sample = p.sample();
-                perfs.put(new JSONObject()
-                        .put("album", p.album)
-                        .put("performerLine", p.performerLine)
-                        .put("editionMeta", p.editionMeta())
-                        .put("year", p.year)
-                        .put("label", p.label)
-                        .put("duration", p.totalDurationSeconds)
-                        .put("cover", sample == null ? "" : "/api/artwork/" + sample.id)
-                        .put("tracks", pTracks));
+            return classicalWorkDetail(work, releases);
+        }
+        if (workKeys != null) {
+            JSONArray details = new JSONArray();
+            for (String key : workKeys) {
+                ClassicalMeta.WorkEntry work = cat.workByKey.get(key);
+                if (work != null) details.put(classicalWorkDetail(work, releases));
             }
-            return new JSONObject()
-                    .put("key", work.key)
-                    .put("title", work.title)
-                    .put("composer", work.composer)
-                    .put("composerKey", work.composerKey)
-                    .put("performances", perfs);
+            return new JSONObject().put("workDetails", details);
         }
 
-        String albumKey = bounded(input, "albumKey", 200);
         if (!albumKey.isEmpty()) {
             java.util.IdentityHashMap<TidalClient.Track, String[]> trackMeta = new java.util.IdentityHashMap<>();
             java.util.HashSet<Long> seenIds = new java.util.HashSet<>();
             List<TidalClient.Track> albumTracks = new ArrayList<>();
             List<String> compNames = new ArrayList<>();
             String albumTitle = albumKey;
+            // Legacy links used the title. Resolve only when it identifies one edition.
+            String resolvedKey = albumKey;
+            if (!albumKey.startsWith("release:")) {
+                String candidate = null;
+                for (ClassicalMeta.WorkEntry work : cat.works) {
+                    for (ClassicalMeta.PerformanceEntry perf : work.performances) {
+                        if (!albumKey.equals(perf.album)) continue;
+                        String key = classicalAlbumKey(perf, releases.match(perf));
+                        if (candidate == null) candidate = key;
+                        else if (!candidate.equals(key)) candidate = albumKey;
+                    }
+                }
+                if (candidate != null) resolvedKey = candidate;
+            }
             String compKey = "";
             String perfLine = "";
-            String year = "";
             int workCount = 0;
             long totalDur = 0;
             for (ClassicalMeta.WorkEntry w : cat.works) {
                 for (ClassicalMeta.PerformanceEntry p : w.performances) {
-                    if (albumKey.equals(p.album)) {
+                    if (resolvedKey.equals(classicalAlbumKey(p, releases.match(p)))) {
                         workCount++;
                         albumTitle = p.album;
                         if (w.composer != null && !w.composer.isEmpty()) {
@@ -557,7 +660,6 @@ final class RemoteLibrary {
                         }
                         if (compKey.isEmpty() && w.composerKey != null) compKey = w.composerKey;
                         if (perfLine.isEmpty() && p.performerLine != null) perfLine = p.performerLine;
-                        if (year.isEmpty() && p.year != null) year = p.year;
                         totalDur += p.totalDurationSeconds;
                         for (int i = 0; i < p.tracks.size(); i++) {
                             TidalClient.Track t = p.tracks.get(i);
@@ -595,13 +697,18 @@ final class RemoteLibrary {
             TidalClient.Track first = albumTracks.isEmpty() ? null : albumTracks.get(0);
             String cover = first == null ? "" : "/api/artwork/" + first.id;
             String badge = first != null && first.isLocal() ? AudioSpec.catalogue(first).badge : "";
+            ClassicalRelease disc = releases.match(albumTracks);
+            ClassicalRelease.Tags tags = new ClassicalRelease.Tags();
+            for (TidalClient.Track t : albumTracks) tags.add(t);
             return new JSONObject()
                     .put("key", albumKey)
+                    .put("releaseId", disc == null ? "" : disc.id)
+                    .put("label", disc != null && tags.label().isEmpty() ? disc.label : tags.label())
                     .put("title", albumTitle)
                     .put("composer", compStr)
                     .put("composerKey", compKey)
                     .put("performerLine", perfLine)
-                    .put("year", year)
+                    .put("year", tags.year())
                     .put("audioBadge", badge)
                     .put("workCount", workCount)
                     .put("cover", cover)
@@ -611,16 +718,18 @@ final class RemoteLibrary {
 
         String composerKey = bounded(input, "composerKey", 120);
         String performerKey = bounded(input, "performerKey", 120);
+        ClassicalMeta.PerformerEntry performer = null;
         List<ClassicalMeta.WorkEntry> targetWorks = cat.works;
         String filterTitle = "";
-        if (!composerKey.isEmpty() && cat.composerByKey.containsKey(composerKey)) {
+        if (!composerKey.isEmpty()) {
             ClassicalMeta.ComposerEntry c = cat.composerByKey.get(composerKey);
-            targetWorks = c.works;
-            filterTitle = c.name;
-        } else if (!performerKey.isEmpty() && cat.performerByKey.containsKey(performerKey)) {
-            ClassicalMeta.PerformerEntry p = cat.performerByKey.get(performerKey);
-            targetWorks = p.works;
-            filterTitle = p.name;
+            // A guide profile can be opened before adding any recording to the device.
+            targetWorks = c == null ? java.util.Collections.emptyList() : c.works;
+            filterTitle = c == null ? composerKey : c.name;
+        } else if (!performerKey.isEmpty()) {
+            performer = cat.performerByKey.get(performerKey);
+            targetWorks = performer == null ? Collections.emptyList() : performer.works;
+            filterTitle = performer == null ? performerKey : performer.name;
         }
 
         JSONArray composersJson = new JSONArray();
@@ -635,19 +744,30 @@ final class RemoteLibrary {
         }
 
         JSONArray worksJson = new JSONArray();
-        int workLimit = Math.min(targetWorks.size(), 150);
+        int workLimit = compact ? targetWorks.size() : Math.min(targetWorks.size(), 150);
         for (int i = 0; i < workLimit; i++) {
             ClassicalMeta.WorkEntry w = targetWorks.get(i);
-            TidalClient.Track s = w.sample();
-            ClassicalMeta.PerformanceEntry primary = w.performances.get(0);
-            JSONArray primaryTracks = new JSONArray();
-            for (TidalClient.Track pt : primary.tracks) primaryTracks.put(PlaybackService.remoteTrack(pt));
+            ClassicalMeta.PerformanceEntry primary = w.recordingBy(performerKey);
+            if (primary == null) primary = w.performances.get(0);
+            TidalClient.Track s = primary.sample();
+            JSONArray primaryTracks = null;
+            if (!compact) {
+                primaryTracks = new JSONArray();
+                for (TidalClient.Track pt : primary.tracks) primaryTracks.put(PlaybackService.remoteTrack(pt));
+            }
+            ClassicalRelease disc = releases.match(primary);
             worksJson.put(new JSONObject()
+                    .put("releaseId", disc == null ? "" : disc.id)
+                    .put("label", disc != null && primary.label.isEmpty() ? disc.label : primary.label)
+                    .put("year", primary.year)
+                    .put("primaryAlbumKey", classicalAlbumKey(primary, disc))
                     .put("key", w.key)
                     .put("title", w.title)
                     .put("composer", w.composer)
                     .put("composerKey", w.composerKey)
                     .put("versionCount", w.performances.size())
+                    .put("recordingKey", primary.key)
+                    .put("rehearsal", primary.rehearsal())
                     .put("movementCount", primary.tracks.size())
                     .put("duration", primary.totalDurationSeconds)
                     .put("performerLine", primary.performerLine)
@@ -656,29 +776,39 @@ final class RemoteLibrary {
         }
 
         JSONArray performersJson = new JSONArray();
-        int perfLimit = Math.min(cat.performers.size(), 120);
+        int perfLimit = compact ? cat.performers.size() : Math.min(cat.performers.size(), 120);
         for (int i = 0; i < perfLimit; i++) {
-            ClassicalMeta.PerformerEntry p = cat.performers.get(i);
-            TidalClient.Track s = p.sample();
-            performersJson.put(new JSONObject()
-                    .put("key", p.key)
-                    .put("name", p.name)
-                    .put("role", p.role)
-                    .put("workCount", p.works.size())
-                    .put("trackCount", p.tracks.size())
-                    .put("cover", s == null ? "" : "/api/artwork/" + s.id));
+            performersJson.put(classicalPerformer(cat.performers.get(i)));
         }
 
+        JSONArray recordings = performer != null && Boolean.TRUE.equals(input.opt("includeRecordings"))
+                ? new JSONArray() : null;
         java.util.LinkedHashMap<String, JSONObject> albumMap = new java.util.LinkedHashMap<>();
         for (ClassicalMeta.WorkEntry w : targetWorks) {
             for (ClassicalMeta.PerformanceEntry p : w.performances) {
+                // The catalogue shares one PerformerEntry per key across all credited recordings.
+                if (performer != null && !p.contributors.contains(performer)) continue;
+                ClassicalRelease disc = releases.match(p);
+                if (recordings != null && p.sample() != null) {
+                    recordings.put(classicalRecording(p, disc)
+                            .put("workKey", w.key)
+                            .put("title", w.title)
+                            .put("composer", w.composer)
+                            .put("composerKey", w.composerKey)
+                            .put("versionCount", w.performances.size())
+                            .put("movementCount", p.tracks.size())
+                            .put("firstTrackId", Long.toString(p.sample().id)));
+                }
                 if (p.album == null || p.album.isEmpty()) continue;
-                JSONObject existing = albumMap.get(p.album);
+                String editionKey = classicalAlbumKey(p, disc);
+                JSONObject existing = albumMap.get(editionKey);
                 if (existing == null) {
                     TidalClient.Track s = p.sample();
                     String badge = s != null && s.isLocal() ? AudioSpec.catalogue(s).badge : "";
                     existing = new JSONObject()
-                            .put("key", p.album)
+                            .put("key", editionKey)
+                            .put("releaseId", disc == null ? "" : disc.id)
+                            .put("label", disc != null && p.label.isEmpty() ? disc.label : p.label)
                             .put("title", p.album)
                             .put("composer", w.composer == null ? "" : w.composer.split(" · ")[0])
                             .put("composerKey", w.composerKey == null ? "" : w.composerKey)
@@ -689,8 +819,10 @@ final class RemoteLibrary {
                             .put("trackCount", p.tracks.size())
                             .put("duration", p.totalDurationSeconds)
                             .put("cover", s == null ? "" : "/api/artwork/" + s.id);
-                    albumMap.put(p.album, existing);
+                    albumMap.put(editionKey, existing);
                 } else {
+                    if (disc == null && !existing.optString("label").equalsIgnoreCase(p.label)) existing.put("label", "");
+                    if (!existing.optString("year").equals(p.year)) existing.put("year", "");
                     existing.put("workCount", existing.optInt("workCount", 1) + 1);
                     existing.put("trackCount", existing.optInt("trackCount", 0) + p.tracks.size());
                     existing.put("duration", existing.optLong("duration", 0) + p.totalDurationSeconds);
@@ -698,21 +830,27 @@ final class RemoteLibrary {
             }
         }
         JSONArray albumsJson = new JSONArray();
+        JSONObject performerProfile = performer == null ? null
+                : classicalPerformer(performer).put("albumCount", albumMap.size()).put("recordings", recordings);
         for (JSONObject aj : albumMap.values()) {
-            if (albumsJson.length() >= 500) break;
+            if (!compact && albumsJson.length() >= 500) break;
             albumsJson.put(aj);
         }
 
-        List<TidalClient.Track> shuffledByWork = ClassicalMeta.shuffleByWork(cat.classicalTracks);
         JSONArray shuffledPreview = new JSONArray();
-        for (int i = 0; i < Math.min(shuffledByWork.size(), 200); i++) {
-            shuffledPreview.put(PlaybackService.remoteTrack(shuffledByWork.get(i)));
+        if (!compact && !targetWorks.isEmpty()) {
+            int n = java.util.concurrent.ThreadLocalRandom.current().nextInt(targetWorks.size());
+            ClassicalMeta.WorkEntry pick = targetWorks.get(n);
+            ClassicalMeta.PerformanceEntry recording = pick.recordingBy(performerKey);
+            if (recording == null) recording = pick.performances.get(0);
+            for (TidalClient.Track track : recording.tracks) shuffledPreview.put(PlaybackService.remoteTrack(track));
         }
 
         return new JSONObject()
                 .put("filterTitle", filterTitle)
+                .put("performerProfile", performerProfile)
                 .put("stats", new JSONObject()
-                        .put("works", cat.works.size())
+                        .put("works", targetWorks.size())
                         .put("composers", cat.composers.size())
                         .put("performers", cat.performers.size())
                         .put("albums", albumMap.size())
@@ -736,6 +874,10 @@ final class RemoteLibrary {
      * the shortened form of PlaybackService.remoteTrack, without the local file or the artist and
      * album records. NetEase songs, which cannot be looked up by id, are rebuilt from that form.
      */
+    static TidalClient.Track resolveTrack(PlaybackService player, Dispatcher main, long id, JSONObject sent) throws Exception {
+        return resolve(player, main, id, sent, null, false);
+    }
+
     private static TidalClient.Track resolve(PlaybackService player, Dispatcher main, long id, JSONObject sent,
             Map<Long, TidalClient.Track> known, boolean keepUnavailable) throws Exception {
         if (id == 0) throw new IOException("无效曲目");

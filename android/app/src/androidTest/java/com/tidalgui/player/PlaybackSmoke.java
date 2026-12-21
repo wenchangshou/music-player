@@ -38,8 +38,88 @@ public final class PlaybackSmoke extends Instrumentation {
 
     @Override public void onStart() {
         Bundle result = new Bundle();
+        waitForIdleSync(); // let Application.onCreate finish selecting the startup profile
         Context context = getTargetContext();
         try {
+            if ("download-progress".equals(scenario)) {
+                result.putString("stream", DownloadProgressSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("artwork-cache".equals(scenario)) {
+                result.putString("stream", ArtworkSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("search-index".equals(scenario)) {
+                result.putString("stream", SearchSmoke.verify(context));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("classical-filters".equals(scenario) || "smart-search".equals(scenario)) {
+                result.putString("stream", SearchExperienceSmoke.verify(this, "smart-search".equals(scenario)));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("library-browse".equals(scenario)) {
+                result.putString("stream", LibraryBrowseSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("published-upgrade".equals(scenario)) {
+                // Opt-in network smoke, run only on the previous APK after an OTA publish.
+                JSONObject release = AppUpdate.latest();
+                ServerProfiles.activate(ServerProfiles.HOME);
+                JSONObject fromHome = AppUpdate.latest();
+                if (!release.getString("sha256").equals(fromHome.getString("sha256")))
+                    throw new AssertionError("Different update offered while using Home");
+                File apk = AppUpdate.download(context, fromHome);
+                result.putString("stream", "Verified update from both profiles, downloaded and checked "
+                        + fromHome.getString("versionName") + " " + apk.length() + " bytes.");
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("seed-legacy".equals(scenario) || "verify-upgrade".equals(scenario)) {
+                result.putString("stream", MirrorUpgradeSmoke.run(context, "seed-legacy".equals(scenario)));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("mobile-sqlite".equals(scenario)) {
+                result.putString("stream", MobileSqliteSmoke.verify(context));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("cloud-retry".equals(scenario) || "cloud-offline".equals(scenario)) {
+                result.putString("stream", CloudRetrySmoke.verify(this, "cloud-offline".equals(scenario)));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("cloud-resume".equals(scenario)) {
+                result.putString("stream", CloudResumeSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("cloud-prefetch".equals(scenario)) {
+                result.putString("stream", CloudPrefetchSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("cloud-audio".equals(scenario)) {
+                result.putString("stream", CloudAudioSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("server-switch".equals(scenario) || "server-upgrade".equals(scenario)) {
+                result.putString("stream", "server-upgrade".equals(scenario) ? ServerSwitchSmoke.afterUpgrade(this)
+                        : ServerSwitchSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("library-refresh".equals(scenario)) {
+                result.putString("stream", LibraryRefreshSmoke.verify(context));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
             if ("listening-flow".equals(scenario)) {
                 ListeningFlowSmoke.verify(this);
                 result.putString("stream", "Verified album search, local playback, timed lyrics, queue editing and return position.");

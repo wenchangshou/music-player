@@ -360,11 +360,19 @@ final class AiScreens {
         card.addView(ui.text("✨ AI 正在研读这张唱片的录音与编曲…", 13, MUTED, false));
         if (!inFlight.add(key)) return;
         List<String> titles = new ArrayList<>();
-        for (TidalClient.Track track : tracks) titles.add(track.title);
+        String origArtist = "";
+        String origAlbum = "";
+        for (TidalClient.Track track : tracks) {
+            titles.add(TidalClient.Track.withOrigLabel(track.title, track.rawOrigTitle()));
+            if (origArtist.isEmpty() && !track.rawOrigArtist().isEmpty()) origArtist = track.rawOrigArtist();
+            if (origAlbum.isEmpty() && !track.rawOrigAlbum().isEmpty()) origAlbum = track.rawOrigAlbum();
+        }
+        String promptArtist = TidalClient.Track.withOrigLabel(artist, origArtist);
+        String promptAlbum = TidalClient.Track.withOrigLabel(album, origAlbum);
         ui.worker.execute(() -> {
             JSONObject data = null;
             try {
-                data = AiNotes.insight(ui, artist, album, titles);
+                data = AiNotes.insight(ui, artist, album, promptArtist, promptAlbum, titles);
             } catch (Exception problem) {
                 android.util.Log.i("AiScreens", "album insight unavailable: " + problem.getMessage());
             }

@@ -11,6 +11,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
+import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -75,6 +76,7 @@ public final class MainActivity extends UiKit {
     static final int EXPORT_M3U = 6;
     static final int DOWNLOAD_DIRECTORY = 7;
     static final int JOB_DOWNLOAD_DIRECTORY = 8;
+    static final int CLASSICAL_DOWNLOAD_DIRECTORY = 9;
     static final String OPEN_PLAYER = "com.tidalgui.player.OPEN_PLAYER";
     static final String OPEN_SCREENSAVER = "com.tidalgui.player.OPEN_SCREENSAVER";
     static final int LOCAL_PAGE_SIZE = 20;
@@ -89,10 +91,66 @@ public final class MainActivity extends UiKit {
 
     final Handler handler = new Handler(Looper.getMainLooper());
     static final ExecutorService downloads = Executors.newSingleThreadExecutor();
-    final ExecutorService worker = Executors.newFixedThreadPool(3);
+    final ExecutorService worker = Executors.newFixedThreadPool(3, ServerProfiles.workers());
     final List<TidalClient.Track> tracks = new ArrayList<>();
     final List<TidalClient.Collection> collections = new ArrayList<>();
     final java.util.ArrayDeque<TidalClient.Collection> collectionTrail = new java.util.ArrayDeque<>();
+    final java.util.ArrayDeque<NavEntry> backStack = new java.util.ArrayDeque<>();
+    static final int MAX_BACK_STACK = 32;
+
+    /** Immutable snapshot of one visited screen so Back always returns to the exact prior view. */
+    static final class NavEntry {
+        final Page page;
+        final int localTab, filter, libraryFilter, remoteTab;
+        final String term, input;
+        final SearchSource source;
+        final LocalLibraryScreens.Filters filters;
+        final LocalGroup localGroup;
+        final String localPlaylist;
+        final LibraryInsights.Smart localSmart;
+        final String localFolder;
+        final TidalClient.Collection collection;
+        final DownloadTasks.OfflineAlbum offlineAlbum;
+        final String classicalComposer;
+        final String classicalPerformer;
+        final String classicalWork;
+        final ClassicalScreens.BrowseState classicalBrowse;
+        final int classicalProfileTab;
+        final String remoteLibPlaylist;
+        final String remoteLibGroup;
+        final String remoteLibGroupTitle;
+        final String key;
+
+        NavEntry(MainActivity ui, Page page, LocalGroup localGroup, String localPlaylist, LibraryInsights.Smart localSmart,
+                 String localFolder, TidalClient.Collection collection, DownloadTasks.OfflineAlbum offlineAlbum,
+                 String classicalComposer, String classicalPerformer, String classicalWork, int classicalProfileTab,
+                 String remoteLibPlaylist, String remoteLibGroup, String remoteLibGroupTitle, String key) {
+            this.page = page;
+            localTab = ui.localTab;
+            remoteTab = ui.remoteLibTab;
+            filter = ui.filter;
+            libraryFilter = ui.libraryFilter;
+            term = ui.term;
+            input = ui.input;
+            source = ui.searchSource;
+            filters = new LocalLibraryScreens.Filters(ui.localScreens);
+            this.localGroup = localGroup;
+            this.localPlaylist = localPlaylist;
+            this.localSmart = localSmart;
+            this.localFolder = localFolder;
+            this.collection = collection;
+            this.offlineAlbum = offlineAlbum;
+            this.classicalComposer = classicalComposer;
+            this.classicalPerformer = classicalPerformer;
+            this.classicalWork = classicalWork;
+            classicalBrowse = ui.classicalScreens.snapshot();
+            this.classicalProfileTab = classicalProfileTab;
+            this.remoteLibPlaylist = remoteLibPlaylist;
+            this.remoteLibGroup = remoteLibGroup;
+            this.remoteLibGroupTitle = remoteLibGroupTitle;
+            this.key = key;
+        }
+    }
     PlaybackService playback;
     boolean bound;
     final OnBackPressedCallback back = new OnBackPressedCallback(false) {
@@ -122,6 +180,7 @@ public final class MainActivity extends UiKit {
     String localScanSummary = "";
     String localPlaylist;
     LocalGroup localGroup;
+    final java.util.ArrayDeque<LocalGroup> localGroupTrail = new java.util.ArrayDeque<>();
     /** The folder open in the 「文件夹」 tab; null for the list of scanned folders. */
     String localFolder;
     /** The smart playlist open in the 「歌单」 tab. */
@@ -155,13 +214,44 @@ public final class MainActivity extends UiKit {
     boolean dragging;
     boolean favoriteBusy;
     boolean keyboardHidden = true;
+    View searchPlaybackActions, searchAssistant;
+
+    void updateSearchControls() {
+        int visibility = keyboardHidden ? View.VISIBLE : View.GONE;
+        if (searchPlaybackActions != null) searchPlaybackActions.setVisibility(visibility);
+        if (searchAssistant != null) searchAssistant.setVisibility(visibility);
+    }
     LyricsDialog lyrics;
     final java.util.Set<Long> favoriteIds = new java.util.HashSet<>();
     /** Messages from the playback service (such as smart continuation), shown while the app is in front. */
     final java.util.function.Consumer<String> showNotice = message -> {
         if (this.started) toast(message);
     };
-    final Runnable renderPlayer = nowPlaying::updatePlayer;
+    // Both indexes may finish during the same frame. Let the latest library revision
+    // build the shelves once, while transport changes still update the player directly.
+    private final HomeFrame homeFrame = new HomeFrame(
+            task -> android.view.Choreographer.getInstance().postFrameCallback(time -> task.run()),
+            this::refreshHomeFrame);
+    final Runnable renderPlayer = this::onPlaybackChanged;
+
+    private void onPlaybackChanged() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post(renderPlayer);
+            return;
+        }
+        if (!started || isDestroyed() || isFinishing()) return;
+        if (page == Page.HOME && playback != null && visibleLocalRevision != playback.localRevision) {
+            homeFrame.request();
+        } else {
+            nowPlaying.updatePlayer();
+        }
+    }
+
+    private void refreshHomeFrame() {
+        if (!started || isDestroyed() || isFinishing()) return;
+        if (renderedKey == null) render();
+        else if (playback != null && visibleLocalRevision != playback.localRevision) nowPlaying.updatePlayer();
+    }
 
     LinearLayout root;
     private long pageDrawnAt = Long.MAX_VALUE;
@@ -230,12 +320,23 @@ public final class MainActivity extends UiKit {
             playback = ((PlaybackService.LocalBinder) binder).service();
             playback.listener = renderPlayer;
             playback.notice = showNotice;
+            boolean switched = ServerProfiles.prefs(MainActivity.this).getBoolean("switched", false);
+            boolean login = switched && !MediaServerClient.isLoggedIn(MainActivity.this);
+            if (switched) {
+                ServerProfiles.prefs(MainActivity.this).edit().remove("switched").apply();
+                if (!login && !PureLocal.on(MainActivity.this) && MediaServerClient.isCloudAuthorized(MainActivity.this)) {
+                    MediaServerClient.setActive(MainActivity.this, true);
+                }
+            }
             if (getIntent().getBooleanExtra(OPEN_PLAYER, false) && playback.current() != null) {
                 open(Page.PLAYER);
             } else {
                 render();
             }
             settingsScreens.offerPureLocal();
+            if (login) settingsScreens.playerAccountLogin();
+            // Cold start and server switches can bind after onStart.
+            if (started) MediaServerClient.backgroundRefreshIfStale(MainActivity.this);
         }
 
         @Override public void onServiceDisconnected(ComponentName name) {
@@ -244,10 +345,52 @@ public final class MainActivity extends UiKit {
         }
     };
 
+    QueuePanel queuePanel;
+    private boolean hasWindowInsets;
+    private int lastSafeLeft, lastSafeTop, lastSafeRight, lastSafeBottom;
+    private final Runnable reapplyRootPadding = this::applyRootSafePadding;
+    private LinearLayout queueStrip;
+    private TextView queueSong, queueCount;
+    private android.widget.ProgressBar queueProgress;
+
+    private void buildQueueStrip() {
+        queueStrip = column();
+        queueStrip.setBackgroundColor(SURFACE);
+        queueStrip.setPadding(dp(16), dp(8), dp(16), dp(4));
+        LinearLayout line = row();
+        queueSong = single("", 13, INK, true);
+        queueCount = single("", 12, ACCENT, true);
+        line.addView(queueSong, new LinearLayout.LayoutParams(0, -2, 1));
+        line.addView(queueCount);
+        queueStrip.addView(line);
+        queueProgress = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        queueProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+        queueStrip.addView(queueProgress, new LinearLayout.LayoutParams(-1, dp(13)));
+        queueStrip.setOnClickListener(v -> MediaServerClient.showOfflineCacheManager(this));
+        root.addView(queueStrip);
+        updateQueueStrip();
+    }
+
+    private void updateQueueStrip() {
+        if (queueStrip == null) return;
+        CloudQueue queue = CloudOfflineCache.state().QUEUE;
+        queueStrip.setVisibility(queue.busy() ? View.VISIBLE : View.GONE);
+        if (!queue.busy()) return;
+        CloudQueue.Job job = queue.active;
+        int percent = job == null ? -1 : job.percent();
+        String value = job == null ? "" : percent < 0
+                ? android.text.format.Formatter.formatShortFileSize(this, job.bytes) : percent + "%";
+        queueSong.setText((queue.paused ? "已暂停" : "下载中") + " · " + (job == null ? "准备中" : job.track.title));
+        queueCount.setText("  " + value + "  队列 " + queue.count() + " ›");
+        queueProgress.setIndeterminate(percent < 0 && !queue.paused);
+        queueProgress.setProgress(Math.max(0, percent));
+    }
+
     final Runnable tick = new Runnable() {
         @Override public void run() {
             nowPlaying.updatePosition();
             screensaver.tick();
+            updateQueueStrip();
             if (page == Page.CONNECTIONS && relayStatus != null && playback != null && playback.relay != null) {
                 String status = playback.relay.status;
                 if (!TextUtils.equals(relayStatus.getText(), status)) relayStatus.setText(status);
@@ -271,6 +414,14 @@ public final class MainActivity extends UiKit {
         super.onCreate(state);
         applySystemBarAppearance(lightTheme);
         artwork = new ArtworkLoader(this);
+        int preferred = getPreferences(MODE_PRIVATE).getInt("library_start", -1);
+        if (state == null && preferred >= 0 && !PureLocal.on(this) && MediaServerClient.isCloudAuthorized(this)) {
+            MediaServerClient.setActive(this, preferred != 0);
+        }
+        if (!PureLocal.on(this) && MediaServerClient.isActive(this)) {
+            MediaServerClient.preconnect(this);
+            worker.submit(() -> CloudOfflineCache.index(getApplicationContext()));
+        }
         downloadTasks = DownloadTasks.get(this);
         localSort = Math.max(0, Math.min(LIBRARY_SORTS.length - 1,
                 getPreferences(MODE_PRIVATE).getInt("local_sort", 0)));
@@ -297,25 +448,44 @@ public final class MainActivity extends UiKit {
         root = column();
         root.setBackgroundColor(BG);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (screensaver.isShowing()) {
+                return android.os.Build.VERSION.SDK_INT >= 30 ? WindowInsets.CONSUMED : insets;
+            }
             if (android.os.Build.VERSION.SDK_INT >= 30) {
                 android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
                         | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
                 int ime = insets.getInsets(WindowInsets.Type.ime()).bottom;
-                view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+                lastSafeLeft = safe.left;
+                lastSafeTop = safe.top;
+                lastSafeRight = safe.right;
+                lastSafeBottom = safe.bottom;
+                hasWindowInsets = true;
+                applyRootSafePadding();
                 keyboardHidden = ime == 0;
+                updateSearchControls();
                 nowPlaying.applyMiniVisibility();
+                return WindowInsets.CONSUMED;
             } else {
-                view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+                lastSafeLeft = insets.getSystemWindowInsetLeft();
+                lastSafeTop = insets.getSystemWindowInsetTop();
+                lastSafeRight = insets.getSystemWindowInsetRight();
+                lastSafeBottom = insets.getSystemWindowInsetBottom();
+                hasWindowInsets = true;
+                applyRootSafePadding();
+                return insets;
             }
-            return insets;
         });
         setContentView(screensaver.wrapContentView(root));
+        applySystemBarAppearance(lightTheme);
+        syncWindowInsets();
         root.getViewTreeObserver().addOnDrawListener(() -> {
             if (pageDrawnAt == Long.MAX_VALUE) pageDrawnAt = SystemClock.uptimeMillis();
         });
         root.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
-            addTouchFeedback(root);
+            if (hasWindowInsets && !screensaver.isShowing() && rootPaddingOutOfSync()) {
+                root.removeCallbacks(reapplyRootPadding);
+                root.post(reapplyRootPadding);
+            }
             // Keep a growing list scrollable when its first batch fits within a tall viewport.
             if (loadMore != null && pendingScroll < 0 && listScroll != null && listScroll.getHeight() > 0
                     && content.getHeight() <= listScroll.getHeight()) loadMore.run();
@@ -324,7 +494,10 @@ public final class MainActivity extends UiKit {
         getOnBackPressedDispatcher().addCallback(this, screensaver.backCallback);
         bound = bindService(new Intent(this, PlaybackService.class).setAction(PlaybackService.LOCAL_BIND),
                 playbackConnection, BIND_AUTO_CREATE);
-        render();
+        // Service binding may render before the first draw. Otherwise build the normal
+        // loading page in that frame, without waiting for the service or disk.
+        if (bound && page == Page.HOME) homeFrame.request();
+        else render();
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
@@ -362,17 +535,82 @@ public final class MainActivity extends UiKit {
         super.onConfigurationChanged(configuration);
         render();
         screensaver.onConfigurationChanged();
+        if (!screensaver.isShowing()) {
+            applySystemBarAppearance(ListeningRoomColors.isLight());
+            syncWindowInsets();
+        }
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         screensaver.onWindowFocusChanged(hasFocus);
+        if (hasFocus && !screensaver.isShowing()) {
+            applySystemBarAppearance(ListeningRoomColors.isLight());
+            syncWindowInsets();
+        }
+    }
+
+    private boolean online;
+    private boolean watchingNetwork;
+    private final Runnable refreshConnectivity = () -> {
+        if (!started) return;
+        boolean current = CloudOfflineCache.isOnline(this);
+        if (online == current) return;
+        online = current;
+        if (page == Page.LOCAL && MediaServerClient.isActive(this) && !PureLocal.on(this)) render();
+    };
+    private final android.net.ConnectivityManager.NetworkCallback libraryNetwork =
+            new android.net.ConnectivityManager.NetworkCallback() {
+        private void refresh() {
+            handler.removeCallbacks(refreshConnectivity);
+            handler.postDelayed(refreshConnectivity, 350);
+        }
+        @Override public void onAvailable(android.net.Network network) { refresh(); }
+        @Override public void onLost(android.net.Network network) { refresh(); }
+    };
+
+    // Enumerating removable volumes can take several binder calls. Keep this off
+    // the first-frame path, including when returning from the storage picker.
+    private void checkStorage() {
+        android.content.Context app = getApplicationContext();
+        worker.submit(() -> {
+            boolean audio = refreshLocations(app, StorageLocations.AUDIO);
+            boolean classical = refreshLocations(app, StorageLocations.CLASSICAL);
+            boolean art = refreshLocations(app, StorageLocations.ART);
+            if (!audio && !classical && !art) return;
+            if (audio || classical) CloudOfflineCache.changed();
+            handler.post(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                if (art) artwork.refreshStorage();
+                if ((audio || classical) && playback != null) render();
+            });
+        });
+    }
+
+    private static boolean refreshLocations(android.content.Context app, String type) {
+        StorageLocations previous = StorageLocations.get(app, type);
+        return !java.util.Arrays.equals(previous.dirs, StorageLocations.refresh(app, type).dirs);
     }
 
     @Override protected void onStart() {
         super.onStart();
         started = true;
+        artwork.setActive(true);
+        if (playback != null) onPlaybackChanged();
+        if (page == Page.SEARCH && !input.trim().equals(term)) searchTextChanged(input);
+        checkStorage();
+        try {
+            getSystemService(android.net.ConnectivityManager.class).registerNetworkCallback(
+                    new android.net.NetworkRequest.Builder().addCapability(
+                            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), libraryNetwork);
+            watchingNetwork = true;
+        } catch (RuntimeException ignored) {}
+        refreshConnectivity.run();
         screensaver.onStart();
+        if (!screensaver.isShowing()) {
+            applySystemBarAppearance(ListeningRoomColors.isLight());
+            syncWindowInsets();
+        }
         remoteScreens.syncDevices();
         MediaServerClient.backgroundRefreshIfStale(this);
         if (devices != null) devices.resume();
@@ -383,6 +621,14 @@ public final class MainActivity extends UiKit {
     @Override protected void onStop() {
         nowPlaying.spectrum.park();
         started = false;
+        artwork.setActive(false);
+        handler.removeCallbacks(delayedLocalSearch);
+        if (watchingNetwork) {
+            try { getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(libraryNetwork); }
+            catch (RuntimeException ignored) {}
+            watchingNetwork = false;
+        }
+        handler.removeCallbacks(refreshConnectivity);
         screensaver.onStop();
         if (devices != null) devices.pause();
         handler.removeCallbacks(tick);
@@ -390,102 +636,233 @@ public final class MainActivity extends UiKit {
         super.onStop();
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (artwork != null) artwork.trimMemory(level);
+    }
+
     @Override protected void onDestroy() {
         nowPlaying.spectrum.park();
         loginFlow.cancelLogin();
+        settingsScreens.dismissAccountLogin();
         if (lyrics != null) lyrics.dismiss();
         if (devices != null) devices.close();
         if (playback != null && playback.listener == renderPlayer) playback.listener = null;
         if (playback != null && playback.notice == showNotice) playback.notice = null;
         if (bound) unbindService(playbackConnection);
         localScreens.close();
+        classicalScreens.close();
+        if (queuePanel != null) queuePanel.dismiss();
         worker.shutdownNow();
         artwork.close();
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }
 
+    NavEntry snapshotCurrent() {
+        return new NavEntry(
+                this, page, localGroup, localPlaylist, localSmart, localFolder,
+                collection, offlineAlbum,
+                classicalScreens.composerKey, classicalScreens.performerKey,
+                classicalScreens.workKey, classicalScreens.profileTab,
+                remoteLibPlaylist, remoteLibGroup, remoteLibGroupTitle,
+                pageKey());
+    }
+
+    void pushCurrentForBack() {
+        NavEntry snap = snapshotCurrent();
+        if (!backStack.isEmpty() && backStack.peek().key.equals(snap.key)) return;
+        backStack.push(snap);
+        while (backStack.size() > MAX_BACK_STACK) backStack.removeLast();
+    }
+
+    private boolean unwindBackStackIfPresent(String targetKey) {
+        if (targetKey == null) return false;
+        boolean found = false;
+        for (NavEntry e : backStack) {
+            if (targetKey.equals(e.key)) { found = true; break; }
+        }
+        if (!found) return false;
+        while (!backStack.isEmpty()) {
+            NavEntry popped = backStack.pop();
+            if (targetKey.equals(popped.key)) return true;
+        }
+        return true;
+    }
+
+    private void restoreSnapshot(NavEntry entry) {
+        if (entry.page == Page.LOCAL) {
+            localTab = entry.localTab;
+            remoteLibTab = entry.remoteTab;
+            entry.filters.restore(localScreens);
+        } else if (entry.page == Page.SEARCH) {
+            searchSource = PureLocal.on(this) ? SearchSource.LOCAL : entry.source;
+            term = entry.term;
+            input = entry.input;
+            filter = entry.filter;
+        } else if (entry.page == Page.LIBRARY) libraryFilter = entry.libraryFilter;
+        localGroup = entry.localGroup;
+        localPlaylist = entry.localPlaylist;
+        localSmart = entry.localSmart;
+        localFolder = entry.localFolder;
+        collection = entry.collection;
+        offlineAlbum = entry.offlineAlbum;
+        classicalScreens.composerKey = entry.classicalComposer;
+        classicalScreens.performerKey = entry.classicalPerformer;
+        classicalScreens.workKey = entry.classicalWork;
+        classicalScreens.restore(entry.classicalBrowse);
+        classicalScreens.profileTab = entry.classicalProfileTab;
+        remoteLibPlaylist = entry.remoteLibPlaylist == null ? "" : entry.remoteLibPlaylist;
+        remoteLibGroup = entry.remoteLibGroup == null ? "" : entry.remoteLibGroup;
+        remoteLibGroupTitle = entry.remoteLibGroupTitle == null ? "" : entry.remoteLibGroupTitle;
+        showPage(entry.page);
+    }
+
+    void clearTransientDetails() {
+        localPlaylist = null;
+        localGroup = null;
+        localGroupTrail.clear();
+        localSmart = null;
+        localFolder = null;
+        collection = null;
+        collectionTrail.clear();
+        offlineAlbum = null;
+        remoteLibPlaylist = "";
+        remoteLibGroup = "";
+        remoteLibGroupTitle = "";
+        classicalScreens.resetDetail();
+        classicalScreens.clearSearch();
+    }
+
+    void switchRootTab(Page target) {
+        backStack.clear();
+        navigation.clear();
+        clearTransientDetails();
+        if (target == Page.SEARCH) {
+            focusSearch = true;
+            if (page == Page.SEARCH) {
+                term = "";
+                input = "";
+                render();
+            } else {
+                switchSearchSource(PureLocal.on(this) ? SearchSource.LOCAL : homeSource);
+                showPage(Page.SEARCH);
+            }
+            return;
+        }
+        if (target == page) {
+            if (!pageKey().equals(renderedKey)) render();
+            return;
+        }
+        showPage(target);
+    }
+
+    Page activeDestination() {
+        boolean pure = PureLocal.on(this);
+        if (!backStack.isEmpty()) {
+            Page rootPage = backStack.peekLast().page;
+            if (PageHistory.isDestination(rootPage, pure)) return rootPage;
+        }
+        return PageHistory.isDestination(page, pure) ? page : Page.HOME;
+    }
+
     void goBack() {
         backNavigation = true;
-        switch (page) {
-            case COLLECTION:
-                if (collectionTrail.isEmpty()) showPage(navigation.back());
-                else {
-                    collection = collectionTrail.pop();
-                    catalogueScreens.load(false);
-                }
-                break;
-            case OFFLINE:
-                if (offlineAlbum != null) {
-                    offlineAlbum = null;
-                    render();
-                } else showPage(navigation.back());
-                break;
-            case DOWNLOADS:
-                if (selectingDownloads) {
-                    selectingDownloads = false;
-                    selectedDownloads.clear();
-                    downloadScreens.refreshDownloads();
-                } else showPage(navigation.back());
-                break;
-            case LOCAL:
-                if (remoteScreens.remoteLibInside()) remoteScreens.remoteLibLeave();
-                else if (!remoteScreens.remoteMode() && localSmart != null) {
-                    localSmart = null;
-                    render();
-                } else if (!remoteScreens.remoteMode() && (localPlaylist != null || localGroup != null)) {
-                    localPlaylist = null;
-                    localGroup = null;
-                    showPage(navigation.backTo(Page.LOCAL));
-                } else if (remoteScreens.remoteMode() || playback == null || MediaServerClient.isActive(this)
-                        || !libraryScreens.folderBack(playback.localLibrary)) showPage(navigation.back());
-                break;
-            case CLASSICAL:
-                if (!classicalScreens.stepBack()) showPage(navigation.back());
-                break;
-            case WEBDAV:
-                if (webdavCurrentServer != null) {
-                    if (webdavCurrentPath != null && !webdavCurrentPath.isEmpty() && !"/".equals(webdavCurrentPath)) {
-                        String p = webdavCurrentPath.endsWith("/")
-                                ? webdavCurrentPath.substring(0, webdavCurrentPath.length() - 1) : webdavCurrentPath;
-                        int lastSlash = p.lastIndexOf('/');
-                        webdavCurrentPath = lastSlash > 0 ? p.substring(0, lastSlash + 1) : "/";
-                        webdavScreens.loadWebDavDirectory();
-                    } else {
-                        webdavCurrentServer = null;
-                        webdavCurrentPath = "";
-                        webdavItems.clear();
-                        render();
-                    }
-                } else {
-                    showPage(navigation.back());
-                }
-                break;
-            case SMB:
-                if (smbCurrentServer != null) {
-                    String root = smbCurrentServer.rootUrl();
-                    if (!root.endsWith("/")) root += "/";
-                    String cur = smbCurrentPath != null ? smbCurrentPath : "";
-                    if (!cur.endsWith("/")) cur += "/";
-
-                    if (!cur.isEmpty() && !cur.equalsIgnoreCase(root) && !"/".equals(cur)) {
-                        String p = cur.endsWith("/") ? cur.substring(0, cur.length() - 1) : cur;
-                        int lastSlash = p.lastIndexOf('/');
-                        smbCurrentPath = lastSlash > 0 ? p.substring(0, lastSlash + 1) : root;
-                        smbScreens.loadSmbDirectory();
-                    } else {
-                        smbCurrentServer = null;
-                        smbCurrentPath = "";
-                        smbItems.clear();
-                        render();
-                    }
-                } else {
-                    showPage(navigation.back());
-                }
-                break;
-            case HOME: getOnBackPressedDispatcher().onBackPressed(); break;
-            default: showPage(navigation.back());
+        // 1. In-page sub-modes and active directory/search filters dismiss first.
+        if (page == Page.DOWNLOADS && selectingDownloads) {
+            selectingDownloads = false;
+            selectedDownloads.clear();
+            downloadScreens.refreshDownloads();
+            return;
         }
+        if (page == Page.WEBDAV && webdavCurrentServer != null) {
+            if (webdavCurrentPath != null && !webdavCurrentPath.isEmpty() && !"/".equals(webdavCurrentPath)) {
+                String p = webdavCurrentPath.endsWith("/")
+                        ? webdavCurrentPath.substring(0, webdavCurrentPath.length() - 1) : webdavCurrentPath;
+                int lastSlash = p.lastIndexOf('/');
+                webdavCurrentPath = lastSlash > 0 ? p.substring(0, lastSlash + 1) : "/";
+                webdavScreens.loadWebDavDirectory();
+            } else {
+                webdavCurrentServer = null;
+                webdavCurrentPath = "";
+                webdavItems.clear();
+                render();
+            }
+            return;
+        }
+        if (page == Page.SMB && smbCurrentServer != null) {
+            String rootUrl = smbCurrentServer.rootUrl();
+            if (!rootUrl.endsWith("/")) rootUrl += "/";
+            String cur = smbCurrentPath != null ? smbCurrentPath : "";
+            if (!cur.endsWith("/")) cur += "/";
+            if (!cur.isEmpty() && !cur.equalsIgnoreCase(rootUrl) && !"/".equals(cur)) {
+                String p = cur.endsWith("/") ? cur.substring(0, cur.length() - 1) : cur;
+                int lastSlash = p.lastIndexOf('/');
+                smbCurrentPath = lastSlash > 0 ? p.substring(0, lastSlash + 1) : rootUrl;
+                smbScreens.loadSmbDirectory();
+            } else {
+                smbCurrentServer = null;
+                smbCurrentPath = "";
+                smbItems.clear();
+                render();
+            }
+            return;
+        }
+        if (page == Page.LOCAL && remoteScreens.remoteMode() && remoteScreens.remoteLibInside()) {
+            remoteScreens.remoteLibLeave();
+            return;
+        }
+        if (page == Page.LOCAL && !remoteScreens.remoteMode() && playback != null
+                && localGroup == null && localPlaylist == null && localSmart == null) {
+            boolean cloud = !PureLocal.on(this) && MediaServerClient.isActive(this);
+            LocalLibrary lib = activeLibrary();
+            if (lib != null && libraryScreens.folderBack(lib, cloud)) {
+                return;
+            }
+        }
+        if (page == Page.OFFLINE && offlineAlbum != null) {
+            offlineAlbum = null;
+            render();
+            return;
+        }
+        if (page == Page.SEARCH && backStack.isEmpty() && !term.isEmpty()) {
+            term = "";
+            input = "";
+            render();
+            return;
+        }
+        if (page == Page.CLASSICAL && !classicalScreens.insideDetail()
+                && (backStack.isEmpty() || backStack.peek().page != Page.SEARCH)
+                && classicalScreens.hasSearch()) {
+            classicalScreens.clearSearch();
+            render();
+            return;
+        }
+
+        // 2. Unified back stack: return to the exact previous screen & detail state.
+        if (!backStack.isEmpty()) {
+            restoreSnapshot(backStack.pop());
+            return;
+        }
+
+        // 3. Fallback when stack is empty: unwind any remaining in-page detail or return to HOME.
+        if (page == Page.CLASSICAL && classicalScreens.stepBack()) return;
+        if (page == Page.LOCAL && (localGroup != null || localPlaylist != null || localSmart != null)) {
+            localGroup = null;
+            localPlaylist = null;
+            localSmart = null;
+            localGroupTrail.clear();
+            render();
+            return;
+        }
+        if (page != Page.HOME) {
+            clearTransientDetails();
+            showPage(Page.HOME);
+            return;
+        }
+        // On HOME with empty backStack, let Android exit cleanly.
+        back.setEnabled(false);
+        getOnBackPressedDispatcher().onBackPressed();
     }
 
     void open(Page next) {
@@ -499,13 +876,55 @@ public final class MainActivity extends UiKit {
         navigate(next);
     }
 
+    /** These are detail links, so Back should return to the listening or guide page. */
+    void openClassicalComposer(String key) {
+        pushCurrentForBack();
+        classicalScreens.openComposer(key, false);
+        showPage(Page.CLASSICAL);
+    }
+
+    void findClassical() {
+        if (page != Page.SEARCH) return;
+        handler.removeCallbacks(delayedLocalSearch);
+        if (!input.trim().equals(term)) term = liveQuery = input.trim();
+        pushCurrentForBack();
+        classicalScreens.resetDetail();
+        classicalScreens.searchCollection(SmartSearch.keywords(term));
+        showPage(Page.CLASSICAL);
+        if (SmartSearch.structured(term)) toast("仅带入文字关键词，年代和音质可在多维筛选中选择");
+    }
+
+    void searchClassical(SearchSource source, String query) {
+        if (PureLocal.on(this) || !allowedSearchSources().contains(source)) return;
+        pushCurrentForBack();
+        switchSearchSource(source);
+        filter = 1; // Albums
+        input = term = query;
+        focusSearch = false;
+        showPage(Page.SEARCH);
+    }
+
     void openLibrary(int filter) {
         libraryFilter = filter;
         navigate(Page.LIBRARY);
     }
 
     void navigate(Page next) {
-        navigation.visit(page, next, PureLocal.on(this));
+        boolean pure = PureLocal.on(this);
+        if (PageHistory.isDestination(next, pure)) {
+            backStack.clear();
+            navigation.clear();
+            clearTransientDetails();
+            showPage(next);
+            return;
+        }
+        // Prevent PLAYER <-> QUEUE ping-pong loops in backStack.
+        if ((next == Page.PLAYER || next == Page.QUEUE) && !backStack.isEmpty() && backStack.peek().page == next) {
+            backStack.pop();
+        } else {
+            pushCurrentForBack();
+        }
+        navigation.visit(page, next, pure);
         showPage(next);
     }
 
@@ -543,9 +962,14 @@ public final class MainActivity extends UiKit {
             case HOME: key.append('|').append(homeSource); break;
             case SEARCH: key.append('|').append(searchSource).append('|').append(filter).append('|').append(term); break;
             case LOCAL:
-                key.append('|').append(localTab).append('|').append(localPlaylist)
+                key.append('|').append(!PureLocal.on(this) && MediaServerClient.isActive(this))
+                        .append('|').append(localTab).append('|').append(localPlaylist)
                         .append('|').append(localGroup == null ? null : localGroup.key).append('|').append(localSmart).append('|').append(localFolder)
-                        .append('|').append(remoteLibTab).append('|').append(remoteLibPlaylist).append('|').append(remoteLibGroup);
+                        .append('|').append(remoteLibTab).append('|').append(remoteLibPlaylist).append('|').append(remoteLibGroup)
+                        .append('|').append(localGroup == null ? "" : localGroup.searchScope)
+                        .append('|').append(localGroup == null || localGroup.searchArtist == null ? "" : localGroup.searchArtist.key)
+                        .append('|').append(localGroup == null ? 0 : localGroup.category)
+                        .append('|').append(localSort).append('|').append(localScreens.filterKey());
                 break;
             case CLASSICAL:
                 key.append('|').append(classicalScreens.stateKey());
@@ -578,8 +1002,10 @@ public final class MainActivity extends UiKit {
         boolean returning = backNavigation;
         backNavigation = false;
         pendingScroll = -1;
-        Integer remembered = samePage || returning ? scrollMemory.get(key) : null;
-        if (!samePage && !returning) scrollMemory.remove(key);
+        boolean libraryRoot = page == Page.LOCAL && localPlaylist == null && localGroup == null
+                && localSmart == null && localFolder == null && !remoteScreens.remoteMode();
+        Integer remembered = samePage || returning || libraryRoot ? scrollMemory.get(key) : null;
+        if (!samePage && !returning && !libraryRoot) scrollMemory.remove(key);
         renderedKey = key;
         return remembered;
     }
@@ -594,8 +1020,9 @@ public final class MainActivity extends UiKit {
         visibleDevices = remoteScreens.devicesSignature();
         visibleRemoteQueue = remoteScreens.remoteQueueSignature();
         visibleRemoteCover = null;
-        back.setEnabled(page != Page.HOME);
+        back.setEnabled(page != Page.HOME || !backStack.isEmpty());
         root.removeAllViews();
+        queueStrip = null;
         checkUpdateButton = null;
         updateStatus = null;
         mini = null;
@@ -625,6 +1052,8 @@ public final class MainActivity extends UiKit {
         if (page == Page.PLAYER) {
             nowPlaying.buildNowPlaying();
             downloadScreens.attachReceipt();
+            addTouchFeedback(root);
+            root.requestApplyInsets();
             nowPlaying.updatePlayer();
             if (lyricsMode) trackExtras.showLyrics();
             else if (spectrumMode && !screensaver.isShowing()) nowPlaying.spectrum.start();
@@ -632,6 +1061,7 @@ public final class MainActivity extends UiKit {
         }
 
         buildHeader();
+        if (!PureLocal.on(this)) buildQueueStrip();
         if (page == Page.SEARCH) buildSearch();
         if (remoteScreens.remoteMode()) remoteScreens.remoteBanner();
 
@@ -642,6 +1072,7 @@ public final class MainActivity extends UiKit {
                     homeScreens.home();
                     break;
                 }
+                content.addView(menuRow("媒体服务器 · " + ServerProfiles.label(this) + "  ▾", MediaServerClient.hostLabel(this), () -> new ServerPicker(this).show()));
                 buildHomeSources();
                 if (homeSource == SearchSource.LOCAL) homeScreens.home();
                 else homeScreens.sourceHome(homeSource);
@@ -678,12 +1109,13 @@ public final class MainActivity extends UiKit {
         nowPlaying.buildMini();
         buildNav();
         downloadScreens.attachReceipt();
+        addTouchFeedback(root);
         root.requestApplyInsets();
         nowPlaying.updatePlayer();
         if (homeScrollRestore >= 0 && listScroll != null) {
             int y = homeScrollRestore;
             homeScrollRestore = -1;
-            if (y > 0) listScroll.post(() -> listScroll.scrollTo(0, y));
+            if (y > 0) restoreScroll(y);
         } else if (remembered != null && remembered > 0 && revealTrackId == Long.MIN_VALUE && !revealQueue) {
             restoreScroll(remembered);
         }
@@ -713,6 +1145,7 @@ public final class MainActivity extends UiKit {
         buildListStage(stageIndex);
         localScreens.browseLibrary(activeLibrary());
         aiChat.addFab(listStage);
+        addTouchFeedback(listStage);
         if (remembered != null && remembered > 0 && revealTrackId == Long.MIN_VALUE) restoreScroll(remembered);
         if (!localScreens.waitingForContent()) remoteScreens.revealPlayingRow();
     }
@@ -722,14 +1155,23 @@ public final class MainActivity extends UiKit {
     }
 
     private void clearList() {
+        searchAssistant = null;
+        handler.removeCallbacks(delayedLocalSearch);
+        artwork.setViewport(null);
+        clearRows();
+        listScroll = null;
+        listStage = null;
+    }
+
+    private void clearRows() {
+        searchPlaybackActions = null;
         localScreens.clearContent();
+        classicalScreens.cancelSearchTask();
         loadMore = null;
         loadingMore = false;
         grown = null;
         growDrawer = null;
         indexAnchors.clear();
-        listScroll = null;
-        listStage = null;
     }
 
     private void buildListStage(int index) {
@@ -740,10 +1182,18 @@ public final class MainActivity extends UiKit {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN) pendingScroll = -1;
             return false;
         });
+        boolean[] scheduled = {false};
         listScroll.setOnScrollChangeListener((view, scrollX, scrollY, oldX, oldY) -> {
             if (view != listScroll || loadMore == null) return;
             View child = ((ScrollView) view).getChildAt(0);
-            if (child != null && scrollY + view.getHeight() >= child.getHeight() - dp(240)) loadMore.run();
+            if (child == null || scheduled[0] || pendingScroll >= 0
+                    || scrollY + view.getHeight() < child.getHeight() - dp(240)) return;
+            scheduled[0] = true;
+            view.postOnAnimation(() -> {
+                scheduled[0] = false;
+                if (view == listScroll && pendingScroll < 0 && loadMore != null
+                        && view.getScrollY() + view.getHeight() >= child.getHeight() - dp(240)) loadMore.run();
+            });
         });
         listStage = new android.widget.FrameLayout(this);
         listStage.addView(listScroll, new android.widget.FrameLayout.LayoutParams(-1, -1));
@@ -751,6 +1201,7 @@ public final class MainActivity extends UiKit {
         content = column();
         content.setPadding(dp(16), dp(6), dp(16), dp(18));
         listScroll.addView(content);
+        artwork.setViewport(listScroll);
     }
 
     /**
@@ -776,7 +1227,8 @@ public final class MainActivity extends UiKit {
                     return;
                 }
                 scroller.scrollTo(0, Math.min(target, max));
-                if (max >= target || (!catalogueLoading && !localScreens.waitingForContent())) {
+                if (max >= target || (!catalogueLoading && !localScreens.waitingForContent()
+                        && !(page == Page.CLASSICAL && classicalScreens.waitingForContent()))) {
                     pendingScroll = -1;
                     remove();
                 }
@@ -795,74 +1247,94 @@ public final class MainActivity extends UiKit {
                 : localPlaylist != null || localGroup != null || localSmart != null
                 || (localTab == LibraryScreens.FOLDER_TAB && localFolder != null));
         boolean classicalDetail = page == Page.CLASSICAL && classicalScreens.insideDetail();
-        boolean detail = localDetail || classicalDetail || !PageHistory.isDestination(page, pure);
+        boolean detail = !backStack.isEmpty() || localDetail || classicalDetail || !PageHistory.isDestination(page, pure);
         android.content.res.Configuration config = getResources().getConfiguration();
         boolean compact = config.screenWidthDp < 400 || config.fontScale > 1.2f;
 
         LinearLayout header = row();
-        header.setMinimumHeight(dp(56));
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setMinimumHeight(dp(48));
         header.setPadding(dp(detail ? 4 : 16), dp(2), dp(8), dp(2));
         root.addView(header);
         if (detail) headerButton(header, "back", INK, "返回", this::goBack);
-        TextView title = single(pageTitle(), detail ? 18 : 22, INK, true);
-        androidx.core.view.ViewCompat.setAccessibilityHeading(title, true);
-        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
 
-        if (!detail && !remoteScreens.remoteMode() && !pure && page != Page.SETTINGS
-                && MediaServerClient.isCloudAuthorized(this)) {
-            Button cloudToggle = MediaServerClient.globalSwitchPill(this);
-            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(-2, dp(32));
-            tp.setMarginEnd(dp(4));
-            header.addView(cloudToggle, tp);
-        }
-        if (!detail && devices != null && page != Page.SETTINGS) {
-            boolean remote = remoteScreens.remoteMode();
-            String label = remote ? devices.targetName() : "本机";
-            String description = "当前播放设备：" + label + "，切换播放设备";
-            if (compact || !remote) {
-                headerButton(header, "devices", remote ? ACCENT : MUTED, description, remoteScreens::showDevicePicker);
-            } else {
-                Button device = withIcon(secondary(label, remoteScreens::showDevicePicker), "devices", ACCENT);
-                device.setTextColor(ACCENT);
-                device.setSingleLine();
-                device.setMaxWidth(dp(136));
-                device.setEllipsize(TextUtils.TruncateAt.END);
-                device.setContentDescription(description);
-                device.setMinimumHeight(dp(48));
-                header.addView(device, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout titleWrap = row();
+        titleWrap.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = single(pageTitle(), detail ? 18 : 21, INK, true);
+        androidx.core.view.ViewCompat.setAccessibilityHeading(title, true);
+        titleWrap.addView(title, new LinearLayout.LayoutParams(-2, -2));
+
+        // Subtle inline context subtitle on top-level screens so the header feels grounded without extra rows.
+        if (!detail) {
+            String badge = headerSubBadge(pure);
+            if (!badge.isEmpty()) {
+                TextView sub = single(badge, 11, MUTED, false);
+                sub.setPadding(dp(7), dp(2), dp(7), dp(2));
+                sub.setBackground(shapeWithStroke(SURFACE, ListeningRoomColors.BORDER, 1, 10));
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-2, -2);
+                slp.setMarginStart(dp(8));
+                titleWrap.addView(sub, slp);
             }
         }
-        if (page == Page.HOME) {
-            headerButton(header, "offline", pure ? GOLD : MUTED, pure ? "关闭纯本地模式" : "切换到纯本地模式",
-                    () -> settingsScreens.togglePureLocal(!pure));
+        header.addView(titleWrap, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (page == Page.SEARCH && searchSource == SearchSource.LOCAL && !remoteScreens.remoteMode()) {
+            // Keep the first song visible even while the keyboard is up on a small player.
+            boolean narrow = config.screenWidthDp < 345 || config.fontScale > 1.12f;
+            header.addView(action(narrow ? "条件" : "添加条件", "添加条件", localScreens::chooseSearchField));
+            header.addView(action(narrow ? "古典馆" : "搜古典馆", "在古典音乐馆搜索", this::findClassical));
         }
-        if (page == Page.HOME || page == Page.SOURCES) {
-            boolean allowDl = MediaServerClient.canDownload(this);
-            if (compact && !pure) {
-                if (allowDl) {
-                    headerButton(header, "more", INK, "更多选项", () -> ActionSheet.show(this, "更多选项",
-                            new String[]{"下载管理", "设置"}, index -> open(index == 0 ? Page.DOWNLOADS : Page.SETTINGS)));
-                } else {
-                    headerButton(header, "settings", INK, "设置", () -> open(Page.SETTINGS));
-                }
+
+        // Balanced right-side action cluster on top-level tabs: EQ + Devices + Settings.
+        if (!detail && page != Page.SETTINGS) {
+            boolean eqBypass = DirectOutput.shouldBypassDsp(this);
+            boolean eqOn = !eqBypass && (AudioPeq.isEnabled(this) || AudioPeq.isAiMode(this));
+            if (eqOn && !compact && page != Page.SEARCH) {
+                TextView eqPill = single(AudioPeq.shortLabel(this), 11, GOLD, true);
+                eqPill.setGravity(Gravity.CENTER);
+                eqPill.setPadding(dp(8), dp(4), dp(8), dp(4));
+                eqPill.setBackground(shapeWithStroke(ListeningRoomColors.ACCENT_TINT,
+                        ListeningRoomColors.isLight() ? ListeningRoomColors.ACCENT_BORDER : GOLD, 1, 12));
+                eqPill.setCompoundDrawablesWithIntrinsicBounds(new PlayerIcon("eq", GOLD, dp(14)), null, null, null);
+                eqPill.setCompoundDrawablePadding(dp(4));
+                eqPill.setContentDescription("参数均衡器与 AI 智能调音");
+                eqPill.setOnClickListener(v -> AudioPeq.showDialog(this));
+                LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-2, -2);
+                elp.setMarginEnd(dp(2));
+                header.addView(eqPill, elp);
             } else {
-                if (allowDl) headerButton(header, "download", INK, "下载管理", () -> open(Page.DOWNLOADS));
-                if (!pure) headerButton(header, "settings", INK, "设置", () -> open(Page.SETTINGS));
+                headerCompactButton(header, "eq", eqOn ? GOLD : (eqBypass ? MUTED : INK),
+                        "参数均衡器与 AI 智能调音", () -> AudioPeq.showDialog(this));
+            }
+
+            if (devices != null) {
+                boolean remote = remoteScreens.remoteMode();
+                String label = remote ? devices.targetName() : "切换设备";
+                String description = remote ? ("当前遥控设备：" + label + "，切换播放设备") : "切换本机或远程播放设备";
+                if (remote && !compact) {
+                    Button device = withIcon(secondary(label, remoteScreens::showDevicePicker), "devices", ACCENT);
+                    device.setTextColor(ACCENT);
+                    device.setSingleLine();
+                    device.setMaxWidth(dp(116));
+                    device.setEllipsize(TextUtils.TruncateAt.END);
+                    device.setContentDescription(description);
+                    device.setMinimumHeight(dp(36));
+                    device.setPadding(dp(8), dp(4), dp(8), dp(4));
+                    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-2, -2);
+                    dlp.setMarginEnd(dp(2));
+                    header.addView(device, dlp);
+                } else {
+                    headerCompactButton(header, "devices", remote ? ACCENT : INK, description, remoteScreens::showDevicePicker);
+                }
+            }
+            if (!pure) {
+                headerCompactButton(header, "settings", INK, "设置", () -> open(Page.SETTINGS));
             }
         }
-        if (page == Page.LOCAL && !detail && !remoteScreens.remoteMode() && !MediaServerClient.isActive(this)) {
-            headerButton(header, "plus", INK, "导入本地音乐", localScreens::importMenu);
-            headerButton(header, "more", INK, "音乐库工具", localScreens::libraryTools);
-        }
-        if (page == Page.CLASSICAL && !classicalScreens.insideDetail() && !MediaServerClient.isActive(this)) {
-            headerButton(header, "plus", INK, "管理古典音乐目录", () -> importExport.chooseFolders(true));
-            headerButton(header, "refresh", INK, "更新古典曲库", () -> {
-                if (playback != null && playback.localLibrary.hasClassicalFolders()) {
-                    importExport.scanDirectories(playback.localLibrary.classicalFolders());
-                } else {
-                    importExport.pickFolder(true);
-                }
-            });
+        if (!detail && (page == Page.HOME || page == Page.SOURCES || page == Page.SETTINGS)) {
+            View hairline = new View(this);
+            hairline.setBackgroundColor(ListeningRoomColors.BORDER);
+            root.addView(hairline, new LinearLayout.LayoutParams(-1, 1));
         }
         if (!detail && !remoteScreens.remoteMode() && !pure && MediaServerClient.isActive(this)
                 && (page == Page.HOME || page == Page.LOCAL || page == Page.CLASSICAL
@@ -870,6 +1342,33 @@ public final class MainActivity extends UiKit {
             LinearLayout cloudStrip = MediaServerClient.globalCloudStrip(this);
             if (cloudStrip != null) root.addView(cloudStrip);
         }
+    }
+
+    private String headerSubBadge(boolean pure) {
+        if (remoteScreens.remoteMode()) return "";
+        boolean cloud = !pure && MediaServerClient.isActive(this);
+        if (page == Page.HOME) {
+            if (homeSource != SearchSource.LOCAL) return "";
+            return cloud ? "云端无损" : "本机无损";
+        }
+        if (page == Page.LOCAL) {
+            if (cloud && localTab == 2) return "";
+            LocalLibrary lib = activeLibrary();
+            int n = (lib != null && lib.isReady()) ? lib.popularSize() : 0;
+            if (n > 0) return String.format(java.util.Locale.US, "%,d 首", n);
+            return cloud ? "云端" : "本机";
+        }
+        if (page == Page.CLASSICAL) {
+            LocalLibrary lib = activeLibrary();
+            int n = (lib != null && lib.isReady()) ? lib.classicalSize() : 0;
+            if (n > 0) return String.format(java.util.Locale.US, "%,d 轨", n);
+            return "古典";
+        }
+        return "";
+    }
+
+    private void headerCompactButton(LinearLayout header, String icon, int color, String description, Runnable choose) {
+        header.addView(glyph(icon, color, 20, description, choose), new LinearLayout.LayoutParams(dp(42), dp(44)));
     }
 
     private void headerButton(LinearLayout header, String icon, int color, String description, Runnable choose) {
@@ -884,7 +1383,9 @@ public final class MainActivity extends UiKit {
                     ? (remoteLibGroup.isEmpty() ? remoteLibPlaylist : remoteLibGroupTitle)
                     : devices.targetName() + " 的音乐库";
                 return localSmart != null ? localSmart.title : localPlaylist != null ? localPlaylist
-                        : localGroup != null ? localGroup.label : "音乐库";
+                        : localGroup != null ? localGroup.label
+                        : (localTab == LibraryScreens.FOLDER_TAB && localFolder != null)
+                        ? LibraryInsights.folderName(localFolder) : localTab == 2 && !PureLocal.on(this) && MediaServerClient.isActive(this) ? "云端歌单" : "音乐库";
             case CLASSICAL: return classicalScreens.insideDetail()
                     ? classicalScreens.detailTitle(activeLibrary()) : "古典音乐馆";
             case SOURCES: return "音源";
@@ -915,11 +1416,13 @@ public final class MainActivity extends UiKit {
                 ? (remoteScreens.remoteMode() ? "搜索 " + devices.targetName() + " 的音乐"
                 : (cloudMode ? "搜索云端歌曲、专辑、流派或国家" : "搜索本地歌曲、专辑、流派或国家"))
                 : "搜索 " + searchSource.label + " 的歌曲、专辑或艺人";
-        LinearLayout box = searchField(hint, input, text -> input = text, () -> submitSearch(input), () -> {
+        LinearLayout box = searchField(hint, input, this::searchTextChanged, () -> submitSearch(input), () -> {
             input = "";
-            if (!term.isEmpty()) submitSearch("");
+            if (searchSource == SearchSource.LOCAL && !remoteScreens.remoteMode()) applyLocalSearch();
+            else if (!term.isEmpty()) submitSearch("");
         });
         EditText search = (EditText) box.getTag();
+        if (searchSource == SearchSource.LOCAL) search.setTag("local-search");
         bar.addView(box, new LinearLayout.LayoutParams(-1, -2));
         root.addView(bar);
         if (focusSearch) {
@@ -948,10 +1451,52 @@ public final class MainActivity extends UiKit {
         root.addView(scopes);
     }
 
+    // Keep the EditText attached while replacing only the local result list. Rebuilding
+    // the toolbar would dismiss the IME and lose the cursor on every keystroke.
+    private final Runnable delayedLocalSearch = this::applyLocalSearch;
+    String liveQuery;
+    private boolean invalidSearch;
+
+    void searchTextChanged(String text) {
+        input = text;
+        handler.removeCallbacks(delayedLocalSearch);
+        if (page != Page.SEARCH || searchSource != SearchSource.LOCAL || remoteScreens.remoteMode()) return;
+        if (localScreens.waitingForContent() && !text.trim().equals(term)) {
+            localScreens.cancelSearch();
+            invalidSearch = true;
+        }
+        handler.postDelayed(delayedLocalSearch, 220);
+    }
+
+    private void applyLocalSearch() {
+        handler.removeCallbacks(delayedLocalSearch);
+        if (!started || page != Page.SEARCH || searchSource != SearchSource.LOCAL || remoteScreens.remoteMode()) return;
+        String next = input.trim();
+        if (next.equals(term) && !invalidSearch) return;
+        invalidSearch = false;
+        liveQuery = next;
+        term = next;
+        refreshLocalResults();
+    }
+
+    void refreshLocalResults() {
+        if (page != Page.SEARCH || content == null || listScroll == null) return;
+        pendingScroll = -1;
+        markUpdates.clear();
+        clearRows();
+        listScroll.scrollTo(0, 0);
+        content.removeAllViews();
+        localScreens.localResults(term);
+        renderedKey = pageKey();
+    }
+
     static final String[] SEARCH_KINDS = {"歌曲", "专辑", "歌单", "艺人"};
 
     /** Runs a search with the same steps for every source, and remembers it. */
     void submitSearch(String query) {
+        handler.removeCallbacks(delayedLocalSearch);
+        liveQuery = null;
+        invalidSearch = false;
         input = query;
         term = query.trim();
         rememberSearch(term);
@@ -961,6 +1506,10 @@ public final class MainActivity extends UiKit {
 
     /** Song / album / playlist / artist tabs above results, the same for local and online search. */
     void searchKinds(int[] counts) {
+        searchKinds(counts, false);
+    }
+
+    void searchKinds(int[] counts, boolean replace) {
         String[] labels = SEARCH_KINDS.clone();
         if (counts != null) {
             for (int i = 0; i < labels.length; i++) if (counts[i] > 0) labels[i] += " " + counts[i];
@@ -972,7 +1521,10 @@ public final class MainActivity extends UiKit {
         });
         LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
         layout.bottomMargin = dp(8);
-        content.addView(kinds, layout);
+        if (replace) {
+            content.removeViewAt(0);
+            content.addView(kinds, 0, layout);
+        } else content.addView(kinds, layout);
     }
 
     static final String RECENT_SEARCHES = "recent_searches";
@@ -1137,40 +1689,11 @@ public final class MainActivity extends UiKit {
         Page[] pages = {Page.HOME, Page.LOCAL, Page.CLASSICAL, Page.SEARCH, pure ? Page.SETTINGS : Page.SOURCES};
         String[] labels = {"首页", "音乐库", "古典馆", "搜索", pure ? "设置" : "音源"};
         String[] icons = {"home", "library", "note", "search", pure ? "settings" : "sources"};
-        Page active = navigation.destination(page, pure);
+        Page active = activeDestination();
         for (int i = 0; i < pages.length; i++) {
             Page target = pages[i];
             boolean selected = target == active;
-            Button tab = action(labels[i], labels[i], () -> {
-                if (target == Page.SEARCH) {
-                    if (page == Page.LOCAL && navigation.hasParent(Page.SEARCH)) {
-                        goBack();
-                        return;
-                    }
-                    focusSearch = true;
-                    if (page == Page.SEARCH) render();
-                    else openSearch(pure ? SearchSource.LOCAL : homeSource);
-                    return;
-                }
-                if (target == Page.CLASSICAL) {
-                    classicalScreens.resetDetail();
-                    classicalScreens.filterQuery = "";
-                }
-                if (target == Page.LOCAL) {
-                    localPlaylist = null;
-                    localGroup = null;
-                    localSmart = null;
-                    localFolder = null;
-                    remoteLibQuery = "";
-                    remoteLibGroup = "";
-                    remoteLibGroupTitle = "";
-                    remoteLibPlaylist = "";
-                }
-                if (target == page) {
-                    navigation.clear();
-                    if ((target == Page.LOCAL || target == Page.CLASSICAL) && !pageKey().equals(renderedKey)) render();
-                } else open(target);
-            });
+            Button tab = action(labels[i], labels[i], () -> switchRootTab(target));
             int color = selected ? GOLD : MUTED;
             tab.setTextColor(color);
             tab.setTextSize(12);
@@ -1283,6 +1806,13 @@ public final class MainActivity extends UiKit {
         TextView heading = (TextView) info.getChildAt(0);
         TextView detail = (TextView) info.getChildAt(1);
         heading.setTextColor(playingNow ? ACCENT : INK);
+        // entry() omits the subtitle for untagged audio. Add it only for the active row.
+        if (detail == null) {
+            if (!playingNow) return;
+            detail = lines("", 12, MUTED, false, 2);
+            info.addView(detail);
+        }
+        detail.setVisibility(playingNow || !track.artist.isEmpty() ? View.VISIBLE : View.GONE);
         detail.setTextColor(playingNow ? ACCENT : MUTED);
         detail.setText(playingNow ? "正在播放" + (track.artist.isEmpty() ? "" : " · " + track.artist) : track.artist);
     }
@@ -1329,11 +1859,97 @@ public final class MainActivity extends UiKit {
         return true;
     }
 
+    void syncWindowInsets() {
+        if (root == null) return;
+        if (android.os.Build.VERSION.SDK_INT < 30 && !screensaver.isShowing()) {
+            lastSafeLeft = lastSafeTop = lastSafeRight = lastSafeBottom = 0;
+            applyRootSafePadding();
+        }
+        android.view.Window window = getWindow();
+        if (window != null && window.getDecorView() != null) {
+            window.getDecorView().requestApplyInsets();
+        }
+        root.requestApplyInsets();
+        root.removeCallbacks(reapplyRootPadding);
+        root.post(reapplyRootPadding);
+    }
+
+    private int[] desiredRootPadding() {
+        int rootLeft = 0;
+        int rootTop = 0;
+        int rootW = 0;
+        int rootH = 0;
+        int decorW = 0;
+        int decorH = 0;
+        android.view.Window window = getWindow();
+        View decor = window == null ? null : window.getDecorView();
+        if (root != null && decor != null && decor.getWidth() > 0 && decor.getHeight() > 0
+                && root.getWidth() > 0 && root.getHeight() > 0) {
+            int left = 0;
+            int top = 0;
+            View current = root;
+            boolean reachedDecor = false;
+            while (current != null && current != decor) {
+                left += current.getLeft();
+                top += current.getTop();
+                android.view.ViewParent parent = current.getParent();
+                if (parent == decor) {
+                    reachedDecor = true;
+                    break;
+                }
+                current = parent instanceof View ? (View) parent : null;
+            }
+            if (reachedDecor) {
+                rootLeft = left;
+                rootTop = top;
+                rootW = root.getWidth();
+                rootH = root.getHeight();
+                decorW = decor.getWidth();
+                decorH = decor.getHeight();
+            }
+        }
+        return WindowInsetMath.resolvePadding(
+                lastSafeLeft, lastSafeTop, lastSafeRight, lastSafeBottom,
+                rootLeft, rootTop, rootW, rootH, decorW, decorH);
+    }
+
+    private boolean rootPaddingOutOfSync() {
+        if (root == null) return false;
+        int[] pad = desiredRootPadding();
+        return root.getPaddingLeft() != pad[0] || root.getPaddingTop() != pad[1]
+                || root.getPaddingRight() != pad[2] || root.getPaddingBottom() != pad[3];
+    }
+
+    private void applyRootSafePadding() {
+        if (root == null) return;
+        int[] pad = desiredRootPadding();
+        if (root.getPaddingLeft() != pad[0] || root.getPaddingTop() != pad[1]
+                || root.getPaddingRight() != pad[2] || root.getPaddingBottom() != pad[3]) {
+            root.setPadding(pad[0], pad[1], pad[2], pad[3]);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
     void applySystemBarAppearance(boolean lightTheme) {
         android.view.Window window = getWindow();
         if (window == null) return;
-        window.setStatusBarColor(BG);
-        window.setNavigationBarColor(BG);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+            android.view.WindowManager.LayoutParams lp = window.getAttributes();
+            if (lp.layoutInDisplayCutoutMode
+                    != android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS) {
+                lp.layoutInDisplayCutoutMode =
+                        android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+                window.setAttributes(lp);
+            }
+            window.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+            window.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        } else {
+            window.setStatusBarColor(BG);
+            window.setNavigationBarColor(BG);
+        }
         View decor = window.getDecorView();
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController controller = window.getInsetsController();
@@ -1341,6 +1957,13 @@ public final class MainActivity extends UiKit {
                 int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                         | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
                 controller.setSystemBarsAppearance(lightTheme ? mask : 0, mask);
+                if (!screensaver.isShowing()) {
+                    int defaultBehavior = android.os.Build.VERSION.SDK_INT >= 31
+                            ? android.view.WindowInsetsController.BEHAVIOR_DEFAULT
+                            : android.view.WindowInsetsController.BEHAVIOR_SHOW_BARS_BY_SWIPE;
+                    controller.setSystemBarsBehavior(defaultBehavior);
+                    controller.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                }
             }
         } else {
             int flags = decor.getSystemUiVisibility();
@@ -1385,7 +2008,7 @@ public final class MainActivity extends UiKit {
             return;
         }
         if (result != RESULT_OK || data == null) return;
-        if (request == DOWNLOAD_DIRECTORY && data.getData() != null) {
+        if ((request == DOWNLOAD_DIRECTORY || request == CLASSICAL_DOWNLOAD_DIRECTORY) && data.getData() != null) {
             Uri directory = data.getData();
             try {
                 android.provider.DocumentsContract.getTreeDocumentId(directory);
@@ -1393,7 +2016,8 @@ public final class MainActivity extends UiKit {
                 if ((data.getFlags() & permission) != permission) throw new SecurityException();
                 getContentResolver().takePersistableUriPermission(directory, permission);
                 getSharedPreferences("tidal", MODE_PRIVATE).edit()
-                        .putString(MusicDownload.DIRECTORY, directory.toString()).apply();
+                        .putString(request == CLASSICAL_DOWNLOAD_DIRECTORY ? MusicDownload.CLASSICAL_DIRECTORY
+                                : MusicDownload.DIRECTORY, directory.toString()).apply();
                 render();
             } catch (SecurityException | IllegalArgumentException error) {
                 toast("无法保存此目录的写入权限，请重新选择");

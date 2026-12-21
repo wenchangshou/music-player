@@ -27,12 +27,45 @@ final class HomeScreens {
         this.ui = ui;
     }
 
+    // Keep only this Activity's current profile and a bounded number of cover references.
+    private final ServerProfiles.Profile owner = ServerProfiles.current();
+    private LocalLibrary rowLibrary;
+    private String rowAccount;
+    private final java.util.Map<String, Integer> rowOffsets = new java.util.HashMap<>();
+    private HomeCards readyRows, pendingRows;
+    private java.lang.ref.WeakReference<LinearLayout> rowsTarget;
+
+    private static final class HomeCards {
+        final LocalLibrary library;
+        final long revision;
+        final List<TidalClient.Track> recent;
+        List<LocalLibrary.LocalGroup> albums;
+        final List<LocalLibrary.LocalGroup> playlists = new ArrayList<>();
+
+        HomeCards(LocalLibrary library, List<TidalClient.Track> recent) {
+            this.library = library;
+            this.revision = library.revision();
+            this.recent = recent;
+        }
+
+        boolean matches(LocalLibrary source, List<TidalClient.Track> history) {
+            return library == source && revision == source.revision() && recent.equals(history);
+        }
+    }
+
     void home() {
         if (ui.remoteScreens.remoteMode()) {
             ui.remoteScreens.remoteHome();
             return;
         }
         LocalLibrary library = ui.activeLibrary();
+        String account = library != null && library == ui.playback.mediaServerLibrary ? MediaServerClient.username(ui) : "";
+        if (library != rowLibrary || !account.equals(rowAccount)) {
+            rowLibrary = library;
+            rowAccount = account;
+            readyRows = pendingRows = null;
+            rowOffsets.clear();
+        }
         List<TidalClient.Track> recent = new ArrayList<>();
         if (ui.playback != null) {
             for (TidalClient.Track t : ui.playback.history) {
@@ -41,7 +74,14 @@ final class HomeScreens {
         }
         searchLink(SearchSource.LOCAL);
         if (library == null || !library.isReady()) {
+            // History is already restored from this profile and can play while
+            // SQLite is loading the full catalogue in the background.
+            if (!recent.isEmpty()) trackShelf("最近播放", "播放全部",
+                    () -> ui.catalogueScreens.playList(recent, 0, false), recent);
             homeNote("正在读取音乐库…");
+            if (library != null && library == ui.playback.mediaServerLibrary) {
+                previewAlbums(library, ui.content, 0);
+            }
             return;
         }
         boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
@@ -51,30 +91,24 @@ final class HomeScreens {
                 sourceIntro("云端曲库", "已获 " + MediaServerClient.hostLabel(ui) + " 云端授权，点击同步加载全库无损专辑。",
                         ui.withIcon(ui.primary("立即同步", () -> MediaServerClient.syncWithUi(ui, true)), "refresh", BG));
             } else if (MediaServerClient.isCloudAuthorized(ui)) {
-                sourceIntro("添加音乐或切到云端", "可扫描本机目录，或点击右上角「📱 本机 / ☁️ 云端」一键切换云端无损串流。",
+                sourceIntro("添加音乐或切到云端", "可扫描本机目录，或在设置中一键切换云端无损串流。",
                         ui.withIcon(ui.primary("一键切到云端", () -> MediaServerClient.switchMode(ui, true)), "cloud", BG),
                         ui.withIcon(ui.secondary("扫描本机目录", ui.importExport::pickFolder), "folder", ACCENT));
             } else {
                 sourceIntro("添加本机音乐", "扫描本机音乐目录；登录已获云端授权的播放器账号后，将自动开启云端媒体。",
                         ui.withIcon(ui.primary("扫描本机目录", ui.importExport::pickFolder), "folder", BG));
             }
-        } else if (cloudMode) {
-            ui.content.addView(ui.toolbar(
-                    ui.withIcon(ui.secondary("古典音乐馆", () -> ui.classicalScreens.openClassicalSource()), "note", ListeningRoomColors.GOLD),
-                    ui.withIcon(ui.secondary("聆听统计", () -> ui.open(Page.STATS)), "spectrum", ACCENT)));
-        } else {
-            ui.content.addView(ui.toolbar(
-                    ui.withIcon(ui.secondary("古典音乐馆", () -> ui.classicalScreens.openClassicalSource()), "note", ListeningRoomColors.GOLD),
-                    ui.withIcon(ui.secondary("文件夹", () -> openLocalLibrary(LibraryScreens.FOLDER_TAB)), "folder", ACCENT),
-                    ui.withIcon(ui.secondary("聆听统计", () -> ui.open(Page.STATS)), "spectrum", ACCENT)));
         }
 
         trackShelf("最近播放", recent.isEmpty() ? null : "播放全部",
                 recent.isEmpty() ? null : () -> ui.catalogueScreens.playList(recent, 0, false), recent);
-        ui.forYou.homeShelves(library);
-        if (songs > 0) {
-            groupShelf("专辑", () -> openLocalLibrary(1), localAlbums(library, recent));
-            groupShelf("歌单", () -> openLocalLibrary(2), localPlaylists(library));
+        // Put the cached albums above late recommendations so their tap targets do not move.
+        if (songs > 0) showHomeCards(library, recent);
+        ui.forYou.homeShelves(library, account);
+        if (songs > 0 && !PureLocal.on(ui) && MediaServerClient.isCloudAuthorized(ui)) {
+            LinearLayout moodCard = ui.panel("✨ 心情 / 场景生成歌单", "输入此刻心情或生活场景，结合曲库与 AI 即刻编排专属可播歌单。");
+            moodCard.addView(ui.toolbar(
+                    ui.withIcon(ui.primary("输入心情生成歌单", () -> MoodPlaylistDialog.open(ui)), "sparkles", BG)));
         }
         if (!ui.neteaseScreens.hasPlayerAccount() && !PureLocal.on(ui)) {
             LinearLayout sync = ui.panel("跨设备播放", "登录播放器账号，可在电脑和手机之间同步登录、遥控播放。");
@@ -96,10 +130,10 @@ final class HomeScreens {
         search.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         search.setTextColor(MUTED);
         search.setTextSize(14);
-        search.setMinimumHeight(ui.dp(48));
+        search.setMinimumHeight(ui.dp(42));
         search.setCompoundDrawablePadding(ui.dp(10));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.bottomMargin = ui.dp(12);
+        params.bottomMargin = ui.dp(8);
         ui.content.addView(search, params);
     }
 
@@ -128,65 +162,106 @@ final class HomeScreens {
         ui.content.addView(card, params);
     }
 
-    List<LocalLibrary.LocalGroup> localAlbums(LocalLibrary library, List<TidalClient.Track> recent) {
-        java.util.Map<String, LocalLibrary.LocalGroup> grouped = new java.util.LinkedHashMap<>();
-        for (TidalClient.Track track : recent) rememberAlbum(grouped, track);
-        if (grouped.size() < 12) {
-            for (TidalClient.Track track : library.searchPopular("")) {
-                rememberAlbum(grouped, track);
-                if (grouped.size() >= 12) break;
+    private boolean currentHome(LocalLibrary library, LinearLayout page) {
+        return !ui.isDestroyed() && !ui.isFinishing() && ui.page == Page.HOME && ui.content == page
+                && owner.active() && !owner.media.leaving && ui.activeLibrary() == library;
+    }
+
+    // SQLite has checked these individual records but has not validated the complete
+    // catalogue. Display a small, non-interactive row until the usual ready event.
+    private void previewAlbums(LocalLibrary library, LinearLayout page, int attempt) {
+        if (!currentHome(library, page) || library.isReady()) return;
+        List<TidalClient.Track> preview = library.popularPreview();
+        if (preview.isEmpty()) {
+            if (attempt < 25) ui.handler.postDelayed(() -> previewAlbums(library, page, attempt + 1), 80);
+            return;
+        }
+        List<LocalLibrary.LocalGroup> albums = albums(java.util.Collections.emptyList(), preview, 4);
+        if (!library.isReady()) groupShelf(page, "专辑", null, albums, "home-album-preview", false);
+    }
+
+    private void showHomeCards(LocalLibrary library, List<TidalClient.Track> recent) {
+        LinearLayout target = ui.column();
+        ui.content.addView(target);
+        rowsTarget = new java.lang.ref.WeakReference<>(target);
+        if (readyRows != null && readyRows.matches(library, recent)) {
+            pendingRows = null;
+            drawHomeCards(target, readyRows);
+            return;
+        }
+        if (pendingRows != null && pendingRows.matches(library, recent)) return;
+        HomeCards rows = pendingRows = new HomeCards(library, recent);
+        ui.worker.execute(() -> {
+            if (!owner.active() || Thread.currentThread().isInterrupted()) return;
+            rows.albums = albums(recent, library.popularView(), 12);
+            for (String name : library.playlists()) {
+                if (rows.playlists.size() >= 12 || Thread.currentThread().isInterrupted()) break;
+                rows.playlists.add(library.playlistPreview(name));
             }
+            ui.handler.post(() -> {
+                if (ui.isDestroyed() || pendingRows != rows) return;
+                pendingRows = null;
+                if (rows.revision != library.revision()) return;
+                readyRows = rows;
+                LinearLayout current = rowsTarget.get();
+                if (current != null && currentHome(library, ui.content) && current.getParent() == ui.content)
+                    drawHomeCards(current, rows);
+            });
+        });
+    }
+
+    private void drawHomeCards(LinearLayout target, HomeCards rows) {
+        groupShelf(target, "专辑", () -> openLocalLibrary(1), rows.albums, "home-albums", true);
+        groupShelf(target, "歌单", () -> openLocalLibrary(2), rows.playlists, "home-playlists", true);
+    }
+
+    static List<LocalLibrary.LocalGroup> albums(List<TidalClient.Track> recent, List<TidalClient.Track> popular,
+                                                int limit) {
+        if (limit <= 0) return java.util.Collections.emptyList();
+        java.util.Map<String, LocalLibrary.LocalGroup> grouped = new java.util.LinkedHashMap<>();
+        for (TidalClient.Track track : recent) {
+            rememberAlbum(grouped, track);
+            if (grouped.size() >= limit) return new ArrayList<>(grouped.values());
+        }
+        for (TidalClient.Track track : popular) {
+            rememberAlbum(grouped, track);
+            if (grouped.size() >= limit) break;
         }
         return new ArrayList<>(grouped.values());
     }
 
-    static LocalLibrary.LocalGroup rememberAlbum(java.util.Map<String, LocalLibrary.LocalGroup> grouped,
-                                                         TidalClient.Track track) {
-        if (track == null || !(track.isLocal() || track.isWebdav() || track.isSmb())) return null;
+    private static void rememberAlbum(java.util.Map<String, LocalLibrary.LocalGroup> grouped, TidalClient.Track track) {
+        if (track == null || !(track.isLocal() || track.isWebdav() || track.isSmb())) return;
         LocalLibrary.LocalGroup candidate = LocalLibrary.groupFor(track, 1);
-        LocalLibrary.LocalGroup group = grouped.get(candidate.key);
-        if (group == null) {
-            if (grouped.size() >= 12) return null;
-            group = candidate;
-            grouped.put(group.key, group);
-        }
-        if (group.members.size() < 40) group.members.add(track);
-        return group;
+        if (grouped.containsKey(candidate.key)) return;
+        // Only the representative artwork is needed here. The detail page loads all members by key.
+        candidate.members.add(track);
+        grouped.put(candidate.key, candidate);
     }
 
-    List<LocalLibrary.LocalGroup> localPlaylists(LocalLibrary library) {
-        List<LocalLibrary.LocalGroup> groups = new ArrayList<>();
-        for (String name : library.playlists()) {
-            if (groups.size() >= 12) break;
-            List<TidalClient.Track> songs = library.search("", name);
-            LocalLibrary.LocalGroup group = new LocalLibrary.LocalGroup(name, name, songs.size() + " 首", 2);
-            group.members.addAll(songs);
-            groups.add(group);
-        }
-        return groups;
-    }
-
-    void groupShelf(String heading, Runnable openMore, List<LocalLibrary.LocalGroup> groups) {
-        if (groups.isEmpty()) return;
-        sectionLink(heading, openMore == null ? null : "全部", openMore);
-        LinearLayout row = shelfRow();
-        for (LocalLibrary.LocalGroup group : groups) {
+    TextView groupShelf(LinearLayout parent, String heading, Runnable openMore, List<LocalLibrary.LocalGroup> groups,
+                        String tag, boolean interactive) {
+        if (groups.isEmpty()) return null;
+        TextView label = sectionLink(parent, heading, openMore == null ? null : "全部", openMore);
+        shelfRow(parent, groups.size(), tag, (card, index) -> {
+            LocalLibrary.LocalGroup group = groups.get(index);
             ImageView cover = shelfCover();
             if (group.members.isEmpty()) ui.artwork.load(cover, "", 320, group.label);
             else ui.artwork.load(cover, group.members.get(0), 320);
-            String caption = group.detail.isEmpty() ? group.members.size() + " 首" : group.detail;
-            addShelfCard(row, cover, group.label, caption, () -> {
+            // Only playlistPreview provides a verified count. Never infer it from sampled members.
+            addShelfCard(card, cover, group.label, group.detail, !interactive ? null : () -> {
                 if (group.category == 2) {
+                    ui.pushCurrentForBack();
                     ui.localPlaylist = group.label;
                     ui.localGroup = null;
                     ui.localSmart = null;
-                    ui.localTab = 2;
                     ui.openLocalDetail();
                 } else {
                     ui.remoteScreens.openLocalGroup(group);
                 }
             });
-        }
+        });
+        return label;
     }
 
     void openLocalLibrary(int tab) {
@@ -249,9 +324,9 @@ final class HomeScreens {
     void loadPersonalHome(SearchSource source, NeteaseClient netease,
                                   android.content.SharedPreferences prefs) {
         TidalClient tidal = ui.remoteScreens.tidalApi();
-        List<?> key = source == SearchSource.TIDAL ? java.util.Arrays.asList(source, tidal)
-                : java.util.Arrays.asList(source, prefs.getString(NeteaseClient.SETTING, ""),
-                        prefs.getString(NeteaseClient.SESSION, ""), netease.lender());
+        List<?> key = source == SearchSource.TIDAL
+                ? java.util.Arrays.asList(source, tidal == null ? "" : tidal.catalogueAccount(ui.devices == null ? "" : ui.devices.target))
+                : java.util.Arrays.asList(source, netease.catalogueAccount(), netease.lender());
         long now = System.currentTimeMillis();
         boolean fresh = now - personalLoadedAt < HOME_FRESH_MS;
         if (key.equals(personalKey) && (fresh || personalLoading)) return;
@@ -434,7 +509,7 @@ final class HomeScreens {
     void tidalHome() {
         boolean signedIn = ui.remoteScreens.tidalApi() != null;
         android.content.SharedPreferences prefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        loadPersonalHome(SearchSource.TIDAL, new NeteaseClient(prefs), prefs);
+        loadPersonalHome(SearchSource.TIDAL, new NeteaseClient(ui), prefs);
 
         List<TidalClient.Track> recent = new ArrayList<>();
         if (ui.playback != null) {
@@ -506,12 +581,11 @@ final class HomeScreens {
     void shelf(String heading, String more, Runnable openMore, List<TidalClient.Collection> items) {
         if (items.isEmpty()) return;
         sectionLink(heading, more, openMore);
-        LinearLayout row = shelfRow();
-        for (int i = 0; i < Math.min(12, items.size()); i++) {
+        shelfRow(ui.content, Math.min(12, items.size()), null, (card, i) -> {
             TidalClient.Collection item = items.get(i);
             ImageView cover = shelfCover();
             ui.artwork.load(cover, item.cover, 320, item.title);
-            TextView caption = addShelfCard(row, cover, item.title, item.subtitle,
+            TextView caption = addShelfCard(card, cover, item.title, item.subtitle,
                     () -> ui.catalogueScreens.openCollection(item));
             ui.downloadScreens.mark(() -> {
                 int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.album(item) : 0;
@@ -519,71 +593,131 @@ final class HomeScreens {
                 caption.setTextColor(saved > 0 ? ACCENT : MUTED);
                 caption.setVisibility(saved > 0 || !item.subtitle.isEmpty() ? View.VISIBLE : View.GONE);
             });
-        }
+        });
     }
 
     /** Horizontally scrolling row of songs. */
     void trackShelf(String heading, String more, Runnable openMore, List<TidalClient.Track> tracks) {
         if (tracks.isEmpty()) return;
         sectionLink(heading, more, openMore);
-        LinearLayout row = shelfRow();
-        for (int i = 0; i < Math.min(20, tracks.size()); i++) {
-            int index = i;
+        String tag = "最近播放".equals(heading) && ui.homeSource == SearchSource.LOCAL ? "home-recent" : null;
+        shelfRow(ui.content, Math.min(20, tracks.size()), tag, (card, index) -> {
             TidalClient.Track track = tracks.get(index);
             ImageView cover = shelfCover();
             ui.artwork.load(cover, track, 320);
-            addShelfCard(row, cover, UiKit.displayTitle(track), track.artist,
+            addShelfCard(card, cover, UiKit.displayTitle(track), track.artist,
                     () -> ui.catalogueScreens.playTrackInList(tracks, index));
-        }
+        });
     }
 
-    private LinearLayout shelfRow() {
+    private interface CardBinder { void bind(LinearLayout card, int index); }
+
+    /** Reserve the entire fling range, but inflate covers and text only near the horizontal viewport. */
+    private void shelfRow(LinearLayout parent, int count, String tag, CardBinder binder) {
         HorizontalScrollView scroll = new HorizontalScrollView(ui);
+        scroll.setTag(tag);
         scroll.setHorizontalScrollBarEnabled(false);
         LinearLayout row = ui.row();
         row.setBaselineAligned(false);
         row.setGravity(Gravity.TOP);
+        int width = ui.dp(coverDp());
+        int gap = ui.dp(12);
+        int stride = width + gap;
+        for (int i = 0; i < count; i++) {
+            LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(width, -2);
+            if (i != 0) cell.setMarginStart(gap);
+            row.addView(ui.column(), cell);
+        }
         scroll.addView(row);
-        ui.content.addView(scroll);
-        return row;
+        parent.addView(scroll);
+        LinearLayout page = ui.content;
+        int screen = ui.dp(ui.getResources().getConfiguration().screenWidthDp);
+        Integer saved = tag == null ? null : rowOffsets.get(tag);
+        // The final viewport depends on window insets. Let HorizontalScrollView clamp on layout.
+        int start = saved == null ? 0 : Math.max(0, Math.min(saved, (count - 1) * stride));
+        int initial = HomeShelfWindow.initial(start, screen, stride, count, gap);
+        bindCards(row, binder, initial, screen, stride);
+        if (start > 0) scroll.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View view, int l, int t, int r, int b,
+                                                  int oldL, int oldT, int oldR, int oldB) {
+                view.removeOnLayoutChangeListener(this);
+                if (page == ui.content) {
+                    view.scrollTo(start, 0);
+                    rowOffsets.put(tag, view.getScrollX());
+                }
+            }
+        });
+        if (tag == null && count == HomeShelfWindow.end(0, screen, stride, count)) return;
+        boolean[] scheduled = { false };
+        scroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+            if (page != ui.content || !view.isAttachedToWindow()) return;
+            if (tag != null) rowOffsets.put(tag, Math.max(0, x));
+            if (scheduled[0]) return;
+            scheduled[0] = true;
+            // HorizontalScrollView also scrolls during draw. Do not attach children in that callback.
+            view.postOnAnimation(() -> {
+                scheduled[0] = false;
+                if (page == ui.content && view.isAttachedToWindow())
+                    bindCards(row, binder, view.getScrollX(), view.getWidth(), stride);
+            });
+        });
+    }
+
+    private static void bindCards(LinearLayout row, CardBinder binder, int x, int viewport, int stride) {
+        int end = HomeShelfWindow.end(x, viewport, stride, row.getChildCount());
+        for (int i = HomeShelfWindow.start(x, stride); i < end; i++) {
+            LinearLayout card = (LinearLayout) row.getChildAt(i);
+            if (card.getChildCount() == 0) binder.bind(card, i);
+        }
+    }
+
+    private int coverDp() {
+        int width = ui.getResources().getConfiguration().screenWidthDp;
+        return Math.max(104, Math.min(160, width / 3));
     }
 
     private ImageView shelfCover() {
-        int width = ui.getResources().getConfiguration().screenWidthDp;
-        return ui.art(Math.max(104, Math.min(160, width / 3)));
+        return ui.art(coverDp());
     }
 
-    private TextView addShelfCard(LinearLayout row, ImageView cover, String title, String detail, Runnable open) {
-        LinearLayout card = ui.column();
-        card.setOnClickListener(v -> open.run());
-        card.setFocusable(true);
+    private TextView addShelfCard(LinearLayout card, ImageView cover, String title, String detail, Runnable open) {
+        if (open != null) {
+            card.setOnClickListener(v -> open.run());
+            ui.longPressToInspect(card, "完整名称", () -> title, () -> detail);
+            card.setFocusable(true);
+        }
         card.addView(cover);
-        TextView name = ui.single(title, 14, INK, true);
+        TextView name = ui.lines(title, 13, INK, true, 2);
         name.setPadding(0, ui.dp(6), 0, 0);
         card.addView(name);
-        TextView caption = ui.single(detail, 12, MUTED, false);
+        TextView caption = ui.lines(detail, 11, MUTED, false, 2);
+        caption.setPadding(0, ui.dp(2), 0, 0);
         caption.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
         card.addView(caption);
         card.setContentDescription(detail.isEmpty() ? title : title + "，" + detail);
-        LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(cover.getLayoutParams().width, -2);
-        if (row.getChildCount() > 0) cell.setMarginStart(ui.dp(12));
-        row.addView(card, cell);
         return caption;
     }
 
     void sectionLink(String heading, String more, Runnable openMore) {
+        sectionLink(ui.content, heading, more, openMore);
+    }
+
+    private TextView sectionLink(LinearLayout parent, String heading, String more, Runnable openMore) {
+        TextView title = ui.sectionHeading(heading);
         if (more == null || openMore == null) {
-            ui.section(heading);
-            return;
+            title.setPadding(0, ui.dp(10), 0, ui.dp(6));
+            parent.addView(title);
+            return title;
         }
         LinearLayout line = ui.row();
         line.setGravity(Gravity.CENTER_VERTICAL);
         line.setPadding(0, ui.dp(10), 0, ui.dp(6));
-        line.addView(ui.sectionHeading(heading), new LinearLayout.LayoutParams(0, -2, 1));
+        line.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         Button open = ui.action(more, heading + "，" + more, openMore);
         open.setTextSize(13);
         open.setPadding(ui.dp(8), 0, 0, 0);
         line.addView(open);
-        ui.content.addView(line);
+        parent.addView(line);
+        return title;
     }
 }

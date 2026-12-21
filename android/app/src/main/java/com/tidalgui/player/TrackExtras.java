@@ -80,23 +80,37 @@ final class TrackExtras {
             ui.playback.enqueue(track, false);
             ui.toast(ui.remoteScreens.remoteMode() ? "已加入本机队列，本地歌曲只能在本机播放" : "已加入播放队列");
         });
-        opts.add("加入本地歌单");
+        LocalLibrary owner = track.isLocal() ? ui.playback.localLibrary : ui.playback.mediaServerLibrary;
+        opts.add(track.isLocal() ? "加入本地歌单" : "加入云端歌单");
         acts.add(() -> {
-            LocalLibrary activeLib = ui.activeLibrary();
+            if (!track.isLocal()) {
+                CloudPlaylists.choose(ui, java.util.Collections.singletonList(track));
+                return;
+            }
+            LocalLibrary activeLib = owner;
             List<String> names = activeLib.playlists();
             names.add("新建歌单…");
             ActionSheet.list(ui, "加入歌单", names.toArray(new String[0]), index -> {
                 if (ui.playback == null) return;
-                if (index == names.size() - 1) ui.localScreens.newLocalPlaylist(track);
+                if (index == names.size() - 1) {
+                    if (owner == ui.activeLibrary()) ui.localScreens.newLocalPlaylist(track);
+                    else ui.toast("请切换到对应曲库新建歌单");
+                }
                 else {
-                    ui.activeLibrary().add(names.get(index), track);
+                    owner.add(names.get(index), track);
                     ui.playback.libraryChanged();
                     ui.toast("已加入歌单");
                 }
             });
         });
         if (canCloudDownload) {
-            opts.add("下载到本机");
+            boolean saved = CloudOfflineCache.isCachedRecently(ui, track);
+            opts.add(saved ? "移除离线下载" : "离线下载");
+            acts.add(() -> {
+                if (saved) DownloadCenter.confirmRemove(ui, java.util.Collections.singletonList(track));
+                else CloudOfflineCache.cacheTracksAsync(ui, java.util.Collections.singletonList(track), track.title);
+            });
+            opts.add("导出原文件到下载目录");
             acts.add(() -> CloudOfflineCache.downloadTracksToLocalAsync(
                     ui, java.util.Collections.singletonList(track), track.title));
         }
@@ -107,13 +121,32 @@ final class TrackExtras {
             if (PureLocal.on(ui)) ui.toast("纯本地模式下不联网查找歌词");
             else downloadLyricsDialog(track);
         });
-        opts.add(remove);
-        acts.add(() -> {
-            ui.activeLibrary().remove(playlist, track.id);
-            if (playlist == null) ui.playback.fileDeleted(track.id);
-            else ui.playback.libraryChanged();
-            ui.toast("已从列表移除，文件仍保留");
-        });
+        if (track.isLocal() || playlist != null) {
+            opts.add(remove);
+            acts.add(() -> {
+                if (!track.isLocal()) {
+                    MediaServerClient.editPlaylist(ui, playlist, java.util.Collections.singletonList(track), true);
+                    return;
+                }
+                if (playlist == null) {
+                    MediaServerClient.confirmDeleteLocalItems(
+                            ui, owner, java.util.Collections.singletonList(track), false, track.title, ui::render);
+                    return;
+                }
+                owner.remove(playlist, track.id);
+                ui.playback.libraryChanged();
+                ui.toast("已从歌单移除");
+            });
+        }
+        boolean isCloudServerTrack = track.isWebdav()
+                && MediaServerClient.isMediaServerStreamUrl(ui, track.webdavUrl)
+                && track.id < 0
+                && MediaServerClient.isAdmin(ui);
+        if (isCloudServerTrack) {
+            opts.add("删除歌曲（云端曲库）");
+            acts.add(() -> MediaServerClient.confirmDeleteCloudItems(
+                    ui, java.util.Collections.singletonList(track), false, track.title, ui::render));
+        }
         ActionSheet.show(ui, track.title, opts.toArray(new String[0]), choice -> {
             if (ui.playback == null || choice < 0 || choice >= acts.size()) return;
             acts.get(choice).run();
@@ -122,9 +155,10 @@ final class TrackExtras {
 
     void downloadLyricsDialog(TidalClient.Track track) {
         if (ui.playback == null || track == null) return;
-        String defaultTitle = DownloadTasks.fileTitle(track.title);
-        if (defaultTitle.isEmpty()) defaultTitle = track.title == null ? "" : track.title.trim();
-        String defaultArtist = track.artist == null ? "" : track.artist.trim();
+        String baseTitle = track.origTitle();
+        String defaultTitle = DownloadTasks.fileTitle(baseTitle);
+        if (defaultTitle.isEmpty()) defaultTitle = baseTitle.trim();
+        String defaultArtist = track.origArtist().trim();
         showLyricsSearchDialog(track, defaultTitle, defaultArtist);
     }
 
@@ -134,7 +168,10 @@ final class TrackExtras {
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(ui.dp(20), ui.dp(10), ui.dp(20), ui.dp(4));
 
-        TextView hint = ui.text("已默认填充当前歌名与艺人，可直接搜索或修改歌名后重新匹配：", 12, ListeningRoomColors.MUTED, false);
+        boolean hasOrig = !track.rawOrigTitle().isEmpty() || !track.rawOrigArtist().isEmpty();
+        TextView hint = ui.text(hasOrig
+                ? "已默认填充原始歌名与艺人（不受译名影响），可直接搜索或修改后重新匹配："
+                : "已默认填充当前歌名与艺人，可直接搜索或修改歌名后重新匹配：", 12, ListeningRoomColors.MUTED, false);
         body.addView(hint);
 
         TextView lblTitle = ui.text("歌曲名", 12, ListeningRoomColors.GOLD, false);
@@ -393,7 +430,7 @@ final class TrackExtras {
         }
         if (ui.playback == null || ui.playback.current() == null) return;
         TidalClient.Track track = ui.playback.current();
-        TidalClient api = ui.playback.client;
+        TidalClient api = ui.playback.tidal();
         LocalLibrary library = ui.playback.localLibrary;
         if (track.needsTidal() && api == null && !PureLocal.on(ui)) return;
         NeteaseClient netease = ui.playback.netease();
@@ -586,7 +623,7 @@ final class TrackExtras {
         TidalClient.Track track = ui.playback.current();
         String key = lyricKey(track);
         if (lyricCache.containsKey(key)) return;
-        TidalClient api = ui.playback.client;
+        TidalClient api = ui.playback.tidal();
         LocalLibrary library = ui.playback.localLibrary;
         if (track.needsTidal() && api == null && !PureLocal.on(ui)) return;
         NeteaseClient netease = ui.playback.netease();

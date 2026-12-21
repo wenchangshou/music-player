@@ -64,6 +64,23 @@ final class ScreensaverVisualView extends View {
     private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Calendar calendar = Calendar.getInstance();
     private static final String[] CN_WEEKDAYS = {"", "星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"};
+    private static final float[] VU_TICK_DEGS = {-44f, -31f, -19f, -8f, 5f, 18f, 31f, 44f};
+    private static final String[] VU_TICK_LABELS = {"-20", "-10", "-7", "-5", "-3", "0", "+2", "+3"};
+
+    private final Typeface tfSansNormal = Typeface.create("sans-serif", Typeface.NORMAL);
+    private final Typeface tfSansBold = Typeface.create("sans-serif", Typeface.BOLD);
+    private final Typeface tfSansLightBold = Typeface.create("sans-serif-light", Typeface.BOLD);
+    private final Typeface tfSerifBold = Typeface.create("serif", Typeface.BOLD);
+
+    // Cached shaders rebuilt only when view dimensions or accent color change (zero per-frame GC).
+    private int cachedW = -1, cachedH = -1, cachedAccent = 0;
+    private RadialGradient cachedVinylGlow;
+    private SweepGradient cachedVinylSheen;
+    private LinearGradient cachedSpecMainGrad;
+    private LinearGradient cachedSpecMirrorGrad;
+    private RadialGradient cachedClockGlow;
+    private final RadialGradient[] cachedVuGlow = new RadialGradient[2];
+    private final float[] cachedVuKey = new float[8];
 
     private float density;
 
@@ -206,7 +223,66 @@ final class ScreensaverVisualView extends View {
 
     // ───────────── Mode 0: Dual Vintage Analog VU Meters ─────────────
 
+    private void ensureStaticShaders(int w, int h) {
+        if (w == cachedW && h == cachedH && accentColor == cachedAccent) return;
+        cachedW = w;
+        cachedH = h;
+        cachedAccent = accentColor;
+        cachedVuGlow[0] = null;
+        cachedVuGlow[1] = null;
+
+        float vcx = w * 0.47f, vcy = h * 0.50f;
+        float maxR = Math.min(w * 0.41f, h * 0.44f);
+        if (maxR >= dp(48)) {
+            cachedVinylGlow = new RadialGradient(vcx, vcy, maxR * 1.18f,
+                    new int[]{(0x48 << 24) | (accentColor & 0x00ffffff), 0x00000000},
+                    new float[]{0.55f, 1f}, Shader.TileMode.CLAMP);
+            cachedVinylSheen = new SweepGradient(vcx, vcy,
+                    new int[]{0x06ffffff, 0x22ffffff, 0x05ffffff, 0x04ffffff, 0x1effffff, 0x06ffffff},
+                    new float[]{0f, 0.14f, 0.30f, 0.50f, 0.64f, 1f});
+        } else {
+            cachedVinylGlow = null;
+            cachedVinylSheen = null;
+        }
+
+        float top = dp(16);
+        float horizon = h * 0.72f;
+        float mirrorH = Math.max(dp(18), (h - horizon - dp(26)) * 0.78f);
+        int barBottom = (0x88 << 24) | (accentColor & 0x00ffffff);
+        cachedSpecMainGrad = new LinearGradient(0f, top, 0f, horizon,
+                new int[]{0xfffcfaf5, accentColor, barBottom},
+                new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP);
+        cachedSpecMirrorGrad = new LinearGradient(0f, horizon, 0f, horizon + mirrorH,
+                new int[]{(0x42 << 24) | (accentColor & 0x00ffffff), 0x00000000},
+                null, Shader.TileMode.CLAMP);
+
+        float ccx = w / 2f, ccy = h * 0.48f;
+        float glowR = Math.max(1f, Math.min(w, h) * 0.56f);
+        cachedClockGlow = new RadialGradient(ccx, ccy, glowR,
+                new int[]{(0x36 << 24) | (accentColor & 0x00ffffff), 0x00000000},
+                new float[]{0.15f, 1f}, Shader.TileMode.CLAMP);
+    }
+
+    private RadialGradient vuGlowShader(int slot, float cx, float glowY, float radius) {
+        int base = slot * 4;
+        if (cachedVuGlow[slot] == null
+                || cachedVuKey[base] != cx
+                || cachedVuKey[base + 1] != glowY
+                || cachedVuKey[base + 2] != radius
+                || cachedVuKey[base + 3] != accentColor) {
+            int glowCenter = (0x38 << 24) | (accentColor & 0x00ffffff);
+            cachedVuGlow[slot] = new RadialGradient(cx, glowY, Math.max(1f, radius),
+                    new int[]{glowCenter, 0x26261d12, 0x5206080c}, new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP);
+            cachedVuKey[base] = cx;
+            cachedVuKey[base + 1] = glowY;
+            cachedVuKey[base + 2] = radius;
+            cachedVuKey[base + 3] = accentColor;
+        }
+        return cachedVuGlow[slot];
+    }
+
     private void drawDualVuMeters(Canvas canvas, int w, int h) {
+        ensureStaticShaders(w, h);
         float padH = dp(4);
         float padV = dp(8);
         float availW = w - padH * 2;
@@ -219,30 +295,27 @@ final class ScreensaverVisualView extends View {
             float cardW = (availW - gap) / 2f;
             float cardH = Math.min(availH, cardW * 0.72f);
             float top = padV + (availH - cardH) / 2f;
-            drawSingleVuMeter(canvas, padH, top, cardW, cardH, smoothVuL, "LEFT CH");
-            drawSingleVuMeter(canvas, padH + cardW + gap, top, cardW, cardH, smoothVuR, "RIGHT CH");
+            drawSingleVuMeter(canvas, 0, padH, top, cardW, cardH, smoothVuL, "LEFT CH");
+            drawSingleVuMeter(canvas, 1, padH + cardW + gap, top, cardW, cardH, smoothVuR, "RIGHT CH");
         } else {
             float gap = dp(12);
             float cardH = Math.min((availH - gap) / 2f, availW * 0.56f);
             float totalH = cardH * 2 + gap;
             float top = padV + (availH - totalH) / 2f;
-            drawSingleVuMeter(canvas, padH, top, availW, cardH, smoothVuL, "LEFT CH");
-            drawSingleVuMeter(canvas, padH, top + cardH + gap, availW, cardH, smoothVuR, "RIGHT CH");
+            drawSingleVuMeter(canvas, 0, padH, top, availW, cardH, smoothVuL, "LEFT CH");
+            drawSingleVuMeter(canvas, 1, padH, top + cardH + gap, availW, cardH, smoothVuR, "RIGHT CH");
         }
     }
 
-    private void drawSingleVuMeter(Canvas canvas, float left, float top, float width, float height,
+    private void drawSingleVuMeter(Canvas canvas, int slot, float left, float top, float width, float height,
             float level, String channelLabel) {
         float corner = dp(18);
         rect.set(left, top, left + width, top + height);
 
-        // Warm backlit dark glass window
-        int glowCenter = (0x38 << 24) | (accentColor & 0x00ffffff);
-        int glowEdge = 0x5206080c;
+        // Warm backlit dark glass window (cached shader)
         float cx = left + width / 2f;
         float glowY = top + height * 0.88f;
-        fillPaint.setShader(new RadialGradient(cx, glowY, Math.max(width, height) * 0.72f,
-                new int[]{glowCenter, 0x26261d12, glowEdge}, new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP));
+        fillPaint.setShader(vuGlowShader(slot, cx, glowY, Math.max(width, height) * 0.72f));
         canvas.drawRoundRect(rect, corner, corner, fillPaint);
         fillPaint.setShader(null);
 
@@ -273,12 +346,10 @@ final class ScreensaverVisualView extends View {
         canvas.drawArc(arcRect, -90f + 18f, VU_MAX_DEG - 18f, false, strokePaint);
 
         // Calibrated ticks & dB markings
-        float[] tickDegs = {-44f, -31f, -19f, -8f, 5f, 18f, 31f, 44f};
-        String[] tickLabels = {"-20", "-10", "-7", "-5", "-3", "0", "+2", "+3"};
-        textPaint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        textPaint.setTypeface(tfSansBold);
         textPaint.setTextSize(dp(9.5f));
-        for (int i = 0; i < tickDegs.length; i++) {
-            float deg = tickDegs[i];
+        for (int i = 0; i < VU_TICK_DEGS.length; i++) {
+            float deg = VU_TICK_DEGS[i];
             boolean red = deg > 18f;
             double rad = Math.toRadians(deg - 90f);
             float cos = (float) Math.cos(rad);
@@ -292,7 +363,7 @@ final class ScreensaverVisualView extends View {
 
             float labelR = scaleR + dp(13);
             textPaint.setColor(red ? 0xfff06464 : 0xaceef2f7);
-            canvas.drawText(tickLabels[i], pivotX + cos * labelR, pivotY + sin * labelR + dp(3), textPaint);
+            canvas.drawText(VU_TICK_LABELS[i], pivotX + cos * labelR, pivotY + sin * labelR + dp(3), textPaint);
         }
 
         // Minor intermediate ticks
@@ -307,12 +378,12 @@ final class ScreensaverVisualView extends View {
         }
 
         // Watermark & Channel Label
-        textPaint.setTypeface(Typeface.create("serif", Typeface.BOLD));
+        textPaint.setTypeface(tfSerifBold);
         textPaint.setTextSize(dp(15));
         textPaint.setColor((0xa0 << 24) | (accentColor & 0x00ffffff));
         canvas.drawText("VU", cx, top + height * 0.62f, textPaint);
 
-        textPaint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        textPaint.setTypeface(tfSansBold);
         textPaint.setTextSize(dp(9.5f));
         textPaint.setColor(0x88dce4f0);
         textPaint.setTextAlign(Paint.Align.LEFT);
@@ -355,15 +426,14 @@ final class ScreensaverVisualView extends View {
     // ───────────── Mode 1: Spinning Hi-Fi Vinyl Record ─────────────
 
     private void drawVinyl(Canvas canvas, int w, int h) {
+        ensureStaticShaders(w, h);
         float cx = w * 0.47f;
         float cy = h * 0.50f;
         float maxR = Math.min(w * 0.41f, h * 0.44f);
         if (maxR < dp(48)) return;
 
-        // Soft ambient glow behind the vinyl disc
-        fillPaint.setShader(new RadialGradient(cx, cy, maxR * 1.18f,
-                new int[]{(0x48 << 24) | (accentColor & 0x00ffffff), 0x00000000},
-                new float[]{0.55f, 1f}, Shader.TileMode.CLAMP));
+        // Soft ambient glow behind the vinyl disc (cached shader)
+        fillPaint.setShader(cachedVinylGlow);
         canvas.drawCircle(cx, cy, maxR * 1.18f, fillPaint);
         fillPaint.setShader(null);
 
@@ -375,10 +445,8 @@ final class ScreensaverVisualView extends View {
         fillPaint.setColor(0xff0d0f13);
         canvas.drawCircle(cx, cy, maxR, fillPaint);
 
-        // Anisotropic vinyl sheen (fixed light reflection across the spinning grooves)
-        fillPaint.setShader(new SweepGradient(cx, cy,
-                new int[]{0x06ffffff, 0x22ffffff, 0x05ffffff, 0x04ffffff, 0x1effffff, 0x06ffffff},
-                new float[]{0f, 0.14f, 0.30f, 0.50f, 0.64f, 1f}));
+        // Anisotropic vinyl sheen (cached shader)
+        fillPaint.setShader(cachedVinylSheen);
         canvas.drawCircle(cx, cy, maxR * 0.985f, fillPaint);
         fillPaint.setShader(null);
 
@@ -480,6 +548,7 @@ final class ScreensaverVisualView extends View {
     // ───────────── Mode 2: Luminous Ambient Hi-Fi Spectrum ─────────────
 
     private void drawSpectrum(Canvas canvas, int w, int h) {
+        ensureStaticShaders(w, h);
         float padH = dp(10);
         float top = dp(16);
         float horizon = h * 0.72f;
@@ -497,16 +566,8 @@ final class ScreensaverVisualView extends View {
         fillPaint.setColor(0x28ffffff);
         canvas.drawRect(padH, horizon, w - padH, horizon + dp(1), fillPaint);
 
-        // Primary luminous bar gradient
-        int barBottom = (0x88 << 24) | (accentColor & 0x00ffffff);
-        LinearGradient mainGrad = new LinearGradient(0f, top, 0f, horizon,
-                new int[]{0xfffcfaf5, accentColor, barBottom},
-                new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP);
-
-        // Soft mirror reflection gradient
-        LinearGradient mirrorGrad = new LinearGradient(0f, horizon, 0f, horizon + mirrorH,
-                new int[]{(0x42 << 24) | (accentColor & 0x00ffffff), 0x00000000},
-                null, Shader.TileMode.CLAMP);
+        LinearGradient mainGrad = cachedSpecMainGrad;
+        LinearGradient mirrorGrad = cachedSpecMirrorGrad;
 
         for (int i = 0; i < SPEC_BARS; i++) {
             float x = padH + i * (barW + gap);
@@ -536,6 +597,7 @@ final class ScreensaverVisualView extends View {
     // ───────────── Mode 3: Minimalist Hi-Fi Desktop Clock ─────────────
 
     private void drawDesktopClock(Canvas canvas, int w, int h) {
+        ensureStaticShaders(w, h);
         calendar.setTimeInMillis(System.currentTimeMillis());
         int hour = calendar.get(Calendar.HOUR_OF_DAY);
         int minute = calendar.get(Calendar.MINUTE);
@@ -548,18 +610,16 @@ final class ScreensaverVisualView extends View {
         float cx = w / 2f;
         float cy = h * 0.48f;
 
-        // Soft ambient glow halo behind the timepiece
+        // Soft ambient glow halo behind the timepiece (cached shader)
         float glowR = Math.min(w, h) * 0.56f;
-        fillPaint.setShader(new RadialGradient(cx, cy, glowR,
-                new int[]{(0x36 << 24) | (accentColor & 0x00ffffff), 0x00000000},
-                new float[]{0.15f, 1f}, Shader.TileMode.CLAMP));
+        fillPaint.setShader(cachedClockGlow);
         canvas.drawCircle(cx, cy, glowR, fillPaint);
         fillPaint.setShader(null);
 
         // Date + Chinese weekday above the clock
         String weekday = (dow >= 1 && dow < CN_WEEKDAYS.length) ? CN_WEEKDAYS[dow] : "";
         String dateLine = String.format(Locale.ROOT, "%d 月 %d 日  ·  %s", month, day, weekday);
-        textPaint.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        textPaint.setTypeface(tfSansNormal);
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setLetterSpacing(0.14f);
         textPaint.setTextSize(dp(13));
@@ -568,7 +628,7 @@ final class ScreensaverVisualView extends View {
 
         // Giant tabular digital clock (HH : mm) with softly pulsing luminous accent colon
         float digitSize = Math.min(w * 0.25f, Math.min(h * 0.36f, dp(96)));
-        textPaint.setTypeface(Typeface.create("sans-serif-light", Typeface.BOLD));
+        textPaint.setTypeface(tfSansLightBold);
         textPaint.setFontFeatureSettings("tnum");
         textPaint.setLetterSpacing(0.02f);
         textPaint.setTextSize(digitSize);
@@ -619,7 +679,7 @@ final class ScreensaverVisualView extends View {
 
         // Seconds readout & subtle live playback indicator
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        textPaint.setTypeface(tfSansBold);
         textPaint.setLetterSpacing(0.14f);
         textPaint.setTextSize(dp(11.5f));
         textPaint.setColor(playing ? ((0xd0 << 24) | (accentColor & 0x00ffffff)) : 0x7ae4eaf2);

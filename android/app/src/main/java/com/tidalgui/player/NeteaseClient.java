@@ -17,9 +17,9 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class NeteaseClient {
-    static final String DEFAULT_BASE = PlayerAccount.ORIGIN.isEmpty() ? "" : PlayerAccount.ORIGIN + "/netease";
-    static final String SESSION = "netease_session";
-    static final String SETTING = "netease_api_url";
+    static String defaultBase() { return ServerProfiles.origin().isEmpty() ? "" : ServerProfiles.origin() + "/netease"; }
+    static String sessionKey() { return ServerProfiles.key("netease_session"); }
+    static String settingKey() { return ServerProfiles.key("netease_api_url"); }
     static final String[] QUALITY_NAMES = {"无损", "极高", "标准", "Hi-Res"};
     /** 网易云's playback levels, best first, with their official names and what they deliver. */
     static final String[] PLAY_LEVELS = {"jymaster", "sky", "jyeffect", "hires", "lossless", "exhigh", "higher", "standard"};
@@ -40,9 +40,13 @@ final class NeteaseClient {
     private static final String[] LEVELS = {"lossless", "exhigh", "standard", "hires"};
     private static final long ID_BASE = 1L << 52;
     private static final String LIKED_PLAYLIST = "netease_liked_playlist";
+    private final android.content.Context appContext;
     private final android.content.SharedPreferences preferences;
     private final String base;
     private final String session;
+    private final boolean ownSignedIn;
+    private final boolean cloudShared;
+    private final String cloudAuth;
     /** Another device's login this client borrows for account requests; null for this device's own. */
     private final Lender lender;
     private final String lenderId;
@@ -52,8 +56,14 @@ final class NeteaseClient {
         String get(String path) throws Exception;
     }
 
+    NeteaseClient(android.content.Context context) {
+        this(context.getApplicationContext(),
+                context.getApplicationContext().getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE),
+                null, "");
+    }
+
     NeteaseClient(android.content.SharedPreferences settings) {
-        this(settings, null, "");
+        this(null, settings, null, "");
     }
 
     /**
@@ -61,15 +71,44 @@ final class NeteaseClient {
      * device {@code lenderId} and use its login; everything else is read anonymously from here.
      */
     NeteaseClient(android.content.SharedPreferences settings, Lender lender, String lenderId) {
-        preferences = settings;
-        String custom = settings.getString(SETTING, "");
-        base = custom.isEmpty() ? DEFAULT_BASE : custom;
-        this.lender = lender;
-        this.lenderId = lender == null ? "" : lenderId;
-        session = lender != null ? "borrowed:" + lenderId : usesDefaultBackend() ? settings.getString(SESSION, "") : "";
+        this(null, settings, lender, lenderId);
     }
 
-    boolean usesDefaultBackend() { return !DEFAULT_BASE.isEmpty() && DEFAULT_BASE.equals(base); }
+    private NeteaseClient(android.content.Context appCtx, android.content.SharedPreferences settings,
+                          Lender lender, String lenderId) {
+        appContext = appCtx;
+        preferences = settings;
+        String custom = settings.getString(settingKey(), "");
+        this.lender = lender;
+        this.lenderId = lender == null ? "" : lenderId;
+        String defaultBase = appCtx != null && MediaServerClient.isLoggedIn(appCtx)
+                ? MediaServerClient.origin(appCtx) + "/netease"
+                : defaultBase();
+        base = custom.isEmpty() ? defaultBase : custom;
+        boolean defaultBackend = custom.isEmpty() && !base.isEmpty();
+        String localSession = defaultBackend ? settings.getString(sessionKey(), "") : "";
+        ownSignedIn = lender == null && !localSession.isEmpty();
+        boolean canCloud = lender == null && defaultBackend && !ownSignedIn
+                && (appCtx != null ? MediaServerClient.isCloudNeteaseReady(appCtx)
+                : MediaServerClient.isCloudNeteaseReadyCached());
+        String auth = canCloud ? MediaServerClient.cloudAuthHeader(appCtx) : "";
+        cloudShared = canCloud && !auth.isEmpty();
+        cloudAuth = cloudShared ? auth : "";
+        if (lender != null) {
+            session = "borrowed:" + lenderId;
+        } else if (ownSignedIn) {
+            session = localSession;
+        } else if (cloudShared) {
+            String user = appCtx != null ? MediaServerClient.username(appCtx) : settings.getString(ServerProfiles.key("player_account"), "");
+            session = "cloud:" + base + ":" + user;
+        } else {
+            session = "";
+        }
+    }
+
+    boolean usesDefaultBackend() { return preferences.getString(settingKey(), "").isEmpty() && !base.isEmpty(); }
+    boolean ownSignedIn() { return ownSignedIn; }
+    boolean cloudShared() { return cloudShared; }
     boolean signedIn() { return !session.isEmpty(); }
     String catalogueAccount() { return base + "#" + PageCache.sessionTag(session); }
     /** The device whose login this client borrows; empty for this device's own. */
@@ -87,7 +126,7 @@ final class NeteaseClient {
     /** A lendable request made for another device with this device's login. */
     String lend(String path) throws Exception {
         if (!lendable(path)) throw new IOException("不允许的网易云请求");
-        if (lender != null || !signedIn()) throw new IOException("此设备尚未登录网易云");
+        if (lender != null || !ownSignedIn) throw new IOException("此设备尚未在本机登录网易云");
         return get(path).toString();
     }
 
@@ -124,8 +163,14 @@ final class NeteaseClient {
     private JSONObject get(String path) throws Exception {
         boolean authorized = path.startsWith("song/url/v1?") || path.startsWith("recommend/") || path.startsWith("user/")
                 || path.startsWith("playlist/track/all?");
-        JSONObject body = authorized && lender != null && lendable(path) ? new JSONObject(lender.get(path))
-                : request(path, "X-Netease-Session", authorized && lender == null ? session : "");
+        JSONObject body;
+        if (authorized && lender != null && lendable(path)) {
+            body = new JSONObject(lender.get(path));
+        } else if (authorized && cloudShared && !path.startsWith("login/")) {
+            body = request(path, "Authorization", cloudAuth);
+        } else {
+            body = request(path, "X-Netease-Session", authorized && ownSignedIn ? session : "");
+        }
         int code = body.optInt("code", 200);
         if (code != 200) throw new IOException("网易云接口错误 " + code);
         return body;
@@ -142,7 +187,7 @@ final class NeteaseClient {
             if (!value.isEmpty()) connection.setRequestProperty(header, value);
             int status = connection.getResponseCode();
             if (status == 503) throw new IOException("网易云服务暂不可用，请稍后重试");
-            if (status == 404 && DEFAULT_BASE.equals(base)) throw new IOException("默认后台尚未启用网易云");
+            if (status == 404 && defaultBase().equals(base)) throw new IOException("默认后台尚未启用网易云");
             if (status != 200) throw new IOException("网易云接口 HTTP " + status);
             try (InputStream input = connection.getInputStream()) {
                 return new JSONObject(TidalClient.readText(input, 8 * 1024 * 1024));
@@ -203,8 +248,26 @@ final class NeteaseClient {
     }
 
     List<TidalClient.Collection> artistAlbums(String id) throws Exception {
-        return collections(get("artist/album?limit=50&id=" + nativeId(Long.parseLong(id))).optJSONArray("hotAlbums"),
-                TidalClient.Collection.Kind.ALBUM);
+        long artistId = nativeId(Long.parseLong(id));
+        List<TidalClient.Collection> all = new ArrayList<>();
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (int offset = 0; offset < 5000 && !Thread.currentThread().isInterrupted(); ) {
+            JSONObject body = get("artist/album?limit=100&offset=" + offset + "&id=" + artistId);
+            JSONArray rows = body.optJSONArray("hotAlbums");
+            int len = rows == null ? 0 : rows.length();
+            int added = 0;
+            for (int i = 0; i < len; i++) {
+                TidalClient.Collection col = collection(rows.getJSONObject(i), TidalClient.Collection.Kind.ALBUM);
+                if (seen.add(col.id)) {
+                    all.add(col);
+                    added++;
+                }
+            }
+            boolean more = body.optBoolean("more");
+            if (len == 0 || added == 0 || (!more && len < 100)) break;
+            offset += len;
+        }
+        return AlbumEditions.collapse(all);
     }
 
     private static List<TidalClient.Track> tracks(JSONArray data) throws Exception {
@@ -322,7 +385,7 @@ final class NeteaseClient {
         for (int i = 0; i < data.length(); i++) {
             result.add(collection(data.getJSONObject(i), kind));
         }
-        return result;
+        return kind == TidalClient.Collection.Kind.ALBUM ? AlbumEditions.collapse(result) : result;
     }
 
     private static TidalClient.Collection collection(JSONObject item, TidalClient.Collection.Kind kind)
@@ -350,15 +413,23 @@ final class NeteaseClient {
         final String format;
         final String actualLevel;
         final int bitrate;
+        final Uri downloadFallbackUri;
+        final String fallbackAuth;
 
         Audio(Uri uri, JSONObject item) {
+            this(uri, item, null, null, null);
+        }
+
+        Audio(Uri uri, JSONObject item, Uri playFallbackUri, Uri downloadFallbackUri, String fallbackAuth) {
             format = item.isNull("type") ? "" : item.optString("type").toLowerCase(Locale.ROOT);
             actualLevel = item.isNull("level") ? "" : item.optString("level");
             bitrate = item.optInt("br");
             String quality = knownLevel(actualLevel) ? "网易云 · " + levelName(actualLevel) : "";
             String codec = item.isNull("encodeType") ? "" : item.optString("encodeType");
+            this.downloadFallbackUri = downloadFallbackUri;
+            this.fallbackAuth = fallbackAuth;
             stream = new TidalClient.Stream(uri, null, codec.isEmpty() ? format : codec, quality,
-                    item.optInt("bitDepth"), item.optInt("sr"), bitrate);
+                    item.optInt("bitDepth"), item.optInt("sr"), bitrate, playFallbackUri, fallbackAuth);
         }
     }
 
@@ -376,6 +447,12 @@ final class NeteaseClient {
             if (!item.isNull("freeTrialInfo")) throw new IOException("只提供试听片段，完整音频需要相应权限");
             Uri uri = httpsMedia(item.optString("url"));
             if (uri == null) break;
+            if (cloudShared) {
+                int qTier = MediaServerClient.qTierForNeteaseLevel(requested);
+                Uri playFallback = MediaServerClient.cloudOnlineStreamUri(appContext, trackId, qTier, false);
+                Uri dlFallback = MediaServerClient.cloudOnlineStreamUri(appContext, trackId, qTier, true);
+                return new Audio(uri, item, playFallback, dlFallback, cloudAuth);
+            }
             return new Audio(uri, item);
         }
         throw new DownloadTasks.QualityUnavailable("网易云曲目不可用，可能需要登录、会员或地区授权");

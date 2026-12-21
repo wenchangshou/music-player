@@ -153,15 +153,50 @@ final class LyricsFill {
      */
     List<Candidate> candidates(TidalClient.Track song, String customTitle, String customArtist) throws Exception {
         if (PureLocal.on()) throw new IOException("纯本地模式下不联网查找歌词");
-        String title = (customTitle != null && !customTitle.trim().isEmpty())
-                ? customTitle.trim() : DownloadTasks.fileTitle(song.title);
-        String artist = customArtist != null
-                ? customArtist.trim() : (song.artist == null ? "" : song.artist.trim());
+        String origTitle = song.rawOrigTitle();
+        String origArtist = song.rawOrigArtist();
+        String origAlbum = song.rawOrigAlbum();
+        String dispTitle = song.title == null ? "" : song.title.trim();
+        String dispFileTitle = DownloadTasks.fileTitle(dispTitle);
+        String dispArtist = song.artist == null ? "" : song.artist.trim();
+
+        String title;
+        if (customTitle != null && !customTitle.trim().isEmpty()) {
+            String ct = customTitle.trim();
+            // If caller auto-filled the translated display title, revert to the original untranslated title.
+            if (!origTitle.isEmpty() && (ct.equalsIgnoreCase(dispTitle) || ct.equalsIgnoreCase(dispFileTitle))) {
+                title = DownloadTasks.fileTitle(origTitle);
+            } else {
+                title = ct;
+            }
+        } else {
+            title = DownloadTasks.fileTitle(!origTitle.isEmpty() ? origTitle : dispTitle);
+        }
+
+        String artist;
+        if (customArtist != null) {
+            String ca = customArtist.trim();
+            if (!origArtist.isEmpty() && !ca.isEmpty() && ca.equalsIgnoreCase(dispArtist)) {
+                artist = origArtist;
+            } else {
+                artist = ca;
+            }
+        } else {
+            artist = !origArtist.isEmpty() ? origArtist : dispArtist;
+        }
         String query = (title + " " + artist).trim();
         if (query.isEmpty()) throw new IOException("请输入歌曲名或关键词");
         List<String> keys = new ArrayList<>();
         String key = DownloadTasks.nameKey(title, artist);
         if (key != null) keys.add(simplified(key));
+        if (!origTitle.isEmpty() || !origArtist.isEmpty()) {
+            String origKey = DownloadTasks.nameKey(
+                    DownloadTasks.fileTitle(!origTitle.isEmpty() ? origTitle : dispTitle),
+                    !origArtist.isEmpty() ? origArtist : dispArtist);
+            if (origKey != null && !keys.contains(simplified(origKey))) keys.add(simplified(origKey));
+            String dispKey = DownloadTasks.nameKey(dispFileTitle, dispArtist);
+            if (dispKey != null && !keys.contains(simplified(dispKey))) keys.add(simplified(dispKey));
+        }
         long length = DownloadTasks.length(song);
         List<Candidate> matching = new ArrayList<>();
         List<Candidate> others = new ArrayList<>();
@@ -183,23 +218,43 @@ final class LyricsFill {
             // TIDAL or LRCLIB may have had it.
         }
         if (chinese) addLrcLib(title, artist, keys, length, matching, others);
-        // Same album first: a studio recording before its live version when lengths are unknown.
-        String album = simplified(DownloadTasks.nameKey(song.album, "album"));
-        if (album != null) {
-            java.util.Collections.sort(matching, (left, right) -> Boolean.compare(
-                    !album.equals(simplified(DownloadTasks.nameKey(left.track.album, "album"))),
-                    !album.equals(simplified(DownloadTasks.nameKey(right.track.album, "album")))));
+        // Same album first (preferring original album name): a studio recording before its live version.
+        String albumOrig = !origAlbum.isEmpty() ? simplified(DownloadTasks.nameKey(origAlbum, "album")) : null;
+        String albumDisp = simplified(DownloadTasks.nameKey(song.album, "album"));
+        if (albumOrig != null || albumDisp != null) {
+            java.util.Collections.sort(matching, (left, right) -> {
+                String lAlb = simplified(DownloadTasks.nameKey(left.track.album, "album"));
+                String rAlb = simplified(DownloadTasks.nameKey(right.track.album, "album"));
+                boolean lMatch = (albumOrig != null && albumOrig.equals(lAlb)) || (albumDisp != null && albumDisp.equals(lAlb));
+                boolean rMatch = (albumOrig != null && albumOrig.equals(rAlb)) || (albumDisp != null && albumDisp.equals(rAlb));
+                return Boolean.compare(!lMatch, !rMatch);
+            });
         }
         matching.addAll(others);
         return matching;
     }
 
     private static final java.util.regex.Pattern HAN = java.util.regex.Pattern.compile("[\\u3400-\\u9fff]");
+    private static final java.util.regex.Pattern CLEAN_TITLE_SUFFIX = java.util.regex.Pattern.compile(
+            "(?i)\\s*(?:[(\\[（【][^)\\]）】]*(?:remaster|deluxe|anniversary|edition|version|explicit|clean|live|bonus|mono|stereo|feat\\.?|ft\\.?|重制|现场|版)[^)\\]）】]*[)\\]）】]|-\\s*(?:remaster(?:ed)?(?:\\s+\\d{4})?|live|album version|single version|explicit|mono|stereo).*)$");
+
+    private static String cleanTitleForLyrics(String title) {
+        if (title == null) return "";
+        return CLEAN_TITLE_SUFFIX.matcher(title.trim()).replaceAll("").trim();
+    }
 
     private static void addLrcLib(String title, String artist, List<String> keys, long length,
                                   List<Candidate> matching, List<Candidate> others) {
         try {
-            add(LrcLib.search(title, artist == null ? "" : artist), LrcLib.SOURCE, keys, length, matching, others);
+            String safeArtist = artist == null ? "" : artist;
+            List<TidalClient.Track> found = LrcLib.search(title, safeArtist);
+            if (found.isEmpty()) {
+                String cleaned = cleanTitleForLyrics(title);
+                if (!cleaned.isEmpty() && !cleaned.equalsIgnoreCase(title)) {
+                    found = LrcLib.search(cleaned, safeArtist);
+                }
+            }
+            add(found, LrcLib.SOURCE, keys, length, matching, others);
         } catch (Exception unavailable) {
             // The other sources may have it.
         }

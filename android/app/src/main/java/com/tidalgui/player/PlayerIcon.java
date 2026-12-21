@@ -41,9 +41,21 @@ final class PlayerIcon extends Drawable {
             case "sources":
                 canvas.drawCircle(12,12,2,paint); canvas.drawCircle(12,12,6,paint);
                 canvas.drawCircle(12,12,10,paint); break;
-            case "settings":
+            case "eq":
                 path(canvas,5,4,5,20); path(canvas,12,4,12,20); path(canvas,19,4,19,20);
-                path(canvas,2,9,8,9); path(canvas,9,15,15,15); path(canvas,16,8,22,8); break;
+                path(canvas,2.5f,9,7.5f,9); path(canvas,9.5f,15,14.5f,15); path(canvas,16.5f,8,21.5f,8); break;
+            case "settings":
+                canvas.drawCircle(12,12,3.2f,paint);
+                canvas.drawCircle(12,12,7.0f,paint);
+                for (int i = 0; i < 8; i++) {
+                    double a = i * Math.PI / 4.0;
+                    float x1 = (float) (12 + Math.cos(a) * 7.2);
+                    float y1 = (float) (12 + Math.sin(a) * 7.2);
+                    float x2 = (float) (12 + Math.cos(a) * 9.8);
+                    float y2 = (float) (12 + Math.sin(a) * 9.8);
+                    path(canvas, x1, y1, x2, y2);
+                }
+                break;
             case "queue":
                 path(canvas,4,6,20,6); path(canvas,4,12,20,12); path(canvas,4,18,14,18); break;
             case "down": path(canvas,5,9,12,16,19,9); break;
@@ -115,6 +127,9 @@ final class PlayerIcon extends Drawable {
                 canvas.drawRoundRect(new RectF(3.5f,4.5f,20.5f,19.5f),2.5f,2.5f,paint);
                 canvas.drawCircle(12,12,3.2f,paint);
                 canvas.drawCircle(12,12,0.9f,fill); break;
+            case "sparkles":
+                path(canvas,12,3.5f,13.9f,9.6f,20,11.5f,13.9f,13.4f,12,19.5f,10.1f,13.4f,4,11.5f,10.1f,9.6f,12,3.5f);
+                path(canvas,18.2f,4,18.2f,7); path(canvas,16.7f,5.5f,19.7f,5.5f); break;
             default: break;
         }
         canvas.restore();

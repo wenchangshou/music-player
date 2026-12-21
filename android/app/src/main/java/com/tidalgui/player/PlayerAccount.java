@@ -10,11 +10,10 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 final class PlayerAccount {
-    static final String ORIGIN = BuildConfig.TIDAL_RELAY_ORIGIN;
 
     static String requireOrigin() throws IOException {
-        if (ORIGIN.isEmpty()) throw new IOException("此安装包未配置中继地址");
-        return ORIGIN;
+        if (ServerProfiles.origin().isEmpty()) throw new IOException("此安装包未配置中继地址");
+        return ServerProfiles.origin();
     }
 
     static String deviceUid(android.content.Context context) {

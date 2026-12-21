@@ -144,10 +144,14 @@ final class AiNotes {
     }
 
     static String notesPrompt(TidalClient.Track track) {
-        String album = track.album.isEmpty() ? track.title : track.album;
+        String album = track.album.isEmpty()
+                ? TidalClient.Track.withOrigLabel(track.title, track.rawOrigTitle())
+                : TidalClient.Track.withOrigLabel(track.album, track.rawOrigAlbum());
+        String artist = TidalClient.Track.withOrigLabel(track.artist, track.rawOrigArtist());
+        String title = TidalClient.Track.withOrigLabel(track.title, track.rawOrigTitle());
         return "你是一位精通高保真音响工程、母带制作与唱片艺术的音乐鉴赏家。\n"
-                + "请为专辑《" + album + "》（艺人：" + (track.artist.isEmpty() ? "群星" : track.artist)
-                + "，当前在听：" + track.title + "）写一份唱片手札，分三部分：\n"
+                + "请为专辑《" + album + "》（艺人：" + (artist.isEmpty() ? "群星" : artist)
+                + "，当前在听：" + title + "）写一份唱片手札，分三部分：\n"
                 + "【唱片档案】时代与流派渊源、录音与母带制作看点\n"
                 + "【听音指南】声场、三频结像、动态与器乐分离度\n"
                 + "【亮点曲目】2-3 首值得细听的曲目与聆听要点\n"
@@ -233,9 +237,15 @@ final class AiNotes {
     /** Generates (blocking) and caches; call off the main thread. */
     static JSONObject insight(Context context, String artist, String album, List<String> titles)
             throws IOException, JSONException {
-        JSONObject data = parseInsight(chat(context, insightPrompt(artist, album, titles), 0.4, 900));
+        return insight(context, artist, album, artist, album, titles);
+    }
+
+    static JSONObject insight(Context context, String cacheArtist, String cacheAlbum,
+                              String promptArtist, String promptAlbum, List<String> titles)
+            throws IOException, JSONException {
+        JSONObject data = parseInsight(chat(context, insightPrompt(promptArtist, promptAlbum, titles), 0.4, 900));
         if (data == null) throw new IOException("AI 返回格式无效");
-        write(context, insightKey(artist, album), data.toString());
+        write(context, insightKey(cacheArtist, cacheAlbum), data.toString());
         return data;
     }
 }

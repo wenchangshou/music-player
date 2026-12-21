@@ -33,65 +33,128 @@ final class LibraryScreens {
 
     // ───────────── folders ─────────────
 
-    /** Each track's folder ("primary:Music/Album"), from its document id. */
+    /** Each track's folder ("primary:Music/Album" or "cloud:115音乐下载/Artist/Album"). */
     static Map<Long, String> folders(List<TidalClient.Track> tracks) {
         Map<Long, String> folders = new HashMap<>();
         for (TidalClient.Track track : tracks) {
-            if (track.localUri == null) continue;
-            try {
-                folders.put(track.id, LibraryInsights.parentOf(DocumentsContract.getDocumentId(track.localUri)));
-            } catch (RuntimeException notADocument) {
-                // Files picked one by one may not be documents of a scanned tree.
+            if (track.localUri != null) {
+                try {
+                    folders.put(track.id, LibraryInsights.parentOf(DocumentsContract.getDocumentId(track.localUri)));
+                } catch (RuntimeException notADocument) {
+                    // Files picked one by one may not be documents of a scanned tree.
+                }
+            } else if (track.payload != null) {
+                String cf = track.payload.optString("cloud_folder", "").trim();
+                if (!cf.isEmpty()) folders.put(track.id, cf);
             }
         }
         return folders;
     }
 
-    static List<String> roots(LocalLibrary library) {
-        List<String> roots = new ArrayList<>();
+    static String cloudRootOf(String folder) {
+        if (folder == null || !folder.startsWith("cloud:")) return "";
+        int slash = folder.indexOf('/');
+        return slash > 0 ? folder.substring(0, slash) : folder;
+    }
+
+    static List<String> roots(LocalLibrary library, List<TidalClient.Track> tracks, boolean cloudMode) {
+        java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+        if (cloudMode) {
+            List<String> cloudRoots = new ArrayList<>();
+            for (TidalClient.Track t : tracks) {
+                if (t.payload == null) continue;
+                String r = cloudRootOf(t.payload.optString("cloud_folder", "").trim());
+                if (!r.isEmpty() && set.add(r)) cloudRoots.add(r);
+            }
+            java.text.Collator collator = java.text.Collator.getInstance();
+            java.util.Collections.sort(cloudRoots, (a, b) -> collator.compare(
+                    LibraryInsights.folderName(a), LibraryInsights.folderName(b)));
+            return cloudRoots;
+        }
         for (Uri tree : library.standardFolders()) {
             try {
-                roots.add(DocumentsContract.getTreeDocumentId(tree));
+                set.add(DocumentsContract.getTreeDocumentId(tree));
             } catch (RuntimeException ignored) {}
         }
-        return roots;
+        return new ArrayList<>(set);
     }
 
     static final class FolderPage {
         final LibraryInsights.FolderView view;
         final String parent;
+        final List<TidalClient.Track> allRecursiveTracks;
 
-        FolderPage(LibraryInsights.FolderView view, String parent) {
+        FolderPage(LibraryInsights.FolderView view, String parent, List<TidalClient.Track> allRecursiveTracks) {
             this.view = view;
             this.parent = parent;
+            this.allRecursiveTracks = allRecursiveTracks;
         }
     }
 
-    static FolderPage prepareFolder(LocalLibrary library, String path) {
-        List<TidalClient.Track> tracks = library.searchPopular("");
-        List<String> roots = roots(library);
-        LibraryInsights.FolderView view = LibraryInsights.browse(tracks, folders(tracks), roots, path);
+    static FolderPage prepareFolder(LocalLibrary library, String path, boolean cloudMode) {
+        // In cloud mode include both standard and classical mounted folders so every cloud directory is browsable.
+        List<TidalClient.Track> tracks = cloudMode ? library.search("", null) : library.searchPopular("");
+        Map<Long, String> map = folders(tracks);
+        List<String> roots = roots(library, tracks, cloudMode);
+        LibraryInsights.FolderView view = LibraryInsights.browse(tracks, map, roots, path);
         LocalLibraryScreens.sortAlbum(view.tracks);
-        return new FolderPage(view, LibraryInsights.up(path, roots));
+        List<TidalClient.Track> recursive = new ArrayList<>();
+        if (path != null) {
+            for (TidalClient.Track t : tracks) {
+                String f = map.get(t.id);
+                if (f != null && LibraryInsights.within(f, path)) recursive.add(t);
+            }
+            LocalLibraryScreens.sortAlbum(recursive);
+        }
+        return new FolderPage(view, LibraryInsights.up(path, roots), recursive);
     }
 
     /** One level of the folder tree, subfolders first, then the songs in it. */
-    void folderTab(String path, FolderPage folderPage) {
+    void folderTab(String path, FolderPage folderPage, boolean cloudMode) {
         LibraryInsights.FolderView view = folderPage.view;
         if (path != null) {
             String up = folderPage.parent;
-            ui.content.addView(ui.toolbar(ui.withIcon(ui.secondary(
-                    up == null ? "全部文件夹" : "上一级 · " + LibraryInsights.folderName(up), () -> openFolder(up)),
-                    "back", ACCENT)));
-            ui.section(LibraryInsights.folderName(path));
+            List<android.widget.Button> barBtns = new ArrayList<>();
+            barBtns.add(ui.withIcon(ui.secondary(
+                    up == null ? "全部目录" : "上一级 · " + LibraryInsights.folderName(up), () -> { ui.backNavigation = true; openFolder(up); }),
+                    "back", ACCENT));
+            if (!folderPage.allRecursiveTracks.isEmpty()) {
+                barBtns.add(ui.withIcon(ui.primary("播放本目录",
+                        () -> ui.catalogueScreens.playList(folderPage.allRecursiveTracks, 0, false)),
+                        "play", ListeningRoomColors.BG));
+                barBtns.add(ui.withIcon(ui.secondary("随机",
+                        () -> ui.catalogueScreens.playList(folderPage.allRecursiveTracks, 0, true)),
+                        "shuffle", ACCENT));
+            }
+            ui.content.addView(ui.toolbar(barBtns.toArray(new android.widget.Button[0])));
+            String displayPath = path.startsWith("cloud:") ? path.substring("cloud:".length()) : LibraryInsights.folderName(path);
+            ui.section(displayPath + (folderPage.allRecursiveTracks.isEmpty() ? "" : " · " + folderPage.allRecursiveTracks.size() + " 首"));
         }
         if (view.folders.isEmpty() && view.tracks.isEmpty()) {
             if (path == null) {
-                ui.empty("还没有音乐文件夹", "选择音乐目录后，可按原有的文件夹层级浏览歌曲。");
-                ui.content.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder),
-                        "folder", ListeningRoomColors.BG)));
+                if (cloudMode) {
+                    ui.empty("云端目录索引待同步", "点击下方刷新同步最新云端目录结构，即可按文件夹逐级浏览播放。");
+                    ui.content.addView(ui.toolbar(ui.withIcon(ui.primary("刷新云端曲库",
+                            () -> MediaServerClient.syncWithUi(ui, true)),
+                            "refresh", ListeningRoomColors.BG)));
+                } else {
+                    ui.empty("还没有音乐文件夹", "选择音乐目录后，可按原有的文件夹层级浏览歌曲。");
+                    ui.content.addView(ui.toolbar(ui.withIcon(ui.primary("扫描文件夹", ui.importExport::pickFolder),
+                            "folder", ListeningRoomColors.BG)));
+                }
             } else {
                 ui.empty("这个文件夹里没有歌曲", "");
+            }
+            return;
+        }
+        if (view.folders.size() >= LibraryRows.THRESHOLD) {
+            ui.content.addView(new LibraryRows(ui, view.folders.size(), LibraryRows.Style.ENTRY, index -> {
+                LibraryInsights.Folder folder = view.folders.get(index);
+                return linkRow("folder", folder.sample, folder.name, folder.songs + " 首歌曲", () -> openFolder(folder.path));
+            }), new LinearLayout.LayoutParams(-1, -2));
+            if (!view.tracks.isEmpty()) {
+                ui.section("本文件夹的歌曲");
+                ui.catalogueScreens.showTracks(view.tracks, false);
             }
             return;
         }
@@ -112,6 +175,10 @@ final class LibraryScreens {
 
     /** Navigational rows take one tap or keyboard focus, including the trailing chevron. */
     private void libraryLink(String icon, TidalClient.Track coverTrack, String title, String detail, Runnable open) {
+        ui.content.addView(linkRow(icon, coverTrack, title, detail, open));
+    }
+
+    private LinearLayout linkRow(String icon, TidalClient.Track coverTrack, String title, String detail, Runnable open) {
         LinearLayout row = ui.entry(title, detail, "", open);
         ImageView symbol = (ImageView) row.getChildAt(0);
         if (coverTrack != null) {
@@ -127,7 +194,7 @@ final class LibraryScreens {
         row.addView(next, new LinearLayout.LayoutParams(ui.dp(32), ui.dp(32)));
         row.setFocusable(true);
         row.setContentDescription(title + "，" + detail);
-        ui.content.addView(row);
+        return row;
     }
 
     private void openFolder(String path) {
@@ -136,9 +203,13 @@ final class LibraryScreens {
     }
 
     /** Back from a folder: to its parent, or out of the folder tree. True when handled. */
-    boolean folderBack(LocalLibrary library) {
+    boolean folderBack(LocalLibrary library, boolean cloudMode) {
         if (ui.localTab != FOLDER_TAB || ui.localFolder == null) return false;
-        ui.localFolder = LibraryInsights.up(ui.localFolder, roots(library));
+        // The cloud root is the first component. Rebuilding it from every track
+        // on the UI thread made Back as expensive as opening the library.
+        List<String> roots = cloudMode ? java.util.Collections.singletonList(cloudRootOf(ui.localFolder))
+                : roots(library, java.util.Collections.emptyList(), false);
+        ui.localFolder = LibraryInsights.up(ui.localFolder, roots);
         ui.render();
         return true;
     }
@@ -150,6 +221,7 @@ final class LibraryScreens {
         ui.section("智能歌单");
         for (LibraryInsights.Smart kind : LibraryInsights.Smart.values()) {
             libraryLink("queue", null, kind.title, kind.about, () -> {
+                ui.pushCurrentForBack();
                 ui.localSmart = kind;
                 ui.render();
             });

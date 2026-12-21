@@ -49,6 +49,10 @@ final class LanRemote implements AutoCloseable {
                     return value.length;
                 }
             };
+
+    static void clearArtworkCache() {
+        ARTWORK_CACHE.evictAll();
+    }
     private final File artworkDir;
     private final SharedPreferences settings;
     private final String key;
@@ -101,12 +105,8 @@ final class LanRemote implements AutoCloseable {
         if (!settings.contains("code") || !settings.contains("key")) refreshCredentials(settings);
         code = settings.getString("code", "");
         key = settings.getString("key", "");
-        try (java.io.InputStream input = playback.getAssets().open("remote/index.html")) {
-            page = TidalClient.readText(input, 524288).getBytes(StandardCharsets.UTF_8);
-        }
-        try (java.io.InputStream input = playback.getAssets().open("remote/app.js")) {
-            script = TidalClient.readText(input, 524288).getBytes(StandardCharsets.UTF_8);
-        }
+        page = readBundledAsset("remote/index.html");
+        script = readBundledAsset("remote/app.js");
         server = new ServerSocket();
         try {
             server.setReuseAddress(true);
@@ -312,6 +312,16 @@ final class LanRemote implements AutoCloseable {
                 byte[] buffer = new byte[8192];
                 for (int count; (count = room.read(buffer)) != -1;) data.write(buffer, 0, count);
                 respondWithCache(connection, 200, "image/webp", data.toByteArray(), "public, max-age=86400", keepAlive && !hasBody);
+            }
+            return keepAlive && !hasBody;
+        }
+        if ("GET".equals(request[0]) && cleanPath.matches("/classical/portraits/[a-z_]{1,40}\\.(?:jpg|png)")) {
+            try {
+                byte[] portrait = readBundledAsset(cleanPath.substring(1));
+                String type = cleanPath.endsWith(".png") ? "image/png" : "image/jpeg";
+                respondWithCache(connection, 200, type, portrait, "public, max-age=86400", keepAlive && !hasBody);
+            } catch (java.io.FileNotFoundException e) {
+                respond(connection, 404, "text/plain", bytes("Not found"), keepAlive && !hasBody);
             }
             return keepAlive && !hasBody;
         }
@@ -590,7 +600,7 @@ final class LanRemote implements AutoCloseable {
         }
         if ("search".equals(operation)) {
             if (PureLocal.on()) throw new IOException("该设备处于纯本地模式，不使用网络");
-            TidalClient account = onMain(() -> playback.client);
+            TidalClient account = onMain(playback::tidal);
             if (account == null) throw new IOException("请先登录 TIDAL");
             String query = input.getString("query").trim();
             if (query.isEmpty() || query.length() > 160) throw new IOException("请输入 1–160 个字符");
@@ -782,6 +792,16 @@ final class LanRemote implements AutoCloseable {
             for (Socket socket : active) {
                 try { socket.close(); } catch (IOException ignored) {}
             }
+        }
+    }
+
+    // Only APK assets go through here. Keep HTTP input limits separate from bundle sizes.
+    private byte[] readBundledAsset(String name) throws IOException {
+        try (java.io.InputStream input = playback.getAssets().open(name)) {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
+            return output.toByteArray();
         }
     }
 }

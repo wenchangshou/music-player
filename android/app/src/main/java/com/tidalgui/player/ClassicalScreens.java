@@ -1,5 +1,6 @@
 package com.tidalgui.player;
 
+import android.app.AlertDialog;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
@@ -7,6 +8,12 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.EditText;
+import com.tidalgui.player.ClassicalFacets.Field;
+import com.tidalgui.player.ClassicalPerformerProfile.Recording;
+import java.util.EnumMap;
+import java.util.LinkedHashSet;
+import java.util.concurrent.Future;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -18,9 +25,12 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 import static com.tidalgui.player.ListeningRoomColors.ACCENT;
@@ -41,7 +51,7 @@ import static com.tidalgui.player.ListeningRoomColors.SURFACE;
  * <ul>
  *   <li>Concert Hall editorial masthead with tabular collection metrics and one-tap work playback;</li>
  *   <li>4D Classical Browsing: 作曲家 (2-column portrait gallery with Era filter) · 作品 (Catalogue badges & multi-edition filter) · 指挥/乐团 (Role filter) · 古典专辑;</li>
- *   <li>Multi-Version Comparison Studio (Roon Performances style) with quick A/B strip, duration range comparison, and foldable movement trees;</li>
+ *   <li>Multi-Version Comparison Studio (Roon Performances style) with paired movement playback, duration comparison and foldable movement lists;</li>
  *   <li>Work-level playback & work-level shuffle (never breaks multi-movement symphonies/concertos);</li>
  *   <li>AI Chinese Work & Recording Edition Guide;</li>
  *   <li>Unified Work Booklet renderer for Classical Albums and Multi-Disc Box Sets.</li>
@@ -50,7 +60,7 @@ import static com.tidalgui.player.ListeningRoomColors.SURFACE;
 @UnstableApi
 final class ClassicalScreens {
     static final int CLASSICAL_TAB = 8;
-    private static final String[] SUB_TABS = {"作曲家", "作品", "指挥/乐团", "古典专辑"};
+    private static final String[] SUB_TABS = {"作曲家", "作品", "演出者", "专辑"};
     private static final int WORK_FILTER_ALL = 0;
     private static final int WORK_FILTER_MULTI_EDITION = 1;
     private static final int WORK_FILTER_MULTI_MOVEMENT = 2;
@@ -60,7 +70,16 @@ final class ClassicalScreens {
     private static final Typeface SERIF_BOLD = Typeface.create(Typeface.SERIF, Typeface.BOLD);
 
     final MainActivity ui;
+    private final ClassicalGuideScreens guide;
+    private final ClassicalArtistScreens artists;
+    private ClassicalRelease.Index releases;
+    private Map<Field, Set<String>> filters = Collections.emptyMap();
+    private volatile FacetSource facetSource;
+    private Future<?> searchTask;
+    private int searchGeneration;
+    private String selectedEdition;
     int subTab = 0;
+    int profileTab;
     String composerKey;
     String performerKey;
     String workKey;
@@ -71,24 +90,37 @@ final class ClassicalScreens {
     private boolean workHiResOnly = false;
     private String composerFormFilter = "";
     private String performerRoleFilter = "";
+    private final Map<String, String> performerGroups = new HashMap<>();
+    private final Map<String, Long> performerEditions = new HashMap<>();
     private boolean composerMultiOnly = false;
-    private final Set<String> expandedEditions = new HashSet<>();
+    private String comparingWorkKey;
+    private String completeOnlyKey;
+    private final String[] comparisonKeys = new String[2];
+    private final Map<String, Boolean> expandedEditions = new HashMap<>();
 
-    private LocalLibrary cachedLibrary;
-    private long cachedRevision = -1;
-    private ClassicalMeta.Catalogue cachedCatalogue;
+    private volatile ClassicalPerformerProfile cachedPerformer;
     private volatile boolean buildingCatalogue;
     private final Set<String> aiInFlight = new HashSet<>();
     String filterQuery = "";
 
     ClassicalScreens(MainActivity ui) {
         this.ui = ui;
+        guide = new ClassicalGuideScreens(this);
+        artists = new ClassicalArtistScreens(ui);
+    }
+
+    void openComposer(String key, boolean fromCollection) {
+        composerKey = key;
+        performerKey = workKey = null;
+        composerMultiOnly = false;
+        composerFormFilter = "";
+        profileTab = fromCollection ? 2 : 0;
     }
 
     /** Opens the standalone Classical Source (Page.CLASSICAL), completely separate from Local Popular Library. */
     void openClassicalSource() {
         resetDetail();
-        filterQuery = "";
+        clearSearch();
         if (ui.page == Page.CLASSICAL) ui.render();
         else ui.open(Page.CLASSICAL);
     }
@@ -117,14 +149,22 @@ final class ClassicalScreens {
 
         ui.localScreens.pinLibraryTabs(SUB_TABS, subTab, chosen -> {
             subTab = chosen;
+            if (!filters.isEmpty()) guide.collection(subTab, true);
             ui.render();
         });
 
         boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
+        if (cloudMode && !hasSearch()) {
+            ui.content.addView(ui.toolbar(
+                    ui.secondary("云端歌单", () -> CloudPlaylists.open(ui)),
+                    ui.secondary("已下载", () -> new DownloadCenter(ui).savedLibrary(CloudMusicKind.CLASSICAL)),
+                    ui.secondary("下载管理", () -> MediaServerClient.showOfflineCacheManager(ui))));
+        }
         if (!cloudMode && ui.localBusy) {
             ui.content.addView(ui.text(ui.localScanProgress.isEmpty() ? "正在扫描音乐…" : ui.localScanProgress, 12, ACCENT, false));
         }
-        if (cat.classicalTracks.isEmpty()) {
+        boolean discover = guide.showSelector(subTab);
+        if (!discover && cat.classicalTracks.isEmpty()) {
             if (cloudMode) {
                 LinearLayout empty = ui.panel(MediaServerClient.isSyncing() ? "正在同步云端古典音乐馆…" : "云端古典音乐馆暂无曲目",
                         "正在后台自动同步云端古典曲库。");
@@ -134,42 +174,61 @@ final class ClassicalScreens {
                 }
             } else if (MediaServerClient.isCloudAuthorized(ui)) {
                 LinearLayout empty = ui.panel("古典音乐馆暂无曲目",
-                        "导入本机古典目录，或点击右上角「📱 本机」一键切到云端古典音乐馆。");
+                        "可导入本机目录，或切换到云端古典音乐馆。");
                 empty.addView(ui.toolbar(
                         ui.withIcon(ui.primary("导入古典目录", () -> ui.importExport.pickFolder(true)), "folder", BG),
-                        ui.secondary("一键切到云端", () -> MediaServerClient.switchMode(ui, true))));
+                        ui.secondary("切到云端", () -> MediaServerClient.switchMode(ui, true))));
             } else {
                 LinearLayout empty = ui.panel("古典音乐馆暂无曲目",
-                        "导入本机古典目录；登录已获云端授权的播放器账号后，将自动开启云端古典音乐馆。");
+                        "导入本机古典目录，或登录已获云端授权的播放器账号。");
                 empty.addView(ui.toolbar(
                         ui.withIcon(ui.primary("导入古典目录", () -> ui.importExport.pickFolder(true)), "folder", BG)));
             }
             return;
         }
 
-        // Compact Concert Hall Editorial Masthead
-        ui.content.addView(buildMasthead(cat, library, cloudMode));
+        if (!discover && !hasSearch()) {
+            addTransport(cat, null, cat.composers.size() + " 作曲家 · " + cat.works.size() + " 作品 · "
+                    + cat.albums.size() + " 专辑");
+        }
 
-        // Built-in Classical search filter
-        LinearLayout searchBox = ui.searchField("搜作曲家、作品编号或指挥…", filterQuery,
-                text -> {},
-                () -> {
-                    android.widget.EditText field = (android.widget.EditText) ui.content.findViewWithTag("classical_search_field");
-                    if (field != null) filterQuery = field.getText().toString().trim();
-                    ui.render();
-                },
-                () -> {
-                    filterQuery = "";
-                    ui.render();
-                });
-        ((android.widget.EditText) searchBox.getTag()).setTag("classical_search_field");
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-1, -2);
-        sLp.bottomMargin = ui.dp(8);
-        ui.content.addView(searchBox, sLp);
+        String hint = !discover ? "作曲家、作品编号、演出者" : subTab == 0 ? "作曲家、别名或国家" : "作品名、编号或作曲家";
+        LinearLayout searchBox = ui.searchField(hint, filterQuery, text -> {}, () -> {
+            EditText field = ui.content.findViewWithTag("classical_search_field");
+            if (field != null) filterQuery = field.getText().toString().trim();
+            ui.render();
+        }, () -> {
+            filterQuery = "";
+            ui.render();
+        });
+        EditText field = (EditText) searchBox.getTag();
+        field.setTag("classical_search_field");
+        LinearLayout bar = ui.row();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(searchBox, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!cat.classicalTracks.isEmpty()) {
+            Button picker = ui.pill(filters.isEmpty() ? "多维筛选" : "筛选 · " + filters.size(), !filters.isEmpty(),
+                    () -> openFilters(library, cat, field));
+            picker.setContentDescription("多维筛选");
+            LinearLayout.LayoutParams button = new LinearLayout.LayoutParams(-2, ui.dp(44));
+            button.leftMargin = ui.dp(6);
+            bar.addView(picker, button);
+        }
+        bar.setPadding(0, 0, 0, ui.dp(6));
+        ui.content.addView(bar);
 
-        String needle = filterQuery == null ? "" : filterQuery.trim().toLowerCase(Locale.ROOT);
-        if (!needle.isEmpty()) {
-            renderFilteredClassical(cat, needle);
+        if (pendingPicker != null && pickerLibrary == library) {
+            field.setText(pendingPicker);
+            bar.post(() -> {
+                if (bar.isAttachedToWindow() && pendingPicker != null) openFilters(library, cat, field);
+            });
+        }
+        if (discover) {
+            guide.show(cat, LocalLibrary.normalizeSearchText(filterQuery.trim()));
+            return;
+        }
+        if (hasSearch()) {
+            renderFilteredClassical(library, cat);
             return;
         }
 
@@ -264,41 +323,297 @@ final class ClassicalScreens {
         return cell;
     }
 
-    private void renderFilteredClassical(ClassicalMeta.Catalogue cat, String needle) {
-        List<ClassicalMeta.WorkEntry> works = new ArrayList<>();
-        for (ClassicalMeta.WorkEntry w : cat.works) {
-            String hay = (w.title + " " + w.composer + " "
-                    + (w.performances.isEmpty() ? "" : w.performances.get(0).performerLine)).toLowerCase(Locale.ROOT);
-            if (hay.contains(needle)) works.add(w);
+    // Keep immutable selections in the history. A new set is published only on Apply or chip removal.
+    static final class BrowseState {
+        final Map<Field, Set<String>> filters;
+        final String query, edition;
+        final int tab;
+        final boolean collection;
+
+        BrowseState(ClassicalScreens hall) {
+            query = hall.filterQuery;
+            filters = hall.filters;
+            edition = hall.selectedEdition;
+            tab = hall.subTab;
+            collection = hall.guide.inCollection(tab);
         }
-        List<ClassicalMeta.ComposerEntry> composers = new ArrayList<>();
-        for (ClassicalMeta.ComposerEntry c : cat.composers) {
-            if (c.name.toLowerCase(Locale.ROOT).contains(needle) || c.key.contains(needle)) composers.add(c);
+    }
+
+    BrowseState snapshot() { return new BrowseState(this); }
+
+    void restore(BrowseState state) {
+        subTab = state.tab;
+        guide.collection(subTab, state.collection);
+        filterQuery = state.query;
+        filters = state.filters;
+        selectedEdition = state.edition;
+    }
+
+    void clearSearch() {
+        pendingPicker = null;
+        pickerLibrary = null;
+        filterQuery = "";
+        filters = Collections.emptyMap();
+    }
+
+    boolean hasSearch() { return !filterQuery.isEmpty() || !filters.isEmpty(); }
+
+    void searchCollection(String query) {
+        clearSearch();
+        filterQuery = query;
+        guide.collection(subTab, true);
+    }
+
+    // Index only on the first search or filter request for a particular library revision.
+    private static final class FacetSource {
+        final LocalLibrary library;
+        final long revision;
+        final ClassicalMeta.Catalogue catalogue;
+        final ClassicalRelease.Index releases;
+        final ClassicalGuide.Index guide;
+        final ClassicalFacets.ArtistLookup artists;
+        private volatile ClassicalFacets ready;
+
+        FacetSource(LocalLibrary library, long revision, ClassicalMeta.Catalogue catalogue,
+                    ClassicalRelease.Index releases, ClassicalGuide.Index guide, ClassicalFacets.ArtistLookup artists) {
+            this.library = library;
+            this.revision = revision;
+            this.catalogue = catalogue;
+            this.releases = releases;
+            this.guide = guide;
+            this.artists = artists;
         }
-        List<ClassicalMeta.PerformerEntry> performers = new ArrayList<>();
-        for (ClassicalMeta.PerformerEntry p : cat.performers) {
-            if (p.name.toLowerCase(Locale.ROOT).contains(needle)) performers.add(p);
+
+        synchronized ClassicalFacets index() {
+            if (ready == null) ready = new ClassicalFacets(catalogue, releases, guide, artists);
+            return ready;
         }
-        if (composers.isEmpty() && works.isEmpty() && performers.isEmpty()) {
-            ui.empty("未找到匹配的古典曲目", "换个作曲家名、作品编号（如 BWV / Op.）或指挥名试试。");
+    }
+
+    // An incremental sync can redraw the page while the first index is being prepared.
+    // Retain the request on that page only, without retaining the previous EditText.
+    private String pendingPicker;
+    private LocalLibrary pickerLibrary;
+    private int pickerTab;
+    private java.lang.ref.WeakReference<android.app.Dialog> filterDialog = new java.lang.ref.WeakReference<>(null);
+
+    boolean waitingForContent() { return buildingCatalogue || searchTask != null; }
+
+    void cancelSearchTask() {
+        ++searchGeneration;
+        if (searchTask != null) searchTask.cancel(true);
+        searchTask = null;
+        if (ui.page != Page.CLASSICAL || insideDetail() || pickerTab != subTab || pickerLibrary != ui.activeLibrary()) {
+            pendingPicker = null;
+            pickerLibrary = null;
+        }
+    }
+
+    void close() {
+        cancelSearchTask();
+        android.app.Dialog open = filterDialog.get();
+        if (open != null) open.dismiss();
+    }
+
+    private void openFilters(LocalLibrary library, ClassicalMeta.Catalogue cat, EditText field) {
+        FacetSource source = facetSource;
+        if (source == null || source.catalogue != cat || source.ready == null) {
+            pendingPicker = field.getText().toString().trim();
+            pickerLibrary = library;
+            pickerTab = subTab;
+            if (source == null || source.catalogue != cat) {
+                ui.render();
+                return;
+            }
+            if (searchTask == null) loadMatches(library, cat, false);
             return;
         }
-        if (!composers.isEmpty()) {
-            ui.section("作曲家（" + composers.size() + "）");
-            renderComposerGrid(composers);
+        pendingPicker = null;
+        pickerLibrary = null;
+        android.app.Dialog open = filterDialog.get();
+        if (open != null && open.isShowing()) return;
+        String query = field.getText().toString().trim();
+        android.app.Dialog dialog = ClassicalFilterDialog.show(ui, source.ready, query, filters, choices -> {
+            if (ui.page != Page.CLASSICAL || ui.activeLibrary() != library || insideDetail()) return;
+            if (source.revision != library.revision()) ui.toast("曲库已更新，正在按最新馆藏重新筛选");
+            searchCollection(query);
+            filters = choices;
+            ui.render();
+        });
+        filterDialog = new java.lang.ref.WeakReference<>(dialog);
+    }
+
+    private void loadMatches(LocalLibrary library, ClassicalMeta.Catalogue cat, boolean renderResults) {
+        FacetSource source = facetSource;
+        if (source == null || source.catalogue != cat) {
+            ui.handler.post(() -> {
+                if (!ui.isDestroyed() && ui.page == Page.CLASSICAL) ui.render();
+            });
+            return;
         }
-        if (!performers.isEmpty()) {
-            ui.section("指挥与乐团（" + performers.size() + "）");
-            int cap = Math.min(performers.size(), 8);
-            for (int i = 0; i < cap; i++) {
-                ClassicalMeta.PerformerEntry p = performers.get(i);
-                ui.content.addView(performerCard(p));
+        LinearLayout destination = ui.content;
+        TextView loading = ui.text(source.ready == null ? "正在整理录音与演出信息…" : "正在筛选录音…", 13, MUTED, false);
+        loading.setPadding(0, ui.dp(10), 0, ui.dp(10));
+        destination.addView(loading, renderResults ? destination.getChildCount() : 0);
+        int generation = ++searchGeneration;
+        Map<Field, Set<String>> selected = filters;
+        String query = filterQuery;
+        searchTask = ui.worker.submit(() -> {
+            List<Recording> result;
+            try {
+                ClassicalFacets index = source.index();
+                result = renderResults ? index.find(query, selected) : Collections.emptyList();
+            } catch (java.util.concurrent.CancellationException ignored) {
+                return;
+            } catch (RuntimeException failure) {
+                android.util.Log.w("Classical", "Failed to prepare recording filters", failure);
+                result = null;
+            }
+            List<Recording> matches = result;
+            ui.handler.post(() -> {
+                if (generation != searchGeneration || ui.isDestroyed() || ui.isFinishing()) return;
+                searchTask = null;
+                if (ui.page != Page.CLASSICAL || ui.content != destination || ui.activeLibrary() != library
+                        || MediaServerClient.state().leaving) return;
+                destination.removeView(loading);
+                if (facetSource != source || catalogueIfCached(library) != cat) {
+                    ui.render();
+                    return;
+                }
+                if (matches == null) {
+                    pendingPicker = null;
+                    pickerLibrary = null;
+                    ui.toast("录音索引暂不可用，请重试");
+                    if (renderResults) destination.addView(ui.secondary("重新筛选", () -> ui.render()));
+                    return;
+                }
+                if (renderResults) showMatches(cat, matches);
+                if (pendingPicker != null) {
+                    EditText field = destination.findViewWithTag("classical_search_field");
+                    if (field != null) openFilters(library, cat, field);
+                }
+            });
+        });
+    }
+
+    private void renderFilteredClassical(LocalLibrary library, ClassicalMeta.Catalogue cat) {
+        LinearLayout line = ui.row();
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.addView(ui.action("清空", "清除筛选", () -> {
+            clearSearch();
+            ui.render();
+        }));
+        HorizontalScrollView scroll = new HorizontalScrollView(ui);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips = ui.row();
+        for (Map.Entry<Field, Set<String>> entry : filters.entrySet()) {
+            Field field = entry.getKey();
+            Set<String> values = entry.getValue();
+            String label = field.title + " · " + (values.size() == 1 ? values.iterator().next() : values.size() + " 项");
+            Button chip = ui.pill(label + "  ×", true, () -> {
+                Map<Field, Set<String>> reduced = new EnumMap<>(Field.class);
+                reduced.putAll(filters);
+                reduced.remove(field);
+                filters = reduced;
+                ui.render();
+            });
+            chip.setContentDescription("移除" + field.title + "筛选");
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, ui.dp(38));
+            params.rightMargin = ui.dp(6);
+            chips.addView(chip, params);
+        }
+        scroll.addView(chips);
+        line.addView(scroll, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!filters.isEmpty()) ui.content.addView(line);
+        loadMatches(library, cat, true);
+    }
+
+    private void addTransport(ClassicalMeta.Catalogue cat, List<Recording> matches, String counts) {
+        LinearLayout meta = ui.row();
+        meta.setGravity(Gravity.CENTER_VERTICAL);
+        meta.setPadding(0, 0, 0, ui.dp(4));
+        meta.addView(ui.single(counts, 12, MUTED, false), new LinearLayout.LayoutParams(0, -2, 1));
+        String scope = matches == null ? "馆藏作品" : "筛选录音";
+        meta.addView(ui.iconButton("play", "顺序播放" + scope, () -> playSelection(cat, matches, false)));
+        meta.addView(ui.iconButton("shuffle", "按作品随机播放" + scope, () -> playSelection(cat, matches, true)));
+        ui.content.addView(meta);
+    }
+
+    private void showMatches(ClassicalMeta.Catalogue cat, List<Recording> matches) {
+        if (matches.isEmpty()) {
+            ui.empty("未找到匹配的录音", "可移除部分条件，或尝试作曲家、演出者、作品编号（如 Op. 67）。");
+            return;
+        }
+        addTransport(cat, matches, matches.size() + " 个匹配录音");
+        Recording first = matches.get(0);
+        LinearLayout people = ui.row();
+        if (cat.composerByKey.containsKey(first.work.composerKey)) {
+            String name = ClassicalMeta.composerProfile(first.work.composerKey, first.work.composer).primaryName;
+            people.addView(ui.action(name + "  ›", "查看作曲家 " + name, () -> {
+                ui.pushCurrentForBack();
+                openComposer(first.work.composerKey, true);
+                ui.render();
+            }));
+        }
+        Set<String> seen = new LinkedHashSet<>();
+        for (int i = 0; i < Math.min(8, matches.size()) && seen.size() < 6; i++) {
+            for (ClassicalMeta.PerformerEntry credit : matches.get(i).performance.contributors) {
+                if (!seen.add(credit.key)) continue;
+                String name = artists.name(credit);
+                people.addView(ui.action(name + "  ›", "查看演出者 " + name, () -> openPerformer(credit)));
+                if (seen.size() == 6) break;
             }
         }
-        if (!works.isEmpty()) {
-            ui.section("作品（" + works.size() + "）");
-            renderWorksList(works, true);
+        if (people.getChildCount() > 0) {
+            HorizontalScrollView strip = new HorizontalScrollView(ui);
+            strip.setHorizontalScrollBarEnabled(false);
+            strip.addView(people);
+            ui.content.addView(strip);
         }
+        if (matches.size() >= LibraryRows.THRESHOLD) {
+            ui.content.addView(new LibraryRows(ui, matches.size(), LibraryRows.Style.ENTRY,
+                    i -> recordingRow(matches.get(i))), new LinearLayout.LayoutParams(-1, -2));
+        } else {
+            for (Recording match : matches) ui.content.addView(recordingRow(match));
+        }
+    }
+
+    private View recordingRow(Recording match) {
+        ClassicalMeta.WorkEntry work = match.work;
+        ClassicalMeta.PerformanceEntry take = match.performance;
+        String release = releases.summary(take);
+        String name = ClassicalMeta.composerProfile(work.composerKey, work.composer).primaryName;
+        List<String> info = new ArrayList<>();
+        if (!take.performerLine.isEmpty()) info.add(take.performerLine);
+        if (!release.isEmpty()) info.add(release);
+        if (take.rehearsal()) info.add("排练");
+        info.add(take.tracks.size() + " 轨");
+        if (!take.album.isEmpty() && !info.contains(take.album)) info.add(take.album);
+        String details = TextUtils.join(" · ", info);
+        LinearLayout row = ui.entry(name + " · " + work.title, details, "",
+                () -> openWork(guide.index.display(work), false, guide.index.selectionKey(take)));
+        row.setTag("recording:" + take.sample().id);
+        ui.artwork.load((ImageView) row.getChildAt(0), take.sample(), 160);
+        row.addView(ui.iconButton("play", "播放 " + work.title + " " + take.album,
+                () -> ui.catalogueScreens.playList(take.tracks, 0, false)));
+        return row;
+    }
+
+    private boolean matchesCredits(String text, String[] tokens, String[] normalized,
+                                   List<ClassicalMeta.PerformerEntry> credits) {
+        for (int i = 0; i < tokens.length; i++) {
+            if (text.contains(tokens[i])) continue;
+            boolean matched = false;
+            for (ClassicalMeta.PerformerEntry credit : credits) {
+                ClassicalArtist artist = artists.get(credit);
+                if (artist != null && artist.matchesToken(normalized[i])) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
     }
 
     boolean insideDetail() {
@@ -327,6 +642,8 @@ final class ClassicalScreens {
     }
 
     void resetDetail() {
+        profileTab = 0;
+        comparingWorkKey = null;
         workKey = null;
         composerKey = null;
         performerKey = null;
@@ -350,29 +667,35 @@ final class ClassicalScreens {
                 ClassicalMeta.ComposerProfile prof = ClassicalMeta.composerProfile(comp.key, comp.name);
                 return prof.primaryName.isEmpty() ? comp.name : prof.primaryName;
             }
-            return "作曲家";
+            String name = guide.composerName(composerKey);
+            return name.isEmpty() ? "作曲家" : name;
         }
         if (performerKey != null) {
             ClassicalMeta.PerformerEntry perf = cat.performerByKey.get(performerKey);
-            return perf != null ? perf.name : "指挥与乐团";
+            return perf != null ? artists.name(perf) : "演出者";
         }
         return "音乐库";
     }
 
     String stateKey() {
-        return subTab + ":" + eraFilter + ":" + workFilter + ":" + workFormFilter + ":" + workHiResOnly
+        return subTab + ":" + guide.stateKey() + ":" + filterQuery + ":" + eraFilter + ":" + workFilter + ":" + workFormFilter + ":" + workHiResOnly
                 + ":" + composerFormFilter + ":" + performerRoleFilter
-                + ":" + composerMultiOnly
+                + ":" + composerMultiOnly + ":" + filters
+                + (workKey == null || selectedEdition == null ? "" : ":" + selectedEdition)
                 + ":" + (composerKey == null ? "" : composerKey)
                 + ":" + (performerKey == null ? "" : performerKey)
-                + ":" + (workKey == null ? "" : workKey);
+                + (performerKey == null ? "" : workKey == null
+                        ? ":" + profileTab + ":" + performerGroups.get(performerKey + "\0" + profileTab)
+                        : ":" + performerEditions.get(performerKey + "\0" + workKey))
+                + ":" + (workKey == null ? "" : workKey)
+                + (workKey != null && workKey.equals(comparingWorkKey) ? ":compare" : "");
     }
 
-    synchronized ClassicalMeta.Catalogue catalogueIfCached(LocalLibrary library) {
-        if (library == null || !library.isReady()) return null;
-        long rev = library.revision();
-        if (cachedCatalogue != null && cachedLibrary == library && cachedRevision == rev) return cachedCatalogue;
-        return null;
+    ClassicalMeta.Catalogue catalogueIfCached(LocalLibrary library) {
+        // A tab change must not join an in-progress background catalogue build.
+        FacetSource source = facetSource;
+        return source != null && source.library == library && library.isReady() && source.revision == library.revision()
+                ? source.catalogue : null;
     }
 
     void triggerBuildCatalogueAsync(LocalLibrary library) {
@@ -384,19 +707,24 @@ final class ClassicalScreens {
             } finally {
                 buildingCatalogue = false;
                 ui.handler.post(() -> {
-                    if (!ui.isDestroyed()) ui.render();
+                    if (!ui.isDestroyed() && !ui.isFinishing() && ui.page == Page.CLASSICAL) ui.render();
                 });
             }
         });
     }
 
     synchronized ClassicalMeta.Catalogue catalogue(LocalLibrary library) {
+        ClassicalMeta.Catalogue cached = catalogueIfCached(library);
+        if (cached != null) return cached;
         long rev = library.revision();
-        if (cachedCatalogue != null && cachedLibrary == library && cachedRevision == rev) return cachedCatalogue;
-        cachedCatalogue = ClassicalMeta.buildCatalogueFromClassicalTracks(library.classicalTracks());
-        cachedLibrary = library;
-        cachedRevision = rev;
-        return cachedCatalogue;
+        ClassicalRelease.Directory directory = ClassicalRelease.directory(ui);
+        ClassicalMeta.Catalogue cat = ClassicalMeta.buildCatalogueFromClassicalTracks(library.classicalTracks(), directory);
+        cachedPerformer = null;
+        guide.bind(cat);
+        artists.bind(cat);
+        releases = new ClassicalRelease.Index(cat, directory);
+        facetSource = new FacetSource(library, rev, cat, releases, guide.index, artists.snapshot());
+        return cat;
     }
 
     /** Renders the top-level Classical Zone inside LocalLibraryScreens. */
@@ -452,11 +780,12 @@ final class ClassicalScreens {
                 ui.render();
                 return;
             }
-            renderWorkDetail(work);
+            renderWorkDetail(guide.index.display(work));
             return;
         }
         if (composerKey != null) {
             ClassicalMeta.ComposerEntry comp = cat.composerByKey.get(composerKey);
+            if (guide.showProfile(composerKey, comp)) return;
             if (comp == null) {
                 composerKey = null;
                 ui.render();
@@ -474,6 +803,19 @@ final class ClassicalScreens {
             }
             renderPerformerDetail(perf);
         }
+    }
+
+    private void playSelection(ClassicalMeta.Catalogue catalogue,
+                               List<ClassicalPerformerProfile.Recording> recordings, boolean shuffle) {
+        if (recordings == null) {
+            playAllWorks(catalogue.classicalTracks, shuffle);
+            return;
+        }
+        List<ClassicalPerformerProfile.Recording> ordered = new ArrayList<>(recordings);
+        if (shuffle) Collections.shuffle(ordered);
+        List<TidalClient.Track> tracks = new ArrayList<>();
+        for (ClassicalPerformerProfile.Recording recording : ordered) tracks.addAll(recording.performance.tracks);
+        ui.catalogueScreens.playList(tracks, 0, false);
     }
 
     private void playAllWorks(List<TidalClient.Track> tracks, boolean byWorkShuffle) {
@@ -574,7 +916,8 @@ final class ClassicalScreens {
         if (ListeningRoomColors.isLight()) card.setElevation(ui.dp(1));
 
         // Framed circular portrait medallion
-        FrameLayout medallion = framedPortrait(comp.sample(), 64, 240);
+        FrameLayout medallion = guide.portrait(comp.key, 64);
+        if (medallion == null) medallion = framedPortrait(comp.sample(), 64, 240);
         card.addView(medallion);
 
         // Primary master name (Serif bold)
@@ -585,13 +928,12 @@ final class ClassicalScreens {
         card.addView(primary);
 
         // Secondary Western name / lifespan
-        String subLine = !prof.secondaryName.isEmpty()
-                ? prof.secondaryName
-                : (!prof.years.isEmpty() ? prof.years : "经典馆藏");
-        TextView secondary = ui.single(subLine, 11, MUTED, false);
-        secondary.setGravity(Gravity.CENTER);
-        secondary.setPadding(0, ui.dp(1), 0, 0);
-        card.addView(secondary);
+        if (!prof.secondaryName.isEmpty()) {
+            TextView secondary = ui.single(prof.secondaryName, 11, MUTED, false);
+            secondary.setGravity(Gravity.CENTER);
+            secondary.setPadding(0, ui.dp(1), 0, 0);
+            card.addView(secondary);
+        }
 
         // Era + years micro-pill (when known)
         if (!prof.era.isEmpty()) {
@@ -610,9 +952,8 @@ final class ClassicalScreens {
         card.addView(stats);
 
         card.setOnClickListener(v -> {
-            composerKey = comp.key;
-            composerMultiOnly = false;
-            composerFormFilter = "";
+            ui.pushCurrentForBack();
+            openComposer(comp.key, true);
             ui.render();
         });
         return card;
@@ -624,7 +965,7 @@ final class ClassicalScreens {
         int multiCount = 0;
         List<TidalClient.Track> allTracks = new ArrayList<>();
         for (ClassicalMeta.WorkEntry w : comp.works) {
-            if (w.performances.size() > 1) multiCount++;
+            if (guide.index.display(w).performances.size() > 1) multiCount++;
             for (ClassicalMeta.PerformanceEntry p : w.performances) allTracks.addAll(p.tracks);
         }
 
@@ -639,11 +980,12 @@ final class ClassicalScreens {
 
         LinearLayout top = ui.row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(framedPortrait(comp.sample(), 74, 300));
+        FrameLayout portrait = guide.portrait(comp.key, 74);
+        top.addView(portrait == null ? framedPortrait(comp.sample(), 74, 300) : portrait);
 
         LinearLayout info = ui.column();
         info.setPadding(ui.dp(14), 0, 0, 0);
-        String eyebrowText = prof.eraAndYears().isEmpty() ? "COMPOSER · 作曲家" : prof.eraAndYears();
+        String eyebrowText = prof.eraAndYears().isEmpty() ? "作曲家" : prof.eraAndYears();
         TextView eyebrow = microBadge(eyebrowText, GOLD, SELECTED_SURFACE, ACCENT_BORDER);
         info.addView(eyebrow, new LinearLayout.LayoutParams(-2, -2));
 
@@ -658,24 +1000,10 @@ final class ClassicalScreens {
         top.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         hero.addView(top);
 
-        // 3-pillar stats strip
-        LinearLayout statBar = ui.row();
-        statBar.setGravity(Gravity.CENTER_VERTICAL);
-        statBar.setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8));
-        statBar.setBackground(ui.shapeWithStroke(ListeningRoomColors.isLight() ? BG : RAISED, BORDER, 1, 10));
-        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(-1, -2);
-        sbLp.topMargin = ui.dp(12);
-        statBar.setLayoutParams(sbLp);
-
-        statBar.addView(metricCell(String.valueOf(comp.works.size()), "馆藏作品", false, null),
-                new LinearLayout.LayoutParams(0, -2, 1));
-        statBar.addView(verticalHairline(20));
-        statBar.addView(metricCell(String.valueOf(multiCount), "多版本可比", multiCount > 0, null),
-                new LinearLayout.LayoutParams(0, -2, 1));
-        statBar.addView(verticalHairline(20));
-        statBar.addView(metricCell(String.valueOf(comp.trackCount), "乐章 / 曲目", false, null),
-                new LinearLayout.LayoutParams(0, -2, 1));
-        hero.addView(statBar);
+        TextView stats = ui.single(comp.works.size() + " 部作品 · " + comp.trackCount + " 轨", 12, MUTED, false);
+        stats.setFontFeatureSettings("tnum");
+        stats.setPadding(0, ui.dp(3), 0, 0);
+        info.addView(stats);
 
         // Integrated transport actions
         LinearLayout btns = ui.row();
@@ -697,6 +1025,7 @@ final class ClassicalScreens {
 
         ui.content.addView(hero);
 
+        if (multiCount == 0) composerMultiOnly = false;
         if (multiCount > 0) {
             List<String> labels = new ArrayList<>();
             List<String> vals = new ArrayList<>();
@@ -747,11 +1076,12 @@ final class ClassicalScreens {
 
         List<ClassicalMeta.WorkEntry> shown = new ArrayList<>();
         for (ClassicalMeta.WorkEntry w : comp.works) {
-            if (composerMultiOnly && w.performances.size() <= 1) continue;
+            if (composerMultiOnly && guide.index.display(w).performances.size() <= 1) continue;
             if (!composerFormFilter.isEmpty() && !composerFormFilter.equals(ClassicalMeta.classifyWorkForm(w.title))) continue;
             shown.add(w);
         }
-        renderWorksList(shown, false);
+        if (shown.isEmpty()) ui.empty("没有符合条件的作品", "试试其他体裁或切回全部作品。");
+        else renderWorksList(shown, false);
     }
 
     // ───────────── Sub-Tab 1: Works (Catalogue Badges & Roon Focus Filters) ─────────────
@@ -765,8 +1095,8 @@ final class ClassicalScreens {
             boolean matchesForm = workFormFilter.isEmpty() || workFormFilter.equals(ClassicalMeta.classifyWorkForm(w.title));
             boolean isHr = ClassicalMeta.isHiResWork(w);
             if (matchesForm) {
-                if (w.performances.size() > 1) multiEditionCount++;
-                if (!w.performances.isEmpty() && w.performances.get(0).tracks.size() > 1) multiMovementCount++;
+                if (guide.index.display(w).performances.size() > 1) multiEditionCount++;
+                if (w.hasMultipleMovements()) multiMovementCount++;
                 if (isHr) hiResCount++;
             }
             if (!workHiResOnly || isHr) {
@@ -836,9 +1166,8 @@ final class ClassicalScreens {
         for (ClassicalMeta.WorkEntry w : cat.works) {
             if (!workFormFilter.isEmpty() && !workFormFilter.equals(ClassicalMeta.classifyWorkForm(w.title))) continue;
             if (workHiResOnly && !ClassicalMeta.isHiResWork(w)) continue;
-            if (workFilter == WORK_FILTER_MULTI_EDITION && w.performances.size() <= 1) continue;
-            if (workFilter == WORK_FILTER_MULTI_MOVEMENT
-                    && (w.performances.isEmpty() || w.performances.get(0).tracks.size() <= 1)) continue;
+            if (workFilter == WORK_FILTER_MULTI_EDITION && guide.index.display(w).performances.size() <= 1) continue;
+            if (workFilter == WORK_FILTER_MULTI_MOVEMENT && !w.hasMultipleMovements()) continue;
             filtered.add(w);
         }
         if (filtered.isEmpty()) {
@@ -852,12 +1181,14 @@ final class ClassicalScreens {
         ui.catalogueScreens.showGrowing(works.size(), (from, to) -> {
             for (int i = from; i < to; i++) {
                 ClassicalMeta.WorkEntry work = works.get(i);
-                ui.content.addView(workRow(work, showComposer));
+                ui.content.addView(workRow(guide.index.display(work), showComposer));
             }
         });
     }
 
     private LinearLayout workRow(ClassicalMeta.WorkEntry work, boolean showComposer) {
+        ClassicalMeta.PerformanceEntry selected = selectedRecording(work);
+        ClassicalMeta.PerformanceEntry primary = selected == null ? work.performances.get(0) : selected;
         LinearLayout row = ui.row();
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(10));
@@ -871,7 +1202,7 @@ final class ClassicalScreens {
         ImageView cover = ui.art(54);
         cover.setBackground(ui.shapeWithStroke(RAISED, BORDER, 1, 10));
         cover.setClipToOutline(true);
-        if (work.sample() != null) ui.artwork.load(cover, work.sample(), 200);
+        if (primary.sample() != null) ui.artwork.load(cover, primary.sample(), 200);
         row.addView(cover);
 
         LinearLayout info = ui.column();
@@ -909,7 +1240,7 @@ final class ClassicalScreens {
         TextView title = ui.text(work.title, 14, INK, true);
         title.setTextSize(14.5f);
         title.setTypeface(SERIF_BOLD);
-        title.setMaxLines(2);
+        title.setMaxLines(3);
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setLineSpacing(ui.dp(1), 1.05f);
         if (hasComposer || !catCode.isEmpty()) title.setPadding(0, ui.dp(2), 0, 0);
@@ -920,17 +1251,17 @@ final class ClassicalScreens {
         subRow.setPadding(0, ui.dp(4), 0, 0);
 
         if (work.performances.size() > 1) {
-            TextView badge = microBadge(work.performances.size() + " 版对比", GOLD, SELECTED_SURFACE, GOLD);
+            TextView badge = microBadge(work.performances.size() + " 版对比", GOLD, SELECTED_SURFACE, ACCENT_BORDER);
+            badge.setContentDescription("对比录音 " + work.title);
+            badge.setOnClickListener(v -> openWork(work, true));
             LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(-2, -2);
             bLp.rightMargin = ui.dp(6);
             subRow.addView(badge, bLp);
         }
 
-        ClassicalMeta.PerformanceEntry primary = work.performances.get(0);
-        int movCount = primary.tracks.size();
-        StringBuilder meta = new StringBuilder();
-        meta.append(movCount > 1 ? (movCount + " 乐章") : "单乐章");
-        String durLabel = ClassicalMeta.durationRangeLabel(work.performances);
+        ClassicalCoverage check = guide.index.coverage.get(primary);
+        StringBuilder meta = new StringBuilder(check == null ? work.movementCountLabel() : check.label);
+        String durLabel = ClassicalMeta.durationRangeLabel(check == null ? work.performances : Collections.singletonList(primary));
         if (!durLabel.isEmpty()) meta.append(" · ").append(durLabel);
         if (work.performances.size() == 1 && !primary.performerLine.isEmpty()) {
             meta.append(" · ").append(primary.performerLine);
@@ -941,10 +1272,7 @@ final class ClassicalScreens {
         info.addView(subRow);
 
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
-        row.setOnClickListener(v -> {
-            workKey = work.key;
-            ui.render();
-        });
+        row.setOnClickListener(v -> openWork(work, false));
 
         // Sleek circular tonal quick-play button
         FrameLayout playBtn = new FrameLayout(ui);
@@ -955,11 +1283,10 @@ final class ClassicalScreens {
         FrameLayout.LayoutParams piLp = new FrameLayout.LayoutParams(ui.dp(14), ui.dp(14), Gravity.CENTER);
         piLp.leftMargin = ui.dp(1);
         playBtn.addView(playIcon, piLp);
-        playBtn.setContentDescription("播放整部作品 " + work.title);
+        playBtn.setContentDescription(ClassicalCoverage.action(check) + " " + work.title);
         playBtn.setOnClickListener(v -> {
-            List<TidalClient.Track> toPlay = work.primaryTracks();
-            ui.catalogueScreens.playList(toPlay, 0, false);
-            ui.toast("整曲连播 · " + work.title);
+            ui.catalogueScreens.playList(primary.tracks, 0, false);
+            ui.toast(ClassicalCoverage.action(check) + " · " + work.title);
         });
         row.addView(playBtn, new LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)));
         return row;
@@ -967,12 +1294,44 @@ final class ClassicalScreens {
 
     // ───────────── Work Detail & Multi-Recording Comparison Studio (Roon Core Experience) ─────────────
 
+    private ClassicalMeta.PerformanceEntry selectedRecording(ClassicalMeta.WorkEntry work) {
+        if (performerKey == null) {
+            if (selectedEdition != null && work.key.equals(workKey)) {
+                for (ClassicalMeta.PerformanceEntry take : work.performances) {
+                    if (selectedEdition.equals(guide.index.selectionKey(take))) return take;
+                }
+            }
+            return null;
+        }
+        return ClassicalPerformerProfile.selected(work, performerKey, performerEditions.get(performerKey + "\0" + work.key));
+    }
+
+    void openWork(ClassicalMeta.WorkEntry work, boolean compare) {
+        openWork(work, compare, null);
+    }
+
+    private void openWork(ClassicalMeta.WorkEntry work, boolean compare, String edition) {
+        ui.pushCurrentForBack();
+        workKey = work.key;
+        selectedEdition = edition;
+        completeOnlyKey = null;
+        comparingWorkKey = compare ? work.key : null;
+        ClassicalMeta.PerformanceEntry selected = selectedRecording(work);
+        comparisonKeys[0] = selected == null ? null : guide.index.selectionKey(selected);
+        comparisonKeys[1] = null;
+        ui.render();
+    }
+
     private void renderWorkDetail(ClassicalMeta.WorkEntry work) {
         ClassicalMeta.ComposerProfile compProf = ClassicalMeta.composerProfile(work.composerKey, work.composer);
         String catCode = ClassicalMeta.extractCatalogueCode(work.title);
         int versions = work.performances.size();
-        int movs = work.performances.isEmpty() ? 0 : work.performances.get(0).tracks.size();
-        String durRange = ClassicalMeta.durationRangeLabel(work.performances);
+        ClassicalGuide.Work article = guide.index.descriptions.get(work.key);
+        boolean checked = article != null && article.movements > 0;
+        List<ClassicalMeta.PerformanceEntry> full = guide.index.complete(work);
+        boolean canFilter = !full.isEmpty() && full.size() < versions;
+        boolean filtered = canFilter && work.key.equals(completeOnlyKey);
+        String durRange = ClassicalMeta.durationRangeLabel(checked ? full : work.performances);
 
         // Concert Program Work Hero Card
         LinearLayout banner = ui.column();
@@ -984,15 +1343,18 @@ final class ClassicalScreens {
         eyebrowRow.setGravity(Gravity.CENTER_VERTICAL);
         if (!work.composer.isEmpty()) {
             boolean clickableComposer = !"other_classical".equals(work.composerKey);
-            String compText = (clickableComposer ? "← " : "") + compProf.primaryName
+            String compText = compProf.primaryName
                     + (compProf.era.isEmpty() ? "" : " · " + compProf.era);
             TextView compPill = microBadge(compText, GOLD, SELECTED_SURFACE, ACCENT_BORDER);
             compPill.setTextSize(10.5f);
             compPill.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
             if (clickableComposer) {
+                compPill.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
+                        new PlayerIcon("forward", GOLD, ui.dp(12)), null);
+                compPill.setContentDescription("查看作曲家 " + compProf.primaryName);
                 compPill.setOnClickListener(v -> {
-                    workKey = null;
-                    composerKey = work.composerKey;
+                    ui.pushCurrentForBack();
+                    openComposer(work.composerKey, false);
                     ui.render();
                 });
             }
@@ -1016,81 +1378,291 @@ final class ClassicalScreens {
         banner.addView(titleView);
 
         StringBuilder summary = new StringBuilder();
-        summary.append("馆藏 ").append(versions).append(" 个演绎版本");
-        if (movs > 1) summary.append(" · ").append(movs).append(" 乐章");
+        summary.append(versions).append(" 个录音 · ");
+        if (checked) {
+            summary.append("全曲 ").append(article.movements).append(" 个乐章");
+            if (!full.isEmpty()) summary.append(" · ").append(full.size()).append(" 版乐章齐全");
+        } else summary.append(work.movementCountLabel());
         if (!durRange.isEmpty()) summary.append(" · ").append(durRange);
         TextView sumView = ui.text(summary.toString(), 12, MUTED, false);
         sumView.setFontFeatureSettings("tnum");
         banner.addView(sumView);
+        if (!work.key.equals(comparingWorkKey)) guide.appendNote(banner, work);
+        if (canFilter) {
+            Button filter = ui.secondary(filtered ? "查看全部 " + versions + " 版" : "只看乐章齐全的 " + full.size() + " 版", () -> {
+                completeOnlyKey = filtered ? null : work.key;
+                if (!filtered && full.size() < 2) comparingWorkKey = null;
+                ui.render();
+            });
+            banner.addView(filter, new LinearLayout.LayoutParams(-1, -2));
+        }
         ui.content.addView(banner);
 
-        // AI Chinese Work & Multi-Edition Guide Card
-        renderAiWorkGuideCard(work);
-
-        // Quick horizontal A/B comparison strip when multiple editions exist
-        if (versions > 1) {
-            ui.section("演绎版本横向对比（" + versions + "）");
-            HorizontalScrollView abScroll = new HorizontalScrollView(ui);
-            abScroll.setHorizontalScrollBarEnabled(false);
-            LinearLayout abRow = ui.row();
-            abRow.setGravity(Gravity.CENTER_VERTICAL);
-            for (int v = 0; v < work.performances.size(); v++) {
-                int edIdx = v + 1;
-                ClassicalMeta.PerformanceEntry perf = work.performances.get(v);
-                boolean active = isEditionPlaying(perf);
-                String chipLabel = (active ? "● " : "") + edIdx + " · " + ClassicalMeta.shortPerformerLabel(perf, edIdx);
-                TextView chip = filterChip(chipLabel, active, () -> switchEditionAB(work, perf, edIdx));
-                LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(-2, -2);
-                cLp.rightMargin = ui.dp(6);
-                abRow.addView(chip, cLp);
+        if ((filtered ? full.size() : versions) > 1) {
+            boolean compare = work.key.equals(comparingWorkKey);
+            ui.content.addView(ui.tabs(new String[]{"录音版本", "乐章对照"}, compare ? 1 : 0, chosen -> {
+                comparingWorkKey = chosen == 1 ? work.key : null;
+                ui.render();
+            }));
+            if (compare) {
+                if (!filtered) renderMovementComparison(work, work);
+                else {
+                    ClassicalMeta.WorkEntry visible = new ClassicalMeta.WorkEntry(work.key, work.title, work.composerKey, work.composer);
+                    visible.performances.addAll(full);
+                    renderMovementComparison(visible, work);
+                }
+                return;
             }
-            abScroll.addView(abRow);
-            LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(-1, -2);
-            abLp.bottomMargin = ui.dp(10);
-            ui.content.addView(abScroll, abLp);
-        } else {
-            ui.section("录音演绎与乐章结构");
         }
-
-        for (int v = 0; v < work.performances.size(); v++) {
+        ClassicalMeta.PerformanceEntry selected = selectedRecording(work);
+        if (selected != null && (!filtered || full.contains(selected))) {
+            ui.content.addView(performanceCard(work, selected, work.performances.indexOf(selected) + 1, versions > 1));
+        }
+        renderAiWorkGuideCard(work);
+        for (int v = 0; v < versions; v++) {
             ClassicalMeta.PerformanceEntry perf = work.performances.get(v);
-            ui.content.addView(performanceCard(work, perf, v + 1, versions > 1));
+            if (perf != selected && (!filtered || full.contains(perf))) ui.content.addView(performanceCard(work, perf, v + 1, versions > 1));
         }
+    }
+
+    private void renderMovementComparison(ClassicalMeta.WorkEntry work, ClassicalMeta.WorkEntry all) {
+        List<ClassicalMeta.PerformanceEntry> versions = work.performances;
+        int a = -1, b = -1, active = -1;
+        for (int i = 0; i < versions.size(); i++) {
+            ClassicalMeta.PerformanceEntry p = versions.get(i);
+            String key = guide.index.selectionKey(p);
+            if (key.equals(comparisonKeys[0])) a = i;
+            if (key.equals(comparisonKeys[1])) b = i;
+            if (isEditionPlaying(p)) active = i;
+        }
+        int[] pair = guide.index.initialPair(work, a, b, active);
+        a = pair[0];
+        b = pair[1];
+        ClassicalMeta.PerformanceEntry left = versions.get(a), right = versions.get(b);
+        comparisonKeys[0] = guide.index.selectionKey(left);
+        comparisonKeys[1] = guide.index.selectionKey(right);
+        ClassicalMeta.MovementAlignment alignment = new ClassicalMeta.MovementAlignment(left, right);
+
+        LinearLayout selectors = ui.row();
+        selectors.setPadding(0, ui.dp(8), 0, ui.dp(8));
+        selectors.addView(editionSelector(work, all, 0, a), comparisonColumn(0));
+        selectors.addView(editionSelector(work, all, 1, b), comparisonColumn(1));
+        ui.content.addView(selectors);
+
+        boolean allPaired = alignment.matched == left.tracks.size() && alignment.matched == right.tracks.size();
+        String status;
+        if (allPaired) {
+            status = "共 " + alignment.matched + " 组 · " + durationDifference(left.totalDurationSeconds, right.totalDurationSeconds);
+        } else {
+            status = "已配对 " + alignment.matched + " 组，未配对的曲目可单独试听";
+        }
+        TextView summary = ui.text(status, 12, MUTED, false);
+        summary.setPadding(ui.dp(2), 0, ui.dp(2), ui.dp(8));
+        ui.content.addView(summary);
+
+        LinearLayout list = ui.column();
+        list.setBackground(surfaceCardBg(14));
+        for (int i = 0; i < alignment.rightForLeft.length; i++) {
+            addComparisonRow(list, left, i, right, alignment.rightForLeft[i]);
+        }
+        for (int j = 0; j < alignment.leftForRight.length; j++) {
+            if (alignment.leftForRight[j] < 0) addComparisonRow(list, left, -1, right, j);
+        }
+        ui.content.addView(list);
+    }
+
+    private LinearLayout.LayoutParams comparisonColumn(int side) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1);
+        if (side == 0) lp.rightMargin = ui.dp(4);
+        else lp.leftMargin = ui.dp(4);
+        return lp;
+    }
+
+    private LinearLayout editionSelector(ClassicalMeta.WorkEntry work, ClassicalMeta.WorkEntry all, int side, int index) {
+        ClassicalMeta.PerformanceEntry perf = work.performances.get(index);
+        String letter = side == 0 ? "A" : "B";
+        LinearLayout card = ui.column();
+        card.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(10));
+        card.setBackground(surfaceCardBg(14));
+        LinearLayout top = ui.row();
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView art = ui.art(32);
+        art.setBackground(ui.shape(RAISED, 6));
+        art.setClipToOutline(true);
+        ui.artwork.load(art, perf.sample(), 128);
+        top.addView(art);
+        TextView label = ui.single(letter + " · 版本 " + (all.performances.indexOf(perf) + 1), 12, GOLD, true);
+        label.setPadding(ui.dp(8), 0, 0, 0);
+        label.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
+                new PlayerIcon("down", GOLD, ui.dp(14)), null);
+        top.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        card.addView(top);
+
+        String name = perf.performerLine.isEmpty() ? (perf.album.isEmpty() ? "未知演出者" : perf.album) : perf.performerLine;
+        TextView title = ui.text(name, 13, INK, true);
+        title.setMaxLines(3);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setPadding(0, ui.dp(6), 0, ui.dp(4));
+        card.addView(title);
+        String details = (perf.rehearsal() ? "排练 · " : "") + durationText(perf.totalDurationSeconds);
+        card.addView(ui.single(details, 12, MUTED, false));
+        String source = recordingSource(work, perf);
+        if (!source.isEmpty()) card.addView(ui.text(source, 11, GOLD, false));
+        addReleaseLine(card, perf);
+
+        card.setContentDescription("选择录音 " + letter + "，当前为 " + name + " " + details + " " + source);
+        card.setOnClickListener(v -> {
+            String[] choices = new String[work.performances.size()];
+            for (int i = 0; i < choices.length; i++) {
+                ClassicalMeta.PerformanceEntry p = work.performances.get(i);
+                String origin = recordingSource(work, p);
+                String credit = releases.summary(p);
+                choices[i] = (all.performances.indexOf(p) + 1) + " · " + (origin.isEmpty() ? "" : origin + " · ")
+                        + (p.performerLine.isEmpty() ? p.album : p.performerLine)
+                        + (p.album.isEmpty() || p.performerLine.isEmpty() ? "" : "\n" + p.album)
+                        + (credit.isEmpty() ? "" : "\n" + credit);
+            }
+            new AlertDialog.Builder(ui).setTitle("选择录音 " + letter)
+                    .setSingleChoiceItems(choices, index, (dialog, selected) -> {
+                        dialog.dismiss();
+                        if (index == selected) return;
+                        String chosen = guide.index.selectionKey(work.performances.get(selected));
+                        if (chosen.equals(comparisonKeys[1 - side])) comparisonKeys[1 - side] = guide.index.selectionKey(perf);
+                        comparisonKeys[side] = chosen;
+                        ui.render();
+                    })
+                    .setNegativeButton("取消", null).show();
+        });
+        return card;
+    }
+
+    private String recordingSource(ClassicalMeta.WorkEntry work, ClassicalMeta.PerformanceEntry perf) {
+        String code = guide.index.sourceCode(perf);
+        ClassicalCoverage check = guide.index.coverage.get(perf);
+        if (check != null) return (code.isEmpty() ? "" : code + " · ") + check.label;
+        if (code.isEmpty()) return "";
+        return code + " · " + (perf.tracks.size() == 1 && work.hasMultipleMovements()
+                ? "单轨选段" : perf.tracks.size() + " 轨");
+    }
+
+    private static String durationText(long seconds) {
+        return seconds > 0 ? UiKit.formatTime(seconds * 1000) : "时长未知";
+    }
+
+    private static String durationDifference(long a, long b) {
+        if (a <= 0 || b <= 0) return "时长未知";
+        if (a == b) return "时长相同";
+        return (a > b ? "A 长 " : "B 长 ") + durationText(Math.abs(a - b));
+    }
+
+    private void addComparisonRow(LinearLayout list, ClassicalMeta.PerformanceEntry a, int i,
+                                  ClassicalMeta.PerformanceEntry b, int j) {
+        if (list.getChildCount() > 0) {
+            View divider = new View(ui);
+            divider.setBackgroundColor(BORDER);
+            list.addView(divider, new LinearLayout.LayoutParams(-1, 1));
+        }
+        String left = i < 0 ? "" : a.movementLabels.get(i);
+        String right = j < 0 ? "" : b.movementLabels.get(j);
+        boolean paired = i >= 0 && j >= 0;
+        String title = !paired ? (i < 0 ? right : left) : left.equals(right) ? left : "A  " + left + "\nB  " + right;
+        LinearLayout header = ui.row();
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(6));
+        header.addView(ui.text(title, 13, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+        String delta = paired ? durationDifference(DownloadTasks.length(a.tracks.get(i)),
+                DownloadTasks.length(b.tracks.get(j))) : "未配对";
+        TextView diff = ui.single(delta, 11, MUTED, false);
+        diff.setFontFeatureSettings("tnum");
+        diff.setPadding(ui.dp(8), 0, 0, 0);
+        header.addView(diff);
+        list.addView(header);
+
+        LinearLayout controls = ui.row();
+        controls.setPadding(ui.dp(10), 0, ui.dp(10), ui.dp(10));
+        controls.addView(listenButton(a, i, "A"), comparisonColumn(0));
+        controls.addView(listenButton(b, j, "B"), comparisonColumn(1));
+        if (paired && a.tracks.get(i).id != 0 && b.tracks.get(j).id != 0 && a.tracks.get(i).id != b.tracks.get(j).id) {
+            Button playBoth = ui.secondary("A → B", () -> guide.playOrdered(
+                    java.util.Arrays.asList(a.tracks.get(i), b.tracks.get(j)), "按 A、B 顺序连听？"));
+            playBoth.setContentDescription("依次播放 A 和 B · " + title);
+            playBoth.setTextColor(GOLD);
+            playBoth.setPadding(0, 0, 0, 0);
+            controls.addView(playBoth, comparisonColumn(1));
+        }
+        list.addView(controls);
+    }
+
+    private View listenButton(ClassicalMeta.PerformanceEntry recording, int index, String side) {
+        if (index < 0) return new View(ui);
+        TidalClient.Track track = recording.tracks.get(index);
+        long seconds = DownloadTasks.length(track);
+        String duration = seconds > 0 ? durationText(seconds) : "试听";
+        Button button = ui.secondary(side + "   " + duration,
+                () -> ui.catalogueScreens.playTrackInList(Collections.singletonList(track), 0));
+        button.setTextSize(13);
+        button.setSingleLine();
+        button.setPadding(0, 0, 0, 0);
+        button.setContentDescription("试听 " + side + " " + recording.movementLabels.get(index) + " " + duration);
+        button.setFontFeatureSettings("tnum");
+        return button;
+    }
+
+    private long currentTrackId() {
+        if (ui.remoteScreens.remoteMode()) {
+            RemoteDevices.State state = ui.devices.state;
+            RemoteDevices.Track track = state == null ? null : state.current();
+            return track == null ? Long.MIN_VALUE : track.id;
+        }
+        TidalClient.Track track = ui.playback == null ? null : ui.playback.current();
+        return track == null ? Long.MIN_VALUE : track.id;
     }
 
     private boolean isEditionPlaying(ClassicalMeta.PerformanceEntry perf) {
-        if (ui.playback == null || perf == null) return false;
-        TidalClient.Track cur = ui.playback.current();
-        if (cur == null) return false;
-        for (TidalClient.Track t : perf.tracks) {
-            if (t.id == cur.id) return true;
-        }
+        long current = currentTrackId();
+        for (TidalClient.Track t : perf.tracks) if (t.id == current) return true;
         return false;
     }
 
-    private void switchEditionAB(ClassicalMeta.WorkEntry work, ClassicalMeta.PerformanceEntry targetPerf, int editionIndex) {
-        if (ui.playback == null || targetPerf == null || targetPerf.tracks.isEmpty()) return;
-        TidalClient.Track cur = ui.playback.current();
-        int movIdx = 0;
-        long posMs = 0;
-        if (cur != null) {
-            for (ClassicalMeta.PerformanceEntry p : work.performances) {
-                for (int i = 0; i < p.tracks.size(); i++) {
-                    if (p.tracks.get(i).id == cur.id) {
-                        movIdx = Math.min(i, targetPerf.tracks.size() - 1);
-                        posMs = Math.max(0, ui.playback.playbackPosition());
-                        break;
-                    }
+    private void switchEditionAB(ClassicalMeta.WorkEntry work, ClassicalMeta.PerformanceEntry target, int editionIndex) {
+        if (target.tracks.isEmpty()) return;
+        boolean remote = ui.remoteScreens.remoteMode();
+        long current = currentTrackId();
+        for (ClassicalMeta.PerformanceEntry source : work.performances) {
+            for (int i = 0; i < source.tracks.size(); i++) {
+                if (source.tracks.get(i).id != current) continue;
+                if (source == target) {
+                    ui.toast("已在播放此录音");
+                    return;
                 }
+                int next = new ClassicalMeta.MovementAlignment(source, target)
+                        .rightForLeft[i];
+                if (next < 0) {
+                    ui.toast("未找到对应乐章，请在乐章对照中手动选择");
+                    return;
+                }
+                long position = remote ? ui.devices.state.position() : ui.playback.playbackPosition();
+                long duration = DownloadTasks.length(target.tracks.get(next)) * 1000;
+                if (duration > 0 && position >= duration) position = 0;
+                if (remote) {
+                    if (!ui.remoteScreens.canPlayRemotely(target.tracks.get(next))) {
+                        ui.toast("此录音仅支持本机播放");
+                        return;
+                    }
+                    ui.remoteScreens.remoteTracks(target.tracks, next, false, "play", position);
+                } else {
+                    ui.playback.replaceQueue(target.tracks, next, false, position);
+                    ui.toast("版本 " + editionIndex + " · " + target.movementLabels.get(next));
+                    ui.render();
+                }
+                return;
             }
         }
-        ui.playback.replaceQueue(targetPerf.tracks, movIdx, false, posMs);
-        if (posMs > 1500) {
-            ui.toast("A/B 切换至版本 " + editionIndex + " · 第 " + (movIdx + 1) + " 乐章 (" + UiKit.formatTime(posMs) + ")");
-        } else {
-            ui.toast("A/B 切换至版本 " + editionIndex + " · 第 " + (movIdx + 1) + " 乐章");
-        }
-        ui.render();
+        ui.toast("请先播放这部作品，或前往乐章对照选择录音");
+    }
+
+    private void addReleaseLine(LinearLayout parent, ClassicalMeta.PerformanceEntry version) {
+        ClassicalReleaseScreens.add(ui, parent, releases.matches.get(version), releases.summary(version));
     }
 
     private LinearLayout performanceCard(ClassicalMeta.WorkEntry work, ClassicalMeta.PerformanceEntry perf,
@@ -1104,7 +1676,7 @@ final class ClassicalScreens {
                 : surfaceCardBg(14));
         if (ListeningRoomColors.isLight()) card.setElevation(ui.dp(playingThis ? 2 : 1));
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(-1, -2);
-        cardLp.bottomMargin = ui.dp(10);
+        cardLp.topMargin = ui.dp(8);
         card.setLayoutParams(cardLp);
 
         // Top header of this recording edition
@@ -1117,7 +1689,11 @@ final class ClassicalScreens {
         art.setClipToOutline(true);
         if (sample != null) {
             ui.artwork.load(art, sample, 260);
-            art.setOnClickListener(v -> ui.zoomCover(art, large -> ui.artwork.load(large, sample, 1280)));
+            String title = !sample.album.isEmpty() ? sample.album : sample.title;
+            art.setContentDescription("放大封面");
+            art.setOnClickListener(v -> ui.zoomCover(art,
+                    large -> ui.artwork.load(large, sample, 1280),
+                    title, sample, sample.cover));
         }
         head.addView(art);
 
@@ -1137,7 +1713,7 @@ final class ClassicalScreens {
                 topTags.addView(edTag, etLp);
             }
             if (playingThis) {
-                TextView liveTag = microBadge("● 正在演绎", ON_ACCENT, GOLD, GOLD);
+                TextView liveTag = microBadge("当前录音", ON_ACCENT, GOLD, GOLD);
                 topTags.addView(liveTag, new LinearLayout.LayoutParams(-2, -2));
             }
             LinearLayout.LayoutParams ttLp = new LinearLayout.LayoutParams(-1, -2);
@@ -1148,13 +1724,21 @@ final class ClassicalScreens {
         String headline = perf.performerLine.isEmpty() ? (perf.album.isEmpty() ? "未知演绎" : perf.album) : perf.performerLine;
         TextView perfTitle = ui.text(headline, 14, INK, true);
         perfTitle.setTextSize(14.5f);
-        perfTitle.setMaxLines(2);
+        perfTitle.setMaxLines(3);
         perfTitle.setEllipsize(TextUtils.TruncateAt.END);
+        if (!perf.contributors.isEmpty()) {
+            perfTitle.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
+                    new PlayerIcon("forward", GOLD, ui.dp(16)), null);
+            perfTitle.setCompoundDrawablePadding(ui.dp(6));
+            meta.setContentDescription("查看演出者 " + headline);
+            meta.setOnClickListener(v -> showContributors(perf));
+        }
         meta.addView(perfTitle);
 
-        String editionInfo = perf.editionMeta();
+        String editionInfo = perf.performerLine.isEmpty() ? "" : perf.album;
+        if (perf.rehearsal()) editionInfo = "排练录音" + (editionInfo.isEmpty() ? "" : " · " + editionInfo);
         if (!editionInfo.isEmpty()) {
-            TextView edView = ui.single(editionInfo, 11, MUTED, false);
+            TextView edView = ui.lines(editionInfo, 11, MUTED, false, 2);
             edView.setPadding(0, ui.dp(2), 0, ui.dp(3));
             meta.addView(edView);
         }
@@ -1171,8 +1755,10 @@ final class ClassicalScreens {
             bLp.rightMargin = ui.dp(6);
             badges.addView(bView, bLp);
         }
-        String durText = perf.tracks.size() + " 乐章"
-                + (perf.totalDurationSeconds > 0 ? " · " + UiKit.formatTime(perf.totalDurationSeconds * 1000) : "");
+        String source = recordingSource(work, perf);
+        if (!source.isEmpty()) meta.addView(ui.text(source, 11, GOLD, false));
+        String durText = source.isEmpty() ? perf.tracks.size() + " 乐章" : "";
+        if (perf.totalDurationSeconds > 0) durText += (durText.isEmpty() ? "" : " · ") + durationText(perf.totalDurationSeconds);
         TextView durView = ui.single(durText, 11, MUTED, false);
         durView.setFontFeatureSettings("tnum");
         badges.addView(durView);
@@ -1180,6 +1766,7 @@ final class ClassicalScreens {
 
         head.addView(meta, new LinearLayout.LayoutParams(0, -2, 1));
         card.addView(head);
+        addReleaseLine(card, perf);
 
         // Compact sleek action bar
         LinearLayout actionRow = ui.row();
@@ -1189,29 +1776,24 @@ final class ClassicalScreens {
         arLp.bottomMargin = ui.dp(8);
         actionRow.setLayoutParams(arLp);
 
-        actionRow.addView(compactActionPill("整曲连播", "play", true, () -> {
+        ClassicalCoverage check = guide.index.coverage.get(perf);
+        actionRow.addView(compactActionPill(ClassicalCoverage.action(check), "play", true, () -> {
             ui.catalogueScreens.playList(perf.tracks, 0, false);
             ui.toast("开始播放 · " + work.title);
         }));
         if (multiEdition) {
-            View g1 = new View(ui);
-            actionRow.addView(g1, new LinearLayout.LayoutParams(ui.dp(6), 1));
-            actionRow.addView(compactActionPill("A/B 瞬切", "shuffle", false, () -> switchEditionAB(work, perf, editionIndex)));
+            actionRow.addView(new View(ui), new LinearLayout.LayoutParams(ui.dp(6), 1));
+            actionRow.addView(compactActionPill("同乐章", "repeat", false, () -> switchEditionAB(work, perf, editionIndex)));
         }
         View g2 = new View(ui);
         actionRow.addView(g2, new LinearLayout.LayoutParams(ui.dp(6), 1));
         actionRow.addView(compactActionPill("原专辑", "library", false, () -> {
             if (sample != null) {
-                LocalLibrary.LocalGroup albumGroup = LocalLibrary.groupFor(sample, 1);
-                resetDetail();
-                ui.localTab = 1;
-                ui.localPlaylist = null;
-                ui.localSmart = null;
-                ui.localGroup = albumGroup;
-                ui.openLocalDetail();
+                ui.remoteScreens.openLocalGroup(LocalLibrary.groupFor(sample, 1));
             }
         }));
         card.addView(actionRow);
+        addWorkDownload(card, perf.tracks, work.title);
 
         // Subtle divider before movements
         View sep = new View(ui);
@@ -1221,54 +1803,25 @@ final class ClassicalScreens {
         card.addView(sep, sepLp);
 
         // Smart foldable movement list for long multi-edition works
-        String edKey = work.key + "|" + perf.key;
+        String edKey = work.key + "|" + guide.index.selectionKey(perf);
         boolean canFold = multiEdition && perf.tracks.size() > FOLD_MOVEMENT_THRESHOLD;
-        boolean initiallyExpanded = !canFold || playingThis || expandedEditions.contains(edKey);
-        int visibleLimit = initiallyExpanded ? perf.tracks.size() : FOLD_MOVEMENT_PREVIEW;
-
-        for (int i = 0; i < visibleLimit; i++) {
+        boolean expanded = expandedEditions.getOrDefault(edKey, playingThis);
+        int visible = canFold && !expanded ? FOLD_MOVEMENT_PREVIEW : perf.tracks.size();
+        for (int i = 0; i < visible; i++) {
             int idx = i;
             TidalClient.Track mt = perf.tracks.get(i);
             String movLabel = perf.movementLabels.get(i);
-            card.addView(movementRow(mt, idx + 1, movLabel, "", () -> ui.catalogueScreens.playTrackInList(perf.tracks, idx)));
+            card.addView(movementRow(mt, check == null ? idx + 1 : check.numberAt(idx), movLabel, "", true,
+                    () -> ui.catalogueScreens.playTrackInList(perf.tracks, idx)));
         }
 
         if (canFold) {
-            LinearLayout overflow = ui.column();
-            overflow.setVisibility(initiallyExpanded ? View.VISIBLE : View.GONE);
-            for (int i = FOLD_MOVEMENT_PREVIEW; i < perf.tracks.size(); i++) {
-                int idx = i;
-                TidalClient.Track mt = perf.tracks.get(i);
-                String movLabel = perf.movementLabels.get(i);
-                overflow.addView(movementRow(mt, idx + 1, movLabel, "", () -> ui.catalogueScreens.playTrackInList(perf.tracks, idx)));
-            }
-            if (!initiallyExpanded) card.addView(overflow);
-
-            int remaining = perf.tracks.size() - FOLD_MOVEMENT_PREVIEW;
-            TextView toggle = ui.single(
-                    initiallyExpanded ? "收起部分乐章 ▴" : ("展开其余 " + remaining + " 个乐章（共 " + perf.tracks.size() + "） ▾"),
-                    11, GOLD, true);
-            toggle.setGravity(Gravity.CENTER);
-            toggle.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(6));
-            toggle.setBackground(ui.shape(ListeningRoomColors.isLight() ? SELECTED_SURFACE : RAISED, 8));
-            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(-1, -2);
-            tLp.topMargin = ui.dp(4);
-            toggle.setLayoutParams(tLp);
-            toggle.setOnClickListener(v -> {
-                if (expandedEditions.contains(edKey)) {
-                    expandedEditions.remove(edKey);
-                    ui.render();
-                } else {
-                    expandedEditions.add(edKey);
-                    if (overflow.getParent() == card) {
-                        overflow.setVisibility(View.VISIBLE);
-                        toggle.setText("收起部分乐章 ▴");
-                    } else {
-                        ui.render();
-                    }
-                }
+            String caption = expanded ? "收起乐章" : "展开其余 " + (perf.tracks.size() - visible) + " 个乐章";
+            Button toggle = ui.action(caption, caption, () -> {
+                expandedEditions.put(edKey, !expanded);
+                ui.render();
             });
-            card.addView(toggle);
+            card.addView(toggle, new LinearLayout.LayoutParams(-1, -2));
         }
         return card;
     }
@@ -1295,11 +1848,11 @@ final class ClassicalScreens {
 
         LinearLayout top = ui.row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView heading = ui.single("✨ AI 古典导聆 · 作品与版本看点", 12, GOLD, true);
+        TextView heading = ui.single("AI 作品导赏", 12, GOLD, true);
         top.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
 
-        TextView body = ui.text(cached != null ? cached : "点击解读这部作品的聆听亮点，以及你馆藏版本的演绎风格差异。",
-                13, cached != null ? INK : MUTED, false);
+        TextView body = ui.text(cached != null ? cached : "", 13, INK, false);
+        body.setVisibility(cached == null ? View.GONE : View.VISIBLE);
         body.setLineSpacing(ui.dp(4), 1f);
         body.setPadding(0, ui.dp(6), 0, 0);
         body.setTextIsSelectable(true);
@@ -1323,15 +1876,16 @@ final class ClassicalScreens {
     private void generateWorkGuide(ClassicalMeta.WorkEntry work, String cacheKey, TextView body, Button trigger) {
         if (!aiInFlight.add(cacheKey)) return;
         trigger.setEnabled(false);
+        body.setVisibility(View.VISIBLE);
         body.setTextColor(MUTED);
-        body.setText("正在结合馆藏录音版本撰写导读…");
+        body.setText("正在生成作品导赏…");
 
         StringBuilder editions = new StringBuilder();
         for (int i = 0; i < Math.min(5, work.performances.size()); i++) {
             ClassicalMeta.PerformanceEntry p = work.performances.get(i);
             editions.append(i + 1).append(". ").append(p.performerLine);
-            if (!p.year.isEmpty()) editions.append(" (").append(p.year).append(")");
-            if (!p.label.isEmpty()) editions.append(" [").append(p.label).append("]");
+            String facts = releases.summary(p);
+            if (!facts.isEmpty()) editions.append(" [").append(facts).append("]");
             editions.append("\n");
         }
         String prompt = "你是一位精通古典音乐与唱片版本的资深乐评人。请用简洁优美、通俗好懂的中文（不超过240字，不分Markdown标题），"
@@ -1371,13 +1925,15 @@ final class ClassicalScreens {
 
     private void renderPerformers(ClassicalMeta.Catalogue cat) {
         if (cat.performers.isEmpty()) {
-            ui.empty("暂无拆分出的指挥或乐团信息", "可在作品或作曲家视图中直接浏览。");
+            ui.empty("暂无演出者信息", "可在作品或作曲家视图中直接浏览。");
             return;
         }
-        int condCount = 0, ensCount = 0, soloCount = 0;
+        int condCount = 0, ensCount = 0, soloCount = 0, profiled = 0;
         for (ClassicalMeta.PerformerEntry p : cat.performers) {
-            if ("指挥".equals(p.role)) condCount++;
-            else if ("乐团".equals(p.role)) ensCount++;
+            if (artists.get(p) != null) profiled++;
+            String category = artists.category(p);
+            if ("指挥".equals(category)) condCount++;
+            else if ("乐团".equals(category)) ensCount++;
             else soloCount++;
         }
 
@@ -1385,6 +1941,10 @@ final class ClassicalScreens {
         List<String> vals = new ArrayList<>();
         labels.add("全部 " + cat.performers.size());
         vals.add("");
+        if (profiled > 0 && profiled < cat.performers.size()) {
+            labels.add("有小传 " + profiled);
+            vals.add("profiled");
+        }
         if (condCount > 0) { labels.add("指挥 " + condCount); vals.add("指挥"); }
         if (ensCount > 0) { labels.add("乐团 " + ensCount); vals.add("乐团"); }
         if (soloCount > 0) { labels.add("独奏/演绎 " + soloCount); vals.add("演绎"); }
@@ -1399,7 +1959,8 @@ final class ClassicalScreens {
 
         List<ClassicalMeta.PerformerEntry> shown = new ArrayList<>();
         for (ClassicalMeta.PerformerEntry p : cat.performers) {
-            if (performerRoleFilter.isEmpty() || performerRoleFilter.equals(p.role)) shown.add(p);
+            if (performerRoleFilter.isEmpty() || performerRoleFilter.equals(artists.category(p))
+                    || "profiled".equals(performerRoleFilter) && artists.get(p) != null) shown.add(p);
         }
         ui.catalogueScreens.showGrowing(shown.size(), (from, to) -> {
             for (int i = from; i < to; i++) {
@@ -1418,16 +1979,19 @@ final class ClassicalScreens {
         lp.bottomMargin = ui.dp(6);
         row.setLayoutParams(lp);
 
-        row.addView(framedPortrait(perf.sample(), 48, 180));
+        ClassicalArtist artist = artists.get(perf);
+        FrameLayout portrait = artists.portrait(perf, 54, false);
+        row.addView(portrait != null ? portrait : framedPortrait(perf.sample(), 48, 180));
 
         LinearLayout info = ui.column();
         info.setPadding(ui.dp(11), 0, ui.dp(6), 0);
 
         LinearLayout titleRow = ui.row();
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        if (perf.role != null && !perf.role.isEmpty()) {
-            boolean isConductor = "指挥".equals(perf.role);
-            TextView role = microBadge(perf.role,
+        String roleLabel = artists.role(perf);
+        if (roleLabel != null && !roleLabel.isEmpty()) {
+            boolean isConductor = "指挥".equals(roleLabel);
+            TextView role = microBadge(roleLabel,
                     isConductor ? GOLD : INK,
                     isConductor ? SELECTED_SURFACE : RAISED,
                     isConductor ? ACCENT_BORDER : BORDER);
@@ -1435,12 +1999,13 @@ final class ClassicalScreens {
             rLp.rightMargin = ui.dp(6);
             titleRow.addView(role, rLp);
         }
-        TextView name = ui.single(perf.name, 14, INK, true);
+        TextView name = ui.single(artists.name(perf), 14, INK, true);
         name.setTextSize(14.5f);
         titleRow.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
         info.addView(titleRow);
+        if (artist != null && !artist.latin.isEmpty()) info.addView(ui.single(artist.latin, 12, MUTED, false));
 
-        TextView sub = ui.single(perf.works.size() + " 部作品 · " + perf.tracks.size() + " 首乐章/曲目", 11, MUTED, false);
+        TextView sub = ui.single(perf.works.size() + " 部作品 · " + perf.tracks.size() + " 轨", 11, MUTED, false);
         sub.setFontFeatureSettings("tnum");
         sub.setPadding(0, ui.dp(3), 0, 0);
         info.addView(sub);
@@ -1449,14 +2014,41 @@ final class ClassicalScreens {
         ImageView arrow = new ImageView(ui);
         arrow.setImageDrawable(new PlayerIcon("forward", MUTED, ui.dp(15)));
         row.addView(arrow, new LinearLayout.LayoutParams(ui.dp(22), ui.dp(22)));
-        row.setOnClickListener(v -> {
-            performerKey = perf.key;
-            ui.render();
-        });
+        row.setOnClickListener(v -> openPerformer(perf));
         return row;
     }
 
+    private void showContributors(ClassicalMeta.PerformanceEntry recording) {
+        List<ClassicalMeta.PerformerEntry> credits = recording.contributors;
+        if (credits.size() == 1) {
+            openPerformer(credits.get(0));
+            return;
+        }
+        String[] choices = new String[credits.size()];
+        for (int i = 0; i < credits.size(); i++) {
+            ClassicalMeta.PerformerEntry credit = credits.get(i);
+            choices[i] = artists.role(credit) + " · " + artists.name(credit);
+        }
+        new AlertDialog.Builder(ui).setTitle("演出者")
+                .setItems(choices, (dialog, index) -> openPerformer(credits.get(index)))
+                .setNegativeButton("取消", null).show();
+    }
+
+    private void openPerformer(ClassicalMeta.PerformerEntry perf) {
+        ui.pushCurrentForBack();
+        workKey = null;
+        composerKey = null;
+        performerKey = perf.key;
+        profileTab = 0;
+        ui.render();
+    }
+
     private void renderPerformerDetail(ClassicalMeta.PerformerEntry perf) {
+        ClassicalPerformerProfile profile = cachedPerformer;
+        if (profile == null || profile.artist != perf) {
+            profile = new ClassicalPerformerProfile(perf);
+            cachedPerformer = profile;
+        }
         LinearLayout hero = ui.column();
         hero.setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14));
         hero.setBackground(editorialHeroBg(16));
@@ -1467,16 +2059,30 @@ final class ClassicalScreens {
 
         LinearLayout top = ui.row();
         top.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(framedPortrait(perf.sample(), 68, 260));
+        ClassicalArtist artist = artists.get(perf);
+        FrameLayout portrait = artists.portrait(perf, 84, true);
+        top.addView(portrait != null ? portrait : framedPortrait(perf.sample(), 68, 260));
 
         LinearLayout info = ui.column();
         info.setPadding(ui.dp(14), 0, 0, 0);
-        info.addView(microBadge(perf.role, GOLD, SELECTED_SURFACE, ACCENT_BORDER), new LinearLayout.LayoutParams(-2, -2));
-        TextView name = ui.text(perf.name, 18, INK, true);
+        if (artist == null) {
+            info.addView(microBadge(perf.role, GOLD, SELECTED_SURFACE, ACCENT_BORDER), new LinearLayout.LayoutParams(-2, -2));
+        } else {
+            String line = artists.role(perf) + (artist.origin.isEmpty() ? "" : " · " + artist.origin)
+                    + (artist.years.isEmpty() ? "" : " · " + artist.years);
+            info.addView(ui.text(line, 12, GOLD, true));
+        }
+        TextView name = ui.text(artists.name(perf), 18, INK, true);
         name.setTypeface(SERIF_BOLD);
         name.setPadding(0, ui.dp(5), 0, ui.dp(2));
         info.addView(name);
-        TextView stats = ui.single("参演 " + perf.works.size() + " 部作品 · " + perf.tracks.size() + " 首乐章", 12, MUTED, false);
+        if (artist != null && !artist.latin.isEmpty()) {
+            TextView latin = ui.text(artist.latin, 12, MUTED, false);
+            latin.setPadding(0, 0, 0, ui.dp(4));
+            info.addView(latin);
+        }
+        TextView stats = ui.text(perf.works.size() + " 部作品 · " + profile.recordingCount
+                + " 个录音 · " + perf.tracks.size() + " 轨", 12, MUTED, false);
         stats.setFontFeatureSettings("tnum");
         info.addView(stats);
         top.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1501,25 +2107,242 @@ final class ClassicalScreens {
 
         ui.content.addView(hero);
 
-        ui.section("参演作品");
-        renderWorksList(perf.works, true);
+        List<String> tabs = new ArrayList<>();
+        if (artist != null) tabs.add(artist.orchestra() ? "乐团简介" : "人物小传");
+        int partnerTab = tabs.size();
+        if (!profile.partners.isEmpty()) tabs.add("合作录音");
+        if (!profile.composers.isEmpty()) tabs.add("常演作曲家");
+        tabs.add("参演作品");
+        if (profileTab < 0 || profileTab >= tabs.size()) profileTab = 0;
+        if (tabs.size() > 1) {
+            ui.content.addView(ui.tabs(tabs.toArray(new String[0]), profileTab, chosen -> {
+                profileTab = chosen;
+                ui.render();
+            }));
+        } else {
+            ui.section("参演作品");
+        }
+        if (artist != null && profileTab == 0) {
+            ClassicalPerformerProfile.Recording pick = artistPick(perf, profile.recordings);
+            artists.biography(artist, pick == null ? null : performerRecording(perf, pick, artist.pick));
+        } else if (profileTab == tabs.size() - 1) renderWorksList(perf.works, true);
+        else renderPerformerGroup(perf, profileTab == partnerTab && !profile.partners.isEmpty()
+                ? profile.partners : profile.composers);
+    }
+
+    private ClassicalPerformerProfile.Recording artistPick(ClassicalMeta.PerformerEntry performer,
+                                                            List<ClassicalPerformerProfile.Recording> visible) {
+        ClassicalArtist bio = artists.get(performer);
+        if (bio == null || bio.pick == null) return null;
+        String query = LocalLibrary.normalizeSearchText(filterQuery).trim();
+        String[] tokens = query.split("\\s+");
+        String[] normalized = new String[tokens.length];
+        for (int i = 0; i < tokens.length; i++) normalized[i] = ClassicalGuide.normalized(tokens[i]);
+        List<ClassicalPerformerProfile.Recording> candidates = new ArrayList<>();
+        for (ClassicalPerformerProfile.Recording recording : visible) {
+            ClassicalMeta.WorkEntry work = recording.work;
+            ClassicalMeta.PerformanceEntry take = recording.performance;
+            if (!work.key.equals(bio.pick.workKey)) continue;
+            if (!query.isEmpty()) {
+                String terms = LocalLibrary.normalizeSearchText(work.title + " " + work.composer + " "
+                        + work.composerKey + " " + bio.pick.title + " " + take.performerLine + " " + take.editionMeta()
+                        + " " + releases.summary(take));
+                if (!matchesCredits(terms, tokens, normalized, take.contributors)) continue;
+            }
+            if (ui.remoteScreens.remoteMode()) {
+                // Remote transfer drops unsupported files and caps a queue at 50. Never suggest a partial take.
+                if (take.tracks.size() > 50) continue;
+                boolean playable = true;
+                for (TidalClient.Track track : take.tracks) {
+                    if (!ui.remoteScreens.canPlayRemotely(track)) { playable = false; break; }
+                }
+                if (!playable) continue;
+            }
+            candidates.add(recording);
+        }
+        return bio.pick.select(performer, candidates);
+    }
+
+    private String groupName(ClassicalPerformerProfile.Group group) {
+        return group.partner == null ? group.name : artists.name(group.partner);
+    }
+
+    private String groupSummary(ClassicalPerformerProfile.Group group) {
+        return group.partner == null ? group.summary()
+                : artists.role(group.partner) + " · " + group.recordings.size() + " 个共同录音";
+    }
+
+    private void renderPerformerGroup(ClassicalMeta.PerformerEntry artist,
+                                      List<ClassicalPerformerProfile.Group> groups) {
+        String scope = artist.key + "\0" + profileTab;
+        String requested = performerGroups.get(scope);
+        int at = 0;
+        for (int i = 0; i < groups.size(); i++) if (groups.get(i).key.equals(requested)) at = i;
+        ClassicalPerformerProfile.Group selected = groups.get(at);
+        boolean partner = selected.partner != null;
+
+        LinearLayout bar = ui.row();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(ui.dp(4), ui.dp(4), 0, ui.dp(10));
+        LinearLayout picker = ui.column();
+        picker.setMinimumHeight(ui.dp(48));
+        picker.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = ui.text(groupName(selected), 15, INK, true);
+        picker.addView(name);
+        TextView summary = ui.text(groupSummary(selected), 12, MUTED, false);
+        summary.setPadding(0, ui.dp(2), 0, 0);
+        picker.addView(summary);
+        if (groups.size() > 1) {
+            name.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
+                    new PlayerIcon("down", GOLD, ui.dp(16)), null);
+            name.setCompoundDrawablePadding(ui.dp(6));
+            String title = partner ? "选择合作演出者" : "选择作曲家";
+            picker.setContentDescription(title + "，当前为 " + groupName(selected) + "，" + groupSummary(selected));
+            int checked = at;
+            picker.setOnClickListener(v -> {
+                String[] options = new String[groups.size()];
+                for (int i = 0; i < groups.size(); i++) {
+                    ClassicalPerformerProfile.Group group = groups.get(i);
+                    options[i] = groupName(group) + "\n" + groupSummary(group);
+                }
+                new AlertDialog.Builder(ui).setTitle(title + " · " + groups.size())
+                        .setSingleChoiceItems(options, checked, (dialog, chosen) -> {
+                            dialog.dismiss();
+                            performerGroups.put(scope, groups.get(chosen).key);
+                            ui.render();
+                        }).setNegativeButton("取消", null).show();
+            });
+        }
+        bar.addView(picker, new LinearLayout.LayoutParams(0, -2, 1));
+        Button link = ui.action("查看档案", "查看" + groupName(selected) + "的档案", () -> {
+            if (partner) openPerformer(selected.partner);
+            else {
+                ui.pushCurrentForBack();
+                openComposer(selected.key, false);
+                ui.render();
+            }
+        });
+        link.setTextColor(GOLD);
+        link.setTextSize(13);
+        link.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, new PlayerIcon("forward", GOLD, ui.dp(14)), null);
+        bar.addView(link);
+        ui.content.addView(bar);
+
+        ClassicalPerformerProfile.Recording pick = artistPick(artist, selected.recordings);
+        ClassicalArtistPick cue = pick == null ? null : artists.get(artist).pick;
+        ui.catalogueScreens.showGrowing(selected.recordings.size(), (from, to) -> {
+            for (int i = from; i < to; i++) {
+                ClassicalPerformerProfile.Recording recording = selected.recordings.get(i);
+                ui.content.addView(performerRecording(artist, recording, recording == pick ? cue : null));
+            }
+        });
+    }
+
+    private LinearLayout performerRecording(ClassicalMeta.PerformerEntry artist,
+                                            ClassicalPerformerProfile.Recording recording, ClassicalArtistPick pick) {
+        ClassicalMeta.WorkEntry work = recording.work;
+        ClassicalMeta.PerformanceEntry version = recording.performance;
+        LinearLayout row = ui.row();
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(pick == null ? surfaceCardBg(14)
+                : ui.shapeWithStroke(SELECTED_SURFACE, ACCENT_BORDER, 1, 14));
+        row.setPadding(ui.dp(10), ui.dp(9), ui.dp(3), ui.dp(9));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = ui.dp(6);
+        row.setLayoutParams(lp);
+        ImageView cover = ui.art(52);
+        cover.setBackground(ui.shape(RAISED, 8));
+        cover.setClipToOutline(true);
+        ui.artwork.load(cover, version.sample(), 180);
+        row.addView(cover);
+
+        LinearLayout info = ui.column();
+        info.setPadding(ui.dp(10), 0, 0, 0);
+        String composer = "other_classical".equals(work.composerKey) ? ""
+                : ClassicalMeta.composerProfile(work.composerKey, work.composer).primaryName;
+        String meta = version.tracks.size() + " 轨";
+        if (version.totalDurationSeconds > 0) meta += " · " + durationText(version.totalDurationSeconds);
+        boolean current = isEditionPlaying(version);
+        String heading;
+        if (pick != null) {
+            heading = (current ? "当前录音" : "推荐录音") + (composer.isEmpty() ? "" : " · " + composer);
+        } else {
+            heading = (current ? "当前录音 · " : "") + (composer.isEmpty() ? "" : composer + " · ") + meta;
+        }
+        info.addView(ui.single(heading, 11, GOLD, true));
+        String workTitle = pick == null ? work.title : pick.title;
+        TextView title = ui.text(workTitle, 14, INK, true);
+        title.setTypeface(SERIF_BOLD);
+        title.setMaxLines(3);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setPadding(0, ui.dp(2), 0, ui.dp(2));
+        info.addView(title);
+        String album = version.album.isEmpty() ? version.performerLine : version.album;
+        if (version.rehearsal()) album = "排练 · " + album;
+        if (pick != null) info.addView(ui.single(meta, 11, MUTED, false));
+        if (artist == null && !version.performerLine.isEmpty() && !version.performerLine.equals(album)) {
+            info.addView(ui.lines(version.performerLine, 12, INK, false, 2));
+        }
+        info.addView(ui.lines(album, 12, MUTED, false, 2));
+        addReleaseLine(info, version);
+        row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        row.setOnClickListener(v -> {
+            if (artist != null) performerEditions.put(artist.key + "\0" + work.key, version.sample().id);
+            openWork(guide.index.display(work), false, artist == null ? guide.index.selectionKey(version) : null);
+        });
+        String performer = artist == null ? version.performerLine : artists.name(artist);
+        Button play = ui.iconButton("play", "播放 " + workTitle + "，" + performer + "，" + album,
+                () -> {
+                    if (pick == null) ui.catalogueScreens.playList(version.tracks, 0, false);
+                    else ui.catalogueScreens.playTrackInList(version.tracks, 0);
+                });
+        if (pick != null) {
+            play.setBackground(ui.shape(GOLD, 24));
+            play.setForeground(new PlayerIcon("play", ON_ACCENT, ui.dp(20)));
+        }
+        row.addView(play, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        return row;
     }
 
     // ───────────── Sub-Tab 3: Classical Albums ─────────────
 
-    private void renderClassicalAlbums(ClassicalMeta.Catalogue cat) {
-        List<AlbumViews.Item> items = new ArrayList<>(cat.albums.size());
-        for (LocalLibrary.LocalGroup group : cat.albums) {
-            items.add(ui.localScreens.albumItem(group));
+    private void selectReleaseLabel() {
+        ClassicalRelease.Index index = releases;
+        String[] choices = new String[index.labels.size() + 1];
+        choices[0] = "全部专辑";
+        for (int i = 0; i < index.labels.size(); i++) {
+            String name = index.labels.get(i);
+            choices[i + 1] = name + " · " + index.byLabel.get(name).size() + " 个录音";
         }
+        new AlertDialog.Builder(ui).setTitle("按厂牌浏览")
+                .setSingleChoiceItems(choices, 0, (dialog, position) -> {
+                    dialog.dismiss();
+                    clearSearch();
+                    if (position > 0) filters = Collections.singletonMap(Field.LABEL,
+                            Collections.singleton(index.labels.get(position - 1)));
+                    ui.render();
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void renderClassicalAlbums(ClassicalMeta.Catalogue cat) {
         // Keep the view-mode switcher neatly left-grouped next to the count so the floating AI button never overlaps it
         LinearLayout top = ui.row();
         top.setGravity(Gravity.CENTER_VERTICAL);
         top.setPadding(ui.dp(2), 0, ui.dp(2), ui.dp(8));
 
-        TextView count = ui.single("共 " + items.size() + " 张古典专辑", 12, MUTED, false);
-        count.setFontFeatureSettings("tnum");
-        top.addView(count);
+        if (!releases.labels.isEmpty()) {
+            Button picker = ui.pill("厂牌 · " + releases.labels.size(), false, this::selectReleaseLabel);
+            picker.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
+                    new PlayerIcon("down", GOLD, ui.dp(14)), null);
+            picker.setCompoundDrawablePadding(ui.dp(5));
+            picker.setSingleLine(true);
+            picker.setEllipsize(TextUtils.TruncateAt.END);
+            picker.setContentDescription("按厂牌浏览");
+            top.addView(picker, new LinearLayout.LayoutParams(0, ui.dp(40), 1));
+        }
+        List<AlbumViews.Item> items = new ArrayList<>(cat.albums.size());
+        for (LocalLibrary.LocalGroup group : cat.albums) items.add(ui.localScreens.albumItem(group));
+        if (releases.labels.isEmpty()) top.addView(ui.single("共 " + items.size() + " 张古典专辑", 12, MUTED, false));
 
         Button switcher = ui.albumViews.switcher();
         switcher.setTextColor(GOLD);
@@ -1544,7 +2367,7 @@ final class ClassicalScreens {
 
     private LinearLayout movementRow(TidalClient.Track track, int num, String cleanTitle, String subArtist,
                                      boolean insideCard, Runnable play) {
-        boolean isCurrent = ui.playback != null && ui.playback.current() != null && ui.playback.current().id == track.id;
+        boolean isCurrent = currentTrackId() == track.id;
 
         LinearLayout row = ui.row();
         row.setTag(track.id);
@@ -1574,15 +2397,15 @@ final class ClassicalScreens {
         row.addView(numView, new LinearLayout.LayoutParams(ui.dp(30), -2));
 
         LinearLayout info = ui.column();
-        info.setPadding(ui.dp(4), 0, ui.dp(6), 0);
-        TextView titleView = ui.single(cleanTitle, 13, isCurrent ? GOLD : INK, isCurrent);
+        info.setPadding(ui.dp(4), ui.dp(4), ui.dp(6), ui.dp(4));
+        TextView titleView = ui.lines(cleanTitle, 13, isCurrent ? GOLD : INK, isCurrent, 3);
         info.addView(titleView);
         if (subArtist != null && !subArtist.isEmpty()) {
-            info.addView(ui.single(subArtist, 10, MUTED, false));
+            info.addView(ui.lines(subArtist, 10, MUTED, false, 2));
         }
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         row.setOnClickListener(v -> play.run());
-        ui.longPressToCopy(row, "乐章名", () -> cleanTitle);
+        ui.longPressToInspect(row, "乐章信息", () -> cleanTitle, () -> subArtist);
 
         long dur = DownloadTasks.length(track);
         if (dur > 0) {
@@ -1600,6 +2423,23 @@ final class ClassicalScreens {
      * Renders an album's tracks grouped by Disc (with Disc Subtitle) and unified Classical Work Booklet cards!
      * Returns true when classical work blocks were rendered; false to fall back to flat track list.
      */
+    private void addWorkDownload(LinearLayout parent, List<TidalClient.Track> tracks, String title) {
+        if (tracks.isEmpty() || PureLocal.on(ui)) return;
+        TidalClient.Track first = tracks.get(0);
+        if (!first.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(ui, first.webdavUrl)) return;
+        parent.addView(ui.action("加入云端歌单", "按顺序加入全部乐章", () -> CloudPlaylists.choose(ui, tracks)));
+        if (!MediaServerClient.canDownload(ui)) return;
+        Set<Long> ids = CloudOfflineCache.cachedIds(ui);
+        List<TidalClient.Track> missing = new ArrayList<>();
+        for (TidalClient.Track t : tracks) if (!CloudOfflineCache.isCachedId(ids, t)) missing.add(t);
+        String label = missing.isEmpty() ? "✓ 此版本已下载" : missing.size() == tracks.size()
+                ? "下载此版本 · " + tracks.size() + " 个乐章" : "补全此版本 · 缺 " + missing.size() + " 个乐章";
+        parent.addView(ui.action(label, label, () -> {
+            if (missing.isEmpty()) new DownloadCenter(ui).savedLibrary(CloudMusicKind.CLASSICAL);
+            else CloudOfflineCache.cacheTracksAsync(ui, missing, title);
+        }));
+    }
+
     boolean renderAlbumWithWorks(List<TidalClient.Track> tracks) {
         List<ClassicalMeta.WorkBlock> blocks = ClassicalMeta.groupAlbumByWork(tracks);
         if (blocks.isEmpty()) return false;
@@ -1680,6 +2520,7 @@ final class ClassicalScreens {
 
                 headWrap.addView(workHead, new LinearLayout.LayoutParams(0, -2, 1));
                 booklet.addView(headWrap);
+                addWorkDownload(booklet, block.tracks, block.workTitle);
 
                 // Hairline-separated movements inside the unified card
                 for (int i = 0; i < block.tracks.size(); i++) {
@@ -1732,7 +2573,7 @@ final class ClassicalScreens {
     // ───────────── Concert Hall Reusable Visual Primitives ─────────────
 
     private GradientDrawable editorialHeroBg(int radiusDp) {
-        int topColor = ListeningRoomColors.isLight() ? 0xfffdf8ee : 0xff1a1815;
+        int topColor = SELECTED_SURFACE;
         GradientDrawable bg = new GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{topColor, SURFACE});
@@ -1823,36 +2664,11 @@ final class ClassicalScreens {
 
     private HorizontalScrollView filterChipBar(List<String> labels, List<String> values,
                                                String activeValue, StringChoice onChoose) {
-        HorizontalScrollView scroll = new HorizontalScrollView(ui);
-        scroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout row = ui.row();
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        for (int i = 0; i < labels.size(); i++) {
-            String val = values.get(i);
-            boolean active = val.equals(activeValue);
-            TextView chip = filterChip(labels.get(i), active, () -> {
-                if (!val.equals(activeValue)) onChoose.choose(val);
-            });
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-            lp.rightMargin = ui.dp(6);
-            row.addView(chip, lp);
-        }
-        scroll.addView(row);
-        LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-1, -2);
-        sLp.bottomMargin = ui.dp(8);
-        scroll.setLayoutParams(sLp);
+        HorizontalScrollView scroll = ui.pills(labels.toArray(new String[0]), values.indexOf(activeValue),
+                index -> onChoose.choose(values.get(index)));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = ui.dp(8);
+        scroll.setLayoutParams(lp);
         return scroll;
-    }
-
-    private TextView filterChip(String label, boolean active, Runnable onClick) {
-        TextView chip = ui.single(label, 11, active ? ON_ACCENT : INK, active);
-        chip.setTextSize(11.5f);
-        chip.setFontFeatureSettings("tnum");
-        chip.setPadding(ui.dp(11), ui.dp(6), ui.dp(11), ui.dp(6));
-        chip.setBackground(active
-                ? ui.shape(GOLD, 16)
-                : ui.shapeWithStroke(SURFACE, BORDER, 1, 16));
-        chip.setOnClickListener(v -> onClick.run());
-        return chip;
     }
 }

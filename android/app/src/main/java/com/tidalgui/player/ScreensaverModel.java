@@ -41,6 +41,7 @@ final class ScreensaverModel {
     static final int BRIGHTNESS_SOFT = 1;
     static final int BRIGHTNESS_NIGHT = 2;
     static final int BRIGHTNESS_SYSTEM = 3;
+    static final int DEFAULT_BRIGHTNESS_MODE = BRIGHTNESS_SYSTEM;
     static final int BRIGHTNESS_COUNT = 4;
     static final String[] BRIGHTNESS_LABELS = {"自动护眼", "桌面柔和", "夜间极暗", "跟随系统"};
 
@@ -215,7 +216,7 @@ final class ScreensaverModel {
     }
 
     static int normalizeBrightnessMode(int mode) {
-        return mode >= 0 && mode < BRIGHTNESS_COUNT ? mode : BRIGHTNESS_AUTO;
+        return mode >= 0 && mode < BRIGHTNESS_COUNT ? mode : DEFAULT_BRIGHTNESS_MODE;
     }
 
     static String brightnessLabel(int mode) {
@@ -227,17 +228,21 @@ final class ScreensaverModel {
      * Returns {@code -1f} ({@code BRIGHTNESS_OVERRIDE_NONE}) when following system brightness.
      */
     static float brightnessForMode(int mode, int systemBrightnessRaw) {
+        return brightnessForMode(mode, -1f, systemBrightnessRaw);
+    }
+
+    static float brightnessForMode(int mode, float systemBrightnessFloat, int systemBrightnessRaw) {
         switch (normalizeBrightnessMode(mode)) {
             case BRIGHTNESS_SOFT: {
-                float base = dimmedBrightness(systemBrightnessRaw);
-                return Math.max(0.24f, Math.min(0.72f, base * 1.45f));
+                float normalized = normalizeSystemBrightness(systemBrightnessFloat, systemBrightnessRaw);
+                return Math.max(0.45f, Math.min(0.92f, normalized * 0.94f));
             }
             case BRIGHTNESS_NIGHT:
-                return 0.04f;
+                return 0.10f;
             case BRIGHTNESS_SYSTEM:
                 return -1f;
             default:
-                return dimmedBrightness(systemBrightnessRaw);
+                return dimmedBrightness(normalizeSystemBrightness(systemBrightnessFloat, systemBrightnessRaw));
         }
     }
 
@@ -325,23 +330,43 @@ final class ScreensaverModel {
     }
 
     /**
-     * Softly lowers backlight (~62% of normal, clamped to [0.08, 0.48]) so the warm gallery-paper
-     * poster feels like matte fine-art print / E-Ink rather than a glaring or gloomy screen.
+     * Resolves normalized system brightness in (0, 1], preferring Android 10+ linear
+     * {@code screen_brightness_float} when available and falling back to legacy integer scales.
+     */
+    static float normalizeSystemBrightness(float systemBrightnessFloat, int systemBrightnessRaw) {
+        if (!Float.isNaN(systemBrightnessFloat) && !Float.isInfinite(systemBrightnessFloat)
+                && systemBrightnessFloat > 0f) {
+            return Math.min(1f, systemBrightnessFloat);
+        }
+        if (systemBrightnessRaw <= 0) {
+            return 0.65f;
+        } else if (systemBrightnessRaw <= 255) {
+            return systemBrightnessRaw / 255f;
+        } else if (systemBrightnessRaw <= 1024) {
+            return systemBrightnessRaw / 1024f;
+        } else if (systemBrightnessRaw <= 4095) {
+            return systemBrightnessRaw / 4095f;
+        } else {
+            return Math.min(1f, systemBrightnessRaw / 16383f);
+        }
+    }
+
+    /**
+     * Gently softens backlight (~85% of system brightness, clamped to [0.32, 0.85] for normal
+     * viewing) so the dark obsidian listening-room canvas stays crisp and legible without dimming
+     * excessively on OLED / LCD displays.
      */
     static float dimmedBrightness(int systemBrightnessRaw) {
-        float normalized;
-        if (systemBrightnessRaw <= 0) {
-            normalized = 0.55f;
-        } else if (systemBrightnessRaw <= 255) {
-            normalized = systemBrightnessRaw / 255f;
-        } else if (systemBrightnessRaw <= 1024) {
-            normalized = systemBrightnessRaw / 1024f;
-        } else {
-            normalized = Math.min(1f, systemBrightnessRaw / 4095f);
-        }
-        float softened = normalized * 0.62f;
-        float clamped = Math.max(0.08f, Math.min(0.48f, softened));
-        return Math.min(clamped, Math.max(0.03f, normalized));
+        return dimmedBrightness(normalizeSystemBrightness(-1f, systemBrightnessRaw));
+    }
+
+    static float dimmedBrightness(float normalizedSystemBrightness) {
+        float normalized = Float.isNaN(normalizedSystemBrightness) || normalizedSystemBrightness <= 0f
+                ? 0.65f
+                : Math.min(1f, normalizedSystemBrightness);
+        float softened = normalized * 0.85f;
+        float clamped = Math.max(0.32f, Math.min(0.85f, softened));
+        return Math.min(clamped, Math.max(0.08f, normalized));
     }
 
     static int[] pixelShiftDp(int step) {
@@ -546,7 +571,7 @@ final class ScreensaverModel {
         for (TimedLine line : parsed) {
             if (!deduplicated.isEmpty()) {
                 TimedLine prev = deduplicated.get(deduplicated.size() - 1);
-                if (prev.atMs == line.atMs) {
+                if (Math.abs(line.atMs - prev.atMs) <= 80L) {
                     if (prev.text.isEmpty() && !line.text.isEmpty()) {
                         deduplicated.set(deduplicated.size() - 1, line);
                     } else if (!prev.text.isEmpty() && !line.text.isEmpty()
@@ -570,7 +595,7 @@ final class ScreensaverModel {
         }
         if (currentActive >= 0 && next < currentActive && currentActive < lines.size()) {
             long activeAt = lines.get(currentActive).atMs;
-            if (positionMs >= activeAt - 450L) {
+            if (positionMs >= activeAt - 1500L) {
                 return currentActive;
             }
         }

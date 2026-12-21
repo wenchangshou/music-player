@@ -33,25 +33,51 @@ final class LocalLibrary {
     private final SharedPreferences storage;
     private final Context context;
     private final java.io.File storeFile;
+    private final java.io.File binFile, deltaFile;
+    // Only the server mirrors use SQLite. The SAF library also owns roots and grants.
+    private final MobileSqlite mobileDb;
+    private final java.io.File recoveryFile;
+    private volatile long storedTrackRevision = -1;
+    private String storedMobileRevision = "";
+    private MobileDelta pendingDelta;
+    private long pendingDeltaBase = -1;
+    private long legacyRevision = -1;
+    private final Object persistLock = new Object();
+    private volatile long persistedRevision = -1;
+    // Playlist changes advance the public revision but do not invalidate track indexes.
+    private volatile long trackRevision;
     final Object fileOperations = new Object();
     private final List<Uri> roots = new ArrayList<>();
     private final java.util.Set<Uri> classicalRoots = new java.util.LinkedHashSet<>();
     private volatile java.util.Set<String> classicalRootStrings = java.util.Collections.emptySet();
-    private final Map<Long, TidalClient.Track> tracks = new LinkedHashMap<>();
+    private Map<Long, TidalClient.Track> tracks = new LinkedHashMap<>();
     private final Map<String, List<Long>> playlists = new LinkedHashMap<>();
     private final Object saveLock = new Object();
-    private final java.util.concurrent.ScheduledExecutorService saver =
-            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+    // A hot server switch creates a new library. Bound worker count across
+    // instances and discard cancelled operations immediately.
+    private static final java.util.concurrent.ScheduledThreadPoolExecutor saver =
+            new java.util.concurrent.ScheduledThreadPoolExecutor(2, task -> {
                 Thread thread = new Thread(task, "local-library-save");
                 thread.setPriority(Thread.MIN_PRIORITY);
                 thread.setDaemon(true);
                 return thread;
             });
-    private java.util.concurrent.ScheduledFuture<?> pendingSave;
+    static { saver.setRemoveOnCancelPolicy(true); }
+    private java.util.concurrent.ScheduledFuture<?> pendingSave, pendingPrewarm;
+    private volatile boolean retired;
     private volatile long revision;
     private volatile boolean hasAnyFolders;
     private volatile boolean initialLoadDone;
-    private Runnable readyCallback;
+    private String mobileRevision = "";
+
+    synchronized String mobileRevision() { return mobileRevision; }
+
+    synchronized LinkedHashMap<Long,TidalClient.Track> mobileBase(String expected) throws IOException {
+        MobileDelta.check(!expected.isEmpty() && expected.equals(mobileRevision));
+        return new LinkedHashMap<>(tracks);
+    }
+
+    private final List<Runnable> readyCallbacks = new ArrayList<>();
 
     LocalLibrary(Context context) {
         this(context, "local_music", true);
@@ -65,21 +91,22 @@ final class LocalLibrary {
         this.context = context.getApplicationContext();
         storage = this.context.getSharedPreferences(storePrefix, Context.MODE_PRIVATE);
         storeFile = new java.io.File(this.context.getFilesDir(), storePrefix + ".json");
+        binFile = new java.io.File(this.context.getFilesDir(), storePrefix + ".bin");
+        deltaFile = new java.io.File(this.context.getFilesDir(), storePrefix + ".delta");
+        mobileDb = blockUntilLoaded ? null : new MobileSqlite(this.context, storePrefix);
+        recoveryFile = new java.io.File(this.context.getFilesDir(), storePrefix + ".recovery");
         revision = storage.getLong("revision", storeFile.exists() ? storeFile.lastModified() : 1L);
-        hasAnyFolders = storage.getBoolean("has_folders", storeFile.exists());
+        hasAnyFolders = storage.getBoolean("has_folders", storeFile.exists() || binFile.exists());
         if (blockUntilLoaded) {
             java.util.concurrent.CountDownLatch lockAcquired = new java.util.concurrent.CountDownLatch(1);
             new Thread(() -> {
-                Runnable callback;
                 synchronized (LocalLibrary.this) {
                     lockAcquired.countDown();
                     loadInitialLocked();
-                    initialLoadDone = true;
-                    callback = readyCallback;
-                    readyCallback = null;
                 }
                 cachedPopularList();
-                if (callback != null) callback.run();
+                notifyReady();
+                scheduleSearchPrewarm(2000);
             }, "local-library-load").start();
             try {
                 lockAcquired.await();
@@ -89,15 +116,33 @@ final class LocalLibrary {
         } else {
             new Thread(() -> {
                 loadInitialUnlocked();
+                if (retired) return;
                 cachedPopularList();
-                Runnable callback;
-                synchronized (LocalLibrary.this) {
-                    initialLoadDone = true;
-                    callback = readyCallback;
-                    readyCallback = null;
-                }
-                if (callback != null) callback.run();
+                notifyReady();
+                scheduleSearchMaintenance();
             }, "media-server-cache-load").start();
+        }
+    }
+
+    // Low-priority work never holds persistLock. A pending save changes revision
+    // before taking the writer, so an upgrade can yield and resume after commit.
+    private void scheduleSearchMaintenance() {
+        if (retired || !mobileDb.needsSearchIndex() || storedTrackRevision < 0) return;
+        long expected = revision;
+        synchronized (saveLock) {
+            if (retired) return;
+            if (pendingPrewarm != null) pendingPrewarm.cancel(false);
+            pendingPrewarm = saver.schedule(() -> {
+                List<TidalClient.Track> snapshot;
+                String version;
+                synchronized (this) {
+                    if (retired || revision != expected || persistedRevision != expected
+                            || storedTrackRevision != trackRevision) return;
+                    snapshot = new ArrayList<>(tracks.values());
+                    version = mobileRevision;
+                }
+                mobileDb.prepareSearchIndex(snapshot, version, () -> retired || revision != expected);
+            }, 100, java.util.concurrent.TimeUnit.MILLISECONDS);
         }
     }
 
@@ -118,69 +163,133 @@ final class LocalLibrary {
     private void loadInitialUnlocked() {
         Map<Long, TidalClient.Track> loadedTracks = new LinkedHashMap<>();
         Map<String, List<Long>> loadedPlaylists = new LinkedHashMap<>();
-        try {
-            if (!storeFile.exists()) return;
-            JSONObject root = new JSONObject(readUtf8(storeFile));
-            JSONArray saved = root.optJSONArray("tracks");
-            JSONObject lists = root.optJSONObject("playlists");
-            JSONArray descArray = root.optJSONArray("descriptions");
-            String[] sharedDescriptions = null;
-            if (descArray != null) {
-                sharedDescriptions = new String[descArray.length()];
-                for (int i = 0; i < sharedDescriptions.length; i++) {
-                    sharedDescriptions[i] = descArray.optString(i, "");
-                }
-            }
-            if (saved != null) {
-                for (int i = 0; i < saved.length(); i++) {
-                    JSONObject obj = saved.getJSONObject(i);
-                    if (obj.has("desc_ref")) {
-                        int ref = obj.optInt("desc_ref", -1);
-                        obj.remove("desc_ref");
-                        if (sharedDescriptions != null && ref >= 0 && ref < sharedDescriptions.length
-                                && !sharedDescriptions[ref].isEmpty()) {
-                            obj.put("description", sharedDescriptions[ref]);
-                        }
-                    }
-                    TidalClient.Track track = new TidalClient.Track(obj);
-                    if (track.isLocal() || track.isWebdav()) loadedTracks.put(track.id, track);
-                }
-            }
-            if (lists != null) {
-                java.util.Iterator<String> names = lists.keys();
-                while (names.hasNext()) {
-                    String name = names.next();
-                    JSONArray ids = lists.getJSONArray(name);
-                    List<Long> items = new ArrayList<>();
-                    for (int i = 0; i < ids.length(); i++) {
-                        long id = ids.getLong(i);
-                        if (loadedTracks.containsKey(id)) items.add(id);
-                    }
-                    loadedPlaylists.put(name, items);
-                }
-            }
-        } catch (Exception ignored) {
+        String[] loadedRevision = {""};
+        // A recovery snapshot exists only when a SQLite transaction could not be
+        // committed. Never prefer an older, still readable DB to those newer edits.
+        if (recoveryFile.exists() && loadBinaryFile(recoveryFile, loadedTracks, loadedPlaylists, null, null, loadedRevision)) {
+            publishMirror(loadedTracks, loadedPlaylists, loadedRevision[0], false);
+            return;
         }
+        if (retired) return;
+        loadedTracks.clear();
+        loadedPlaylists.clear();
+        if (mobileDb.load(loadedTracks, loadedPlaylists, loadedRevision)) {
+            publishMirror(loadedTracks, loadedPlaylists, loadedRevision[0], true);
+            return; // An empty committed library is authoritative too.
+        }
+        if (retired) return;
+        loadedRevision[0] = "";
+        boolean loadedFromBin = false;
+        if (binFile.exists() && (!storeFile.exists() || binFile.lastModified() >= storeFile.lastModified())) {
+            loadedFromBin = loadBinaryCache(loadedTracks, loadedPlaylists, null, null, loadedRevision);
+        }
+        if (retired) return;
+        if (!loadedFromBin) {
+            loadedTracks.clear();
+            loadedPlaylists.clear();
+            try {
+                if (!storeFile.exists()) return;
+                JSONObject root = new JSONObject(readUtf8(storeFile));
+                JSONArray saved = root.getJSONArray("tracks");
+                JSONObject lists = root.optJSONObject("playlists");
+                JSONArray descArray = root.optJSONArray("descriptions");
+                String[] sharedDescriptions = null;
+                if (descArray != null) {
+                    sharedDescriptions = new String[descArray.length()];
+                    for (int i = 0; i < sharedDescriptions.length; i++) {
+                        sharedDescriptions[i] = descArray.optString(i, "");
+                    }
+                }
+                if (saved != null) {
+                    for (int i = 0; i < saved.length(); i++) {
+                        if (retired) return;
+                        JSONObject obj = saved.getJSONObject(i);
+                        if (obj.has("desc_ref")) {
+                            int ref = obj.optInt("desc_ref", -1);
+                            obj.remove("desc_ref");
+                            if (sharedDescriptions != null && ref >= 0 && ref < sharedDescriptions.length
+                                    && !sharedDescriptions[ref].isEmpty()) {
+                                obj.put("description", sharedDescriptions[ref]);
+                            }
+                        }
+                        TidalClient.Track track = new TidalClient.Track(obj);
+                        if (track.isLocal() || track.isWebdav()) loadedTracks.put(track.id, track);
+                    }
+                }
+                if (lists != null) {
+                    java.util.Iterator<String> names = lists.keys();
+                    while (names.hasNext()) {
+                        String name = names.next();
+                        JSONArray ids = lists.getJSONArray(name);
+                        List<Long> items = new ArrayList<>();
+                        for (int i = 0; i < ids.length(); i++) {
+                            long id = ids.getLong(i);
+                            if (loadedTracks.containsKey(id)) items.add(id);
+                        }
+                        loadedPlaylists.put(name, items);
+                    }
+                }
+                loadedRevision[0] = root.optString("mobileRevision","");
+            } catch (Exception malformed) {
+                // Never declare a partially decoded legacy catalogue migrated.
+                return;
+            }
+        }
+        if (retired) return;
+        // A newer checkpoint, including one created by an older app build,
+        // supersedes any leftover patch even if the catalog revision matches.
+        long checkpointTime = (loadedFromBin ? binFile : storeFile).lastModified();
+        MobileCache restored = deltaFile.lastModified() >= checkpointTime
+                ? MobileCache.restore(deltaFile, loadedRevision[0], loadedTracks, loadedPlaylists)
+                : MobileCache.checkpoint(loadedRevision[0]);
         synchronized (this) {
-            if (tracks.isEmpty()) {
-                tracks.putAll(loadedTracks);
-                playlists.putAll(loadedPlaylists);
+            legacyRevision = revision;
+            publishMirror(loadedTracks, loadedPlaylists,
+                    restored == null ? loadedRevision[0] : restored.revision, false);
+        }
+    }
+
+    private synchronized void publishMirror(Map<Long,TidalClient.Track> loaded,
+            Map<String,List<Long>> lists, String savedRevision, boolean fromDatabase) {
+        if (retired || !tracks.isEmpty() || initialLoadDone) return;
+        tracks = loaded;
+        playlists.putAll(lists);
+        mobileRevision = savedRevision;
+        trackRevision++;
+        if (fromDatabase) {
+            persistedRevision = revision;
+            storedTrackRevision = trackRevision;
+            storedMobileRevision = savedRevision;
+        } else {
+            // Hand the original in-memory snapshot to the UI immediately. An incoming
+            // refresh or a like can coalesce with this first transaction. Keep every
+            // legacy file intact until and after successful import.
+            synchronized (saveLock) {
+                pendingSave = saver.schedule(this::persistSnapshot, 0, java.util.concurrent.TimeUnit.MILLISECONDS);
             }
         }
     }
 
+    // Registering UI callbacks must never wait for the library file being decoded.
     void whenReady(Runnable callback) {
-        if (initialLoadDone) {
-            callback.run();
-            return;
-        }
-        synchronized (this) {
-            if (initialLoadDone) {
-                callback.run();
-            } else {
-                readyCallback = callback;
+        synchronized (readyCallbacks) {
+            if (retired) return;
+            if (!initialLoadDone) {
+                readyCallbacks.add(callback);
+                return;
             }
         }
+        callback.run();
+    }
+
+    private void notifyReady() {
+        List<Runnable> callbacks;
+        synchronized (readyCallbacks) {
+            initialLoadDone = true;
+            callbacks = new ArrayList<>(readyCallbacks);
+            readyCallbacks.clear();
+        }
+        for (Runnable callback : callbacks) callback.run();
     }
 
     boolean hasFoldersFast() {
@@ -188,6 +297,21 @@ final class LocalLibrary {
     }
 
     private void loadInitialLocked() {
+        if (binFile.exists() && (!storeFile.exists() || binFile.lastModified() >= storeFile.lastModified())) {
+            List<Uri> binRoots = new ArrayList<>();
+            java.util.Set<Uri> binClassical = new java.util.LinkedHashSet<>();
+            Map<Long, TidalClient.Track> binTracks = new LinkedHashMap<>();
+            Map<String, List<Long>> binPlaylists = new LinkedHashMap<>();
+            if (loadBinaryCache(binTracks, binPlaylists, binRoots, binClassical, null)) {
+                roots.addAll(binRoots);
+                classicalRoots.addAll(binClassical);
+                rebuildClassicalRootStringsLocked();
+                hasAnyFolders = !roots.isEmpty();
+                tracks.putAll(binTracks);
+                playlists.putAll(binPlaylists);
+                return;
+            }
+        }
         boolean fromLegacy = false;
         boolean needsDescriptionCompaction = false;
         try {
@@ -274,7 +398,7 @@ final class LocalLibrary {
             // Keep records read successfully before an incompatible entry.
         }
         if (fromLegacy) scheduleSave(0);
-        else if (needsDescriptionCompaction) scheduleSave(1500);
+        else if (needsDescriptionCompaction || !binFile.exists()) scheduleSave(1500);
     }
 
     static final class LocalGroup {
@@ -283,8 +407,20 @@ final class LocalLibrary {
         final String detail;
         final int category;
         final List<TidalClient.Track> members = new ArrayList<>();
+        // Groups are rebuilt on a track revision, so these keys cannot cross an edit.
+        private volatile String searchKey;
+
+        // Only groups opened through a field-qualified search carry a scope.
+        final String searchScope;
+        final LocalGroup searchArtist;
 
         LocalGroup(String key, String label, String detail, int category) {
+            this(key, label, detail, category, "", null);
+        }
+
+        LocalGroup(String key, String label, String detail, int category, String searchScope, LocalGroup searchArtist) {
+            this.searchScope = searchScope;
+            this.searchArtist = searchArtist;
             this.key = key;
             this.label = label;
             this.detail = detail;
@@ -340,10 +476,12 @@ final class LocalLibrary {
         return "";
     }
 
+    private static final java.util.regex.Pattern YEAR_PATTERN = java.util.regex.Pattern.compile("(19|20)\\d{2}");
+
     static String trackDecade(TidalClient.Track track) {
         if (track == null || track.payload == null) return "";
         String yr = track.payload.optString("year", "").trim();
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(19|20)\\d{2}").matcher(yr);
+        java.util.regex.Matcher m = YEAR_PATTERN.matcher(yr);
         if (!m.find()) return "";
         int y = Integer.parseInt(m.group());
         return y < 1970 ? "1960s及以前" : ((y / 10) * 10) + "s";
@@ -416,18 +554,46 @@ final class LocalLibrary {
         return names;
     }
 
-    /** Matching key for a name: full-width folded, spaces collapsed, case ignored. */
+    /** Matching key for a name: full-width folded, spaces collapsed, case ignored (fast ASCII path). */
     static String nameKey(String name) {
-        return java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC).trim()
-                .replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
+        if (name == null || name.isEmpty()) return "";
+        boolean nonAscii = false;
+        boolean multiSpace = false;
+        boolean prevSpace = true;
+        int len = name.length();
+        for (int i = 0; i < len; i++) {
+            char c = name.charAt(i);
+            if (c >= 128) { nonAscii = true; break; }
+            boolean sp = c <= ' ';
+            if (sp && prevSpace) multiSpace = true;
+            prevSpace = sp;
+        }
+        if (!nonAscii && !multiSpace) {
+            return name.trim().toLowerCase(Locale.ROOT);
+        }
+        String base = nonAscii ? java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC) : name;
+        return base.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
     }
 
     private static String unknown(String value, String fallback) {
         return value.isEmpty() ? fallback : value;
     }
 
-    private final Map<Long, String> searchKeys = new HashMap<>();
-    private long searchKeysRevision = -1;
+    private static final class SearchEntry {
+        final TidalClient.Track track;
+        final boolean classical;
+        final String key;
+
+        SearchEntry(TidalClient.Track track, boolean classical, String key) {
+            this.track = track;
+            this.classical = classical;
+            this.key = key;
+        }
+    }
+
+    private volatile long searchSnapshotRev = -1;
+    private volatile SearchEntry[] searchSnapshot;
+    private volatile boolean searchPrewarming;
     private long derivedCacheRevision = -1;
     private final Map<Integer, GroupIndex> cachedGroupsByCategory = new HashMap<>();
     private final Map<String, List<TidalClient.Track>> cachedRemoteSorted = new HashMap<>();
@@ -445,7 +611,7 @@ final class LocalLibrary {
     private List<TidalClient.Track> cachedPopularTracks;
 
     private void ensureDerivedCachesFreshLocked() {
-        long currentRev = revision;
+        long currentRev = trackRevision;
         if (derivedCacheRevision != currentRev) {
             cachedGroupsByCategory.clear();
             cachedRemoteSorted.clear();
@@ -462,6 +628,42 @@ final class LocalLibrary {
         return groupIndex(category, true).sorted;
     }
 
+    List<LocalGroup> searchPopularGroups(int category, String query) {
+        if (retired || Thread.currentThread().isInterrupted()) return new ArrayList<>();
+        return matchingGroups(cachedPopularGroups(category), query);
+    }
+
+    static List<LocalGroup> matchingGroups(List<LocalGroup> groups, String query) {
+        String norm = normalizeSearchText(query == null ? "" : query.trim());
+        if (norm.isEmpty()) return new ArrayList<>(groups);
+        String[] tokens = norm.split("\\s+");
+        List<LocalGroup> matches = new ArrayList<>();
+        for (LocalGroup group : groups) {
+            if (Thread.currentThread().isInterrupted()) break;
+            String key = group.searchKey;
+            if (key == null) {
+                StringBuilder text = new StringBuilder(group.label);
+                appendField(text, group.detail);
+                String supplied = "";
+                if (!group.members.isEmpty()) {
+                    TidalClient.Track first = group.members.get(0);
+                    if (group.category == 1) appendField(text, first.rawOrigAlbum());
+                    if (group.category == 1 || group.category == 3) appendField(text, first.rawOrigArtist());
+                    supplied = first.payload.optString("pinyin");
+                    appendField(text, supplied);
+                }
+                key = supplied.isEmpty() ? searchLabel(text.toString()) : normalizeSearchText(text.toString());
+                group.searchKey = key;
+            }
+            if (matchesAllTokens(key, tokens)) matches.add(group);
+        }
+        return matches;
+    }
+
+    static String searchLabel(String text) {
+        return SearchPinyin.expand(normalizeSearchText(text));
+    }
+
     private GroupIndex groupIndex(int category, boolean excludeClassical) {
         int cacheKey = excludeClassical ? category + 100 : category;
         long snapshotRevision;
@@ -471,19 +673,38 @@ final class LocalLibrary {
             GroupIndex existing = cachedGroupsByCategory.get(cacheKey);
             if (existing != null) return existing;
             snapshotRevision = derivedCacheRevision;
-            snapshot = new ArrayList<>(tracks.values());
+            if (excludeClassical && cachedPopularTracks != null) {
+                snapshot = cachedPopularTracks;
+                excludeClassical = false;
+            } else {
+                snapshot = new ArrayList<>(tracks.values());
+            }
         }
         Map<String, LocalGroup> grouped = new LinkedHashMap<>();
+        // Adjacent album tracks usually repeat the same artist credit. Reuse the
+        // resolved groups, avoiding the split/regex/normalization work per song.
+        String lastCredit = null;
+        List<LocalGroup> lastGroups = new ArrayList<>();
         for (TidalClient.Track track : snapshot) {
-            if (excludeClassical && isClassicalTrack(track)) continue;
-            for (LocalGroup candidate : groupsFor(track, category)) {
-                LocalGroup group = grouped.get(candidate.key);
-                if (group == null) {
-                    group = candidate;
-                    grouped.put(group.key, group);
-                }
-                group.members.add(track);
+            if (retired || Thread.currentThread().isInterrupted()) {
+                return new GroupIndex(java.util.Collections.emptyList(), java.util.Collections.emptyMap());
             }
+            if (excludeClassical && isClassicalTrack(track)) continue;
+            String credit = category == 3 ? track.artist : category == 4 ? track.payload.optString("album_artist")
+                    : category == 1 && !track.album.trim().isEmpty() ? track.album : null;
+            if (credit == null || !credit.equals(lastCredit)) {
+                lastCredit = credit;
+                lastGroups.clear();
+                for (LocalGroup candidate : groupsFor(track, category)) {
+                    LocalGroup group = grouped.get(candidate.key);
+                    if (group == null) {
+                        group = candidate;
+                        grouped.put(group.key, group);
+                    }
+                    lastGroups.add(group);
+                }
+            }
+            for (LocalGroup group : lastGroups) group.members.add(track);
         }
         List<LocalGroup> sorted = new ArrayList<>(grouped.values());
         java.text.Collator collator = java.text.Collator.getInstance();
@@ -504,7 +725,7 @@ final class LocalLibrary {
         GroupIndex index = new GroupIndex(sorted, grouped);
         synchronized (this) {
             // A scan or download can revise the library while the snapshot is being grouped.
-            if (revision != snapshotRevision) return index;
+            if (trackRevision != snapshotRevision) return index;
             GroupIndex existing = cachedGroupsByCategory.get(cacheKey);
             if (existing != null) return existing;
             cachedGroupsByCategory.put(cacheKey, index);
@@ -568,73 +789,289 @@ final class LocalLibrary {
         }
     }
 
-    synchronized List<TidalClient.Track> search(String filter, String playlist) {
-        List<TidalClient.Track> result = new ArrayList<>();
-        if (playlist == null) result.addAll(tracks.values());
-        else if (playlists.containsKey(playlist)) {
-            for (Long id : playlists.get(playlist)) {
-                TidalClient.Track track = tracks.get(id);
-                if (track != null) result.add(track);
+    /** Fast search normalization: pure ASCII skips ICU/Normalizer completely; Han only runs T->S; Latin accents & full-width chars fold via NFKD without regex. */
+    static String normalizeSearchText(String text) {
+        if (text == null || text.isEmpty()) return "";
+        boolean hasNonAscii = false;
+        boolean hasHan = false;
+        boolean hasFoldable = false;
+        int len = text.length();
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            if (c >= 128) {
+                hasNonAscii = true;
+                if (c >= 0x3400 && c <= 0x9FFF) hasHan = true;
+                else if ((c >= 0x00C0 && c <= 0x024F) || (c >= 0x1E00 && c <= 0x1EFF) || (c >= 0xFF00 && c <= 0xFFEF)) {
+                    hasFoldable = true;
+                }
             }
         }
-        String query = filter.trim().toLowerCase(Locale.ROOT);
-        if (!query.isEmpty()) {
-            String[] tokens = query.split("\\s+");
-            long currentRev = revision;
-            if (searchKeysRevision != currentRev) {
-                searchKeys.clear();
-                searchKeysRevision = currentRev;
+        if (!hasNonAscii) return text.toLowerCase(Locale.ROOT);
+        String s = hasHan ? LyricsFill.simplified(text) : text;
+        if (!hasFoldable) return s.toLowerCase(Locale.ROOT);
+        String nfkd = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFKD);
+        StringBuilder sb = new StringBuilder(nfkd.length());
+        for (int i = 0; i < nfkd.length(); i++) {
+            char c = nfkd.charAt(i);
+            if (Character.getType(c) != Character.NON_SPACING_MARK) {
+                sb.append(Character.toLowerCase(c));
             }
-            for (int i = result.size() - 1; i >= 0; i--) {
-                TidalClient.Track track = result.get(i);
-                String key = searchKeys.get(track.id);
-                if (key == null) {
-                    String classicalComposer = ClassicalMeta.isClassical(track) ? ClassicalMeta.parse(track).composer : "";
-                    key = (track.title + "\n" + track.artist + "\n" + track.album + "\n"
-                            + track.payload.optString("album_artist") + "\n"
-                            + track.payload.optString("composer") + "\n"
-                            + classicalComposer + "\n"
-                            + track.payload.optString("work") + "\n"
-                            + track.payload.optString("part") + "\n"
-                            + track.payload.optString("conductor") + "\n"
-                            + track.payload.optString("ensemble") + "\n"
-                            + trackGenre(track) + "\n"
-                            + trackCountry(track) + "\n"
-                            + track.payload.optString("year") + "\n"
-                            + trackDecade(track)).toLowerCase(Locale.ROOT);
-                    searchKeys.put(track.id, key);
-                }
-                boolean matchedAll = true;
-                for (String tok : tokens) {
-                    if (!tok.isEmpty() && !key.contains(tok)) {
-                        matchedAll = false;
-                        break;
+        }
+        return sb.toString();
+    }
+
+    // Avoid transliterating generated labels such as 欧美/国际 for every Latin title.
+    static boolean needsPinyin(TidalClient.Track track) {
+        return android.os.Build.VERSION.SDK_INT >= 29 && track.payload.optString("pinyin").isEmpty()
+                && (SearchPinyin.hasHan(track.title) || SearchPinyin.hasHan(track.artist)
+                || SearchPinyin.hasHan(track.album) || SearchPinyin.hasHan(track.payload.optString("album_artist"))
+                || SearchPinyin.hasHan(track.rawOrigTitle()) || SearchPinyin.hasHan(track.rawOrigArtist())
+                || SearchPinyin.hasHan(track.rawOrigAlbum()) || SearchPinyin.hasHan(track.payload.optString("composer")));
+    }
+
+    static String mobileSearchKey(TidalClient.Track track, boolean classical) {
+        StringBuilder sb = new StringBuilder(160);
+        appendField(sb, track.title);
+        appendField(sb, track.artist);
+        appendField(sb, track.album);
+        appendField(sb, track.payload.optString("album_artist"));
+        if (classical) {
+            appendField(sb, track.payload.optString("composer"));
+            appendField(sb, ClassicalMeta.parse(track).composer);
+            appendField(sb, track.payload.optString("work"));
+            appendField(sb, track.payload.optString("part"));
+            appendField(sb, track.payload.optString("conductor"));
+            appendField(sb, track.payload.optString("ensemble"));
+        } else {
+            appendField(sb, track.payload.optString("composer"));
+        }
+        appendField(sb, trackGenre(track));
+        appendField(sb, trackCountry(track));
+        appendField(sb, track.payload.optString("year"));
+        appendField(sb, trackDecade(track));
+        appendField(sb, track.payload.optString("orig_title"));
+        appendField(sb, track.payload.optString("orig_artist"));
+        appendField(sb, track.payload.optString("orig_album"));
+        appendField(sb, track.payload.optString("orig_names"));
+        String supplied = track.payload.optString("pinyin");
+        appendField(sb, supplied);
+        return needsPinyin(track) ? searchLabel(sb.toString()) : normalizeSearchText(sb.toString());
+    }
+
+    private static void appendField(StringBuilder sb, String value) {
+        if (value != null && !value.isEmpty()) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(value);
+        }
+    }
+
+    private SearchEntry[] getOrBuildSearchSnapshot() {
+        long curRev = trackRevision;
+        SearchEntry[] snap = searchSnapshot;
+        if (snap != null && searchSnapshotRev == curRev) return snap;
+        List<TidalClient.Track> all;
+        SearchEntry[] previous;
+        synchronized (this) {
+            curRev = trackRevision;
+            if (searchSnapshot != null && searchSnapshotRev == curRev) return searchSnapshot;
+            all = new ArrayList<>(tracks.values());
+            previous = mobileDb != null ? searchSnapshot : null;
+        }
+        // Validated deltas preserve the actual Track objects for unchanged songs.
+        // Reuse their costly normalized search text across inserts and reordering.
+        java.util.IdentityHashMap<TidalClient.Track, SearchEntry> reusable = null;
+        if (previous != null) {
+            reusable = new java.util.IdentityHashMap<>(previous.length);
+            for (SearchEntry entry : previous) reusable.put(entry.track, entry);
+        }
+        SearchEntry[] built = new SearchEntry[all.size()];
+        for (int i = 0; i < all.size(); i++) {
+            if (retired || Thread.currentThread().isInterrupted()) return new SearchEntry[0];
+            TidalClient.Track t = all.get(i);
+            SearchEntry cached = reusable == null ? null : reusable.get(t);
+            if (cached != null) {
+                built[i] = cached;
+            } else {
+                boolean cls = isClassicalTrack(t);
+                built[i] = new SearchEntry(t, cls, mobileSearchKey(t, cls));
+            }
+        }
+        synchronized (this) {
+            if (trackRevision == curRev) {
+                lastIndex = lastMatches = null;
+                searchSnapshot = built;
+                searchSnapshotRev = curRev;
+            }
+        }
+        return built;
+    }
+
+    void scheduleSearchPrewarm(long delayMs) {
+        if (mobileDb != null) return;
+        synchronized (saveLock) {
+            if (retired) return;
+            if (pendingPrewarm != null) pendingPrewarm.cancel(false);
+            pendingPrewarm = saver.schedule(this::prewarmSearchIndexAsync, delayMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
+    }
+
+    void prewarmSearchIndexAsync() {
+        if (retired || searchPrewarming || mobileDb != null) return;
+        long curRev = trackRevision;
+        if (searchSnapshot != null && searchSnapshotRev == curRev) return;
+        searchPrewarming = true;
+        Thread t = new Thread(() -> {
+            try {
+                getOrBuildSearchSnapshot();
+            } finally {
+                searchPrewarming = false;
+            }
+        }, "library-search-prewarm");
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.setDaemon(true);
+        t.start();
+    }
+
+    List<TidalClient.Track> search(String filter, String playlist) {
+        String query = normalizeSearchText(filter == null ? "" : filter.trim());
+        if (playlist != null) {
+            List<TidalClient.Track> plTracks = new ArrayList<>();
+            synchronized (this) {
+                List<Long> ids = playlists.get(playlist);
+                if (ids != null) {
+                    for (Long id : ids) {
+                        TidalClient.Track track = tracks.get(id);
+                        if (track != null) plTracks.add(track);
                     }
                 }
-                if (!matchedAll) result.remove(i);
+            }
+            if (query.isEmpty()) return plTracks;
+            String[] tokens = query.split("\\s+");
+            List<TidalClient.Track> out = new ArrayList<>();
+            for (TidalClient.Track track : plTracks) {
+                String key = mobileSearchKey(track, isClassicalTrack(track));
+                if (matchesAllTokens(key, tokens)) out.add(track);
+            }
+            return out;
+        }
+        if (query.isEmpty()) {
+            synchronized (this) {
+                return new ArrayList<>(tracks.values());
             }
         }
-        return result;
+        return matchingTracks(query, false);
+    }
+
+    // A longer normalized prefix can only narrow the previous set, even across word breaks.
+    private SearchEntry[] lastIndex, lastMatches;
+    private String lastQuery = "";
+
+    private static final class LastSearch {
+        final long version;
+        final boolean popular;
+        final String term;
+        final List<Long> ids;
+        LastSearch(long version, boolean popular, String term, List<Long> ids) {
+            this.version = version;
+            this.popular = popular;
+            this.term = term;
+            this.ids = ids;
+        }
+    }
+    private volatile LastSearch lastSqlSearch;
+
+    private List<TidalClient.Track> matchingTracks(String query, boolean popularOnly) {
+        // Library search runs on a worker. If the mirror has uncommitted edits or
+        // changes mid-query, the live objects are the source of truth.
+        if (mobileDb != null && android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            long expected = trackRevision;
+            if (expected == storedTrackRevision && !retired) {
+                LastSearch last = lastSqlSearch;
+                List<Long> narrowed = last != null && last.version == expected && last.popular == popularOnly
+                        && query.startsWith(last.term) ? last.ids : null;
+                List<Long> ids = narrowed != null && query.equals(last.term) ? narrowed
+                        : mobileDb.matchingIds(query.split("\\s+"), popularOnly, mobileRevision(), narrowed);
+                if (ids != null) {
+                    synchronized (this) {
+                        if (trackRevision == expected && !retired) {
+                            List<TidalClient.Track> results = new ArrayList<>(ids.size());
+                            for (long id : ids) {
+                                TidalClient.Track track = tracks.get(id);
+                                if (track != null) results.add(track);
+                            }
+                            if (results.size() == ids.size()) {
+                                lastSqlSearch = ids.size() <= 128 && query.length() <= 256
+                                        ? new LastSearch(expected, popularOnly, query, ids) : null;
+                                return results;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (retired || Thread.currentThread().isInterrupted()) return new ArrayList<>();
+        SearchEntry[] index = getOrBuildSearchSnapshot();
+        SearchEntry[] candidates = index;
+        String previous = "";
+        synchronized (this) {
+            if (index == lastIndex && query.startsWith(lastQuery)) {
+                candidates = lastMatches;
+                previous = lastQuery;
+            }
+        }
+        if (!query.equals(previous)) {
+            String[] tokens = query.split("\\s+");
+            List<SearchEntry> matches = new ArrayList<>();
+            for (SearchEntry entry : candidates)
+                if (matchesAllTokens(entry.key, tokens)) matches.add(entry);
+            candidates = matches.toArray(new SearchEntry[0]);
+            synchronized (this) {
+                if (index == searchSnapshot) {
+                    lastIndex = index;
+                    lastMatches = candidates;
+                    lastQuery = query;
+                }
+            }
+        }
+        List<TidalClient.Track> out = new ArrayList<>(candidates.length);
+        for (SearchEntry entry : candidates)
+            if (!popularOnly || !entry.classical) out.add(entry.track);
+        return out;
+    }
+
+    private static boolean matchesAllTokens(String key, String[] tokens) {
+        for (String tok : tokens) {
+            if (!tok.isEmpty() && !key.contains(tok)) return false;
+        }
+        return true;
     }
 
     List<TidalClient.Track> searchPopular(String filter) {
         if (filter == null || filter.trim().isEmpty()) {
             return new ArrayList<>(cachedPopularList());
         }
-        List<TidalClient.Track> result = search(filter, null);
-        result.removeIf(this::isClassicalTrack);
-        return result;
+        String query = normalizeSearchText(filter.trim());
+        if (query.isEmpty()) return new ArrayList<>(cachedPopularList());
+        return matchingTracks(query, true);
     }
 
     int popularSize() {
         return cachedPopularList().size();
     }
 
+    int classicalSize() {
+        return Math.max(0, size() - popularSize());
+    }
+
+    static boolean mobileClassical(TidalClient.Track track) {
+        return track.payload.has("classical")
+                ? track.payload.optBoolean("classical", false) || track.payload.optInt("classical", 0) == 1
+                : ClassicalMeta.isClassical(track);
+    }
+
     boolean isClassicalTrack(TidalClient.Track track) {
         if (track == null) return false;
-        if (track.payload.has("classical")) {
-            return track.payload.optBoolean("classical", false) || track.payload.optInt("classical", 0) == 1;
-        }
+        if (mobileDb != null || track.payload.has("classical")) return mobileClassical(track);
         java.util.Set<String> cRoots = classicalRootStrings;
         if (!cRoots.isEmpty() && track.localRoot != null && !track.localRoot.isEmpty()) {
             return cRoots.contains(track.localRoot);
@@ -642,36 +1079,60 @@ final class LocalLibrary {
         return ClassicalMeta.isClassical(track);
     }
 
-    void replaceMediaServerSnapshot(List<TidalClient.Track> items, Map<String, List<Long>> remoteLists) {
-        List<TidalClient.Track> preFilteredPopular = new ArrayList<>(items.size());
-        for (TidalClient.Track t : items) {
-            if (t != null && !isClassicalTrack(t)) preFilteredPopular.add(t);
+    void replaceMediaServerSnapshot(List<TidalClient.Track> items, Map<String, List<Long>> remoteLists, String syncedRevision) {
+        replaceMediaServerSnapshot(items, remoteLists, syncedRevision, null);
+    }
+
+    void replaceMediaServerSnapshot(List<TidalClient.Track> items, Map<String, List<Long>> remoteLists,
+                                    String syncedRevision, MobileDelta patch) {
+        boolean tracksChanged = patch == null || !patch.positions.isEmpty()
+                || !patch.removed.isEmpty() || patch.order != null;
+        Map<Long, TidalClient.Track> replacement = null;
+        List<TidalClient.Track> popular = null;
+        if (tracksChanged) {
+            // Build privately so UI lookups do not wait behind a full map rebuild.
+            replacement = new LinkedHashMap<>(items.size() * 4 / 3 + 1);
+            popular = new ArrayList<>(items.size());
+            for (TidalClient.Track t : items) {
+                if (t == null) continue;
+                replacement.put(t.id, t);
+                if (!isClassicalTrack(t)) popular.add(t);
+            }
         }
         synchronized (this) {
-            tracks.clear();
-            for (TidalClient.Track t : items) {
-                if (t != null) tracks.put(t.id, t);
-            }
-            // Preserve locally created playlists (like "我喜欢的") and merge server playlists
-            List<Long> keptLikes = playlists.get("我喜欢的");
-            playlists.clear();
-            if (keptLikes != null && !keptLikes.isEmpty()) {
-                List<Long> validLikes = new ArrayList<>();
-                for (Long id : keptLikes) if (tracks.containsKey(id)) validLikes.add(id);
-                if (!validLikes.isEmpty()) playlists.put("我喜欢的", validLikes);
-            }
-            if (remoteLists != null) {
+            if (retired) return;
+            pendingDelta = patch;
+            pendingDeltaBase = trackRevision;
+            if (tracksChanged) tracks = replacement;
+            if (remoteLists == null) {
+                // Keep local edits intact; only deletions can invalidate membership.
+                if (patch == null || !patch.removed.isEmpty()) {
+                    for (List<Long> ids : playlists.values()) ids.removeIf(id -> !tracks.containsKey(id));
+                }
+            } else {
+                // Preserve personal favorites alongside server playlists.
+                List<Long> keptLikes = playlists.get("我喜欢的");
+                playlists.clear();
+                if (keptLikes != null && !keptLikes.isEmpty()) {
+                    List<Long> validLikes = new ArrayList<>();
+                    for (Long id : keptLikes) if (tracks.containsKey(id)) validLikes.add(id);
+                    if (!validLikes.isEmpty()) playlists.put("我喜欢的", validLikes);
+                }
                 for (Map.Entry<String, List<Long>> entry : remoteLists.entrySet()) {
                     List<Long> valid = new ArrayList<>();
                     for (Long id : entry.getValue()) if (tracks.containsKey(id)) valid.add(id);
-                    if (!valid.isEmpty()) playlists.put(entry.getKey(), valid);
+                    playlists.put(entry.getKey(), valid);
                 }
             }
+            mobileRevision = syncedRevision;
             initialLoadDone = true;
-            scheduleSave(800);
-            ensureDerivedCachesFreshLocked();
-            cachedPopularTracks = preFilteredPopular;
+            scheduleSave(800, tracksChanged);
+            if (tracksChanged) {
+                ensureDerivedCachesFreshLocked();
+                cachedPopularTracks = popular;
+            }
         }
+        if (tracksChanged) scheduleSearchPrewarm(1500);
     }
 
     synchronized List<TidalClient.Track> classicalTracks() {
@@ -680,6 +1141,33 @@ final class LocalLibrary {
             if (isClassicalTrack(t)) out.add(t);
         }
         return out;
+    }
+
+    List<TidalClient.Track> popularPreview() {
+        return mobileDb == null || retired || initialLoadDone
+                ? java.util.Collections.emptyList() : mobileDb.preview();
+    }
+
+    /** The underlying list is replaced wholesale when the track revision changes. */
+    List<TidalClient.Track> popularView() {
+        return java.util.Collections.unmodifiableList(cachedPopularList());
+    }
+
+    synchronized LocalGroup playlistPreview(String name) {
+        List<Long> ids = playlists.get(name);
+        int count = 0;
+        TidalClient.Track first = null;
+        if (ids != null) {
+            for (Long id : ids) {
+                TidalClient.Track track = tracks.get(id);
+                if (track == null) continue;
+                if (first == null) first = track;
+                count++;
+            }
+        }
+        LocalGroup group = new LocalGroup(name, name, count + " 首", 2);
+        if (first != null) group.members.add(first);
+        return group;
     }
 
     private List<TidalClient.Track> cachedPopularList() {
@@ -696,7 +1184,7 @@ final class LocalLibrary {
             if (!isClassicalTrack(t)) filtered.add(t);
         }
         synchronized (this) {
-            if (revision == snapshotRevision && cachedPopularTracks == null) {
+            if (trackRevision == snapshotRevision && cachedPopularTracks == null) {
                 cachedPopularTracks = filtered;
             }
             return cachedPopularTracks != null ? cachedPopularTracks : filtered;
@@ -712,7 +1200,7 @@ final class LocalLibrary {
         List<Long> present = new ArrayList<>();
         for (Long id : ids) if (tracks.containsKey(id)) present.add(id);
         playlists.put(name, present);
-        save();
+        scheduleSave(0, false);
         return name;
     }
 
@@ -733,7 +1221,7 @@ final class LocalLibrary {
     synchronized boolean create(String name) {
         if (name.isEmpty() || name.length() > 64 || playlists.containsKey(name)) return false;
         playlists.put(name, new ArrayList<>());
-        save();
+        scheduleSave(0, false);
         return true;
     }
 
@@ -741,7 +1229,7 @@ final class LocalLibrary {
         List<Long> items = playlists.get(playlist);
         if (items != null && tracks.containsKey(track.id) && !items.contains(track.id)) {
             items.add(track.id);
-            save();
+            scheduleSave(0, false);
         }
     }
 
@@ -751,7 +1239,7 @@ final class LocalLibrary {
     }
 
     synchronized void toggleLike(TidalClient.Track track) {
-        if (!playlists.containsKey("我喜欢的")) create("我喜欢的");
+        if (!playlists.containsKey("我喜欢的")) playlists.put("我喜欢的", new ArrayList<>());
         boolean nowLiked;
         if (liked(track.id)) {
             remove("我喜欢的", track.id);
@@ -776,45 +1264,47 @@ final class LocalLibrary {
     synchronized void mergeSyncedProfile(List<Long> remoteFavorites, Map<String, List<Long>> remotePlaylists) {
         boolean changed = false;
         if (remoteFavorites != null) {
-            List<Long> validLikes = new ArrayList<>();
-            for (Long id : remoteFavorites) {
-                if (id != null && tracks.containsKey(id) && !validLikes.contains(id)) validLikes.add(id);
-            }
-            playlists.put("我喜欢的", validLikes);
-            changed = true;
-        }
-        if (remotePlaylists != null) {
-            for (Map.Entry<String, List<Long>> e : remotePlaylists.entrySet()) {
-                String pname = e.getKey();
-                if (pname == null || pname.trim().isEmpty() || "我喜欢的".equals(pname)) continue;
-                List<Long> valid = new ArrayList<>();
-                for (Long id : e.getValue()) {
-                    if (id != null && tracks.containsKey(id) && !valid.contains(id)) valid.add(id);
-                }
-                playlists.put(pname, valid);
+            List<Long> validLikes = uniquePresent(remoteFavorites);
+            List<Long> previous = playlists.get("我喜欢的");
+            if (previous == null ? !validLikes.isEmpty() : !previous.equals(validLikes)) {
+                playlists.put("我喜欢的", validLikes);
                 changed = true;
             }
         }
-        if (changed) {
-            revision++;
-            save();
+        if (remotePlaylists != null) {
+            changed |= playlists.keySet().removeIf(name -> !"我喜欢的".equals(name) && !remotePlaylists.containsKey(name));
+            for (Map.Entry<String, List<Long>> e : remotePlaylists.entrySet()) {
+                String pname = e.getKey();
+                if (pname == null || pname.trim().isEmpty() || "我喜欢的".equals(pname)) continue;
+                List<Long> valid = uniquePresent(e.getValue());
+                if (!valid.equals(playlists.get(pname))) {
+                    playlists.put(pname, valid);
+                    changed = true;
+                }
+            }
         }
+        if (changed) scheduleSave(0, false);
+    }
+
+    private List<Long> uniquePresent(List<Long> ids) {
+        java.util.LinkedHashSet<Long> result = new java.util.LinkedHashSet<>();
+        for (Long id : ids) if (id != null && tracks.containsKey(id)) result.add(id);
+        return new ArrayList<>(result);
     }
 
     synchronized void remove(String playlist, long id) {
         if (playlist != null) {
             List<Long> items = playlists.get(playlist);
-            if (items != null) items.removeAll(java.util.Collections.singleton(id));
+            if (items != null && items.removeAll(java.util.Collections.singleton(id))) scheduleSave(0, false);
         } else {
             tracks.remove(id);
             for (List<Long> items : playlists.values()) items.removeAll(java.util.Collections.singleton(id));
+            save();
         }
-        save();
     }
 
     synchronized void deletePlaylist(String playlist) {
-        playlists.remove(playlist);
-        save();
+        if (playlists.remove(playlist) != null) scheduleSave(0, false);
     }
 
     synchronized int importTracks(List<TidalClient.Track> imported) {
@@ -1224,6 +1714,10 @@ final class LocalLibrary {
             if (isManaged(track)) result.add(track);
         }
         return result;
+    }
+
+    synchronized TidalClient.Track trackOrNull(long id) {
+        return tracks.get(id);
     }
 
     synchronized TidalClient.Track track(long id) throws IOException {
@@ -1822,16 +2316,32 @@ final class LocalLibrary {
         scheduleSave(2000);
     }
 
+    /** Only for a committed server switch. Late callbacks must not overwrite a
+     * newer instance of the same origin after switching away and back. */
+    void retireAfterSwitch() {
+        if (mobileDb != null) mobileDb.cancelLoad();
+        synchronized (this) {
+            retired = true;
+            synchronized (saveLock) {
+                if (pendingPrewarm != null) pendingPrewarm.cancel(false);
+            }
+        }
+        synchronized (readyCallbacks) { readyCallbacks.clear(); }
+        flushSave();
+    }
+
     void flushSave() {
         boolean needed;
         synchronized (saveLock) {
-            needed = pendingSave != null && !pendingSave.isDone();
+            needed = pendingSave != null && (retired || !pendingSave.isDone());
             if (pendingSave != null) {
                 pendingSave.cancel(false);
                 pendingSave = null;
             }
         }
-        if (needed) persistSnapshot();
+        if (needed) {
+            synchronized (persistLock) { persistSnapshotLocked(); }
+        }
     }
 
     long revision() {
@@ -1909,7 +2419,15 @@ final class LocalLibrary {
                 .put("playlists", lists);
     }
 
-    private void scheduleSave(long delayMs) {
+    private synchronized void scheduleSave(long delayMs) {
+        pendingDelta = null;
+        searchSnapshot = null;
+        scheduleSave(delayMs, true);
+    }
+
+    private synchronized void scheduleSave(long delayMs, boolean tracksChanged) {
+        if (retired) return;
+        if (tracksChanged) trackRevision++;
         long nextRev;
         synchronized (saveLock) {
             nextRev = ++revision;
@@ -1920,18 +2438,87 @@ final class LocalLibrary {
     }
 
     private void persistSnapshot() {
+        // A synchronous flush and the background saver must not race on .tmp files.
+        synchronized (persistLock) {
+            if (!retired) persistSnapshotLocked();
+        }
+    }
+
+    private void persistMirror() {
+        final long saving, trackVersion;
+        final String serverVersion;
+        final MobileDelta delta;
+        final Map<String, List<Long>> lists;
+        final boolean listsOnly;
+        List<TidalClient.Track> snapshot = null;
+        synchronized (this) {
+            saving = revision;
+            if (persistedRevision == saving) return;
+            trackVersion = trackRevision;
+            serverVersion = mobileRevision;
+            lists = snapshotPlaylists();
+            // Two coalesced patches cannot be applied as just the last one. A
+            // local track deletion can also change the rows without changing the
+            // server version. Require both generations to match.
+            listsOnly = storedTrackRevision == trackVersion && storedMobileRevision.equals(serverVersion);
+            delta = pendingDelta != null && pendingDeltaBase == storedTrackRevision
+                    && storedMobileRevision.equals(pendingDelta.base) ? pendingDelta : null;
+            if (!listsOnly) snapshot = new ArrayList<>(tracks.values());
+        }
+        boolean committed;
+        if (saving == legacyRevision) {
+            // The legacy files already hold this exact revision. A cancelled
+            // migration needs neither a fallback write nor a UI-thread retry.
+            if (retired || !mobileDb.migrate(snapshot, lists, serverVersion)) return;
+            committed = true;
+        } else {
+            committed = listsOnly ? mobileDb.savePlaylists(lists, serverVersion)
+                    : mobileDb.save(snapshot, lists, serverVersion, delta);
+        }
+        if (!committed && (listsOnly || delta != null)) {
+            synchronized (this) {
+                if (saving != revision) return;
+                if (snapshot == null) snapshot = new ArrayList<>(tracks.values());
+            }
+            committed = mobileDb.save(snapshot, lists, serverVersion, null);
+        }
+        if (committed) {
+            if (recoveryFile.exists()) recoveryFile.delete();
+            storedMobileRevision = serverVersion;
+            storedTrackRevision = trackVersion;
+            persistedRevision = saving;
+            scheduleSearchMaintenance();
+            synchronized (this) {
+                if (pendingDelta == delta || revision == saving) pendingDelta = null;
+            }
+        } else {
+            // Keep the last good SQLite transaction and original migration inputs.
+            // A separate atomic binary file can carry edits until SQLite works again.
+            storedTrackRevision = -1;
+            if (writeBinaryFile(recoveryFile, snapshot, java.util.Collections.emptyList(),
+                    java.util.Collections.emptyList(), lists, serverVersion)) persistedRevision = saving;
+        }
+    }
+
+    private void persistSnapshotLocked() {
+        if (mobileDb != null) {
+            persistMirror();
+            return;
+        }
+        long saving;
+        String savedRevision;
         List<TidalClient.Track> trackSnapshot;
         List<Uri> rootSnapshot;
         List<Uri> classicalRootSnapshot;
         Map<String, List<Long>> playlistSnapshot;
         synchronized (this) {
+            saving = revision;
+            if (persistedRevision == saving) return;
+            playlistSnapshot = snapshotPlaylists();
+            savedRevision = mobileRevision;
             trackSnapshot = new ArrayList<>(tracks.values());
             rootSnapshot = new ArrayList<>(roots);
             classicalRootSnapshot = new ArrayList<>(classicalRoots);
-            playlistSnapshot = new LinkedHashMap<>();
-            for (Map.Entry<String, List<Long>> entry : playlists.entrySet()) {
-                playlistSnapshot.put(entry.getKey(), new ArrayList<>(entry.getValue()));
-            }
         }
         JSONArray folders = new JSONArray();
         for (Uri root : rootSnapshot) folders.put(root.toString());
@@ -1949,7 +2536,9 @@ final class LocalLibrary {
         java.io.File tmp = new java.io.File(storeFile.getParentFile(), storeFile.getName() + ".tmp");
         try (java.io.BufferedWriter writer = new java.io.BufferedWriter(
                 new java.io.OutputStreamWriter(new java.io.FileOutputStream(tmp), java.nio.charset.StandardCharsets.UTF_8), 32768)) {
-            writer.write("{\"folders\":");
+            writer.write("{\"mobileRevision\":");
+            writer.write(JSONObject.quote(savedRevision));
+            writer.write(",\"folders\":");
             writer.write(folders.toString());
             writer.write(",\"classical_folders\":");
             writer.write(classicalFolders.toString());
@@ -1988,11 +2577,241 @@ final class LocalLibrary {
                 return;
             }
         }
+        deltaFile.delete();
+        writeBinaryFile(binFile, trackSnapshot, rootSnapshot, classicalRootSnapshot, playlistSnapshot, savedRevision);
         SharedPreferences.Editor editor = storage.edit().putBoolean("has_folders", !rootSnapshot.isEmpty());
         if (storage.contains("tracks") || storage.contains("folders") || storage.contains("playlists")) {
             editor.remove("tracks").remove("folders").remove("playlists");
         }
         editor.apply();
+        persistedRevision = saving;
+    }
+
+    private static final int BIN_MAGIC = 0x4C524231; // "LRB1"
+    private static final int BIN_VERSION = 1;
+    private static final byte TAG_NULL = 0;
+    private static final byte TAG_BOOL = 1;
+    private static final byte TAG_INT = 2;
+    private static final byte TAG_LONG = 3;
+    private static final byte TAG_DOUBLE = 4;
+    private static final byte TAG_STRING = 5;
+    private static final byte TAG_ARRAY = 6;
+    private static final byte TAG_OBJECT = 7;
+
+    private boolean writeBinaryFile(java.io.File destination, List<TidalClient.Track> trackSnapshot, List<Uri> rootSnapshot,
+                                  List<Uri> classicalRootSnapshot, Map<String, List<Long>> playlistSnapshot, String savedRevision) {
+        java.io.File tmp = new java.io.File(destination.getParentFile(), destination.getName() + ".tmp");
+        try {
+            // Collect shared JSON key pool across all tracks so keys are stored once (~25 keys vs 250k strings).
+            Map<String, Integer> keyIndex = new LinkedHashMap<>();
+            List<String> keyList = new ArrayList<>();
+            for (TidalClient.Track t : trackSnapshot) collectKeys(t.payload, keyIndex, keyList);
+
+            try (java.io.DataOutputStream out = new java.io.DataOutputStream(
+                    new java.io.BufferedOutputStream(new java.io.FileOutputStream(tmp), 65536))) {
+                out.writeInt(BIN_MAGIC);
+                out.writeInt(BIN_VERSION);
+                out.writeInt(keyList.size());
+                for (String k : keyList) writeStr(out, k);
+
+                out.writeInt(rootSnapshot.size());
+                for (Uri u : rootSnapshot) writeStr(out, u.toString());
+                out.writeInt(classicalRootSnapshot.size());
+                for (Uri u : classicalRootSnapshot) writeStr(out, u.toString());
+
+                out.writeInt(playlistSnapshot.size());
+                for (Map.Entry<String, List<Long>> e : playlistSnapshot.entrySet()) {
+                    writeStr(out, e.getKey());
+                    List<Long> ids = e.getValue();
+                    out.writeInt(ids.size());
+                    for (Long id : ids) out.writeLong(id);
+                }
+
+                out.writeInt(trackSnapshot.size());
+                for (TidalClient.Track t : trackSnapshot) {
+                    writeJsonObj(out, t.payload, keyIndex);
+                }
+                // Append to keep existing binary caches readable in both directions.
+                if (!savedRevision.isEmpty()) {
+                    out.writeByte(1);
+                    writeStr(out,savedRevision);
+                }
+            }
+            return tmp.renameTo(destination);
+        } catch (Exception failed) {
+            return false;
+        } finally {
+            tmp.delete();
+        }
+    }
+
+    private boolean loadBinaryCache(Map<Long, TidalClient.Track> outTracks, Map<String, List<Long>> outPlaylists,
+                                    List<Uri> outRoots, java.util.Set<Uri> outClassicalRoots, String[] loadedRevision) {
+        return loadBinaryFile(binFile, outTracks, outPlaylists, outRoots, outClassicalRoots, loadedRevision);
+    }
+
+    private boolean loadBinaryFile(java.io.File source, Map<Long, TidalClient.Track> outTracks,
+            Map<String, List<Long>> outPlaylists, List<Uri> outRoots,
+            java.util.Set<Uri> outClassicalRoots, String[] loadedRevision) {
+        try (java.io.DataInputStream in = new java.io.DataInputStream(
+                new java.io.BufferedInputStream(new java.io.FileInputStream(source), 65536))) {
+            if (in.readInt() != BIN_MAGIC || in.readInt() != BIN_VERSION) return false;
+            int keyCount = in.readInt();
+            if (keyCount < 0 || keyCount > 10000) return false;
+            String[] keys = new String[keyCount];
+            for (int i = 0; i < keyCount; i++) keys[i] = readStr(in);
+
+            int rCount = in.readInt();
+            for (int i = 0; i < rCount; i++) {
+                String u = readStr(in);
+                if (outRoots != null) outRoots.add(Uri.parse(u));
+            }
+            int crCount = in.readInt();
+            for (int i = 0; i < crCount; i++) {
+                String u = readStr(in);
+                if (outClassicalRoots != null) outClassicalRoots.add(Uri.parse(u));
+            }
+
+            int plCount = in.readInt();
+            if (plCount < 0 || plCount > source.length() / 8) return false;
+            List<String> plNames = new ArrayList<>(plCount);
+            List<long[]> plIds = new ArrayList<>(plCount);
+            for (int i = 0; i < plCount; i++) {
+                plNames.add(readStr(in));
+                int len = in.readInt();
+                if (len < 0 || len > source.length() / 8) return false;
+                long[] ids = new long[len];
+                for (int j = 0; j < len; j++) ids[j] = in.readLong();
+                plIds.add(ids);
+            }
+
+            int tCount = in.readInt();
+            if (tCount < 0 || tCount > source.length() / 2) return false;
+            for (int i = 0; i < tCount; i++) {
+                if (retired) return false;
+                JSONObject obj = readJsonObj(in, keys);
+                TidalClient.Track track = new TidalClient.Track(obj);
+                if (track.isLocal() || track.isWebdav()) outTracks.put(track.id, track);
+            }
+
+            for (int i = 0; i < plCount; i++) {
+                long[] ids = plIds.get(i);
+                List<Long> valid = new ArrayList<>(ids.length);
+                for (long id : ids) if (outTracks.containsKey(id)) valid.add(id);
+                outPlaylists.put(plNames.get(i), valid);
+            }
+            if (loadedRevision != null && in.read() == 1) loadedRevision[0] = readStr(in);
+            return true;
+        } catch (Exception broken) {
+            if (mobileDb == null) source.delete();
+            return false;
+        }
+    }
+
+    static void collectKeys(JSONObject obj, Map<String, Integer> map, List<String> list) {
+        java.util.Iterator<String> it = obj.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (!map.containsKey(k)) {
+                map.put(k, list.size());
+                list.add(k);
+            }
+            Object v = obj.opt(k);
+            if (v instanceof JSONObject) collectKeys((JSONObject) v, map, list);
+            else if (v instanceof JSONArray) {
+                JSONArray arr = (JSONArray) v;
+                for (int i = 0; i < arr.length(); i++) {
+                    Object elem = arr.opt(i);
+                    if (elem instanceof JSONObject) collectKeys((JSONObject) elem, map, list);
+                }
+            }
+        }
+    }
+
+    static void writeJsonObj(java.io.DataOutputStream out, JSONObject obj, Map<String, Integer> keys) throws IOException {
+        out.writeShort(obj.length());
+        java.util.Iterator<String> it = obj.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            out.writeShort(keys.get(k));
+            writeJsonVal(out, obj.opt(k), keys);
+        }
+    }
+
+    private static void writeJsonVal(java.io.DataOutputStream out, Object v, Map<String, Integer> keys) throws IOException {
+        if (v == null || v == JSONObject.NULL) {
+            out.writeByte(TAG_NULL);
+        } else if (v instanceof Boolean) {
+            out.writeByte(TAG_BOOL);
+            out.writeBoolean((Boolean) v);
+        } else if (v instanceof Integer) {
+            out.writeByte(TAG_INT);
+            out.writeInt((Integer) v);
+        } else if (v instanceof Long) {
+            out.writeByte(TAG_LONG);
+            out.writeLong((Long) v);
+        } else if (v instanceof Number) {
+            out.writeByte(TAG_DOUBLE);
+            out.writeDouble(((Number) v).doubleValue());
+        } else if (v instanceof String) {
+            out.writeByte(TAG_STRING);
+            writeStr(out, (String) v);
+        } else if (v instanceof JSONObject) {
+            out.writeByte(TAG_OBJECT);
+            writeJsonObj(out, (JSONObject) v, keys);
+        } else if (v instanceof JSONArray) {
+            out.writeByte(TAG_ARRAY);
+            JSONArray arr = (JSONArray) v;
+            out.writeInt(arr.length());
+            for (int i = 0; i < arr.length(); i++) writeJsonVal(out, arr.opt(i), keys);
+        } else {
+            out.writeByte(TAG_STRING);
+            writeStr(out, String.valueOf(v));
+        }
+    }
+
+    static JSONObject readJsonObj(java.io.DataInputStream in, String[] keys) throws Exception {
+        int count = in.readUnsignedShort();
+        JSONObject obj = new JSONObject();
+        for (int i = 0; i < count; i++) {
+            String k = keys[in.readUnsignedShort()];
+            obj.put(k, readJsonVal(in, keys));
+        }
+        return obj;
+    }
+
+    private static Object readJsonVal(java.io.DataInputStream in, String[] keys) throws Exception {
+        byte tag = in.readByte();
+        switch (tag) {
+            case TAG_NULL: return JSONObject.NULL;
+            case TAG_BOOL: return in.readBoolean();
+            case TAG_INT: return in.readInt();
+            case TAG_LONG: return in.readLong();
+            case TAG_DOUBLE: return in.readDouble();
+            case TAG_STRING: return readStr(in);
+            case TAG_OBJECT: return readJsonObj(in, keys);
+            case TAG_ARRAY:
+                int len = in.readInt();
+                JSONArray arr = new JSONArray();
+                for (int i = 0; i < len; i++) arr.put(readJsonVal(in, keys));
+                return arr;
+            default: throw new IOException("Bad binary tag: " + tag);
+        }
+    }
+
+    private static void writeStr(java.io.DataOutputStream out, String s) throws IOException {
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(bytes.length);
+        out.write(bytes);
+    }
+
+    private static String readStr(java.io.DataInputStream in) throws IOException {
+        int len = in.readInt();
+        if (len == 0) return "";
+        if (len < 0 || len > 32 * 1024 * 1024) throw new IOException("缓存字段大小异常");
+        byte[] bytes = new byte[len];
+        in.readFully(bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     private static String readUtf8(java.io.File file) throws IOException {

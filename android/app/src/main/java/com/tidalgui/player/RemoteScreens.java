@@ -50,10 +50,10 @@ final class RemoteScreens {
     void syncDevices() {
         android.content.SharedPreferences saved = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
         // Pure local mode: no account server, so no remote control of other devices either.
-        String key = saved.contains("player_account") && !PureLocal.on(ui) ? saved.getString("relay_key", "") : "";
+        String key = saved.contains(ServerProfiles.key("player_account")) && !PureLocal.on(ui) ? saved.getString(ServerProfiles.key("relay_key"), "") : "";
         String origin;
         try {
-            origin = key.isEmpty() ? "" : CentralRelay.normalizeOrigin(PlayerAccount.ORIGIN);
+            origin = key.isEmpty() ? "" : CentralRelay.normalizeOrigin(ServerProfiles.origin());
         } catch (IOException invalid) {
             origin = "";
         }
@@ -89,7 +89,8 @@ final class RemoteScreens {
      */
     TidalClient tidalApi() {
         if (ui.playback == null) return null;
-        if (ui.playback.client != null) return ui.playback.client;
+        TidalClient own = ui.playback.tidal();
+        if (own != null) return own;
         if (!borrowsTidal()) return null;
         String device = ui.devices.target;
         if (borrowedTidal == null || !device.equals(borrowedTidalDevice)) {
@@ -110,7 +111,7 @@ final class RemoteScreens {
      * that device is signed in; null otherwise.
      */
     String lendHint() {
-        if (ui.playback == null || ui.playback.client != null || !remoteMode() || ui.devices.state == null
+        if (ui.playback == null || ui.playback.tidal() != null || !remoteMode() || ui.devices.state == null
                 || !ui.devices.state.tidalLoggedIn || ui.devices.state.lendsTidal) return null;
         return "「" + ui.devices.targetName() + "」已登录 TIDAL，但未开放借用。请在该设备上更新到最新版，"
                 + "并在 设置 › 播放器账号 中打开“允许我的其他设备使用本机的 TIDAL、网易云登录和下载”";
@@ -118,18 +119,18 @@ final class RemoteScreens {
 
     /** Browsing uses the controlled device's TIDAL login, since this phone has none. */
     boolean borrowsTidal() {
-        return ui.playback != null && ui.playback.client == null && remoteMode() && ui.devices.state != null
+        return ui.playback != null && ui.playback.tidal() == null && remoteMode() && ui.devices.state != null
                 && ui.devices.state.lendsTidal;
     }
 
     /**
-     * The 网易云 client account pages read with: this phone's login, or while controlling a device
-     * that is signed in to 网易云 and lends it, that device's login (account requests go through it).
+     * The 网易云 client account pages read with: this phone's login (or cloud-shared login), or
+     * while controlling a device that is signed in to 网易云 and lends it, that device's login.
      */
     NeteaseClient neteaseApi() {
-        android.content.SharedPreferences prefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
-        NeteaseClient own = new NeteaseClient(prefs);
+        NeteaseClient own = new NeteaseClient(ui);
         if (own.signedIn() || !lendsNetease()) return own;
+        android.content.SharedPreferences prefs = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE);
         RemoteDevices link = ui.devices;
         String device = link.target;
         return new NeteaseClient(prefs, path -> RemoteTidal.body(link.call(device,
@@ -214,14 +215,36 @@ final class RemoteScreens {
         }
     }
 
-    /** The device looks tracks up by TIDAL id, so local and NetEase tracks stay on this phone. */
+    boolean isCloudTrack(TidalClient.Track track) {
+        return track != null && track.isWebdav() && MediaServerClient.isMediaServerStreamUrl(ui, track.webdavUrl);
+    }
+
+    /** Cloud library, TIDAL, Qobuz, and NetEase tracks can all be played remotely on another device. */
+    boolean canPlayRemotely(TidalClient.Track track) {
+        if (track == null || track.id == 0) return false;
+        if (track.isLocal() || track.isSmb()) return false;
+        if (track.isWebdav()) return isCloudTrack(track);
+        return true;
+    }
+
+    private JSONObject remoteTrackPayload(TidalClient.Track track) throws org.json.JSONException {
+        JSONObject payload = PlaybackService.remoteTrack(track);
+        if (isCloudTrack(track)) payload.put("kind", "cloud");
+        return payload;
+    }
+
     boolean remoteAdd(TidalClient.Track track, boolean next) {
-        if (track.isLocal() || track.isNetease()) {
-            ui.toast("本地和网易云歌曲只能在本机播放");
+        if (!canPlayRemotely(track)) {
+            ui.toast("此本机/自定义源歌曲只能在本机播放");
             return false;
         }
         try {
-            return ui.devices.send(new JSONObject().put("op", "add").put("id", track.id).put("next", next));
+            return ui.devices.send(new JSONObject()
+                    .put("op", "library")
+                    .put("action", "song")
+                    .put("id", track.id)
+                    .put("track", remoteTrackPayload(track))
+                    .put("mode", next ? "next" : "add"));
         } catch (org.json.JSONException ignored) {
             return false;
         }
@@ -229,35 +252,82 @@ final class RemoteScreens {
 
     /**
      * Send a track list to the remote device in one command: "play" replaces its queue and starts
-     * at {@code index}; "next" and "end" queue the tracks. Local and NetEase tracks stay here.
+     * at {@code index}; "next" and "end" queue the tracks. Supports Cloud, Classical, TIDAL, Qobuz, and NetEase.
      */
     void remoteTracks(List<TidalClient.Track> list, int index, boolean shuffled, String mode) {
         remoteTracks(list, index, shuffled, mode, 0);
     }
 
     void remoteTracks(List<TidalClient.Track> list, int index, boolean shuffled, String mode, long position) {
+        remoteTracks(list, index, shuffled, mode, position, false);
+    }
+
+    void remoteOrderedCycle(List<TidalClient.Track> list) {
+        remoteTracks(list, 0, false, "play", 0, true);
+    }
+
+    private void remoteTracks(List<TidalClient.Track> list, int index, boolean shuffled, String mode, long position,
+                              boolean orderedCycle) {
         TidalClient.Track chosen = index >= 0 && index < list.size() ? list.get(index) : null;
-        List<TidalClient.Track> tidal = new ArrayList<>();
-        for (TidalClient.Track track : list) if (!track.isLocal() && !track.isNetease()) tidal.add(track);
-        if (tidal.isEmpty()) {
-            ui.toast("本地和网易云歌曲只能在本机播放");
+        List<TidalClient.Track> playable = new ArrayList<>();
+        for (TidalClient.Track track : list) if (canPlayRemotely(track)) playable.add(track);
+        final int transferLimit = 50;
+        if (orderedCycle && (playable.size() != list.size() || playable.size() > transferLimit)) {
+            ui.toast("无法向该设备发送完整录音，已保留原队列");
             return;
         }
-        int at = Math.max(0, chosen == null ? 0 : tidal.indexOf(chosen));
-        // One command carries at most 50 tracks: keep the chosen track inside the window.
-        int start = Math.min(at, Math.max(0, tidal.size() - 50));
-        org.json.JSONArray ids = new org.json.JSONArray();
-        for (int i = start; i < Math.min(tidal.size(), start + 50); i++) ids.put(tidal.get(i).id);
+        if (playable.isEmpty()) {
+            ui.toast("此本机/自定义源歌曲只能在本机播放");
+            return;
+        }
+        int at = Math.max(0, chosen == null ? 0 : playable.indexOf(chosen));
+        // Keep the chosen track inside the 50-track transfer window.
+        int start = Math.min(at, Math.max(0, playable.size() - transferLimit));
+        int end = Math.min(playable.size(), start + transferLimit);
         try {
-            if (!ui.devices.send(new JSONObject().put("op", "tracks").put("ids", ids).put("index", at - start)
-                    .put("shuffle", shuffled).put("mode", mode).put("position", Math.max(0, position)))) {
+            JSONObject command;
+            if ("play".equals(mode)) {
+                org.json.JSONArray sentTracks = new org.json.JSONArray();
+                for (int i = start; i < end; i++) sentTracks.put(remoteTrackPayload(playable.get(i)));
+                command = new JSONObject()
+                        .put("op", "library")
+                        .put("action", "play-list")
+                        .put("tracks", sentTracks)
+                        .put("index", at - start)
+                        .put("shuffle", shuffled)
+                        .put("position", Math.max(0, position));
+                if (orderedCycle) command.put("orderedCycle", true);
+            } else if (end - start == 1) {
+                if (!remoteAdd(playable.get(start), "next".equals(mode))) {
+                    ui.toast("遥控命令过多，请稍后再试");
+                }
+                return;
+            } else {
+                org.json.JSONArray ids = new org.json.JSONArray();
+                org.json.JSONArray sentTracks = new org.json.JSONArray();
+                for (int i = start; i < end; i++) {
+                    ids.put(playable.get(i).id);
+                    sentTracks.put(remoteTrackPayload(playable.get(i)));
+                }
+                command = new JSONObject()
+                        .put("op", "tracks")
+                        .put("ids", ids)
+                        .put("tracks", sentTracks)
+                        .put("index", at - start)
+                        .put("shuffle", shuffled)
+                        .put("mode", mode)
+                        .put("position", Math.max(0, position));
+            }
+            if (!ui.devices.send(command)) {
                 ui.toast("遥控命令过多，请稍后再试");
                 return;
             }
         } catch (org.json.JSONException ignored) {
+            if (orderedCycle) ui.toast("无法发送完整录音，已保留原队列");
             return;
         }
-        if ("play".equals(mode)) ui.toast("正在 " + ui.devices.targetName() + " 播放：" + UiKit.displayTitle(tidal.get(at)));
+        if (orderedCycle) ui.toast("已向「" + ui.devices.targetName() + "」发送整套播放请求");
+        else if ("play".equals(mode)) ui.toast("正在 " + ui.devices.targetName() + " 播放：" + UiKit.displayTitle(playable.get(at)));
     }
 
     /** After opening an album or artist from Now Playing, scroll that song into view. */
@@ -418,10 +488,15 @@ final class RemoteScreens {
     }
 
     void openLocalGroup(LocalGroup group) {
+        if (group == null) return;
+        if (ui.page == Page.LOCAL && ui.localGroup != null
+                && ui.localGroup.key.equals(group.key) && ui.localGroup.category == group.category) {
+            return;
+        }
+        ui.pushCurrentForBack();
         ui.localPlaylist = null;
         ui.localSmart = null;
         ui.localGroup = group;
-        ui.localTab = group.category;
         ui.openLocalDetail();
     }
 
@@ -665,7 +740,7 @@ final class RemoteScreens {
             if (!album.isEmpty()) detail += (detail.isEmpty() ? "" : " · ") + album;
             if (detail.isEmpty()) detail = track.optLong("id") < 0 ? "本地音频" : "TIDAL";
             String cover = track.optString("cover");
-            LinearLayout entry = ui.entry(track.optString("title"), detail, cover.startsWith("https://") ? cover : "",
+            LinearLayout entry = ui.entry(track.optString("title"), detail, (cover.startsWith("https://") || TidalClient.homeArtwork(cover, ServerProfiles.origin())) ? cover : "",
                     () -> remoteLibraryPlay(at));
             entry.addView(ui.iconButton("more", "更多 " + track.optString("title"), () -> remoteLibraryMenu(track)));
             ui.content.addView(entry);
@@ -687,7 +762,7 @@ final class RemoteScreens {
         else ui.toast("遥控命令过多，请稍后再试");
     }
 
-    /** Local files play as a list from the chosen song on, like this phone's lists. */
+    /** Local/cloud files play as a list from the chosen song on, like this phone's lists. */
     void remoteLibraryPlay(int at) {
         if (!remoteMode() || at >= remoteLibTracks.size()) return;
         JSONObject track = remoteLibTracks.get(at);
@@ -695,13 +770,20 @@ final class RemoteScreens {
             JSONObject command;
             if (ui.remoteLibTab != REMOTE_RECENT && track.optLong("id") < 0) {
                 org.json.JSONArray ids = new org.json.JSONArray();
+                org.json.JSONArray sentTracks = new org.json.JSONArray();
                 for (int i = at; i < remoteLibTracks.size() && ids.length() < 50; i++) {
-                    long id = remoteLibTracks.get(i).optLong("id");
-                    if (id < 0) ids.put(id);
+                    JSONObject item = remoteLibTracks.get(i);
+                    long id = item.optLong("id");
+                    if (id < 0) {
+                        ids.put(id);
+                        sentTracks.put(item);
+                    }
                 }
-                command = new JSONObject().put("op", "library").put("action", "play-list").put("ids", ids).put("shuffle", false);
+                command = new JSONObject().put("op", "library").put("action", "play-list")
+                        .put("ids", ids).put("tracks", sentTracks).put("shuffle", false);
             } else {
-                command = new JSONObject().put("op", "library").put("action", "song").put("id", track.optLong("id")).put("mode", "play");
+                command = new JSONObject().put("op", "library").put("action", "song")
+                        .put("id", track.optLong("id")).put("track", track).put("mode", "play");
             }
             remoteLibrarySend(command, "正在 " + ui.devices.targetName() + " 播放：" + track.optString("title"));
         } catch (org.json.JSONException ignored) {}
@@ -709,14 +791,19 @@ final class RemoteScreens {
 
     void remoteLibraryPlayAll(boolean shuffled) {
         org.json.JSONArray ids = new org.json.JSONArray();
+        org.json.JSONArray sentTracks = new org.json.JSONArray();
         for (JSONObject track : remoteLibTracks) {
             long id = track.optLong("id");
-            if (id < 0 && ids.length() < 50) ids.put(id);
+            if (id < 0 && ids.length() < 50) {
+                ids.put(id);
+                sentTracks.put(track);
+            }
         }
         if (ids.length() == 0) return;
         try {
-            remoteLibrarySend(new JSONObject().put("op", "library").put("action", "play-list").put("ids", ids)
-                    .put("shuffle", shuffled), "正在 " + ui.devices.targetName() + " 播放本页歌曲");
+            remoteLibrarySend(new JSONObject().put("op", "library").put("action", "play-list")
+                    .put("ids", ids).put("tracks", sentTracks).put("shuffle", shuffled),
+                    "正在 " + ui.devices.targetName() + " 播放本页歌曲");
         } catch (org.json.JSONException ignored) {}
     }
 
@@ -731,7 +818,7 @@ final class RemoteScreens {
                     if (!remoteMode()) return;
                     try {
                         remoteLibrarySend(new JSONObject().put("op", "library").put("action", "song")
-                                .put("id", track.optLong("id")).put("mode", choice == 0 ? "next" : "add"),
+                                .put("id", track.optLong("id")).put("track", track).put("mode", choice == 0 ? "next" : "add"),
                                 choice == 0 ? "已加入 " + name + " 的下一首" : "已加入 " + name + " 的队列");
                     } catch (org.json.JSONException ignored) {}
                 });
@@ -747,7 +834,12 @@ final class RemoteScreens {
                         (state.playing ? "正在 " : "已暂停 · ") + name + (current.artist.isEmpty() ? "" : " · " + current.artist));
         if (current != null && !current.cover.isEmpty()) {
             ImageView image = ui.art(0);
-            ui.artwork.load(image, current.cover, 640, current.title);
+            String covTitle = !current.album.isEmpty() ? current.album : current.title;
+            ui.artwork.load(image, current.cover, 640, covTitle);
+            image.setContentDescription("放大封面");
+            image.setOnClickListener(v -> ui.zoomCover(image,
+                    large -> ui.artwork.load(large, current.cover, 1280, covTitle),
+                    covTitle, null, current.cover));
             box.addView(image, 0, new LinearLayout.LayoutParams(-1, ui.dp(220)));
         }
         box.addView(ui.toolbar(ui.withIcon(ui.primary("打开播放器", () -> ui.open(Page.PLAYER)), "play", BG),
@@ -772,8 +864,8 @@ final class RemoteScreens {
     void transferTo(RemoteDevices.Device device) {
         if (ui.playback == null || ui.devices == null) return;
         TidalClient.Track current = ui.playback.current();
-        if (current == null || !current.needsTidal()) {
-            ui.toast("本地和网易云歌曲只能在本机播放");
+        if (!canPlayRemotely(current)) {
+            ui.toast("此本机/自定义源歌曲只能在本机播放");
             return;
         }
         long position = ui.playback.playbackPosition();
@@ -794,7 +886,7 @@ final class RemoteScreens {
             ui.toast("当前歌曲是该设备的本地或网易云歌曲，无法在本机继续");
             return;
         }
-        TidalClient api = ui.playback.client;
+        TidalClient api = ui.playback.tidal();
         if (api == null) {
             ui.toast(borrowsTidal() ? "本机未登录 TIDAL：借用的「" + ui.devices.targetName() + "」登录只能浏览和下载，"
                     + "歌曲需在该设备上播放。在本机登录 TIDAL 后才能转到本机继续" : "请先在本机登录 TIDAL");
@@ -936,7 +1028,7 @@ final class RemoteScreens {
         }
         RemoteDevices.Track playing = state.current();
         if (playing != null && playing.tidalId > 0) {
-            ui.content.addView(ui.menuRow("在本机继续播放", ui.playback != null && ui.playback.client == null
+            ui.content.addView(ui.menuRow("在本机继续播放", ui.playback != null && ui.playback.tidal() == null
                     ? "需先在本机登录 TIDAL" : "把队列和进度转到本机", this::transferHere));
         }
         if (state.index >= -1 && state.index + 1 < state.queue.size()) {
@@ -1047,7 +1139,7 @@ final class RemoteScreens {
             ui.empty("尚未登录播放器账号", "在 设置 → 设备与连接 登录后，可查看并遥控同一账号的电脑和手机。");
             return;
         }
-        String username = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).getString("player_account", "");
+        String username = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).getString(ServerProfiles.key("player_account"), "");
         ui.content.addView(ui.text("登录播放器账号「" + username + "」的电脑和手机。选择一台设备后，迷你播放器、正在播放和播放队列会改为控制它。",
                 14, MUTED, false));
         if (!ui.devices.devicesError.isEmpty()) ui.content.addView(ui.text(ui.devices.devicesError, 14, ListeningRoomColors.DANGER, false));
@@ -1110,7 +1202,7 @@ final class RemoteScreens {
             control.setAlpha(device.online ? 1f : 0.45f);
             buttons.add(control);
             TidalClient.Track local = ui.playback == null ? null : ui.playback.current();
-            if (!remoteMode() && device.online && local != null && local.needsTidal()) {
+            if (!remoteMode() && device.online && canPlayRemotely(local)) {
                 buttons.add(ui.secondary("转到此设备", () -> transferTo(device)));
             }
         }

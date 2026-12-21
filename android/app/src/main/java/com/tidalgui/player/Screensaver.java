@@ -149,7 +149,7 @@ final class Screensaver {
     private TextView clockView;
     private FrameLayout exitButton;
     private TextView hudToastView;
-    private int brightnessMode = ScreensaverModel.BRIGHTNESS_AUTO;
+    private int brightnessMode = ScreensaverModel.DEFAULT_BRIGHTNESS_MODE;
     private final Runnable hideHudToastTask = this::hideHudToast;
 
     // Swipeable 3-page viewport: 0=Cover, 1=Full Lyrics, 2=NetEase Hot Comments
@@ -322,7 +322,7 @@ final class Screensaver {
         visualMode = ScreensaverModel.normalizeVisualMode(
                 prefs.getInt(ScreensaverModel.VISUAL_PREF_KEY, ScreensaverModel.VISUAL_VU));
         brightnessMode = ScreensaverModel.normalizeBrightnessMode(
-                prefs.getInt(ScreensaverModel.BRIGHTNESS_PREF_KEY, ScreensaverModel.BRIGHTNESS_AUTO));
+                prefs.getInt(ScreensaverModel.BRIGHTNESS_PREF_KEY, ScreensaverModel.DEFAULT_BRIGHTNESS_MODE));
         ViewConfiguration vc = ViewConfiguration.get(ui);
         touchSlopPx = vc.getScaledTouchSlop();
         minSwipeDistancePx = ui.dp(68);
@@ -365,6 +365,21 @@ final class Screensaver {
         int current = ScreensaverModel.indexForSeconds(timeoutSeconds);
         ActionSheet.choose(ui, "播放屏保", ScreensaverModel.OPTION_LABELS, current, index -> {
             setTimeoutSeconds(ScreensaverModel.OPTION_SECONDS[index]);
+            if (ui.page == Page.SETTINGS) ui.render();
+        });
+    }
+
+    String brightnessLabel() {
+        return ScreensaverModel.brightnessLabel(brightnessMode);
+    }
+
+    void chooseBrightnessMode() {
+        int current = ScreensaverModel.normalizeBrightnessMode(brightnessMode);
+        ActionSheet.choose(ui, "屏保亮度", ScreensaverModel.BRIGHTNESS_LABELS, current, index -> {
+            brightnessMode = ScreensaverModel.normalizeBrightnessMode(index);
+            ui.getSharedPreferences("tidal", Context.MODE_PRIVATE)
+                    .edit().putInt(ScreensaverModel.BRIGHTNESS_PREF_KEY, brightnessMode).apply();
+            if (showing) applyDimBrightness(true);
             if (ui.page == Page.SETTINGS) ui.render();
         });
     }
@@ -454,7 +469,7 @@ final class Screensaver {
                     return true;
                 }
 
-                if (isInsideView(progressHitZone, downRawX, downRawY, ui.dp(8), ui.dp(6)) && canSeekCurrent()) {
+                if (isInsideView(progressHitZone, downRawX, downRawY, ui.dp(14), ui.dp(14)) && canSeekCurrent()) {
                     gestureMode = GESTURE_SCRUB;
                     setScrubVisuals(true);
                     updateScrubFromRawX(downRawX);
@@ -1154,6 +1169,7 @@ final class Screensaver {
                         if (!showing && closing.getParent() instanceof ViewGroup) {
                             ((ViewGroup) closing.getParent()).removeView(closing);
                             if (overlay == closing) clearOverlayRefs();
+                            ui.syncWindowInsets();
                         }
                     }).start();
         } else {
@@ -1178,6 +1194,7 @@ final class Screensaver {
                         if (!showing && closing.getParent() instanceof ViewGroup) {
                             ((ViewGroup) closing.getParent()).removeView(closing);
                             if (overlay == closing) clearOverlayRefs();
+                            ui.syncWindowInsets();
                         }
                     }).start();
         } else {
@@ -1228,6 +1245,7 @@ final class Screensaver {
             }
         }
         clearOverlayRefs();
+        if (!showing) ui.syncWindowInsets();
     }
 
     private void clearOverlayRefs() {
@@ -1582,7 +1600,7 @@ final class Screensaver {
         titleView.setTextColor(INK_PRIMARY);
         titleView.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         titleView.setGravity(textGravity);
-        titleView.setMaxLines(2);
+        titleView.setMaxLines(3);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         titleView.setLineSpacing(0f, 1.12f);
         titleView.setShadowLayer(ui.dp(6), 0f, ui.dp(2), 0x55000000);
@@ -1590,7 +1608,7 @@ final class Screensaver {
 
         movementView = ui.text("", 13, activePalette.luminousAccent, true);
         movementView.setGravity(textGravity);
-        movementView.setMaxLines(1);
+        movementView.setMaxLines(2);
         movementView.setEllipsize(TextUtils.TruncateAt.END);
         movementView.setVisibility(View.GONE);
         LinearLayout.LayoutParams movLp = new LinearLayout.LayoutParams(-1, -2);
@@ -1599,7 +1617,7 @@ final class Screensaver {
 
         artistAlbumView = ui.text("", 14, INK_SECONDARY, false);
         artistAlbumView.setGravity(textGravity);
-        artistAlbumView.setMaxLines(1);
+        artistAlbumView.setMaxLines(2);
         artistAlbumView.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams artistLp = new LinearLayout.LayoutParams(-1, -2);
         artistLp.topMargin = ui.dp(5);
@@ -1892,27 +1910,33 @@ final class Screensaver {
         progressHitZone = new FrameLayout(ui);
         progressHitZone.setClipChildren(false);
         progressHitZone.setClipToPadding(false);
+        progressHitZone.setPadding(ui.dp(14), 0, ui.dp(14), 0);
 
         progressTrack = new FrameLayout(ui);
-        progressTrack.setBackground(ui.shape(TRACK_GROOVE, 3));
+        progressTrack.setBackground(ui.shape(TRACK_GROOVE, 4));
         progressTrack.setClipToOutline(true);
         progressFill = new View(ui);
         applyProgressFillGradient();
         progressTrack.addView(progressFill, new FrameLayout.LayoutParams(0, -1));
         progressHitZone.addView(progressTrack,
-                new FrameLayout.LayoutParams(-1, ui.dp(4), Gravity.CENTER_VERTICAL));
+                new FrameLayout.LayoutParams(-1, ui.dp(6), Gravity.CENTER_VERTICAL));
 
         progressDot = new View(ui);
-        progressDot.setBackground(ui.shape(0xffffffff, 6));
+        progressDot.setBackground(ui.shape(0xffffffff, 8));
         progressDot.setElevation(ui.dp(4));
         progressHitZone.addView(progressDot,
-                new FrameLayout.LayoutParams(ui.dp(12), ui.dp(12), Gravity.CENTER_VERTICAL | Gravity.START));
+                new FrameLayout.LayoutParams(ui.dp(16), ui.dp(16), Gravity.CENTER_VERTICAL | Gravity.START));
         progressHitZone.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (r - l != or - ol) applyProgressWidth();
+            if (android.os.Build.VERSION.SDK_INT >= 29 && r - l > 0 && b - t > 0) {
+                v.setSystemGestureExclusionRects(Collections.singletonList(
+                        new android.graphics.Rect(0, 0, r - l, b - t)));
+            }
         });
-        dock.addView(progressHitZone, new LinearLayout.LayoutParams(-1, ui.dp(30)));
+        dock.addView(progressHitZone, new LinearLayout.LayoutParams(-1, ui.dp(48)));
 
         FrameLayout timeRow = new FrameLayout(ui);
+        timeRow.setPadding(ui.dp(14), 0, ui.dp(14), 0);
         elapsedView = ui.single("0:00", 12, INK_SECONDARY, true);
         elapsedView.setFontFeatureSettings("tnum");
         timeRow.addView(elapsedView, new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
@@ -2470,7 +2494,7 @@ final class Screensaver {
             progressFill.setLayoutParams(lp);
         }
         if (progressDot != null) {
-            int dotW = progressDot.getWidth() > 0 ? progressDot.getWidth() : ui.dp(12);
+            int dotW = progressDot.getWidth() > 0 ? progressDot.getWidth() : ui.dp(16);
             float dotX = Math.max(0f, Math.min(width - dotW, (float) (width * ratio - dotW / 2.0)));
             progressDot.setTranslationX(dotX);
             progressDot.setVisibility(lastDurationMs > 0 ? View.VISIBLE : View.INVISIBLE);
@@ -2540,11 +2564,16 @@ final class Screensaver {
         int nextIndex = ScreensaverModel.activeLineIndex(syncedLyrics, activeLyricIndex, elapsedMs);
         boolean changed = nextIndex != activeLyricIndex;
         activeLyricIndex = nextIndex;
+        String activeMain = ScreensaverModel.activeLyricText(syncedLyrics, nextIndex);
         setLyricText(
-                ScreensaverModel.activeLyricText(syncedLyrics, nextIndex),
+                activeMain,
                 ScreensaverModel.activeLyricTranslation(syncedLyrics, nextIndex),
                 ScreensaverModel.nextLyricText(syncedLyrics, nextIndex),
                 true);
+        if (changed && activeMain != null && !activeMain.isEmpty()) {
+            PlaybackService svc = PlaybackService.activeInstance;
+            if (svc != null) svc.broadcastBluetoothLyric(activeMain);
+        }
         if (changed || highlightedFullLyricRow < 0) {
             highlightFullLyricsRow(nextIndex);
         }
@@ -3654,8 +3683,9 @@ final class Screensaver {
         WindowManager.LayoutParams lp = window.getAttributes();
         float target;
         if (dim) {
-            int raw = Settings.System.getInt(ui.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
-            target = ScreensaverModel.brightnessForMode(brightnessMode, raw);
+            float sysFloat = Settings.System.getFloat(ui.getContentResolver(), "screen_brightness_float", -1f);
+            int raw = Settings.System.getInt(ui.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 180);
+            target = ScreensaverModel.brightnessForMode(brightnessMode, sysFloat, raw);
         } else {
             target = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
         }
@@ -3671,18 +3701,15 @@ final class Screensaver {
         if (window == null) return;
         View decor = window.getDecorView();
         if (immersive) {
-            if (Build.VERSION.SDK_INT >= 28) {
+            if (Build.VERSION.SDK_INT >= 30) {
                 WindowManager.LayoutParams lp = window.getAttributes();
-                if (savedCutoutMode < 0) savedCutoutMode = lp.layoutInDisplayCutoutMode;
-                if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
-                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS) {
+                    lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
                     window.setAttributes(lp);
                 }
-            }
-            window.setStatusBarColor(CANVAS_BG);
-            window.setNavigationBarColor(CANVAS_BG);
-            if (Build.VERSION.SDK_INT >= 30) {
                 window.setDecorFitsSystemWindows(false);
+                window.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+                window.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
                 WindowInsetsController controller = window.getInsetsController();
                 if (controller != null) {
                     int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -3692,6 +3719,16 @@ final class Screensaver {
                     controller.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
                 }
             } else {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    WindowManager.LayoutParams lp = window.getAttributes();
+                    if (savedCutoutMode < 0) savedCutoutMode = lp.layoutInDisplayCutoutMode;
+                    if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
+                        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                        window.setAttributes(lp);
+                    }
+                }
+                window.setStatusBarColor(CANVAS_BG);
+                window.setNavigationBarColor(CANVAS_BG);
                 int flags = (decor.getSystemUiVisibility()
                         | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
@@ -3704,19 +3741,25 @@ final class Screensaver {
                 decor.setSystemUiVisibility(flags);
             }
         } else {
-            if (Build.VERSION.SDK_INT >= 28 && savedCutoutMode >= 0) {
-                WindowManager.LayoutParams lp = window.getAttributes();
-                lp.layoutInDisplayCutoutMode = savedCutoutMode;
-                savedCutoutMode = -1;
-                window.setAttributes(lp);
-            }
             if (Build.VERSION.SDK_INT >= 30) {
-                window.setDecorFitsSystemWindows(true);
+                // Keep edge-to-edge (setDecorFitsSystemWindows(false)) and ALWAYS cutout mode —
+                // flipping setDecorFitsSystemWindows(true) or restoring DEFAULT cutout mode causes
+                // DecorView to reserve a top band while root also applies safe-area insets.
                 WindowInsetsController controller = window.getInsetsController();
                 if (controller != null) {
+                    int defaultBehavior = Build.VERSION.SDK_INT >= 31
+                            ? WindowInsetsController.BEHAVIOR_DEFAULT
+                            : WindowInsetsController.BEHAVIOR_SHOW_BARS_BY_SWIPE;
+                    controller.setSystemBarsBehavior(defaultBehavior);
                     controller.show(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
                 }
             } else {
+                if (Build.VERSION.SDK_INT >= 28 && savedCutoutMode >= 0) {
+                    WindowManager.LayoutParams lp = window.getAttributes();
+                    lp.layoutInDisplayCutoutMode = savedCutoutMode;
+                    savedCutoutMode = -1;
+                    window.setAttributes(lp);
+                }
                 int flags = decor.getSystemUiVisibility()
                         & ~(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
@@ -3727,6 +3770,7 @@ final class Screensaver {
                 decor.setSystemUiVisibility(flags);
             }
             ui.applySystemBarAppearance(ListeningRoomColors.isLight());
+            ui.syncWindowInsets();
         }
     }
 }

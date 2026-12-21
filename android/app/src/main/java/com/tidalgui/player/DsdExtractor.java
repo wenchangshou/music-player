@@ -8,6 +8,7 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.ParserException;
 import androidx.media3.common.util.ParsableByteArray;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.common.util.Util;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.extractor.Extractor;
 import androidx.media3.extractor.ExtractorInput;
@@ -19,13 +20,15 @@ import androidx.media3.extractor.SeekPoint;
 import androidx.media3.extractor.TrackOutput;
 
 import java.io.IOException;
+import java.math.RoundingMode;
 import java.util.List;
 import java.util.Map;
 
 /**
  * Plays DSD files (Sony DSF and Philips DSDIFF / .dff, uncompressed) on the phone: reads the
  * 1-bit stream, from a local file or straight from the cloud drive's link, and hands the player
- * 24-bit PCM at 176.4 kHz made by {@link DsdDecimator}. Seeking jumps to the nearest block.
+ * 24-bit PCM at 176.4 kHz made by {@link DsdDecimator}. Seeks restore the filter history
+ * from the preceding DSD bytes before delivering the requested PCM frame.
  */
 @UnstableApi
 final class DsdExtractor implements Extractor {
@@ -52,6 +55,9 @@ final class DsdExtractor implements Extractor {
 
     /** Output samples per read: enough to keep the player fed, small enough for the heap. */
     private static final int DFF_CHUNK_FRAMES = 8192;
+    private static final int DFF_FIRST_CHUNK_FRAMES = 1024;
+    /** Upper bound on the FIR length in DsdDecimator.designFilter, per channel. */
+    private static final int FILTER_BITS = 2048;
 
     private ExtractorOutput output;
     private TrackOutput track;
@@ -76,6 +82,7 @@ final class DsdExtractor implements Extractor {
     private float[][] pcm;
     private byte[] out;
     private long framesOut;
+    private long discardUntilFrame;
 
     // ─── Extractor ───────────────────────────────────────────────────────────
 
@@ -117,6 +124,10 @@ final class DsdExtractor implements Extractor {
         long position = input.getPosition();
         if (position >= dataEnd || framesOut >= totalFrames) return RESULT_END_OF_INPUT;
         int want = (int) Math.min(in.length, dataEnd - position);
+        // Don't wait for a full 8192-frame DFF packet on startup or after a network seek.
+        if (dff && framesOut <= discardUntilFrame) {
+            want = Math.min(want, DFF_FIRST_CHUNK_FRAMES * channels * (ratio / 8));
+        }
         int got = 0;
         while (got < want) {
             int n = input.read(in, got, want - got);
@@ -132,12 +143,13 @@ final class DsdExtractor implements Extractor {
 
     @Override public void seek(long position, long timeUs) {
         if (decimators != null) for (DsdDecimator d : decimators) d.reset();
-        if (!parsed || position <= dataStart) {
+        if (!parsed || position < dataStart) {
             framesOut = 0;
+            discardUntilFrame = 0;
             return;
         }
-        long perChannel = (position - dataStart) / channels;
-        framesOut = Math.max(0, perChannel * 8 / ratio);
+        framesOut = (position - dataStart) / channels / (ratio / 8);
+        discardUntilFrame = seekFrame(timeUs);
     }
 
     @Override public void release() {}
@@ -151,6 +163,12 @@ final class DsdExtractor implements Extractor {
                     "DSD " + dsdRate + " Hz, " + channels + " ch");
         }
         outRate = DsdDecimator.outputRate(dsdRate);
+        // A truncated download can be shorter than the declared sample count. Only DSF
+        // blocks containing all channels can be decoded, including the final padded block.
+        long available = Math.max(0, dataEnd - dataStart) / channels;
+        if (!dff) available -= available % blockSize;
+        long completeFrames = available / (ratio / 8);
+        totalFrames = dff ? completeFrames : Math.max(0, Math.min(totalFrames, completeFrames));
         int bytesPerChannel = dff ? DFF_CHUNK_FRAMES * (ratio / 8) : blockSize;
         in = new byte[bytesPerChannel * channels];
         int frames = bytesPerChannel * 8 / ratio;
@@ -177,9 +195,12 @@ final class DsdExtractor implements Extractor {
         }
         long left = totalFrames - framesOut;
         if (frames > left) frames = (int) Math.max(0, left);
-        if (frames == 0) return;
+        int skip = (int) Math.min(frames, Math.max(0, discardUntilFrame - framesOut));
+        long firstFrame = framesOut + skip;
+        framesOut += frames;
+        if (skip == frames) return;
         int o = 0;
-        for (int f = 0; f < frames; f++) {
+        for (int f = skip; f < frames; f++) {
             for (int c = 0; c < channels; c++) {
                 float v = pcm[c][f];
                 int s = v >= 1f ? 0x7fffff : v <= -1f ? -0x800000 : Math.round(v * 0x7fffff);
@@ -188,10 +209,9 @@ final class DsdExtractor implements Extractor {
                 out[o++] = (byte) (s >> 16);
             }
         }
-        long timeUs = framesOut * C.MICROS_PER_SECOND / outRate;
+        long timeUs = Util.sampleCountToDurationUs(firstFrame, outRate);
         track.sampleData(new ParsableByteArray(out, o), o);
         track.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, o, 0, null);
-        framesOut += frames;
     }
 
     // ─── Headers ─────────────────────────────────────────────────────────────
@@ -208,12 +228,18 @@ final class DsdExtractor implements Extractor {
         byte[] b = new byte[24];
         input.readFully(b, 0, 24); // rest of 'DSD ': size, file size, metadata pointer
         long headerSize = le64(b, 0);
+        if (headerSize < 28 || headerSize > 16L * 1024 * 1024) {
+            throw ParserException.createForMalformedContainer("DSF: invalid header size " + headerSize, null);
+        }
         if (headerSize > 28) input.skipFully((int) (headerSize - 28));
         byte[] fmt = new byte[12];
         input.readFully(fmt, 0, 12);
         if (!tag(fmt, 0, "fmt ")) throw ParserException.createForMalformedContainer("DSF: no fmt chunk", null);
         long fmtSize = le64(fmt, 4);
-        byte[] f = new byte[(int) Math.max(40, fmtSize - 12)];
+        if (fmtSize < 52 || fmtSize > 16L * 1024 * 1024) {
+            throw ParserException.createForMalformedContainer("DSF: invalid fmt chunk size " + fmtSize, null);
+        }
+        byte[] f = new byte[(int) (fmtSize - 12)];
         input.readFully(f, 0, f.length);
         int formatId = (int) le32(f, 4);
         channels = (int) le32(f, 12);
@@ -248,7 +274,9 @@ final class DsdExtractor implements Extractor {
         while (true) {
             input.readFully(head, 0, 12);
             long size = be64(head, 4);
+            if (size < 0) throw ParserException.createForMalformedContainer("DFF negative chunk size", null);
             if (tag(head, 0, "PROP")) {
+                if (size > 16L * 1024 * 1024) throw ParserException.createForMalformedContainer("DFF PROP too large", null);
                 byte[] prop = new byte[(int) size];
                 input.readFully(prop, 0, prop.length);
                 parseDffProperties(prop);
@@ -257,13 +285,11 @@ final class DsdExtractor implements Extractor {
                 dataEnd = dataStart + size;
                 long streamLength = input.getLength();
                 if (streamLength != C.LENGTH_UNSET && dataEnd > streamLength) dataEnd = streamLength;
-                int r = DsdDecimator.ratio(dsdRate);
-                totalFrames = r == 0 || channels == 0 ? 0 : size / channels * 8 / r;
                 return;
             } else if (tag(head, 0, "DST ")) {
                 throw ParserException.createForUnsupportedContainerFeature("DST-compressed DSDIFF");
             } else {
-                if (size > Integer.MAX_VALUE) throw ParserException.createForMalformedContainer("DFF chunk", null);
+                if (size > Integer.MAX_VALUE - 1) throw ParserException.createForMalformedContainer("DFF chunk", null);
                 input.skipFully((int) (size + (size & 1)));
             }
             if ((size & 1) == 1 && tag(head, 0, "PROP")) input.skipFully(1);
@@ -275,34 +301,45 @@ final class DsdExtractor implements Extractor {
         while (at + 12 <= p.length) {
             long size = be64(p, at + 4);
             int body = at + 12;
+            if (size < 0 || size > p.length - body) {
+                throw ParserException.createForMalformedContainer("DFF property chunk overflow", null);
+            }
             if (tag(p, at, "FS  ") && body + 4 <= p.length) dsdRate = (int) be32(p, body);
             else if (tag(p, at, "CHNL") && body + 2 <= p.length) channels = ((p[body] & 0xff) << 8) | (p[body + 1] & 0xff);
             else if (tag(p, at, "CMPR") && body + 4 <= p.length && !tag(p, body, "DSD ")) {
                 throw ParserException.createForUnsupportedContainerFeature("DST-compressed DSDIFF");
             }
-            at = (int) (body + size + (size & 1));
+            long next = body + size + (size & 1);
+            if (next <= at || next > p.length) break;
+            at = (int) next;
         }
     }
 
     // ─── Seeking ─────────────────────────────────────────────────────────────
 
+    private long seekFrame(long timeUs) {
+        if (timeUs <= 0 || totalFrames == 0) return 0;
+        // The audio queue may drop a whole PCM packet if its timestamp precedes the request.
+        long frame = Util.scaleLargeValue(timeUs, outRate, C.MICROS_PER_SECOND, RoundingMode.CEILING);
+        return Math.min(totalFrames - 1, frame);
+    }
+
     private final class DsdSeekMap implements SeekMap {
         @Override public boolean isSeekable() {
-            return true;
+            return totalFrames > 0;
         }
 
         @Override public long getDurationUs() {
-            return totalFrames * C.MICROS_PER_SECOND / outRate;
+            return Util.sampleCountToDurationUs(totalFrames, outRate);
         }
 
         @Override public SeekPoints getSeekPoints(long timeUs) {
-            long frame = Math.max(0, Math.min(totalFrames, timeUs * outRate / C.MICROS_PER_SECOND));
-            long byteInChannel = frame * ratio / 8;
-            long unitBytes = dff ? ratio / 8 : blockSize;
-            long unit = byteInChannel / unitBytes;
-            long position = dataStart + unit * unitBytes * channels;
-            long frameAt = unit * unitBytes * 8 / ratio;
-            return new SeekPoints(new SeekPoint(frameAt * C.MICROS_PER_SECOND / outRate, position));
+            long frame = seekFrame(timeUs);
+            int historyFrames = (FILTER_BITS + ratio - 1) / ratio;
+            long byteInChannel = Math.max(0, frame - historyFrames) * (ratio / 8);
+            if (!dff) byteInChannel -= byteInChannel % blockSize;
+            long position = dataStart + byteInChannel * channels;
+            return new SeekPoints(new SeekPoint(Util.sampleCountToDurationUs(frame, outRate), position));
         }
     }
 

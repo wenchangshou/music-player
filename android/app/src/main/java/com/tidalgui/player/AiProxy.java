@@ -42,6 +42,10 @@ final class AiProxy {
     private static final long OFFLINE_BACKOFF_MS = 120_000;
     private static volatile long offlineUntil;
 
+    static void resetOfflineBackoff() {
+        offlineUntil = 0;
+    }
+
     /** Configured, the phone has a usable network, and no recent connection failure: worth calling now. */
     static boolean available(Context context) {
         return !PureLocal.on(context) && configured(context) && reachable(context);

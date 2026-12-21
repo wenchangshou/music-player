@@ -138,10 +138,16 @@ final class ListeningFlowSmoke {
                 && find(ui.content, "Session 9") == null);
         await("later songs after scrolling", () -> {
             if (find(ui.content, "Session 9") != null) return true;
-            ui.listScroll.scrollTo(0, ui.content.getHeight());
+            // Visit consecutive viewports. A jump to the end skips intermediate
+            // results, which are intentionally no longer attached off-screen.
+            ui.listScroll.scrollBy(0, Math.max(1, ui.listScroll.getHeight() * 2 / 3));
             return false;
         });
-        checkLibraryTabs();
+        int offsetBeforeTabs = main(() -> {
+            reveal(clickableParent(find(ui.content, "Session 9")));
+            return ui.listScroll.getScrollY();
+        });
+        checkLibraryTabs(offsetBeforeTabs);
         click("搜索");
         await("search field", () -> ui.page == Page.SEARCH && ui.root.findFocus() instanceof EditText);
         main(() -> {
@@ -157,7 +163,9 @@ final class ListeningFlowSmoke {
             if (ui.filter != 1 || !ui.keyboardHidden || ui.listScroll.getHeight() == 0) return false;
             View title = find(ui.content, ALBUM);
             if (title != null) return title.getWidth() > 0;
-            ui.listScroll.scrollTo(0, ui.content.getHeight());
+            // Visit consecutive viewports. A jump to the end skips intermediate
+            // results, which are intentionally no longer attached off-screen.
+            ui.listScroll.scrollBy(0, Math.max(1, ui.listScroll.getHeight() * 2 / 3));
             return false;
         });
         // Reveal a result below the initial viewport, then record its actual scroll position.
@@ -215,7 +223,7 @@ final class ListeningFlowSmoke {
         checkPausedTrack();
     }
 
-    private void checkLibraryTabs() throws Exception {
+    private void checkLibraryTabs(int offsetBeforeTabs) throws Exception {
         View tabs = main(() -> ui.localScreens.localTabs);
         View mini = main(() -> ui.mini);
         click("专辑");
@@ -242,6 +250,9 @@ final class ListeningFlowSmoke {
         click("艺人");
         await("local artist group", () -> ui.localTab == 3 && find(ui.content, "MONO") != null);
         click("歌曲");
+        await("same library position after switching tabs", () -> ui.localTab == 0
+                && find(ui.content, "Session 9") != null && ui.listScroll.getScrollY() == offsetBeforeTabs);
+        main(() -> { ui.listScroll.scrollTo(0, 0); return null; });
         await("back to sorted library songs", () -> ui.localTab == 0 && find(ui.content, FIRST) != null);
     }
 
