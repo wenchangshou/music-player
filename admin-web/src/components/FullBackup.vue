@@ -38,32 +38,48 @@ async function download() {
     const picker = (window as Window & {
       showSaveFilePicker?: (options: { suggestedName: string }) => Promise<FileSystemFileHandle>
     }).showSaveFilePicker;
-    const file = picker ? await picker.call(window, { suggestedName: name }) : undefined;
     const token = readStoredToken();
-    const body = JSON.stringify({ password: password.value, qnap: qnap.value });
-    password.value = "";
-    const res = await fetch("/admin/api/full-backup", {
-      method: "POST", signal, body, credentials: "same-origin",
-      headers: { "Content-Type":"application/json", "X-Backup-Request":"1",
-        ...(token ? { Authorization: "Bearer " + token } : {}) }
-    });
-    if (!res.ok || !res.body || !res.headers.get("Content-Type")?.includes("application/gzip")) {
-      throw new Error((await res.json().catch(() => ({}))).error || "服务暂不支持完整备份");
-    }
-    const stream = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, ctl) { received.value += chunk.length; ctl.enqueue(chunk); }
-    }));
-    if (file) {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "X-Backup-Request": "1",
+      ...(token ? { Authorization: "Bearer " + token } : {}),
+    };
+    if (picker) {
+      const file = await picker.call(window, { suggestedName: name });
+      const body = JSON.stringify({ password: password.value, qnap: qnap.value });
+      password.value = "";
+      const res = await fetch("/admin/api/full-backup", {
+        method: "POST", signal, body, credentials: "same-origin", headers,
+      });
+      if (!res.ok || !res.body || !res.headers.get("Content-Type")?.includes("application/gzip")) {
+        throw new Error((await res.json().catch(() => ({}))).error || "服务暂不支持完整备份");
+      }
+      const stream = res.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, ctl) { received.value += chunk.length; ctl.enqueue(chunk); }
+      }));
       await stream.pipeTo(await file.createWritable(), { signal });
+      message.success("完整备份已生成");
     } else {
-      const url = URL.createObjectURL(await new Response(stream).blob());
+      // LAN HTTP / Firefox / Safari fallback: obtain a short-lived one-time ticket
+      // and stream directly to disk via the browser's native download manager (zero RAM Blob).
+      const body = JSON.stringify({ password: password.value, qnap: qnap.value, mode: "ticket", filename: name });
+      password.value = "";
+      const res = await fetch("/admin/api/full-backup", {
+        method: "POST", signal, body, credentials: "same-origin", headers,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || typeof data.ticket !== "string" || !data.ticket) {
+        throw new Error(data.error || "服务暂不支持完整备份");
+      }
       const a = document.createElement("a");
-      a.href = url;
+      a.href = `/admin/api/full-backup?ticket=${encodeURIComponent(data.ticket)}`;
       a.download = name;
+      a.rel = "noreferrer";
+      document.body.appendChild(a);
       a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      a.remove();
+      message.success("已启动浏览器流式下载，请在下载管理器查看进度");
     }
-    message.success("完整备份已生成");
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "AbortError"))
       message.error(error instanceof Error ? error.message : "备份中断，请重试");

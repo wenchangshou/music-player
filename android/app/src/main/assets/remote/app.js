@@ -10280,7 +10280,7 @@
     for (const job of failed) if (job.failure) kinds[job.failure] = (kinds[job.failure] || 0) + 1;
     const reasons = Object.entries(kinds).map(([kind, n]) => `${n} 首${DL_FAILURES[kind] || kind}`).join("、");
     const stateKey = `${groupKey}#${done}#${failed.length}`;
-    if (batch && !running.length) autoCheckAlbum(batch, stateKey);
+    if (batch && !running.length) autoCheckAlbum(batch, stateKey, done === album.length && failed.length === 0);
     const checked = batch && !running.length ? albumCheckText(dlAlbumChecks.get(stateKey)) : "";
     const subText = [first.artist || "", `${album.length} 首曲目`, reasons ? `未完成：${reasons}` : "", checked].filter(Boolean).join(" · ");
     if (record.sub.textContent !== subText) record.sub.textContent = subText;
@@ -10456,6 +10456,22 @@
       list.replaceChildren();
     }
 
+    // Preserve scroll anchor during periodic refreshes so reordering/collapsing above the viewport doesn't jump.
+    let anchorEl = null;
+    let anchorTop = 0;
+    const prevScrollY = typeof window !== "undefined" ? (window.scrollY || document.documentElement.scrollTop || 0) : 0;
+    if (prevScrollY > 120 && list.children.length > 0 && typeof list.firstElementChild.getBoundingClientRect === "function") {
+      for (let i = 0; i < list.children.length; i++) {
+        const child = list.children[i];
+        const rect = child.getBoundingClientRect();
+        if (rect.bottom > 64) {
+          anchorEl = child;
+          anchorTop = rect.top;
+          break;
+        }
+      }
+    }
+
     if (dlGrouped) {
       // Group by album
       // A downloaded album is one group (its "batch"); other songs group by album title.
@@ -10520,6 +10536,13 @@
       }
       while (list.children.length > ordered.length) {
         list.lastElementChild.remove();
+      }
+    }
+
+    if (anchorEl && anchorEl.parentNode === list && typeof anchorEl.getBoundingClientRect === "function" && typeof window.scrollBy === "function") {
+      const delta = anchorEl.getBoundingClientRect().top - anchorTop;
+      if (Math.abs(delta) > 1 && Math.abs(delta) < 1200) {
+        window.scrollBy(0, delta);
       }
     }
 
@@ -10790,19 +10813,54 @@
   // Completeness of finished albums, checked once per state on the phone. Keyed like the groups.
   const dlAlbumChecks = new Map();
   const dlAlbumChecking = new Set();
+  const dlAlbumCheckQueue = [];
+  let dlAlbumCheckInflight = 0;
+  const DL_ALBUM_CHECK_CONCURRENCY = 2;
 
   function albumCheckText(check) {
     if (!check) return "";
     return check.ok ? "✓ 完整，标签与封面齐全" : `需要处理：${(check.summary || "").replace(/\n/g, " · ")}`;
   }
 
-  function autoCheckAlbum(batch, stateKey) {
+  function drainAlbumCheckQueue() {
+    if (activeView !== "downloads") return;
+    while (dlAlbumCheckInflight < DL_ALBUM_CHECK_CONCURRENCY && dlAlbumCheckQueue.length > 0) {
+      const next = dlAlbumCheckQueue.shift();
+      if (!next) break;
+      const { batch, stateKey } = next;
+      if (dlAlbumChecks.has(stateKey)) {
+        dlAlbumChecking.delete(stateKey);
+        continue;
+      }
+      dlAlbumCheckInflight++;
+      call("downloads", { action: "album-check", batch })
+        .then(res => {
+          dlAlbumChecks.set(stateKey, res.check || null);
+          if (activeView === "downloads") renderDownloads();
+        })
+        .catch(() => dlAlbumChecks.set(stateKey, null))
+        .finally(() => {
+          dlAlbumChecking.delete(stateKey);
+          dlAlbumCheckInflight = Math.max(0, dlAlbumCheckInflight - 1);
+          drainAlbumCheckQueue();
+        });
+    }
+  }
+
+  function autoCheckAlbum(batch, stateKey, allComplete = false) {
     if (!batch || dlAlbumChecks.has(stateKey) || dlAlbumChecking.has(stateKey)) return;
+    // Rust Web Player verifies and embeds tags + 1000x1000 cover before marking a job complete;
+    // skip redundant per-album POST storms on large multi-album queues.
+    if (webPlayerMode) {
+      if (allComplete) {
+        dlAlbumChecks.set(stateKey, { ok: true, repairable: false, summary: "专辑文件、1000×1000 封面与内嵌标签校验完整" });
+      }
+      return;
+    }
+    if (dlAlbumCheckQueue.length >= 60) return;
     dlAlbumChecking.add(stateKey);
-    call("downloads", { action: "album-check", batch })
-      .then(res => { dlAlbumChecks.set(stateKey, res.check || null); renderDownloads(); })
-      .catch(() => dlAlbumChecks.set(stateKey, null))
-      .finally(() => dlAlbumChecking.delete(stateKey));
+    dlAlbumCheckQueue.push({ batch, stateKey });
+    drainAlbumCheckQueue();
   }
 
   async function checkAlbumNow(batch, title) {

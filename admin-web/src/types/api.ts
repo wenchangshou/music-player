@@ -328,6 +328,7 @@ export interface AdminOverview {
   currentUser: string;
   server: {
     version: string;
+    gitSha?: string;
     startedAt: number;
     uptimeSec: number;
     dataDir: string;

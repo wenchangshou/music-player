@@ -4,7 +4,7 @@
       <div>
         <h2>总览仪表盘</h2>
         <p v-if="ov">
-          主机 {{ ov.server.hostName }} · 版本 {{ ov.server.version }} · 运行 {{ fmtDuration(ov.server.uptimeSec) }} · 数据目录
+          主机 {{ ov.server.hostName }} · 版本 v{{ ov.server.version }}<span v-if="ov.server.gitSha && ov.server.gitSha !== 'unknown'"> ({{ ov.server.gitSha }})</span> · 运行 {{ fmtDuration(ov.server.uptimeSec) }} · 数据目录
           <span class="mono">{{ ov.server.dataDir }}</span>
         </p>
         <p v-else>加载运行状态中…</p>
