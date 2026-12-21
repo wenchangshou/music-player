@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-server:
+    name: Rust Server (check & tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install runtime test tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: Check binaries and run unit + regression tests
+        working-directory: server
+        run: |
+          cargo check --bins
+          cargo test --lib
+          cargo test --test regression -- --test-threads=4
+
+  remote-web-and-desktop:
+    name: Remote Web, Desktop & Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build and test Remote Web bundle
+        working-directory: android/app/src/main/assets/remote
+        run: |
+          node build.js
+          git diff --exit-code app.js
+          npm test
+      - name: Syntax check Desktop and Python scripts
+        run: |
+          node -c desktop/main.js
+          node -c desktop/preload.js
+          node -c desktop/lyrics-preload.js
+          python3 -m py_compile scripts/publish_android.py
+
+  admin-web:
+    name: Admin Web (Vue 3 + TS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: admin-web/pnpm-lock.yaml
+      - name: Install, build and test Admin Web
+        working-directory: admin-web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          node --experimental-strip-types --test test/download-progress.test.mjs
+
+  android-unit-tests:
+    name: Android Unit Tests (JVM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Android debug unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --no-daemon

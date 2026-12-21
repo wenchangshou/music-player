@@ -21,6 +21,12 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--build-tools", required=True, type=Path)
     parser.add_argument("--notes", default="")
+    parser.add_argument(
+        "--keep",
+        type=int,
+        default=6,
+        help="Keep only the newest N tidal-*.apk files (0 disables pruning; active latest.json APK is never deleted)",
+    )
     args = parser.parse_args()
     badge = output(args.build_tools / "aapt", "dump", "badging", args.apk).splitlines()[0]
     package = re.match(r"package: name='com\.tidalgui\.player' versionCode='(\d+)' versionName='([^']+)'", badge)
@@ -64,10 +70,38 @@ def main():
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
+    active_name = f"tidal-{version}-{digest[:16]}.apk"
     with args.apk.open("rb") as source:
-        atomic(f"tidal-{version}-{digest[:16]}.apk", lambda target: shutil.copyfileobj(source, target))
+        atomic(active_name, lambda target: shutil.copyfileobj(source, target))
     atomic("latest.json", lambda file: file.write(json.dumps(manifest, ensure_ascii=False).encode()))
-    print(f"Published Android {manifest['versionName']} ({version})")
+
+    pruned = 0
+    if args.keep > 0:
+        def apk_sort_key(p: Path):
+            m = re.match(r"^tidal-(\d+)-", p.name)
+            vcode = int(m.group(1)) if m else 0
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            return (vcode, mtime)
+
+        apks = sorted(directory.glob("tidal-*.apk"), key=apk_sort_key, reverse=True)
+        keep_names = {active_name}
+        for candidate in apks:
+            if len(keep_names) >= args.keep:
+                break
+            keep_names.add(candidate.name)
+        for candidate in apks:
+            if candidate.name not in keep_names:
+                try:
+                    candidate.unlink()
+                    pruned += 1
+                except FileNotFoundError:
+                    pass
+
+    suffix = f" (pruned {pruned} old APK(s))" if pruned else ""
+    print(f"Published Android {manifest['versionName']} ({version}){suffix}")
 
 
 if __name__ == "__main__":

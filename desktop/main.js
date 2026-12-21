@@ -13,6 +13,7 @@ const fs = require("fs");
 const path = require("path");
 
 const DEFAULT_ORIGIN = "https://stream.5ifly.art";
+const HOME_ORIGIN = "http://home.wcs.icu:8880";
 const LOCAL_ORIGIN = "http://127.0.0.1:8880";
 
 let mainWindow = null;
@@ -114,15 +115,52 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
+function clampBoundsToDisplays(saved, fallback, minW, minH) {
+  const displays = screen.getAllDisplays();
+  const primary = screen.getPrimaryDisplay().workArea;
+  const src = saved && typeof saved === "object" ? saved : {};
+  const width = Math.max(minW, Math.min(Number(src.width) || fallback.width, primary.width));
+  const height = Math.max(minH, Math.min(Number(src.height) || fallback.height, primary.height));
+  let x = typeof src.x === "number" && Number.isFinite(src.x) ? Math.round(src.x) : fallback.x;
+  let y = typeof src.y === "number" && Number.isFinite(src.y) ? Math.round(src.y) : fallback.y;
+
+  if (typeof x === "number" && typeof y === "number") {
+    const visibleOnAny = displays.some((d) => {
+      const wa = d.workArea;
+      const overlapX = Math.min(x + width, wa.x + wa.width) - Math.max(x, wa.x);
+      const overlapY = Math.min(y + height, wa.y + wa.height) - Math.max(y, wa.y);
+      return overlapX >= 80 && overlapY >= 60;
+    });
+    if (!visibleOnAny) {
+      x = fallback.x;
+      y = fallback.y;
+    }
+  }
+  return { width, height, x, y, maximized: Boolean(src.maximized) };
+}
+
 function createMainWindow() {
-  const b = cfg.windowBounds || { width: 1360, height: 860 };
+  const primary = screen.getPrimaryDisplay().workArea;
+  const defW = Math.min(1360, primary.width);
+  const defH = Math.min(860, primary.height);
+  const b = clampBoundsToDisplays(
+    cfg.windowBounds,
+    {
+      width: defW,
+      height: defH,
+      x: Math.round(primary.x + (primary.width - defW) / 2),
+      y: Math.round(primary.y + (primary.height - defH) / 2),
+    },
+    960,
+    640
+  );
   const iconPath = path.join(__dirname, "assets", "icon.png");
 
   mainWindow = new BrowserWindow({
-    width: Math.max(960, b.width || 1360),
-    height: Math.max(640, b.height || 860),
-    x: typeof b.x === "number" ? b.x : undefined,
-    y: typeof b.y === "number" ? b.y : undefined,
+    width: b.width,
+    height: b.height,
+    x: b.x,
+    y: b.y,
     minWidth: 900,
     minHeight: 600,
     frame: false,
@@ -226,16 +264,21 @@ function createLyricsWindow() {
   const primary = screen.getPrimaryDisplay().workArea;
   const defW = 760;
   const defH = 128;
-  const lb = cfg.lyricsBounds || {
-    width: defW,
-    height: defH,
-    x: Math.round(primary.x + (primary.width - defW) / 2),
-    y: Math.round(primary.y + primary.height - defH - 28),
-  };
+  const lb = clampBoundsToDisplays(
+    cfg.lyricsBounds,
+    {
+      width: defW,
+      height: defH,
+      x: Math.round(primary.x + (primary.width - defW) / 2),
+      y: Math.round(primary.y + primary.height - defH - 28),
+    },
+    420,
+    96
+  );
 
   lyricsWindow = new BrowserWindow({
-    width: Math.max(420, lb.width || defW),
-    height: Math.max(96, lb.height || defH),
+    width: lb.width,
+    height: lb.height,
     x: lb.x,
     y: lb.y,
     minWidth: 380,
@@ -271,9 +314,11 @@ function createLyricsWindow() {
   lyricsWindow.on("resize", saveLyrBounds);
   lyricsWindow.on("closed", () => {
     lyricsWindow = null;
-    saveConfig({ lyricsVisible: false });
-    rebuildTrayMenu();
-    sendToMain("lyrics-state", { visible: false, locked: false });
+    if (!isQuitting) {
+      saveConfig({ lyricsVisible: false });
+      rebuildTrayMenu();
+      sendToMain("lyrics-state", { visible: false, locked: false });
+    }
   });
   lyricsWindow.webContents.on("did-finish-load", () => {
     if (cfg.lyricsLocked) {
@@ -366,6 +411,16 @@ function rebuildTrayMenu() {
           },
         },
         {
+          label: `家庭 NAS (${HOME_ORIGIN})`,
+          type: "radio",
+          checked: normalizeOrigin(cfg.serverOrigin) === HOME_ORIGIN,
+          click: () => {
+            saveConfig({ serverOrigin: HOME_ORIGIN });
+            loadConfiguredServer();
+            rebuildTrayMenu();
+          },
+        },
+        {
           label: `本机服务 (${LOCAL_ORIGIN})`,
           type: "radio",
           checked: normalizeOrigin(cfg.serverOrigin) === LOCAL_ORIGIN,
@@ -410,7 +465,9 @@ function registerShortcuts() {
   bind("MediaPlayPause", () => sendToMain("toggle"));
   bind("MediaNextTrack", () => sendToMain("next"));
   bind("MediaPreviousTrack", () => sendToMain("previous"));
-  bind("CommandOrControl+Alt+L", () => toggleLyricsWindow());
+  // Avoid Ctrl+Alt+L on Linux/Windows where it collides with the OS screen-lock shortcut.
+  const lyricsShortcut = process.platform === "darwin" ? "Command+Alt+L" : "Control+Shift+Alt+L";
+  bind(lyricsShortcut, () => toggleLyricsWindow());
   bind("CommandOrControl+Alt+V", () => {
     showMainWindow();
     sendToMain("vinyl-screensaver");
@@ -430,6 +487,7 @@ ipcMain.handle("desktop:get-config", (ev) => {
   return {
     serverOrigin: cfg.serverOrigin,
     defaultOrigin: DEFAULT_ORIGIN,
+    homeOrigin: HOME_ORIGIN,
     localOrigin: LOCAL_ORIGIN,
     platform: process.platform,
     version: app.getVersion(),

@@ -12,10 +12,13 @@ COPY android/app/src/main/res/drawable-nodpi/listening_room.webp remote/room.web
 RUN node remote/build.js
 
 FROM rust:1.95-bookworm AS rust
+ARG LR_GIT_SHA=unknown
+ENV LR_GIT_SHA=${LR_GIT_SHA}
 WORKDIR /build
-COPY server/Cargo.toml server/Cargo.lock ./
+COPY server/Cargo.toml server/Cargo.lock server/build.rs ./
 COPY server/src src
 COPY server/data data
+COPY android/app/build.gradle /android/app/build.gradle
 COPY android/app/src/main/assets/classical/releases.json /android/app/src/main/assets/classical/releases.json
 RUN cargo build --release --locked --bin listening-room
 
