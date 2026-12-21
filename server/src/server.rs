@@ -3,6 +3,7 @@
 //! engine is synchronous and uses long polls) and return transport-neutral `Reply`s that may
 //! stream from worker threads.
 
+mod perf;
 use crate::audio::{self, StreamCtx};
 use crate::auth::{Auth, LoginError, Session, COOKIE_NAME};
 use crate::engine::Engine;
@@ -37,6 +38,7 @@ static SHARE_ART: LazyLock<Regex> = LazyLock::new(|| rx(r"^/api/share-art/([A-Za
 
 #[derive(Default)]
 pub struct Metrics {
+    perf: perf::Perf,
     pub requests_total: AtomicU64,
     pub requests_4xx: AtomicU64,
     pub requests_5xx: AtomicU64,
@@ -68,7 +70,12 @@ impl Metrics {
     }
 }
 
+mod backup;
+mod restore;
+
 pub struct AppState {
+    pub backup_config: Value,
+    pub restore_root: Option<PathBuf>,
     pub eng: Arc<Engine>,
     pub tidal: TidalBroker,
     pub metrics: Metrics,
@@ -105,6 +112,17 @@ impl Req {
     fn session(&self, auth: &Auth) -> Option<Session> {
         auth.verify(self.h("authorization"), self.h("cookie"))
     }
+    fn client_ip(&self) -> String {
+        let peer_loopback = self.peer.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+        if peer_loopback {
+            let fwd = self.h("x-real-ip");
+            let src = if !fwd.is_empty() { fwd } else { self.h("x-forwarded-for") };
+            if let Some(first) = src.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                return first.to_string();
+            }
+        }
+        self.peer.clone()
+    }
 }
 
 fn header_val<'a>(reply: &'a Reply, name: &str) -> &'a str {
@@ -116,17 +134,27 @@ pub async fn handle(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectI
     let (parts, body) = req.into_parts();
     let method = parts.method.clone();
     let path = parts.uri.path().to_string();
-    let peer_ip = parts
-        .headers
-        .get("x-real-ip")
-        .or_else(|| parts.headers.get("x-forwarded-for"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| peer.ip().to_string());
+    let peer_ip = if peer.ip().is_loopback() {
+        parts
+            .headers
+            .get("x-real-ip")
+            .or_else(|| parts.headers.get("x-forwarded-for"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| peer.ip().to_string())
+    } else {
+        peer.ip().to_string()
+    };
     st.metrics.requests_inflight.fetch_add(1, Ordering::Relaxed);
-    let reply = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+    let download = parts.uri.query().unwrap_or("").split('&').any(|v|matches!(v,"download=1"|"dl=1"));
+    let body_cap = match path.as_str() {
+        "/device/library-sync" => 16 * 1024 * 1024,
+        "/admin/api/restore" | "/admin/api/action" => 8 * 1024 * 1024,
+        _ => 4 * 1024 * 1024,
+    };
+    let reply = match axum::body::to_bytes(body, body_cap).await {
         Ok(bytes) => {
             let raw_query = parts.uri.query().unwrap_or("").to_string();
             let mut query = HashMap::new();
@@ -161,6 +189,16 @@ pub async fn handle(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectI
         st.metrics.requests_4xx.fetch_add(1, Ordering::Relaxed);
     }
     let is_stream = path.starts_with("/api/stream/");
+    let group = match path.as_str() {
+        "/api/mobile-library" => "library",
+        "/api/control" => "control",
+        "/api/warm-link" => "warm",
+        _ if path.starts_with("/artwork/m/") => "artwork",
+        _ if is_stream && download => "download",
+        _ if is_stream => "play",
+        _ => "",
+    };
+    if !group.is_empty() {st.metrics.perf.record(group,ms);}
     if is_stream {
         st.metrics.stream_requests.fetch_add(1, Ordering::Relaxed);
         let cache_hdr = header_val(&reply, "X-Audio-Cache");
@@ -191,10 +229,11 @@ pub async fn handle(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectI
     } else {
         tracing::info!(method = %method, path = %path, status, ms, ip = %peer_ip, "http");
     }
-    to_response(reply)
+    let timing = (is_stream && download && (200..300).contains(&status)).then_some((st,started));
+    to_response(reply,timing)
 }
 
-fn to_response(r: Reply) -> Response {
+fn to_response(r: Reply, timing:Option<(Arc<AppState>,Instant)>) -> Response {
     let mut b = Response::builder().status(StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR));
     for (k, v) in &r.headers {
         if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
@@ -204,7 +243,15 @@ fn to_response(r: Reply) -> Response {
     let body = match r.body {
         RBody::Empty => Body::empty(),
         RBody::Bytes(v) => Body::from(v),
-        RBody::Stream(rx) => Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) })),
+        RBody::Stream(rx) => Body::from_stream(futures_util::stream::unfold((rx,timing), |(mut rx,mut timing)| async move {
+            let item=rx.recv().await?;
+            if matches!(&item,Ok(data) if !data.is_empty()) {
+                if let Some((state,start))=timing.take() {
+                    state.metrics.perf.record("firstByte",start.elapsed().as_millis() as u64);
+                }
+            }
+            Some((item,(rx,timing)))
+        })),
     };
     b.body(body).unwrap_or_else(|_| Response::new(Body::empty()))
 }
@@ -311,11 +358,90 @@ fn gz_bytes(r: &Req, ctype: &str, raw: Vec<u8>, cache: &str, head: bool) -> Repl
         return Reply::new(200)
             .header("Content-Type", ctype)
             .header("Content-Encoding", "gzip")
+            .header("Vary", "Accept-Encoding")
             .header("Cache-Control", cache)
             .header("Content-Length", gz.len().to_string())
             .with_body(RBody::Bytes(gz));
     }
-    Reply::bytes(200, ctype, raw, cache)
+    Reply::bytes(200, ctype, raw, cache).header("Vary", "Accept-Encoding")
+}
+
+struct CachedAsset {
+    path: PathBuf,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    etag: String,
+    raw: Vec<u8>,
+    gz: Vec<u8>,
+}
+
+static APP_JS_CACHE: LazyLock<parking_lot::Mutex<Option<CachedAsset>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+
+fn serve_cached_js(r: &Req, path: &Path, head: bool) -> Reply {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return r.json(404, &json!({"error": "Not found"}));
+    };
+    let len = meta.len();
+    let mtime = meta.modified().ok();
+    let (etag, use_gz, body) = {
+        let mut slot = APP_JS_CACHE.lock();
+        let hit = slot
+            .as_ref()
+            .is_some_and(|c| c.path == path && c.len == len && c.mtime == mtime);
+        if !hit {
+            let Ok(raw) = std::fs::read(path) else {
+                return r.json(404, &json!({"error": "Not found"}));
+            };
+            let etag = format!("W/\"{}\"", &util::sha256_hex(&raw)[..16]);
+            let gz = util::gzip_bytes(&raw);
+            *slot = Some(CachedAsset {
+                path: path.to_path_buf(),
+                len,
+                mtime,
+                etag,
+                raw,
+                gz,
+            });
+        }
+        let c = slot.as_ref().unwrap();
+        if r.h("if-none-match") == c.etag {
+            return Reply::new(304)
+                .header("ETag", c.etag.clone())
+                .header("Vary", "Accept-Encoding")
+                .header("Cache-Control", "no-cache");
+        }
+        let use_gz = r.gzip_ok() && !head;
+        let bytes = if head {
+            Vec::new()
+        } else if use_gz {
+            c.gz.clone()
+        } else {
+            c.raw.clone()
+        };
+        (c.etag.clone(), use_gz, bytes)
+    };
+    if head {
+        return Reply::new(200)
+            .header("Content-Type", "application/javascript; charset=utf-8")
+            .header("ETag", etag)
+            .header("Vary", "Accept-Encoding")
+            .header("Cache-Control", "no-cache")
+            .header("Content-Length", len.to_string());
+    }
+    if use_gz {
+        return Reply::new(200)
+            .header("Content-Type", "application/javascript; charset=utf-8")
+            .header("Content-Encoding", "gzip")
+            .header("ETag", etag)
+            .header("Vary", "Accept-Encoding")
+            .header("Cache-Control", "no-cache")
+            .header("Content-Length", body.len().to_string())
+            .with_body(RBody::Bytes(body));
+    }
+    Reply::bytes(200, "application/javascript; charset=utf-8", body, "no-cache")
+        .header("ETag", etag)
+        .header("Vary", "Accept-Encoding")
 }
 
 fn check_mcp(st: &AppState, r: &Req) -> bool {
@@ -445,6 +571,8 @@ fn metrics_reply(st: &AppState, r: &Req) -> Reply {
     r.json(200, &json!({
         "ok": true,
         "uptimeSecs": uptime,
+        "performance": st.metrics.perf.snapshot(),
+        "disk": audio::cache_disk(&st.eng.cache.cache_dir).map(|(total,free,reserve)| json!({"total":total,"free":free,"reserve":reserve})),
         "memory": mem,
         "http": http,
         "engine": engine,
@@ -468,7 +596,14 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
         })));
     }
     match path {
-        "/health" => return r.json(200, &json!({"ok": true})),
+        "/health" => {
+            let reply = r.json(200, &json!({"ok": true}));
+            let id = r.h("x-restore-id");
+            if id.len()==32 && eng.store.data_dir.file_name().and_then(|p|p.to_str())==Some(&format!(".lr-version-{id}")) {
+                return reply.header("X-Restore-Active", "1");
+            }
+            return reply;
+        }
         "/metrics" | "/admin/api/metrics" => return metrics_reply(st, r),
         "/updates/android/latest.json" | "/updates/android/apk" => return ota(st, r, head),
         "/device/android/latest" | "/device/android/apk" => {
@@ -487,12 +622,22 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
                 return Reply::bytes(200, "image/webp", b, "public, max-age=86400");
             }
         }
-        "/app.js" => {
-            return match read(&eng.assets_dir.join("app.js")) {
-                Some(js) => gz_bytes(r, "application/javascript; charset=utf-8", js, "no-cache", head),
-                None => r.json(404, &json!({"error": "Not found"})),
+        path if path.starts_with("/classical/portraits/") => {
+            let file = &path["/classical/portraits/".len()..];
+            let portrait = file.strip_suffix(".jpg").map(|key| (key, "image/jpeg"))
+                .or_else(|| file.strip_suffix(".png").map(|key| (key, "image/png")));
+            if let Some((key, mime)) = portrait {
+                if (1..=40).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+                    let deployed = eng.assets_dir.join("portraits").join(file);
+                    let source = eng.assets_dir.join("../classical/portraits").join(file);
+                    if let Some(image) = read(&deployed).or_else(|| read(&source)) {
+                        return Reply::bytes(200, mime, image, "public, max-age=86400");
+                    }
+                }
             }
+            return r.json(404, &json!({"error": "Not found"}));
         }
+        "/app.js" => return serve_cached_js(r, &eng.assets_dir.join("app.js"), head),
         "/manifest.webmanifest" => {
             let manifest = json!({
                 "name": "听音室 · Listening Room",
@@ -595,12 +740,17 @@ self.addEventListener('fetch', e => {
         }
         "/account/bootstrap" => {
             let s = r.session(&eng.auth);
+            let streaming = match &s {
+                Some(sess) => eng.hub.shared_status_for(sess.is_admin, &sess.permissions),
+                None => json!({"tidal": false, "qobuz": false, "netease": false}),
+            };
             return r.json(200, &json!({
                 "needsSetup": !eng.auth.has_local_users(), "authenticated": s.is_some(),
                 "username": s.as_ref().map(|s| s.username.clone()).unwrap_or_default(),
                 "role": s.as_ref().map(|s| s.role.clone()).unwrap_or_default(),
                 "isAdmin": s.as_ref().map(|s| s.is_admin).unwrap_or(false),
                 "permissions": s.map(|s| Value::Object(s.permissions)).unwrap_or_else(|| Value::Object(Auth::default_permissions(false))),
+                "streaming": streaming,
                 "registration": eng.auth.public_registration_info(),
             }));
         }
@@ -618,9 +768,26 @@ self.addEventListener('fetch', e => {
         _ => {}
     }
     if path.starts_with(legacy::NETEASE_PREFIX) {
-        let session = r.headers.get("x-netease-session").and_then(|v| v.to_str().ok());
+        let mut session_owned: Option<String> = r
+            .headers
+            .get("x-netease-session")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let proof = r.headers.get("x-netease-qr-proof").and_then(|v| v.to_str().ok());
-        return match st.eng.hub.netease.fetch(path, &r.raw_query, session, proof) {
+        // Cloud-shared NetEase fallback: if caller did not pass its own X-Netease-Session
+        // and authenticates with a player account allowed to use NetEase, use the server's shared session.
+        if session_owned.is_none() && !path.contains("/login/") {
+            if let Some(s) = r.session(&eng.auth) {
+                if s.is_admin || s.perm("allowNetease") {
+                    let shared = eng.hub.netease_shared_session();
+                    if !shared.is_empty() {
+                        session_owned = Some(shared);
+                    }
+                }
+            }
+        }
+        return match st.eng.hub.netease.fetch(path, &r.raw_query, session_owned.as_deref(), proof) {
             Ok(v) => r.json(200, &v),
             Err((s, m)) => r.json(s, &json!({"error": m})),
         };
@@ -642,10 +809,16 @@ self.addEventListener('fetch', e => {
     // Mirror album covers use an unguessable HMAC token (`art_secret`), so image/MediaSession loaders
     // without Cookie/Bearer headers can fetch them directly.
     if let Some(c) = MIRROR_ART.captures(path) {
+        if r.q("raw") == "1" {
+            if let Some((b, mime)) = eng.store.fetch_raw_artwork_by_token(&c[1]) {
+                return Reply::bytes(200, mime, b, "public, max-age=86400");
+            }
+            // Remote devices provide only the relay JPEG, even in the enlarged viewer.
+        }
         let b = eng.store.fetch_artwork_by_token(&c[1]).or_else(|| eng.relay.fetch_mirror_artwork(&c[1]));
         return match b {
-            Some(b) => Reply::bytes(200, "image/jpeg", b, "public, max-age=604800, immutable"),
-            None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=300"),
+            Some(b) => st.metrics.perf.cover(r, &c[1], b, &eng.store.data_dir),
+            None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "no-store"),
         };
     }
     if let Some(c) = SHARE_PAGE.captures(path) {
@@ -681,11 +854,14 @@ self.addEventListener('fetch', e => {
             https: r.h("x-forwarded-proto").eq_ignore_ascii_case("https"),
             query: r.query.clone(),
         };
+        if ctx.is_playback() {
+            eng.store.note_playback();
+        }
         return if tid > 0 {
             let e2 = eng.clone();
             audio::handle_online_stream(&eng.hub, &eng.cache, tid, 3, &ctx, &move |bd, sr, l| e2.badge_track(tid, bd, sr, l))
         } else {
-            audio::handle_local_stream(&eng.store, &eng.cache, tid, 3, &ctx)
+            audio::handle_local_stream(&eng.store, &eng.cache, tid, 3, &ctx, false)
         };
     }
     if path.starts_with("/api/") || path.starts_with("/artwork/") {
@@ -897,7 +1073,7 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
             if !s.is_admin && !s.perm("allowCloudLibrary") {
                 return r.json(403, &json!({"error": "当前账号未获云端媒体授权，请联系管理员在云端开启"}));
             }
-            return match eng.mobile_library(r.q("rev").trim()) {
+            return match eng.mobile_library(r.q("rev").trim(), r.q("delta") == "1") {
                 crate::engine::MobileLibrary::Small(v) => r.json(200, &v),
                 crate::engine::MobileLibrary::Body(b) => {
                     let (bytes, gz) = if r.gzip_ok() { (b.gz.clone(), true) } else { (b.raw.clone(), false) };
@@ -967,7 +1143,14 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         };
     }
     if let Some(c) = TRACK_ART.captures(path) {
-        return match eng.store.fetch_artwork_by_track(c[1].parse().unwrap_or(0)) {
+        let tid = c[1].parse().unwrap_or(0);
+        if r.q("raw") == "1" {
+            return match eng.store.fetch_raw_artwork_by_track(tid) {
+                Some((b, mime)) => Reply::bytes(200, mime, b, "public, max-age=86400"),
+                None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=300"),
+            };
+        }
+        return match eng.store.fetch_artwork_by_track(tid) {
             Some(b) => Reply::bytes(200, "image/jpeg", b, "public, max-age=86400"),
             None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=300"),
         };
@@ -1000,11 +1183,19 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
             query,
         };
         let q = eng.session_quality(&skey);
+        if ctx.is_playback() {
+            eng.store.note_playback();
+        }
         return if tid > 0 {
             let e2 = eng.clone();
             audio::handle_online_stream(&eng.hub, &eng.cache, tid, q, &ctx, &move |bd, sr, l| e2.badge_track(tid, bd, sr, l))
         } else {
-            audio::handle_local_stream(&eng.store, &eng.cache, tid, q, &ctx)
+            let start = Instant::now();
+            let Some(rec)=eng.store.get_track_record(tid) else {return Reply::error(404,"曲目不存在")};
+            let source=format!("source:{}",rec.source_name);
+            let reply=audio::stream_record(&eng.store,&eng.cache,tid,q,&ctx,is_download,rec);
+            st.metrics.perf.record(&source,start.elapsed().as_millis() as u64);
+            reply
         };
     }
     r.json(404, &json!({"error": "Not found"}))
@@ -1013,14 +1204,25 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
 fn post(st: &AppState, r: &Req) -> Reply {
     let eng = &st.eng;
     let path = r.path.as_str();
-    let max = if path == "/device/library-sync" { 16 * 1024 * 1024 } else { 4 * 1024 * 1024 };
+    let max = match path {
+        "/device/library-sync" => 16 * 1024 * 1024,
+        "/admin/api/restore" | "/admin/api/action" => 8 * 1024 * 1024,
+        _ => 4 * 1024 * 1024,
+    };
     if r.body.len() > max {
         return r.json(413, &json!({"error": "请求体过大"}));
     }
+    if path == "/admin/api/restore" {
+        return match admin(st, r) {
+            Ok(s) => restore::request(st, r, &s),
+            Err(rep) => rep,
+        };
+    }
     let raw = if !r.body.is_empty() && r.h("content-encoding").eq_ignore_ascii_case("gzip") {
-        match util::gunzip_bytes(&r.body) {
-            Ok(b) if b.len() <= 32 * 1024 * 1024 => b,
-            _ => return r.json(400, &json!({"error": "无效 gzip 请求体"})),
+        let gz_cap = if path == "/device/library-sync" { 32 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+        match util::gunzip_bytes_limited(&r.body, gz_cap) {
+            Ok(b) => b,
+            Err(_) => return r.json(400, &json!({"error": "无效 gzip 请求体或解压体积超限"})),
         }
     } else {
         r.body.to_vec()
@@ -1051,7 +1253,7 @@ fn post(st: &AppState, r: &Req) -> Reply {
             let cname = util::or(util::s(&body, "name"), "Web Browser").trim().to_string();
             let plat = util::or(util::s(&body, "platform"), "web").trim().to_lowercase();
             let duid = util::st(&body, "device_uid");
-            let ip = { let x = r.h("x-real-ip"); if x.is_empty() { r.peer.clone() } else { x.to_string() } }.split(',').next().unwrap_or("").trim().to_string();
+            let ip = r.client_ip();
             let out = if path == "/account/setup" { eng.auth.setup_first_admin(&uname, &pw, &cname, &ip) } else { eng.auth.login(&uname, &pw, &cname, &ip, &plat, &duid) };
             return match out {
                 Ok(mut v) => {
@@ -1060,6 +1262,10 @@ fn post(st: &AppState, r: &Req) -> Reply {
                         cookie.push_str("; Secure");
                     }
                     v["webPlayer"] = json!(true);
+                    let login_admin = util::b(&v, "isAdmin");
+                    let login_perms = v.get("permissions").and_then(Value::as_object).cloned()
+                        .unwrap_or_else(|| Auth::default_permissions(login_admin));
+                    v["streaming"] = eng.hub.shared_status_for(login_admin, &login_perms);
                     eng.logs.add("INFO", "auth", &format!("账号登录成功 ({ip} · {cname})"), &util::or(util::s(&v, "username"), &uname));
                     r.json(200, &v).header("Set-Cookie", cookie)
                 }
@@ -1076,7 +1282,7 @@ fn post(st: &AppState, r: &Req) -> Reply {
             let cname = util::or(util::s(&body, "name"), "Web Browser").trim().to_string();
             let plat = util::or(util::s(&body, "platform"), "web").trim().to_lowercase();
             let duid = util::st(&body, "device_uid");
-            let ip = { let x = r.h("x-real-ip"); if x.is_empty() { r.peer.clone() } else { x.to_string() } }.split(',').next().unwrap_or("").trim().to_string();
+            let ip = r.client_ip();
             return match eng.auth.register(&uname, &pw, &invite_code, &note, &cname, &ip, &plat, &duid) {
                 Ok(mut v) => {
                     let eff_user = util::or(util::s(&v, "username"), &uname);
@@ -1128,6 +1334,22 @@ fn post(st: &AppState, r: &Req) -> Reply {
             });
         }
         "/api/pair" => return r.json(401, &json!({"error": "流媒体服务器已启用独立账号认证，请先登录", "needsSetup": !eng.auth.has_local_users()})),
+        "/admin/api/full-backup" => {
+            let session = match admin(st, r) {
+                Ok(s) => s,
+                Err(rep) => return rep,
+            };
+            if r.h("x-backup-request") != "1" || r.h("sec-fetch-site") == "cross-site" {
+                return Reply::error(403, "请从管理后台发起备份");
+            }
+            let password = body["password"].as_str().unwrap_or_default();
+            if password.is_empty() || password.len() > 1024 ||
+                eng.auth.confirm_password(session.username.clone(), password, &r.peer).is_err() {
+                return Reply::error(403, "管理员密码错误或尝试过于频繁");
+            }
+            eng.logs.add("INFO", "backup", "请求完整数据库、配置及封面备份", &session.username);
+            return backup::download(st, body["qnap"].as_bool().unwrap_or(false));
+        }
         "/admin/api/action" => {
             return match admin(st, r) {
                 Ok(s) => res(eng.handle_admin_action(&body, &s.username)),
@@ -1150,10 +1372,60 @@ fn post(st: &AppState, r: &Req) -> Reply {
                     if !s.is_admin && !s.perm("allowAi") {
                         return r.json(403, &json!({"error": "当前账号未获云端 AI 授权，请联系管理员开启或在本地自定义配置"}));
                     }
-                    res(eng.ai.complete(&body))
+                    let mut safe_body = body.clone();
+                    if !s.is_admin {
+                        if let Some(m) = safe_body.as_object_mut() {
+                            m.remove("testConfig");
+                        }
+                    }
+                    res(eng.ai.complete(&safe_body))
                 }
                 Err(rep) => rep,
             }
+        }
+        "/api/cloud/tidal" => {
+            return match web_auth(st, r) {
+                Ok(s) => {
+                    if !s.is_admin && !s.perm("allowTidal") {
+                        return r.json(403, &json!({"error": "当前账号未获云端 TIDAL 授权，请联系管理员开启"}));
+                    }
+                    let method = util::or(util::st(&body, "method"), "GET");
+                    let req_path = util::s(&body, "path");
+                    let form_str = body.get("form").and_then(Value::as_str);
+                    match eng.hub.tidal_cloud_proxy(&method, &req_path, form_str) {
+                        Ok((code, text)) => r.json(200, &json!({"status": code, "body": text})),
+                        Err(e) => r.err(&e),
+                    }
+                }
+                Err(rep) => rep,
+            }
+        }
+        "/api/cloud/qobuz" => {
+            return match web_auth(st, r) {
+                Ok(s) => {
+                    if !s.is_admin && !s.perm("allowQobuz") {
+                        return r.json(403, &json!({"error": "当前账号未获云端 Qobuz 授权，请联系管理员开启"}));
+                    }
+                    let req_path = util::s(&body, "path");
+                    let mut params: Vec<(String, String)> = Vec::new();
+                    if let Some(obj) = body.get("params").and_then(Value::as_object) {
+                        for (k, v) in obj {
+                            params.push((k.clone(), util::py_str(v)));
+                        }
+                    }
+                    res(eng.hub.qobuz_cloud_proxy(&req_path, &params))
+                }
+                Err(rep) => rep,
+            }
+        }
+        "/api/warm-link" => {
+            let s = match web_auth(st,r) {Ok(s)=>s, Err(rep)=>return rep};
+            if !s.is_admin && (!s.perm("allowCloudLibrary") || (util::b(&body,"download") && !s.perm("allowDownload"))) {
+                return r.json(403,&json!({"error":"无权限"}));
+            }
+            let id=util::i(&body,"id",0);
+            let ready=id<0 && st.metrics.perf.warm(eng,id,r.h("user-agent"),r.h("x-forwarded-proto").eq_ignore_ascii_case("https"));
+            return r.json(200,&json!({"ready":ready}));
         }
         "/api/control" => {
             let s = match web_auth(st, r) {
@@ -1163,7 +1435,7 @@ fn post(st: &AppState, r: &Req) -> Reply {
             let dev = r.q("device").trim();
             let op_name = util::st(&body, "op");
             let lib_act = util::st(&body, "action");
-            let server_only_route = matches!(op_name.as_str(), "dlna" | "share-link" | "handoff")
+            let server_only_route = matches!(op_name.as_str(), "dlna" | "share-link" | "handoff" | "zones")
                 || (op_name == "library"
                     && matches!(
                         lib_act.as_str(),
@@ -1187,7 +1459,7 @@ fn post(st: &AppState, r: &Req) -> Reply {
                 return res(eng.relay.target_device_for_user(&s.username, dev).and_then(|d| eng.relay.control(&d, &body)));
             }
             let skey = session_key(r, &s);
-            if util::st(&body, "op") == "warm-next" {
+            let out = if util::st(&body, "op") == "warm-next" {
                 // The stream request that follows carries this browser's UA; resolve the
                 // direct-302 link under the same cache key so it is a hit.
                 let mut warm = body.clone();
@@ -1195,9 +1467,16 @@ fn post(st: &AppState, r: &Req) -> Reply {
                     m.insert("_ua".into(), json!(r.h("user-agent")));
                     m.insert("_https".into(), json!(r.h("x-forwarded-proto").eq_ignore_ascii_case("https")));
                 }
-                return res(eng.handle_control(&warm, &skey, &s.username, s.is_admin, Some(&s.permissions)));
+                eng.handle_control(&warm, &skey, &s.username, s.is_admin, Some(&s.permissions))
+            } else {
+                eng.handle_control(&body, &skey, &s.username, s.is_admin, Some(&s.permissions))
+            };
+            // Older/cached central-mode clients send `?device=...` and expect `{ok, result}` so
+            // `callNetwork()` unwraps immediately instead of polling `/api/receipt`.
+            if !dev.is_empty() && server_only_route {
+                return res(out.map(|v| json!({"ok": true, "result": v})));
             }
-            return res(eng.handle_control(&body, &skey, &s.username, s.is_admin, Some(&s.permissions)));
+            return res(out);
         }
         "/auth/tidal/start" => return st.tidal.start().map(|v| r.json(200, &v)).unwrap_or_else(tidal_err),
         "/auth/tidal/poll" => return st.tidal.poll(body.get("device_code").unwrap_or(&Value::Null)).map(|v| r.json(200, &v)).unwrap_or_else(tidal_err),

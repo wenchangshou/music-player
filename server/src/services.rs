@@ -54,14 +54,9 @@ pub const PEQ_FREQS: [i64; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000,
 
 pub fn peq_presets() -> Value {
     json!([
-        {"id": "flat", "category": "basic", "name": "原音直通 (Flat)", "desc": "零染色直出，适合参考级监听与母带试听", "preampDb": 0.0, "gains": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
-        {"id": "harman_iem", "category": "basic", "name": "Harman 2019 入耳 (IEM)", "desc": "适度极低频下潜与 3kHz 人声自然聚焦", "preampDb": -3.0, "gains": [2.8, 2.2, 0.8, -0.5, -0.4, 0.5, 1.8, 2.2, 0.5, -0.8]},
-        {"id": "harman_oe", "category": "basic", "name": "Harman 头戴发烧 (Over-Ear)", "desc": "宽厚低频骨架 + 清澈空气感延伸", "preampDb": -2.5, "gains": [2.5, 2.0, 0.5, -0.6, 0.0, 0.6, 1.4, 1.2, 0.8, 0.5]},
-        {"id": "classical_hall", "category": "basic", "name": "古典音乐厅 (Symphony)", "desc": "大提琴/低音提琴厚度与小提琴高频空气泛音", "preampDb": -2.0, "gains": [1.5, 1.2, 0.4, -0.3, 0.0, 0.4, 0.8, 1.4, 2.0, 1.8]},
-        {"id": "vocal_warm", "category": "basic", "name": "人声温润 (Vocal Warmth)", "desc": "中频密度增强，适度柔化 4-8kHz 齿音", "preampDb": -2.0, "gains": [0.5, 1.0, 1.4, 1.2, 0.8, 1.5, 1.8, -1.0, -1.2, 0.4]},
-        {"id": "bass_punch", "category": "basic", "name": "低频氛围 (Deep Bass)", "desc": "31-125Hz 弹性低频增强，流行/爵士/电音", "preampDb": -4.0, "gains": [4.0, 3.5, 2.0, 0.4, -0.5, 0.0, 0.6, 1.0, 0.8, 0.5]},
-        {"id": "shanling_m7", "category": "basic", "name": "山灵 M7 润泽微调", "desc": "模拟 AKM/ESS 润泽模拟味，柔和耐听不刺耳", "preampDb": -1.5, "gains": [1.2, 1.5, 0.8, 0.4, 0.2, 0.6, 0.5, -0.6, 0.4, 1.0]},
-        // AutoEQ Over-Ear Flagships (Harman 2018 Target)
+        // Featured Headphone / IEM AutoEQ Curves (HD 490 Pro, NiceHCK Rockies & Flagships)
+        {"id": "autoeq_hd490_producer", "category": "over-ear", "name": "Sennheiser HD 490 Pro (制作人耳罩)", "desc": "HD 490 Pro 绒布耳罩校准：补齐 31Hz 极低频延伸，清理 250Hz 暖糊，打开 2k-8kHz 空气感与细节", "preampDb": -3.2, "gains": [3.2, 1.8, -0.6, -1.6, -0.4, 0.4, 1.4, 1.0, 1.8, 1.4]},
+        {"id": "autoeq_hd490_mixing", "category": "over-ear", "name": "Sennheiser HD 490 Pro (混音耳罩)", "desc": "HD 490 Pro 织物耳罩校准：补足 31-62Hz 低频厚度与下潜，柔化 4-8kHz 监听锋芒，久听不累", "preampDb": -4.8, "gains": [4.8, 3.2, 0.8, -0.4, 0.0, 0.3, 0.6, -1.2, -0.8, 0.6]},
         {"id": "autoeq_hd600", "category": "over-ear", "name": "Sennheiser HD 600", "desc": "AutoEQ Harman：补齐 31-62Hz 极低频滚降，收敛 3.5kHz 微亮，保留经典中频质感", "preampDb": -5.5, "gains": [5.5, 3.8, 0.6, -1.2, -0.4, -0.2, 0.4, -1.6, 0.8, 1.4]},
         {"id": "autoeq_hd650", "category": "over-ear", "name": "Sennheiser HD 650 / 6XX", "desc": "AutoEQ Harman：提升极低频下潜，清理 200Hz 暖糊并轻提极高频通透度", "preampDb": -5.8, "gains": [5.8, 3.6, 0.2, -1.8, -0.6, 0.0, 0.8, 0.2, 1.6, 2.4]},
         {"id": "autoeq_hd800s", "category": "over-ear", "name": "Sennheiser HD 800S", "desc": "AutoEQ Harman：补强次低频与中频肉感，精准驯服 6kHz 高频峰，声场依旧宏大", "preampDb": -5.2, "gains": [5.2, 3.4, 0.8, -0.6, 0.2, 0.6, 2.2, -1.4, -2.6, 0.6]},
@@ -70,12 +65,111 @@ pub fn peq_presets() -> Value {
         {"id": "autoeq_dt1990", "category": "over-ear", "name": "Beyerdynamic DT 1990 Pro", "desc": "AutoEQ Harman：大幅抚平 8kHz 拜亚高频刺峰，增强低频厚度与耐听度", "preampDb": -4.2, "gains": [4.0, 2.0, -0.4, -1.4, 0.0, 0.8, 1.6, -1.2, -4.8, -1.0]},
         {"id": "autoeq_utopia", "category": "over-ear", "name": "Focal Utopia", "desc": "AutoEQ Harman：补齐 31-62Hz 极低频延伸并微调中高频顺滑度", "preampDb": -4.5, "gains": [4.5, 2.5, 0.2, -0.6, -0.2, 0.4, 1.2, -0.8, -1.0, 0.6]},
         {"id": "autoeq_xm5", "category": "over-ear", "name": "Sony WH-1000XM5", "desc": "AutoEQ Harman：大幅削减 125-250Hz 肥厚低频，拉回清晰通透人声与高频细节", "preampDb": -3.2, "gains": [0.4, -1.8, -4.2, -4.6, -1.4, 0.8, 2.4, 3.0, 1.8, 1.2]},
-        // AutoEQ Flagship IEMs (Harman 2019 IE Target)
+        // AutoEQ Flagship IEMs (NiceHCK Rockies & Harman 2019 IE)
+        {"id": "autoeq_rockies", "category": "iem", "name": "NiceHCK Rockies (原道圈铁静)", "desc": "Rockies 5单元调校：增厚 125-500Hz 人声肉感，柔化静电 8-16kHz 微亮齿音，保留铍振膜下潜", "preampDb": -2.0, "gains": [0.6, 0.2, 0.8, 1.2, 0.8, 0.4, -0.4, -0.8, -1.8, -1.2]},
+        {"id": "autoeq_rockies_vocal", "category": "iem", "name": "NiceHCK Rockies (流行人声增强)", "desc": "Rockies 乐感微调：更饱满的中频人声密度与弹性低频，长听顺滑不刺激", "preampDb": -2.6, "gains": [1.6, 1.0, 1.2, 1.4, 1.0, 1.2, 0.6, -1.2, -2.0, -0.6]},
         {"id": "autoeq_ie600", "category": "iem", "name": "Sennheiser IE 600", "desc": "AutoEQ Harman IE：柔化 4-8kHz 金属微刺感，保留凌厉动态与深沉低频", "preampDb": -2.2, "gains": [0.8, 0.4, -0.6, -0.8, 0.4, 1.2, 1.4, -1.8, -2.4, 0.4]},
         {"id": "autoeq_ier_m9", "category": "iem", "name": "Sony IER-M9", "desc": "AutoEQ Harman IE：轻提 2-4kHz 人声明亮度与极高频空气感，保留温润监听底色", "preampDb": -3.0, "gains": [1.8, 0.6, -0.8, -1.2, -0.4, 0.6, 2.4, 2.6, 1.2, 1.8]},
         {"id": "autoeq_blessing3", "category": "iem", "name": "水月雨 Blessing 3", "desc": "AutoEQ Harman IE：补厚低频下潜与 125-250Hz 温暖感，平衡中高频能量", "preampDb": -3.5, "gains": [3.4, 2.2, 1.2, 0.4, -0.2, 0.0, -0.6, -0.8, 0.6, 0.4]},
         {"id": "autoeq_airpods_pro2", "category": "iem", "name": "Apple AirPods Pro 2", "desc": "AutoEQ Harman IE：收紧中低频并适度增强 4-8kHz 细节解析力", "preampDb": -2.5, "gains": [0.8, -0.4, -1.4, -1.2, -0.2, 0.8, 1.4, 2.2, 1.8, 1.0]},
+        // Common Genre & Listening Presets
+        {"id": "flat", "category": "basic", "name": "原音直通 (Flat)", "desc": "零染色直出，适合参考级监听与母带试听", "preampDb": 0.0, "gains": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+        {"id": "pop", "category": "basic", "name": "流行均衡 (Pop)", "desc": "清脆人声与弹性低频节奏，抓耳耐听", "preampDb": -2.5, "gains": [1.8, 2.2, 1.0, -0.4, -0.2, 0.8, 1.8, 1.6, 1.2, 0.8]},
+        {"id": "rock", "category": "basic", "name": "摇滚现场 (Rock)", "desc": "鼓点冲击力 + 吉他临场感，适当清理中低频浑浊", "preampDb": -3.5, "gains": [3.2, 2.6, 0.8, -1.2, -0.8, 0.6, 1.8, 2.6, 2.2, 1.4]},
+        {"id": "jazz", "category": "basic", "name": "爵士酒廊 (Jazz)", "desc": "温润贝斯线条、醇厚萨克斯与细腻镲片空气感", "preampDb": -2.2, "gains": [1.4, 1.8, 1.2, 0.6, 0.2, 0.8, 1.2, 0.6, 1.4, 1.6]},
+        {"id": "classical_hall", "category": "basic", "name": "古典音乐厅 (Classical)", "desc": "大提琴/低音提琴厚度与小提琴高频空气泛音", "preampDb": -2.0, "gains": [1.5, 1.2, 0.4, -0.3, 0.0, 0.4, 0.8, 1.4, 2.0, 1.8]},
+        {"id": "vocal_warm", "category": "basic", "name": "人声温润 (Vocal)", "desc": "中频密度增强，适度柔化 4-8kHz 齿音", "preampDb": -2.0, "gains": [0.5, 1.0, 1.4, 1.2, 0.8, 1.5, 1.8, -1.0, -1.2, 0.4]},
+        {"id": "electronic", "category": "basic", "name": "电子舞曲 (Electronic)", "desc": "强力极低频下潜与通透高频瞬态能量", "preampDb": -4.2, "gains": [4.2, 3.6, 1.4, -0.8, -0.6, 0.2, 1.2, 2.0, 2.4, 1.8]},
+        {"id": "acoustic", "category": "basic", "name": "民谣原声 (Acoustic)", "desc": "突出木吉他拨弦质感与自然人声呼吸感", "preampDb": -2.0, "gains": [0.8, 1.0, 0.8, 0.4, 0.6, 1.0, 1.4, 1.2, 1.8, 1.2]},
+        {"id": "bass_punch", "category": "basic", "name": "低频氛围 (Deep Bass)", "desc": "31-125Hz 弹性低频增强，氛围浓郁", "preampDb": -4.0, "gains": [4.0, 3.5, 2.0, 0.4, -0.5, 0.0, 0.6, 1.0, 0.8, 0.5]},
+        {"id": "late_night", "category": "basic", "name": "深夜柔听 (Late Night)", "desc": "小音量等响度补偿，柔化高频不累耳", "preampDb": -2.2, "gains": [2.2, 1.8, 0.8, 0.2, 0.0, 0.4, 0.2, -1.2, -1.6, -1.0]},
+        {"id": "harman_iem", "category": "basic", "name": "Harman 2019 入耳 (IEM)", "desc": "适度极低频下潜与 3kHz 人声自然聚焦", "preampDb": -3.0, "gains": [2.8, 2.2, 0.8, -0.5, -0.4, 0.5, 1.8, 2.2, 0.5, -0.8]},
+        {"id": "harman_oe", "category": "basic", "name": "Harman 头戴发烧 (Over-Ear)", "desc": "宽厚低频骨架 + 清澈空气感延伸", "preampDb": -2.5, "gains": [2.5, 2.0, 0.5, -0.6, 0.0, 0.6, 1.4, 1.2, 0.8, 0.5]},
+        {"id": "shanling_m7", "category": "basic", "name": "山灵 M7 润泽微调", "desc": "模拟 AKM/ESS 润泽模拟味，柔和耐听不刺耳", "preampDb": -1.5, "gains": [1.2, 1.5, 0.8, 0.4, 0.2, 0.6, 0.5, -0.6, 0.4, 1.0]},
     ])
+}
+
+fn find_peq_preset(id: &str) -> Option<(String, f64, [f64; 10])> {
+    let presets = peq_presets();
+    for item in util::as_arr(Some(&presets)) {
+        if util::s(item, "id") == id {
+            let mut g = [0.0f64; 10];
+            for (i, v) in util::as_arr(item.get("gains")).iter().take(10).enumerate() {
+                g[i] = num(Some(v)).unwrap_or(0.0);
+            }
+            return Some((util::s(item, "name"), util::f(item, "preampDb", 0.0), g));
+        }
+    }
+    None
+}
+
+fn acoustic_blend_eq(base_id: &str, genre: &str, classical: bool, pref: &str) -> (String, String, f64, [f64; 10]) {
+    let (base_name, _base_pre, mut gains) = find_peq_preset(base_id)
+        .unwrap_or_else(|| ("原音直通".into(), 0.0, [0.0; 10]));
+    let g_low = genre.to_lowercase();
+    let p_low = pref.to_lowercase();
+    let (style, mut delta): (&str, [f64; 10]) = if classical || g_low.contains("classical") || g_low.contains("古典") || g_low.contains("交响") || g_low.contains("室内乐") {
+        ("AI 古典厅堂平衡", [0.8, 0.6, 0.2, -0.2, 0.0, 0.2, 0.4, 0.6, 1.0, 1.0])
+    } else if g_low.contains("rock") || g_low.contains("metal") || g_low.contains("punk") || g_low.contains("摇滚") || g_low.contains("金属") {
+        ("AI 摇滚动态冲击", [1.4, 1.2, 0.2, -0.8, -0.4, 0.4, 1.0, 1.2, 0.8, 0.4])
+    } else if g_low.contains("jazz") || g_low.contains("blues") || g_low.contains("爵士") || g_low.contains("蓝调") {
+        ("AI 爵士醇厚氛围", [0.8, 1.0, 0.6, 0.3, 0.1, 0.5, 0.6, 0.2, 0.8, 0.8])
+    } else if g_low.contains("electronic") || g_low.contains("edm") || g_low.contains("techno") || g_low.contains("house") || g_low.contains("电音") || g_low.contains("电子") {
+        ("AI 电子深潜能量", [2.0, 1.6, 0.5, -0.5, -0.4, 0.0, 0.6, 1.0, 1.2, 0.8])
+    } else if g_low.contains("folk") || g_low.contains("acoustic") || g_low.contains("民谣") || g_low.contains("原声") || g_low.contains("吉他") {
+        ("AI 原声自然泛音", [0.4, 0.6, 0.4, 0.2, 0.4, 0.8, 1.0, 0.6, 1.0, 0.6])
+    } else {
+        ("AI 均衡人声乐感", [0.8, 0.8, 0.4, 0.0, 0.2, 0.6, 0.8, 0.2, 0.4, 0.4])
+    };
+    if p_low.contains("人声") || p_low.contains("女声") || p_low.contains("vocal") {
+        delta[4] += 0.6; delta[5] += 1.2; delta[6] += 1.0; delta[7] -= 0.6;
+    }
+    if p_low.contains("低频") || p_low.contains("低音") || p_low.contains("bass") {
+        if p_low.contains("收紧") || p_low.contains("少") || p_low.contains("减") {
+            delta[0] -= 1.0; delta[1] -= 1.2; delta[2] -= 1.0;
+        } else {
+            delta[0] += 1.8; delta[1] += 1.4; delta[2] += 0.6;
+        }
+    }
+    if p_low.contains("柔") || p_low.contains("不刺") || p_low.contains("暖") || p_low.contains("齿音") {
+        delta[7] -= 1.4; delta[8] -= 1.6; delta[2] += 0.5; delta[3] += 0.5;
+    }
+    if p_low.contains("亮") || p_low.contains("通透") || p_low.contains("空气") || p_low.contains("解析") {
+        delta[7] += 0.8; delta[8] += 1.4; delta[9] += 1.2;
+    }
+    let mut max_g = 0.0f64;
+    for i in 0..10 {
+        gains[i] = util::py_round_n((gains[i] + delta[i]).clamp(-10.0, 10.0), 1);
+        if gains[i] > max_g { max_g = gains[i]; }
+    }
+    let preamp = util::py_round_n((-max_g).clamp(-10.0, 0.0), 1);
+    let reason = if pref.is_empty() {
+        format!("基于「{}」结合当前曲风智能叠合微调，保证动态不削波。", base_name)
+    } else {
+        format!("基于「{}」按「{}」偏好完成 10 段声学微调。", base_name, util::clip(pref, 24))
+    };
+    (style.to_string(), reason, preamp, gains)
+}
+
+fn parse_ai_eq_json(text: &str) -> Option<(String, String, f64, [f64; 10])> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start { return None; }
+    let v: Value = serde_json::from_str(&text[start..=end]).ok()?;
+    let arr = v.get("gains")?.as_array()?;
+    if arr.len() != 10 { return None; }
+    let mut gains = [0.0f64; 10];
+    let mut max_g = 0.0f64;
+    for (i, x) in arr.iter().enumerate() {
+        let g = util::py_round_n(num(Some(x))?.clamp(-10.0, 10.0), 1);
+        gains[i] = g;
+        if g > max_g { max_g = g; }
+    }
+    let raw_pre = num(v.get("preampDb")).unwrap_or(-max_g);
+    let preamp = util::py_round_n(raw_pre.min(-max_g + 0.5).clamp(-12.0, 0.0), 1);
+    let style = util::or(util::clip(&util::st(&v, "style"), 28), "AI 智能调音");
+    let reason = util::or(util::clip(&util::st(&v, "reason"), 120), "已根据当前曲目与耳机声学特征完成 10 段均衡微调。");
+    Some((style, reason, preamp, gains))
 }
 
 fn flat_bands() -> Value {
@@ -91,7 +185,7 @@ fn num(v: Option<&Value>) -> Option<f64> {
     }
 }
 
-pub fn peq_handle(store: &Store, body: &Value, username: &str) -> ApiResult<Value> {
+pub fn peq_handle(store: &Store, ai: Option<&crate::ai::Ai>, body: &Value, username: &str) -> ApiResult<Value> {
     let uname = { let u = username.trim().to_lowercase(); if u.is_empty() { "default".to_string() } else { u } };
     let key = format!("peq_v1:{uname}");
     let action = { let a = util::st(body, "action").to_lowercase(); if a.is_empty() { "get".to_string() } else { a } };
@@ -178,6 +272,86 @@ pub fn peq_handle(store: &Store, body: &Value, username: &str) -> ApiResult<Valu
             cur["customPresets"] = Value::Array(kept);
             cur["updatedAt"] = json!(util::now_secs());
             save(&cur);
+        }
+        "ai-tune" => {
+            let title = util::st(body, "title");
+            let artist = util::st(body, "artist");
+            let album = util::st(body, "album");
+            let genre = util::st(body, "genre");
+            let classical = util::truthy(body.get("classical").unwrap_or(&Value::Bool(false)));
+            let preference = util::st(body, "preference");
+            let base_id = {
+                let b = util::st(body, "headphoneId");
+                if !b.is_empty() && b != "ai_smart" {
+                    b
+                } else {
+                    let cur_pid = util::s(&cur, "presetId");
+                    if cur_pid == "ai_smart" {
+                        util::s(&cur, "aiBaseHeadphoneId")
+                    } else {
+                        cur_pid
+                    }
+                }
+            };
+            let base_info = find_peq_preset(&base_id);
+            let mut ai_result: Option<(String, String, f64, [f64; 10])> = None;
+            let mut source = "acoustic";
+            if let Some(ai_client) = ai {
+                let hp_desc = match &base_info {
+                    Some((n, pre, g)) => format!("{}（基准 Preamp {:.1} dB，10段基准 {:?}）", n, pre, g),
+                    None => "通用直出耳机（基准平直 0 dB）".to_string(),
+                };
+                let prompt = format!(
+                    "你是资深母带与耳机声学工程师。请为当前播放曲目与耳机生成一套高保真、克制自然不失真的 10 段 EQ 曲线（频点固定为 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 Hz）。\n\
+                     当前耳机：{hp_desc}\n\
+                     当前曲目：{title} | 艺人：{artist} | 专辑：{album} | 流派：{genre} | 古典：{classical}\n\
+                     听众偏好：{pref}\n\
+                     要求：\n\
+                     1. 在当前耳机基准曲线上做克制合理的声学叠合（每个频段最终增益范围 -8.0 到 +8.0 dB，保留 1 位小数）；\n\
+                     2. preampDb 必须设为负值以防数字削波（不高于 -max(gains)）；\n\
+                     3. 仅输出 JSON：{{\"style\":\"8字内调音风格名\",\"reason\":\"35字内专业中文说明\",\"preampDb\":-3.0,\"gains\":[10个数字]}}",
+                    pref = if preference.is_empty() { "自然平衡、耐听高解析" } else { &preference },
+                );
+                let req = json!({
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.25,
+                    "max_tokens": 450
+                });
+                if let Ok(resp) = ai_client.complete(&req) {
+                    let reply = crate::ai::reply_text(&resp);
+                    if let Some(parsed) = parse_ai_eq_json(&reply) {
+                        ai_result = Some(parsed);
+                        source = "ai";
+                    }
+                }
+            }
+            let (style, reason, preamp, gains) = ai_result
+                .unwrap_or_else(|| acoustic_blend_eq(&base_id, &genre, classical, &preference));
+            let bands: Value = Value::Array(
+                PEQ_FREQS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| json!({"freq": f, "gainDb": util::jf(gains[i]), "q": 1.41}))
+                    .collect(),
+            );
+            cur["enabled"] = json!(true);
+            cur["presetId"] = json!("ai_smart");
+            cur["preampDb"] = util::jf(preamp);
+            cur["bands"] = bands;
+            cur["aiStyle"] = json!(style);
+            cur["aiReason"] = json!(reason);
+            cur["aiBaseHeadphoneId"] = json!(base_id);
+            cur["updatedAt"] = json!(util::now_secs());
+            save(&cur);
+            if uname != "default" {
+                store.set_kv("peq_v1:default", &util::to_json(&cur));
+            }
+            return Ok(json!({
+                "ok": true,
+                "profile": cur,
+                "presets": peq_presets(),
+                "ai": {"style": style, "reason": reason, "source": source}
+            }));
         }
         _ => {}
     }
@@ -485,5 +659,21 @@ mod tests {
         let items = l.list(150, "");
         assert_eq!(items.len(), 3);
         assert_eq!(items[0]["message"], "m4");
+    }
+
+    #[test]
+    fn peq_presets_and_ai_tune_fallback() {
+        let presets = peq_presets();
+        let arr = presets.as_array().unwrap();
+        assert!(arr.iter().any(|p| p["id"] == "autoeq_hd490_producer"));
+        assert!(arr.iter().any(|p| p["id"] == "autoeq_hd490_mixing"));
+        assert!(arr.iter().any(|p| p["id"] == "autoeq_rockies"));
+        assert!(arr.iter().any(|p| p["id"] == "rock"));
+        assert!(arr.iter().any(|p| p["id"] == "jazz"));
+        let (style, reason, preamp, gains) = acoustic_blend_eq("autoeq_rockies", "Rock", false, "人声更靠前");
+        assert!(!style.is_empty());
+        assert!(reason.contains("NiceHCK Rockies"));
+        assert!(preamp <= 0.0);
+        assert!(gains.iter().all(|g| *g >= -10.0 && *g <= 10.0));
     }
 }

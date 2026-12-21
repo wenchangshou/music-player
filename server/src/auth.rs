@@ -94,6 +94,7 @@ impl Drop for SlotGuard<'_> {
 impl Auth {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let db = Connection::open(path)?;
+        util::enable_sqlite_incremental_vacuum(&db);
         util::tune_sqlite_writer(&db, 2000);
         db.execute_batch(
             "PRAGMA foreign_keys=ON;
@@ -105,6 +106,8 @@ impl Auth {
                   digest BLOB NOT NULL UNIQUE, platform TEXT NOT NULL, name TEXT NOT NULL,
                   expires INTEGER NOT NULL, device_uid TEXT NOT NULL DEFAULT ''
               );
+              CREATE INDEX IF NOT EXISTS idx_sessions_username ON sessions(username);
+              CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires);
               CREATE TABLE IF NOT EXISTS invite_codes (
                   code TEXT PRIMARY KEY,
                   note TEXT NOT NULL DEFAULT '',
@@ -935,23 +938,7 @@ impl Auth {
 
     // ------------------------------------------------------------------ login / sessions
 
-    /// Core scrypt login creating a session (`Accounts.login`).
-    pub fn accounts_login(&self, data: &Value, address: &str) -> Result<Value, LoginError> {
-        let username = data.get("username").and_then(Value::as_str);
-        let password = data.get("password").and_then(Value::as_str);
-        let platform = data.get("platform").and_then(Value::as_str);
-        let name = data.get("name").and_then(Value::as_str);
-        let ok = matches!(username, Some(u) if NAME_RE.is_match(u))
-            && matches!(password, Some(p) if (1..=256).contains(&util::char_len(p)))
-            && matches!(platform, Some("desktop" | "android" | "web"))
-            && matches!(name, Some(n) if (1..=80).contains(&util::char_len(n.trim())));
-        if !ok {
-            return Err(LoginError::Invalid("登录资料无效".into()));
-        }
-        let username = username.unwrap().to_lowercase();
-        let password = password.unwrap();
-        let platform = platform.unwrap();
-        let name = name.unwrap().trim().to_string();
+    pub(crate) fn confirm_password(&self, username: String, password: &str, address: &str) -> Result<(), LoginError> {
         {
             let now = Instant::now();
             let mut attempts = self.attempts.lock();
@@ -989,6 +976,27 @@ impl Auth {
                 _ => return Err(LoginError::Denied("用户名或密码错误".into())),
             }
         }
+        Ok(())
+    }
+
+    /// Core scrypt login creating a session (`Accounts.login`).
+    pub fn accounts_login(&self, data: &Value, address: &str) -> Result<Value, LoginError> {
+        let username = data.get("username").and_then(Value::as_str);
+        let password = data.get("password").and_then(Value::as_str);
+        let platform = data.get("platform").and_then(Value::as_str);
+        let name = data.get("name").and_then(Value::as_str);
+        let ok = matches!(username, Some(u) if NAME_RE.is_match(u))
+            && matches!(password, Some(p) if (1..=256).contains(&util::char_len(p)))
+            && matches!(platform, Some("desktop" | "android" | "web"))
+            && matches!(name, Some(n) if (1..=80).contains(&util::char_len(n.trim())));
+        if !ok {
+            return Err(LoginError::Invalid("登录资料无效".into()));
+        }
+        let username = username.unwrap().to_lowercase();
+        let password = password.unwrap();
+        let platform = platform.unwrap();
+        let name = name.unwrap().trim().to_string();
+        self.confirm_password(username.clone(), password, address)?;
         let mut device_uid = String::new();
         match data.get("device_uid") {
             None | Some(Value::Null) => {}

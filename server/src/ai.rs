@@ -174,12 +174,25 @@ impl Ai {
 
     fn effective_config(&self, body: &Value) -> (String, String, String) {
         let cfg = self.stored_config();
-        let (mut endpoint, mut model, mut key) = (util::st(&cfg, "endpoint"), util::st(&cfg, "model"), util::st(&cfg, "apiKey"));
+        let (stored_ep, stored_model, stored_key) = (util::st(&cfg, "endpoint"), util::st(&cfg, "model"), util::st(&cfg, "apiKey"));
+        let (mut endpoint, mut model, mut key) = (stored_ep.clone(), stored_model, stored_key);
         if let Some(tc) = body.get("testConfig").filter(|v| util::truthy(v)) {
-            let or = |k: &str, cur: &str| { let v = util::st(tc, k); if v.is_empty() { cur.to_string() } else { v } };
-            endpoint = or("endpoint", &endpoint);
-            model = or("model", &model);
-            key = or("apiKey", &key);
+            let tc_ep = util::st(tc, "endpoint");
+            let tc_model = util::st(tc, "model");
+            let tc_key = util::st(tc, "apiKey");
+            let ep_changed = !tc_ep.is_empty() && tc_ep.trim_end_matches('/') != stored_ep.trim_end_matches('/');
+            if !tc_ep.is_empty() {
+                endpoint = tc_ep;
+            }
+            if !tc_model.is_empty() {
+                model = tc_model;
+            }
+            // Never forward the stored admin API key to a different user-supplied endpoint.
+            if !tc_key.is_empty() {
+                key = tc_key;
+            } else if ep_changed {
+                key.clear();
+            }
         } else if endpoint.is_empty() || model.is_empty() {
             if let Some(m) = &self.managed {
                 return (m.endpoint.clone(), m.model.clone(), m.key.clone());
@@ -193,6 +206,10 @@ impl Ai {
         let (endpoint, model, key) = self.effective_config(body);
         if endpoint.is_empty() || model.is_empty() {
             return util::fail(503, "AI 大模型尚未配置，请联系管理员在管理后台 (/admin) 完成设置");
+        }
+        let parsed_ep = url::Url::parse(&endpoint).map_err(|_| ApiError::bad("AI 接口地址格式无效"))?;
+        if !matches!(parsed_ep.scheme(), "http" | "https") || parsed_ep.host_str().is_none() {
+            return util::fail(400, "AI 接口地址必须为有效的 HTTP(S) URL");
         }
         let messages = match body.get("messages") {
             Some(Value::Array(a)) if !a.is_empty() => a.clone(),
@@ -319,7 +336,12 @@ impl Ai {
     pub fn managed_chat(&self, owner: &str, payload: &Value) -> ApiResult<Value> {
         let Some(m) = &self.managed else {
             // Fall back to the admin-configured AI so relay users keep working after the merge.
-            let out = self.complete(payload)?;
+            // Strip any untrusted testConfig override from non-admin relay payloads.
+            let mut safe_payload = payload.clone();
+            if let Some(obj) = safe_payload.as_object_mut() {
+                obj.remove("testConfig");
+            }
+            let out = self.complete(&safe_payload)?;
             if util::s(&out, "content").is_empty() {
                 return util::fail(502, "AI 返回内容为空");
             }

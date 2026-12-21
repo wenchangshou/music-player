@@ -7,6 +7,7 @@ pub mod relay;
 pub mod text;
 pub mod util;
 pub mod probe;
+pub mod cue;
 pub mod sources;
 pub mod streaming;
 pub mod reply;

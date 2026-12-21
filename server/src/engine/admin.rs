@@ -183,7 +183,7 @@ impl Engine {
             ("SELECT id, source_id, rel_path, file_name, file_size, lrc_rel_path, tags_enriched, favorite, meta_json FROM source_tracks WHERE source_id=? ORDER BY ord ASC", Some(sid_f.as_str()))
         };
         let (gl, cl) = (genre_f.to_lowercase(), country_f.to_lowercase());
-        let originals = if q.is_empty() { HashMap::new() } else { self.store.zh_original_names() };
+        let originals = if q.is_empty() { HashMap::new() } else { self.store.zh_search_alt_names() };
         // Count every match but build JSON only for the requested page.
         let mut total = 0usize;
         let mut page: Vec<Value> = Vec::with_capacity(limit);
@@ -302,6 +302,790 @@ impl Engine {
         Ok(json!({"ok": true, "updated": updated, "updates": updates}))
     }
 
+    /// AI-assisted duplicate / bilingual-alias artist detection (cross-language, orchestra
+    /// abbreviations, spelling variants that pure string rules cannot catch).
+    pub fn admin_artist_ai_suggest(&self, actor: &str) -> ApiResult<Value> {
+        let overview = self.store.artist_merge_overview();
+        let artists_arr = util::as_arr(overview.get("artists"));
+        if artists_arr.len() < 2 {
+            return Ok(json!({"ok": true, "aiSuggestions": [], "scannedArtists": artists_arr.len()}));
+        }
+
+        // Build lookup by key + name, plus 1-2 sample albums per artist for disambiguation.
+        let mut by_key: HashMap<String, Value> = HashMap::new();
+        let mut by_name_low: HashMap<String, String> = HashMap::new();
+        for a in artists_arr {
+            let k = util::s(a, "key");
+            let n = util::s(a, "name");
+            if !k.is_empty() && !n.is_empty() {
+                by_name_low.insert(n.to_lowercase(), k.clone());
+                by_key.insert(k, a.clone());
+            }
+        }
+
+        let mut sample_albums: HashMap<String, Vec<String>> = HashMap::new();
+        if let Some(entry) = self.store.mirror_entry() {
+            for t in &entry.tracks {
+                if t.album.is_empty() {
+                    continue;
+                }
+                for (_, raw_label, _) in crate::mirror::heur::groups_for(t, 3) {
+                    let disp = crate::labels::display_credit(&crate::text::to_simplified(&raw_label));
+                    let k = crate::text::name_key(&disp);
+                    let list = sample_albums.entry(k).or_default();
+                    if list.len() < 2 && !list.iter().any(|x| x == &t.album) {
+                        list.push(util::clip(&t.album, 28));
+                    }
+                }
+            }
+        }
+
+        let existing_rule_sigs: HashSet<String> = util::as_arr(overview.get("suggestions"))
+            .iter()
+            .map(|g| util::s(g, "sig"))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let ignored_sigs = self.store.artist_merge_ignored_sigs();
+
+        // Send top 260 artists (by track count) to AI in 1-2 crisp batches.
+        let scan_slice = &artists_arr[..artists_arr.len().min(260)];
+        let mut lines = Vec::with_capacity(scan_slice.len());
+        for a in scan_slice {
+            let name = util::s(a, "name");
+            let key = util::s(a, "key");
+            let tc = util::i(a, "trackCount", 0);
+            let albs = sample_albums
+                .get(&key)
+                .map(|v| v.join(" / "))
+                .unwrap_or_default();
+            if albs.is_empty() {
+                lines.push(format!("{name} ({tc}首)"));
+            } else {
+                lines.push(format!("{name} ({tc}首 | 专辑: {albs})"));
+            }
+        }
+
+        let prompt = format!(
+            "以下是用户音乐库中的歌手/演奏家/乐团列表（共 {} 位）。请仔细识别出**确定为同一艺人/同一乐团**、但因中英文译名、繁简、全称/简称、外文拼写或罗马音差异而被拆分成多个条目的分组。\n\n\
+            【严格红线（宁缺毋滥）】：\n\
+            1. 只能从下方列表中原样选取名称（逐字匹配，不可编造列表中不存在的名字）。\n\
+            2. 严禁合并不同的人：绝对不要把翻唱/致敬歌手与原唱合并，不要把个人歌手与合唱/合作条目合并，不要把指挥与乐团合并，不要把父子/同姓不同名作曲家合并。\n\
+            3. 重点找出规则引擎容易漏掉的跨语种同人（如 周杰伦/Jay Chou、陈奕迅/Eason Chan、久石让/Joe Hisaishi、坂本龙一/Ryuichi Sakamoto、卡拉扬/Herbert von Karajan、柏林爱乐乐团/Berliner Philharmoniker 等）。\n\
+            4. canonicalName 优先选中文常用名或曲目数更多的规范名称。\n\n\
+            歌手列表：\n{}\n\n\
+            严格只输出合法 JSON（不要 Markdown 代码块）：\n\
+            {{\"groups\":[{{\"canonicalName\":\"规范主名\",\"members\":[\"原名1\",\"原名2\"],\"reason\":\"简短原因(如 中英文同一艺人 / 乐团简称与全称)\",\"confidence\":\"high或medium\"}}]}}",
+            scan_slice.len(),
+            lines.join("\n")
+        );
+
+        let resp = self.ai.complete(&json!({
+            "messages": [
+                {"role": "system", "content": "你是资深音乐资料编目与 Discogs/MusicBrainz 实体消歧专家。只合并确定属于同一艺人/乐团的条目，严格只返回 JSON。"},
+                {"role": "user", "content": prompt}
+            ],
+            "max_tokens": 2200,
+            "temperature": 0.15,
+        }))?;
+        let text = util::or(util::s(&resp, "content"), &util::s(&resp, "reply"));
+        let parsed = super::mood::extract_json_object(&text)
+            .ok_or_else(|| ApiError::new(502, "AI 未返回可解析的 JSON 分组结果"))?;
+
+        let mut ai_suggestions: Vec<Value> = Vec::new();
+        let mut seen_sigs: HashSet<String> = HashSet::new();
+        for grp in util::as_arr(parsed.get("groups")) {
+            let mut resolved_keys: Vec<String> = Vec::new();
+            let mut key_dedup: HashSet<String> = HashSet::new();
+            for mv in util::as_arr(grp.get("members")) {
+                let raw = util::py_str(mv).trim().to_string();
+                if raw.is_empty() {
+                    continue;
+                }
+                let matched_key = by_name_low
+                    .get(&raw.to_lowercase())
+                    .cloned()
+                    .or_else(|| {
+                        let k = crate::text::name_key(&raw);
+                        by_key.contains_key(&k).then_some(k)
+                    });
+                if let Some(k) = matched_key {
+                    if key_dedup.insert(k.clone()) {
+                        resolved_keys.push(k);
+                    }
+                }
+            }
+            if resolved_keys.len() < 2 {
+                continue;
+            }
+            let mut sorted_keys = resolved_keys.clone();
+            sorted_keys.sort();
+            let sig = sorted_keys.join("|");
+            if existing_rule_sigs.contains(&sig) || ignored_sigs.contains(&sig) || !seen_sigs.insert(sig.clone()) {
+                continue;
+            }
+            let mut members: Vec<Value> = resolved_keys.iter().filter_map(|k| by_key.get(k).cloned()).collect();
+            members.sort_by(|a, b| util::i(b, "trackCount", 0).cmp(&util::i(a, "trackCount", 0)));
+            let total_tracks: i64 = members.iter().map(|m| util::i(m, "trackCount", 0)).sum();
+            let rec_raw = util::st(grp, "canonicalName");
+            let rec_name = if !rec_raw.is_empty() { rec_raw } else { util::s(&members[0], "name") };
+            let reason = util::or(util::st(grp, "reason"), "AI 识别为同一艺人");
+            let conf = match util::st(grp, "confidence").to_lowercase().as_str() {
+                "medium" => "medium",
+                _ => "high",
+            };
+            ai_suggestions.push(json!({
+                "sig": sig,
+                "source": "ai",
+                "confidence": conf,
+                "reason": util::clip(&reason, 48),
+                "recommendedCanonical": rec_name,
+                "totalTracks": total_tracks,
+                "members": members,
+            }));
+        }
+        ai_suggestions.sort_by(|a, b| {
+            (util::s(a, "confidence") != "high")
+                .cmp(&(util::s(b, "confidence") != "high"))
+                .then_with(|| util::i(b, "totalTracks", 0).cmp(&util::i(a, "totalTracks", 0)))
+        });
+
+        self.logs.add(
+            "INFO",
+            "library",
+            &format!("AI 深度扫描 {} 位歌手，发现 {} 组跨语种/别名疑似重复", scan_slice.len(), ai_suggestions.len()),
+            actor,
+        );
+        Ok(json!({
+            "ok": true,
+            "scannedArtists": scan_slice.len(),
+            "aiSuggestions": ai_suggestions,
+        }))
+    }
+
+    /// AI Library Governance Diagnosis: analyzes metadata completeness and unnormalized
+    /// genre / country distributions and returns actionable one-click normalization mappings.
+    pub fn admin_library_ai_diagnose(&self, actor: &str) -> ApiResult<Value> {
+        let mut total_tracks = 0usize;
+        let mut missing_genre = 0usize;
+        let mut missing_country = 0usize;
+        let mut missing_year = 0usize;
+        let mut missing_lyrics = 0usize;
+        let mut classical_tracks = 0usize;
+        let mut missing_classical = 0usize;
+        let mut genre_counts: HashMap<String, usize> = HashMap::new();
+        let mut country_counts: HashMap<String, usize> = HashMap::new();
+        {
+            let db = self.store.read_db();
+            let types: HashMap<String, String> = db
+                .prepare("SELECT id, library_type FROM sources")
+                .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
+                .unwrap_or_default();
+            if let Ok(mut st) = db.prepare("SELECT source_id, lrc_rel_path, meta_json FROM source_tracks") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+                    for (sid, lrc, mj) in rows.flatten() {
+                        total_tracks += 1;
+                        let meta = util::parse_json_or(&mj, json!({}));
+                        let is_cls = util::b(&meta, "classical") || types.get(&sid).map(|t| t == "classical").unwrap_or(false);
+                        let g = util::st(&meta, "genre");
+                        let c = util::st(&meta, "country");
+                        let y = util::st(&meta, "year");
+                        if g.is_empty() {
+                            missing_genre += 1;
+                        } else {
+                            *genre_counts.entry(g).or_insert(0) += 1;
+                        }
+                        if c.is_empty() {
+                            missing_country += 1;
+                        } else {
+                            *country_counts.entry(c).or_insert(0) += 1;
+                        }
+                        if y.is_empty() {
+                            missing_year += 1;
+                        }
+                        if lrc.is_empty() && util::st(&meta, "lyrics") != "saved" {
+                            missing_lyrics += 1;
+                        }
+                        if is_cls {
+                            classical_tracks += 1;
+                            if util::st(&meta, "composer").is_empty() || util::st(&meta, "work").is_empty() {
+                                missing_classical += 1;
+                            }
+                        }
+                    }
+                }
+            };
+        }
+
+        let mut genres_sorted: Vec<(String, usize)> = genre_counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        genres_sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut countries_sorted: Vec<(String, usize)> = country_counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        countries_sorted.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let ov = self.store.artist_merge_overview();
+        let dup_artist_groups = util::as_arr(ov.get("suggestions")).len();
+        let artist_count = util::as_arr(ov.get("artists")).len();
+
+        let genre_lines: Vec<String> = genres_sorted.iter().take(70).map(|(g, n)| format!("{g} ({n})")).collect();
+        let country_lines: Vec<String> = countries_sorted.iter().take(50).map(|(c, n)| format!("{c} ({n})")).collect();
+
+        let prompt = format!(
+            "请分析以下个人无损音乐库的元数据治理健康状况，给出简洁诊断与可直接批量执行的流派/地区规范化映射。\n\n\
+            【曲库概览】：\n\
+            - 总曲目：{total_tracks} 首（其中古典馆 {classical_tracks} 首，歌手 {artist_count} 位）\n\
+            - 缺流派：{missing_genre} 首 | 缺国家/地区：{missing_country} 首 | 缺年份：{missing_year} 首 | 缺歌词：{missing_lyrics} 首\n\
+            - 缺古典作曲家/作品：{missing_classical} 首 | 规则检测疑似重复歌手：{dup_artist_groups} 组\n\n\
+            【现有流派标签（名称 (曲目数)）】：\n{}\n\n\
+            【现有国家/地区标签（名称 (曲目数)）】：\n{}\n\n\
+            要求：\n\
+            1. score: 0-100 整数健康分；summary: 1-2句中文诊断总结。\n\
+            2. priorities: 3-5 条最值得立即执行的治理建议，每条包含 title、detail 和 actionKey（仅限：artist-merge / batch-metadata / batch-lyrics / batch-classical / health-scan / zh-names）。\n\
+            3. genreMappings: 找出分散的同义/中英混杂/大小写不规范流派（如 Mandopop->华语流行、Pop->流行、Rock->摇滚、Jazz->爵士、Classical->古典、Soundtrack/OST->电影原声），from 必须严格逐字取自上方现有流派列表，to 为规范简体中文流派名，且 from != to。\n\
+            4. countryMappings: 找出不规范的国家/地区（如 USA/US->美国、UK/England->英国、Hong Kong/HK->中国香港、Taiwan->中国台湾、Japan/JP->日本、China->中国内地），from 必须严格逐字取自上方现有地区列表，to 为规范简体中文名，且 from != to。\n\n\
+            严格只输出合法 JSON（不要 Markdown 代码块）：\n\
+            {{\"score\":82,\"summary\":\"...\",\"priorities\":[{{\"title\":\"...\",\"detail\":\"...\",\"actionKey\":\"batch-metadata\"}}],\"genreMappings\":[{{\"from\":\"...\",\"to\":\"...\",\"reason\":\"...\"}}],\"countryMappings\":[{{\"from\":\"...\",\"to\":\"...\",\"reason\":\"...\"}}]}}",
+            if genre_lines.is_empty() { "无".into() } else { genre_lines.join(", ") },
+            if country_lines.is_empty() { "无".into() } else { country_lines.join(", ") },
+        );
+
+        let resp = self.ai.complete(&json!({
+            "messages": [
+                {"role": "system", "content": "你是资深无损音乐库架构师与元数据编目专家。输出精炼可执行的曲库治理方案，严格只返回 JSON。"},
+                {"role": "user", "content": prompt}
+            ],
+            "max_tokens": 1800,
+            "temperature": 0.15,
+        }))?;
+        let text = util::or(util::s(&resp, "content"), &util::s(&resp, "reply"));
+        let parsed = super::mood::extract_json_object(&text)
+            .ok_or_else(|| ApiError::new(502, "AI 未返回可解析的曲库诊断 JSON"))?;
+
+        let mut genre_mappings = Vec::new();
+        let mut seen_gm = HashSet::new();
+        for m in util::as_arr(parsed.get("genreMappings")) {
+            let from = util::st(m, "from");
+            let to = util::clip(&util::st(m, "to"), 48);
+            if from.is_empty() || to.is_empty() || from == to {
+                continue;
+            }
+            if let Some(&cnt) = genre_counts.get(&from) {
+                if seen_gm.insert(from.clone()) {
+                    genre_mappings.push(json!({
+                        "from": from,
+                        "to": to,
+                        "count": cnt,
+                        "reason": util::or(util::st(m, "reason"), "同义流派规范化"),
+                    }));
+                }
+            }
+        }
+        genre_mappings.sort_by(|a, b| util::i(b, "count", 0).cmp(&util::i(a, "count", 0)));
+
+        let mut country_mappings = Vec::new();
+        let mut seen_cm = HashSet::new();
+        for m in util::as_arr(parsed.get("countryMappings")) {
+            let from = util::st(m, "from");
+            let to = util::clip(&util::st(m, "to"), 48);
+            if from.is_empty() || to.is_empty() || from == to {
+                continue;
+            }
+            if let Some(&cnt) = country_counts.get(&from) {
+                if seen_cm.insert(from.clone()) {
+                    country_mappings.push(json!({
+                        "from": from,
+                        "to": to,
+                        "count": cnt,
+                        "reason": util::or(util::st(m, "reason"), "国家/地区名称规范化"),
+                    }));
+                }
+            }
+        }
+        country_mappings.sort_by(|a, b| util::i(b, "count", 0).cmp(&util::i(a, "count", 0)));
+
+        let priorities: Vec<Value> = util::as_arr(parsed.get("priorities"))
+            .iter()
+            .take(6)
+            .filter_map(|p| {
+                let title = util::st(p, "title");
+                if title.is_empty() {
+                    return None;
+                }
+                Some(json!({
+                    "title": util::clip(&title, 60),
+                    "detail": util::clip(&util::st(p, "detail"), 160),
+                    "actionKey": util::st(p, "actionKey"),
+                }))
+            })
+            .collect();
+
+        let score = util::i(&parsed, "score", 75).clamp(0, 100);
+        let summary = util::or(util::st(&parsed, "summary"), "已完成曲库元数据健康扫描与规范化分析。");
+
+        self.logs.add(
+            "INFO",
+            "library",
+            &format!("AI 曲库诊断完成：健康分 {score}，发现 {} 项流派规范建议、{} 项地区规范建议", genre_mappings.len(), country_mappings.len()),
+            actor,
+        );
+
+        Ok(json!({
+            "ok": true,
+            "score": score,
+            "summary": summary,
+            "priorities": priorities,
+            "genreMappings": genre_mappings,
+            "countryMappings": country_mappings,
+            "snapshot": {
+                "totalTracks": total_tracks,
+                "missingGenre": missing_genre,
+                "missingCountry": missing_country,
+                "missingYear": missing_year,
+                "missingLyrics": missing_lyrics,
+                "missingClassical": missing_classical,
+                "dupArtistGroups": dup_artist_groups,
+                "distinctGenres": genre_counts.len(),
+                "distinctCountries": country_counts.len(),
+            }
+        }))
+    }
+
+    /// Apply batch genre and/or country normalization mappings cleanly across SQLite.
+    pub fn admin_library_apply_tag_mappings(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        let mut genre_map: HashMap<String, String> = HashMap::new();
+        for m in util::as_arr(body.get("genreMappings")) {
+            let f = util::st(m, "from");
+            let t = util::clip(&util::st(m, "to"), 48);
+            if !f.is_empty() && !t.is_empty() && f != t {
+                genre_map.insert(f, t);
+            }
+        }
+        let mut country_map: HashMap<String, String> = HashMap::new();
+        for m in util::as_arr(body.get("countryMappings")) {
+            let f = util::st(m, "from");
+            let t = util::clip(&util::st(m, "to"), 48);
+            if !f.is_empty() && !t.is_empty() && f != t {
+                country_map.insert(f, t);
+            }
+        }
+        if genre_map.is_empty() && country_map.is_empty() {
+            return util::fail(400, "未选择任何流派或地区规范化规则");
+        }
+
+        let rows: Vec<(i64, String)> = {
+            let db = self.store.read_db();
+            db.prepare("SELECT id, meta_json FROM source_tracks")
+                .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
+                .unwrap_or_default()
+        };
+
+        let mut to_write: Vec<(i64, String)> = Vec::new();
+        let mut genre_hits = 0usize;
+        let mut country_hits = 0usize;
+        for (tid, mj) in rows {
+            let mut meta = match serde_json::from_str::<Map<String, Value>>(&mj) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let mut changed = false;
+            if !genre_map.is_empty() {
+                let g = meta.get("genre").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if let Some(target) = genre_map.get(&g) {
+                    meta.insert("genre".into(), json!(target));
+                    changed = true;
+                    genre_hits += 1;
+                }
+            }
+            if !country_map.is_empty() {
+                let c = meta.get("country").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if let Some(target) = country_map.get(&c) {
+                    meta.insert("country".into(), json!(target));
+                    changed = true;
+                    country_hits += 1;
+                }
+            }
+            if changed {
+                to_write.push((tid, util::to_json(&Value::Object(meta))));
+            }
+        }
+
+        let updated = to_write.len();
+        if updated > 0 {
+            let mut db = self.store.db();
+            let tx = db.transaction()?;
+            for (tid, mj) in &to_write {
+                tx.execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", rusqlite::params![mj, tid])?;
+            }
+            tx.commit()?;
+            self.store.sync_mirror_from_db();
+            self.logs.add(
+                "INFO",
+                "library",
+                &format!("AI 批量规范化标签：更新 {updated} 首曲目（流派 {genre_hits} 处、地区 {country_hits} 处）"),
+                actor,
+            );
+        }
+
+        let persist_rules = util::b_or(body, "persistRules", true);
+        let mut persisted_rules = 0usize;
+        if persist_rules && (!genre_map.is_empty() || !country_map.is_empty()) {
+            let g_obj: Map<String, Value> = genre_map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            let c_obj: Map<String, Value> = country_map.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            persisted_rules = g_obj.len() + c_obj.len();
+            self.store.save_governance_rules(None, Some(&g_obj), Some(&c_obj), true);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "updatedTracks": updated,
+            "appliedGenres": genre_hits,
+            "appliedCountries": country_hits,
+            "persistedRules": persisted_rules,
+        }))
+    }
+
+    /// Search high-res album covers from iTunes (1200x1200) and NetEase Music.
+    pub fn admin_library_cover_search(&self, body: &Value) -> ApiResult<Value> {
+        let album = util::st(body, "album");
+        let artist = util::st(body, "artist");
+        let explicit_q = util::st(body, "query");
+        let q = if !explicit_q.is_empty() {
+            explicit_q
+        } else {
+            format!("{album} {artist}").trim().to_string()
+        };
+        if q.is_empty() {
+            return util::fail(400, "请输入专辑名或艺人关键词");
+        }
+        let mut candidates: Vec<Value> = Vec::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+
+        // 1. iTunes Search API (reliable global HD 1200x1200 covers)
+        let term: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let itunes_url = format!("https://itunes.apple.com/search?media=music&entity=album&limit=8&term={term}");
+        if let Ok(resp) = self.hub.lyrics_client().get(&itunes_url).timeout(Duration::from_secs(10)).send() {
+            if resp.status().is_success() {
+                if let Ok(data) = resp.json::<Value>() {
+                    for r in util::as_arr(data.get("results")) {
+                        let art100 = util::st(r, "artworkUrl100");
+                        if art100.is_empty() {
+                            continue;
+                        }
+                        let hd = art100.replace("100x100bb", "1200x1200bb").replace("100x100-75", "1200x1200bb");
+                        let thumb = art100.replace("100x100bb", "300x300bb");
+                        if seen_urls.insert(hd.clone()) {
+                            let release = util::st(r, "releaseDate");
+                            candidates.push(json!({
+                                "source": "iTunes",
+                                "title": util::st(r, "collectionName"),
+                                "artist": util::st(r, "artistName"),
+                                "year": release.get(..4).unwrap_or(""),
+                                "coverUrl": hd,
+                                "thumbUrl": thumb,
+                                "resolution": "1200×1200",
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. NetEase album search (especially strong for Chinese / Asian releases)
+        if let Ok(cols) = self.hub.netease_collections("ALBUM", &q, 0) {
+            for col in cols.into_iter().take(8) {
+                let raw_cov = util::st(&col, "cover");
+                if raw_cov.is_empty() {
+                    continue;
+                }
+                let base_cov = raw_cov.split('?').next().unwrap_or(&raw_cov).to_string();
+                let thumb = format!("{base_cov}?param=300y300");
+                if seen_urls.insert(base_cov.clone()) {
+                    candidates.push(json!({
+                        "source": "网易云",
+                        "title": util::st(&col, "title"),
+                        "artist": util::st(&col, "artist"),
+                        "year": util::st(&col, "year"),
+                        "coverUrl": base_cov,
+                        "thumbUrl": thumb,
+                        "resolution": "高清原图",
+                    }));
+                }
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "query": q,
+            "candidates": candidates,
+        }))
+    }
+
+    fn fetch_cover_bytes(&self, cover_url: &str) -> ApiResult<Vec<u8>> {
+        let u = cover_url.trim();
+        if !u.starts_with("http://") && !u.starts_with("https://") {
+            return util::fail(400, "封面链接必须为 HTTP/HTTPS 地址");
+        }
+        let client = if u.contains("126.net") || u.contains("music.163.com") {
+            self.hub.netease_client()
+        } else {
+            self.hub.lyrics_client()
+        };
+        let resp = client
+            .get(u)
+            .timeout(Duration::from_secs(18))
+            .send()
+            .map_err(|e| ApiError::bad(format!("下载封面失败: {e}")))?;
+        if !resp.status().is_success() {
+            return util::fail(502, format!("下载封面失败 (HTTP {})", resp.status().as_u16()));
+        }
+        let bytes = resp.bytes().map_err(|e| ApiError::bad(format!("读取封面数据失败: {e}")))?;
+        if bytes.len() < 512 || bytes.len() > 15 * 1024 * 1024 {
+            return util::fail(400, "封面图片尺寸异常");
+        }
+        Ok(bytes.to_vec())
+    }
+
+    pub fn admin_library_cover_apply(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        let ids = clean_ids(util::as_arr(body.get("trackIds")));
+        let cover_url = util::st(body, "coverUrl");
+        let title = util::st(body, "title");
+        if ids.is_empty() || cover_url.is_empty() {
+            return util::fail(400, "缺少 trackIds 或 coverUrl");
+        }
+        let bytes = self.fetch_cover_bytes(&cover_url)?;
+        let res = self.store.apply_album_cover_bytes(&ids, &bytes)?;
+        self.logs.add(
+            "INFO",
+            "library",
+            &format!("补齐专辑封面「{}」（{} 首曲目）", if title.is_empty() { "未命名专辑" } else { &title }, ids.len()),
+            actor,
+        );
+        Ok(res)
+    }
+
+    pub fn admin_library_cover_batch_fill(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        let albums = util::as_arr(body.get("albums"));
+        if albums.is_empty() {
+            return util::fail(400, "请选择需要批量补齐封面的专辑");
+        }
+        let mut results = Vec::new();
+        let mut ok_count = 0usize;
+        let mut fail_count = 0usize;
+        for alb in albums.iter().take(25) {
+            let title = util::st(alb, "title");
+            let artist = util::st(alb, "artist");
+            let ids = clean_ids(util::as_arr(alb.get("trackIds")));
+            if ids.is_empty() || title.is_empty() {
+                continue;
+            }
+            let search_res = self.admin_library_cover_search(&json!({"album": title, "artist": artist}));
+            let candidates = search_res
+                .ok()
+                .and_then(|v| v.get("candidates").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            let norm_t = crate::text::to_simplified(&title).to_lowercase();
+            let norm_a = crate::text::to_simplified(&artist).to_lowercase();
+            let best = candidates.into_iter().max_by_key(|c| {
+                let ct = crate::text::to_simplified(&util::st(c, "title")).to_lowercase();
+                let ca = crate::text::to_simplified(&util::st(c, "artist")).to_lowercase();
+                let mut sc = 0i32;
+                if ct == norm_t {
+                    sc += 60;
+                } else if ct.contains(&norm_t) || norm_t.contains(&ct) {
+                    sc += 35;
+                }
+                if !norm_a.is_empty() && !ca.is_empty() {
+                    if ca == norm_a {
+                        sc += 40;
+                    } else if ca.contains(&norm_a) || norm_a.contains(&ca) {
+                        sc += 25;
+                    }
+                }
+                if util::st(c, "source") == "iTunes" {
+                    sc += 5;
+                }
+                sc
+            });
+            let Some(pick) = best else {
+                fail_count += 1;
+                results.push(json!({"title": title, "ok": false, "error": "未搜索到匹配封面"}));
+                continue;
+            };
+            let url = util::st(&pick, "coverUrl");
+            let src_name = util::st(&pick, "source");
+            match self.fetch_cover_bytes(&url).and_then(|b| self.store.apply_album_cover_bytes(&ids, &b)) {
+                Ok(_) => {
+                    ok_count += 1;
+                    results.push(json!({"title": title, "ok": true, "source": src_name, "trackCount": ids.len()}));
+                }
+                Err(e) => {
+                    fail_count += 1;
+                    results.push(json!({"title": title, "ok": false, "error": e.message}));
+                }
+            }
+        }
+        self.logs.add(
+            "INFO",
+            "library",
+            &format!("批量补齐专辑高清封面完成：成功 {ok_count} 张，未匹配/失败 {fail_count} 张"),
+            actor,
+        );
+        Ok(json!({
+            "ok": true,
+            "succeeded": ok_count,
+            "failed": fail_count,
+            "results": results,
+        }))
+    }
+
+    /// Preview AI metadata enrichment for 1..=40 selected tracks (supports both table batch
+    /// selection and single-track Edit Drawer auto-fill).
+    pub fn admin_library_ai_enrich_selected(&self, body: &Value) -> ApiResult<Value> {
+        let ids: Vec<i64> = clean_ids(util::as_arr(body.get("ids"))).into_iter().take(40).collect();
+        if ids.is_empty() {
+            return util::fail(400, "请选择要 AI 补全的曲目");
+        }
+        let mut records = Vec::new();
+        for tid in &ids {
+            if let Some(rec) = self.store.get_track_record(*tid) {
+                records.push(rec);
+            }
+        }
+        if records.is_empty() {
+            return util::fail(404, "未找到所选曲目");
+        }
+
+        let mut lines = Vec::with_capacity(records.len());
+        for (i, rec) in records.iter().enumerate() {
+            let mv = Value::Object(rec.meta.clone());
+            let is_cls = util::b(&mv, "classical") || rec.library_type == "classical";
+            lines.push(format!(
+                "{i}. [{}] 曲名={} | 艺人={} | 专辑={} | 路径={} | 现有: 流派={}, 地区={}, 年份={}, 作曲家={}, 作品={}, 指挥={}, 乐团={}",
+                if is_cls { "古典" } else { "标准" },
+                util::st(&mv, "title"),
+                util::or(util::st(&mv, "artist"), &util::st(&mv, "albumArtist")),
+                util::st(&mv, "album"),
+                util::clip(&rec.rel_path, 70),
+                util::or(util::st(&mv, "genre"), "空"),
+                util::or(util::st(&mv, "country"), "空"),
+                util::or(util::st(&mv, "year"), "空"),
+                util::or(util::st(&mv, "composer"), "空"),
+                util::or(util::st(&mv, "work"), "空"),
+                util::or(util::st(&mv, "conductor"), "空"),
+                util::or(util::st(&mv, "ensemble"), "空"),
+            ));
+        }
+
+        let prompt = format!(
+            "请为以下 {} 首曲目精准补全或纠偏元数据：\n\n{}\n\n\
+            规则：\n\
+            1. genre 用简洁规范简体中文流派（如 华语流行、粤语流行、民谣、摇滚、后摇、爵士、古典、室内乐、交响乐、电影原声、新古典、电子、民乐、发烧人声）。\n\
+            2. country 用规范中文国家/地区（如 中国内地、中国香港、中国台湾、日本、韩国、美国、英国、德国、奥地利、法国、意大利、俄国/俄罗斯、冰岛、瑞典等）。\n\
+            3. year 仅在你确定原专辑发行年份时填写 4 位数字（如 1998），不确定留空字符串。\n\
+            4. 古典曲目重点补全 composer（作曲家）、work（规范作品名）、conductor（指挥）、ensemble（乐团），非古典曲目这几项留空。\n\
+            5. 仅输出你确信的字段，不要臆造。\n\n\
+            严格只输出合法 JSON（不要 Markdown 代码块）：\n\
+            {{\"items\":[{{\"idx\":0,\"genre\":\"...\",\"country\":\"...\",\"year\":\"...\",\"composer\":\"\",\"work\":\"\",\"conductor\":\"\",\"ensemble\":\"\",\"reason\":\"简短说明\"}}]}}",
+            records.len(),
+            lines.join("\n")
+        );
+
+        let resp = self.ai.complete(&json!({
+            "messages": [
+                {"role": "system", "content": "你是权威音乐资料编目员与唱片元数据专家。严格只输出合法 JSON。"},
+                {"role": "user", "content": prompt}
+            ],
+            "max_tokens": 2400,
+            "temperature": 0.12,
+        }))?;
+        let text = util::or(util::s(&resp, "content"), &util::s(&resp, "reply"));
+        let parsed = super::mood::extract_json_object(&text)
+            .ok_or_else(|| ApiError::new(502, "AI 未返回可解析的元数据补全 JSON"))?;
+
+        let mut by_idx: HashMap<usize, Value> = HashMap::new();
+        for item in util::as_arr(parsed.get("items")) {
+            let idx = util::py_int(item.get("idx").unwrap_or(&json!(-1)), -1);
+            if idx >= 0 && (idx as usize) < records.len() {
+                by_idx.insert(idx as usize, item.clone());
+            }
+        }
+
+        let mut proposals = Vec::new();
+        let fields = ["genre", "country", "year", "composer", "work", "conductor", "ensemble"];
+        for (i, rec) in records.iter().enumerate() {
+            let mv = Value::Object(rec.meta.clone());
+            let is_cls = util::b(&mv, "classical") || rec.library_type == "classical";
+            let mut current_obj = Map::new();
+            let mut suggested_obj = Map::new();
+            let mut changed_fields: Vec<String> = Vec::new();
+            let ai_item = by_idx.get(&i);
+            for f in fields {
+                let cur = util::st(&mv, f);
+                current_obj.insert(f.into(), json!(cur));
+                if let Some(ai) = ai_item {
+                    let val = util::clip(&util::st(ai, f), 80);
+                    if !val.is_empty() && val != cur {
+                        suggested_obj.insert(f.into(), json!(val));
+                        changed_fields.push(f.to_string());
+                    }
+                }
+            }
+            let reason = ai_item.map(|a| util::clip(&util::st(a, "reason"), 60)).unwrap_or_default();
+            proposals.push(json!({
+                "id": rec.id,
+                "title": util::st(&mv, "title"),
+                "artist": util::or(util::st(&mv, "artist"), &util::st(&mv, "albumArtist")),
+                "album": util::st(&mv, "album"),
+                "isClassical": is_cls,
+                "current": current_obj,
+                "suggested": suggested_obj,
+                "changedFields": changed_fields,
+                "reason": reason,
+            }));
+        }
+
+        Ok(json!({
+            "ok": true,
+            "proposals": proposals,
+        }))
+    }
+
+    /// Apply user-confirmed per-track AI metadata enrichment items.
+    pub fn admin_library_apply_ai_enrich(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        let items = util::as_arr(body.get("items"));
+        if items.is_empty() {
+            return util::fail(400, "未选择要应用的元数据修订");
+        }
+        let allowed = ["genre", "country", "year", "composer", "work", "part", "conductor", "ensemble"];
+        let mut updated = 0usize;
+        for it in items {
+            let tid = util::py_int(it.get("id").unwrap_or(&json!(0)), 0);
+            let Some(fields) = it.get("fields").and_then(Value::as_object) else { continue };
+            if tid == 0 || fields.is_empty() {
+                continue;
+            }
+            if let Ok(mut meta) = self.meta_of(tid) {
+                let mut changed = false;
+                for f in allowed {
+                    if let Some(v) = fields.get(f) {
+                        let clean = util::clip(util::py_str(v).trim(), 96);
+                        if !clean.is_empty() {
+                            meta.insert(f.into(), json!(clean));
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.write_meta(tid, &meta);
+                    updated += 1;
+                }
+            }
+        }
+        if updated > 0 {
+            self.store.sync_mirror_from_db();
+            self.logs.add("INFO", "library", &format!("应用 AI 元数据补全：更新 {updated} 首曲目"), actor);
+        }
+        Ok(json!({"ok": true, "updated": updated}))
+    }
+
     pub fn admin_delete_tracks(&self, ids: &[Value], actor: &str) -> ApiResult<Value> {
         let ids = clean_ids(ids);
         if ids.is_empty() {
@@ -402,17 +1186,23 @@ impl Engine {
 
     fn radar_top_artists(&self, limit: usize) -> Vec<String> {
         let skip = ["various artists", "various", "unknown artist", "未知艺人", "群星", "合辑", ""];
-        let rows: Vec<(i64, String, Option<i64>)> = self
+        let orig_map = self.store.zh_original_fields_map();
+        let rows: Vec<(i64, i64, String, Option<i64>)> = self
             .store
             .db()
-            .prepare("SELECT st.favorite, st.meta_json, rp.played_at FROM source_tracks st JOIN sources s ON s.id = st.source_id LEFT JOIN recent_plays rp ON rp.track_id = st.id WHERE s.enabled = 1")
-            .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.flatten().collect()))
+            .prepare("SELECT st.id, st.favorite, st.meta_json, rp.played_at FROM source_tracks st JOIN sources s ON s.id = st.source_id LEFT JOIN recent_plays rp ON rp.track_id = st.id WHERE s.enabled = 1")
+            .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|it| it.flatten().collect()))
             .unwrap_or_default();
         let mut order: Vec<String> = Vec::new();
         let mut counts: HashMap<String, i64> = HashMap::new();
-        for (fav, mj, played) in rows {
+        for (tid, fav, mj, played) in rows {
             let Ok(meta) = serde_json::from_str::<Value>(&mj) else { continue };
-            let cand = util::or(util::s(&meta, "albumArtist"), &util::s(&meta, "artist")).trim().to_string();
+            let disp_cand = util::or(util::s(&meta, "albumArtist"), &util::s(&meta, "artist")).trim().to_string();
+            let cand = match orig_map.get(&tid) {
+                Some((_, oa, oaa, _)) if !oaa.is_empty() => oaa.clone(),
+                Some((_, oa, _, _)) if !oa.is_empty() => oa.clone(),
+                _ => disp_cand,
+            };
             if cand.is_empty() {
                 continue;
             }
@@ -485,17 +1275,28 @@ impl Engine {
                     break;
                 }
             }
-            let existing: HashSet<String> = self
+            let orig_map = self.store.zh_original_fields_map();
+            let mut existing: HashSet<String> = HashSet::new();
+            let rows_alb: Vec<(i64, String)> = self
                 .store
                 .db()
-                .prepare("SELECT meta_json FROM source_tracks")
-                .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect::<Vec<_>>()))
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|mj| serde_json::from_str::<Value>(&mj).ok())
-                .map(|m| ALBUM_KEY.replace_all(&util::s(&m, "album").to_lowercase(), "").into_owned())
-                .filter(|a| a.chars().count() >= 3)
-                .collect();
+                .prepare("SELECT id, meta_json FROM source_tracks")
+                .and_then(|mut s| s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map(|it| it.flatten().collect()))
+                .unwrap_or_default();
+            for (tid, mj) in rows_alb {
+                if let Ok(m) = serde_json::from_str::<Value>(&mj) {
+                    let a = ALBUM_KEY.replace_all(&util::s(&m, "album").to_lowercase(), "").into_owned();
+                    if a.chars().count() >= 3 {
+                        existing.insert(a);
+                    }
+                }
+                if let Some((_, _, _, oalb)) = orig_map.get(&tid) {
+                    let oa = ALBUM_KEY.replace_all(&oalb.to_lowercase(), "").into_owned();
+                    if oa.chars().count() >= 3 {
+                        existing.insert(oa);
+                    }
+                }
+            }
             let stm = self.hub.status_summary();
             let use_q = util::b(&stm["qobuz"], "loggedIn") || util::i(&stm["qobuz"], "activeCount", 0) > 0;
             let use_t = util::b(&stm["tidal"], "loggedIn");
@@ -612,6 +1413,183 @@ impl Engine {
             .ok();
     }
 
+    // ------------------------------------------------------------------ auto-scan & OpenList refresh
+
+    pub fn auto_scan_config(&self) -> Value {
+        let raw = self.store.get_kv_json("auto_scan_config_v1");
+        let watch = self.store.get_kv("directory_watch_enabled", &std::env::var("LR_WATCH_SOURCES").unwrap_or_default())=="1";
+        let enabled = util::b_or(&raw, "enabled", false);
+        let interval = util::i(&raw, "intervalMinutes", 60).clamp(10, 1440 * 7);
+        let refresh_openlist = util::b_or(&raw, "refreshOpenlist", true);
+        let source_ids: Vec<String> = util::as_arr(raw.get("sourceIds"))
+            .iter()
+            .map(util::py_str)
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let last_run_at = util::i(&raw, "lastRunAt", 0);
+        let last_summary = util::st(&raw, "lastSummary");
+        let next_run_at = if enabled {
+            if last_run_at > 0 { last_run_at + interval * 60 } else { util::now_secs() + 60 }
+        } else {
+            0
+        };
+        json!({
+            "ok": true,
+            "enabled": enabled,
+            "intervalMinutes": interval,
+            "refreshOpenlist": refresh_openlist,
+            "sourceIds": source_ids,
+            "lastRunAt": last_run_at,
+            "nextRunAt": next_run_at,
+            "watchEnabled": watch,
+            "watchStatus": self.watch_status.lock().clone(),
+            "lastSummary": last_summary,
+            "scanning": self.store.is_scanning(),
+        })
+    }
+
+    pub fn save_auto_scan_config(&self, body: &Value, actor: &str) -> Value {
+        if let Some(enabled)=body.get("watchEnabled").and_then(Value::as_bool) {
+            self.store.set_kv("directory_watch_enabled",if enabled {"1"} else {"0"});
+        }
+        let cur = self.store.get_kv_json("auto_scan_config_v1");
+        let enabled = body.get("enabled").map(util::truthy).unwrap_or_else(|| util::b_or(&cur, "enabled", false));
+        let interval = body
+            .get("intervalMinutes")
+            .map(|v| util::py_int(v, 60))
+            .unwrap_or_else(|| util::i(&cur, "intervalMinutes", 60))
+            .clamp(10, 1440 * 7);
+        let refresh_openlist = body
+            .get("refreshOpenlist")
+            .map(util::truthy)
+            .unwrap_or_else(|| util::b_or(&cur, "refreshOpenlist", true));
+        let source_ids: Vec<String> = match body.get("sourceIds") {
+            Some(Value::Array(a)) => a.iter().map(util::py_str).filter(|s| !s.trim().is_empty()).collect(),
+            _ => util::as_arr(cur.get("sourceIds")).iter().map(util::py_str).filter(|s| !s.trim().is_empty()).collect(),
+        };
+        let next = json!({
+            "enabled": enabled,
+            "intervalMinutes": interval,
+            "refreshOpenlist": refresh_openlist,
+            "sourceIds": source_ids,
+            "lastRunAt": util::i(&cur, "lastRunAt", 0),
+            "lastSummary": util::st(&cur, "lastSummary"),
+        });
+        self.store.set_kv("auto_scan_config_v1", &util::to_json(&next));
+        self.logs.add(
+            "INFO",
+            "sources",
+            &format!(
+                "更新定时增量扫描配置：{}，每 {} 分钟，OpenList 缓存刷新={}",
+                if enabled { "已启用" } else { "已停用" },
+                interval,
+                if refresh_openlist { "开" } else { "关" }
+            ),
+            actor,
+        );
+        self.auto_scan_config()
+    }
+
+    pub fn run_auto_scan_cycle(self: &Arc<Self>, source_ids_override: Option<Vec<String>>, refresh_openlist: bool, actor: &str) -> ApiResult<Value> {
+        if self.store.is_scanning() {
+            return util::fail(409, "已有音源扫描任务正在运行中，请稍候");
+        }
+        let cfg = self.auto_scan_config();
+        let wanted: HashSet<String> = source_ids_override
+            .unwrap_or_else(|| util::as_arr(cfg.get("sourceIds")).iter().map(util::py_str).filter(|s| !s.is_empty()).collect())
+            .into_iter()
+            .collect();
+        let enabled_sources: Vec<(String, String, String)> = self
+            .store
+            .list_sources(false)
+            .into_iter()
+            .filter(|s| util::b(s, "enabled"))
+            .map(|s| (util::st(&s, "id"), util::st(&s, "name"), util::st(&s, "kind")))
+            .filter(|(id, _, _)| wanted.is_empty() || wanted.contains(id))
+            .collect();
+        if enabled_sources.is_empty() {
+            return util::fail(400, "没有可扫描的已启用音源");
+        }
+        let target_count = enabled_sources.len();
+        let me = self.clone();
+        let actor_owned = actor.to_string();
+        std::thread::Builder::new()
+            .name("auto-scan-cycle".into())
+            .spawn(move || {
+                let mut refreshed = 0usize;
+                let mut scanned = 0usize;
+                let mut failed = 0usize;
+                let mut total_tracks = 0i64;
+                for (sid, sname, kind) in &enabled_sources {
+                    if refresh_openlist && kind == "webdav" {
+                        if let Ok(drv) = me.store.get_driver(sid) {
+                            if drv.refresh_upstream_cache("").unwrap_or(false) {
+                                refreshed += 1;
+                            }
+                        }
+                    }
+                    match me.store.scheduled_scan(sid) {
+                        Ok(res) => {
+                            scanned += 1;
+                            total_tracks += util::i(&res, "total", 0);
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            me.logs.add("WARN", "sources", &format!("定时扫描「{sname}」失败: {}", e.message), &actor_owned);
+                        }
+                    }
+                }
+                let summary = format!(
+                    "已增量扫描 {scanned} 个音源（刷新 OpenList 缓存 {refreshed} 次，索引 {total_tracks} 首{}）",
+                    if failed > 0 { format!("，失败 {failed}") } else { String::new() }
+                );
+                let cur = me.store.get_kv_json("auto_scan_config_v1");
+                let updated = json!({
+                    "enabled": util::b_or(&cur, "enabled", false),
+                    "intervalMinutes": util::i(&cur, "intervalMinutes", 60),
+                    "refreshOpenlist": util::b_or(&cur, "refreshOpenlist", true),
+                    "sourceIds": cur.get("sourceIds").cloned().unwrap_or_else(|| json!([])),
+                    "lastRunAt": util::now_secs(),
+                    "lastSummary": summary,
+                });
+                me.store.set_kv("auto_scan_config_v1", &util::to_json(&updated));
+                me.logs.add("INFO", "sources", &format!("自动巡检完成：{summary}"), &actor_owned);
+            })
+            .ok();
+        Ok(json!({
+            "ok": true,
+            "started": true,
+            "targetCount": target_count,
+            "message": format!("已启动后台巡检（{} 个音源，{}刷新 OpenList 缓存）", target_count, if refresh_openlist { "先" } else { "不" }),
+        }))
+    }
+
+    pub(super) fn spawn_auto_scan_scheduler(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("auto-scan-sched".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(75));
+                loop {
+                    let Some(me) = weak.upgrade() else { return };
+                    let cfg = me.auto_scan_config();
+                    if util::b(&cfg, "enabled") && !me.store.is_scanning() {
+                        let interval = util::i(&cfg, "intervalMinutes", 60).max(10) * 60;
+                        let last = util::i(&cfg, "lastRunAt", 0);
+                        let now = util::now_secs();
+                        // Avoid triggering while someone is actively streaming from a rate-limited cloud drive
+                        if now - last >= interval && me.store.active_streams.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                            let refresh = util::b_or(&cfg, "refreshOpenlist", true);
+                            let _ = me.run_auto_scan_cycle(None, refresh, "scheduler");
+                        }
+                    }
+                    drop(me);
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            })
+            .ok();
+    }
+
     // ------------------------------------------------------------------ overview & actions
 
     fn read_service_logs(&self, limit: i64) -> Vec<String> {
@@ -660,7 +1638,9 @@ impl Engine {
                 "dataDir": self.store.data_dir.to_string_lossy(), "hostName": hostname(),
             },
             "library": {"tracks": util::i(&summary, "tracks", 0), "albums": util::i(&summary, "albums", 0), "classical": cls_stats, "scan": self.store.scan_snapshot()},
-            "sources": self.store.list_sources(true), "streaming": self.hub.status_summary(), "downloads": self.downloads.list_jobs(120),
+            "sources": self.store.list_sources(true),
+            "webdavConnections": self.store.list_webdav_connections(true),
+            "streaming": self.hub.status_summary(), "downloads": self.downloads.list_jobs(120),
             "users": users_list, "pendingUsersCount": pending_count,
             "invites": self.auth.list_invites(), "registration": self.auth.get_registration_config(),
             "sessions": self.auth.list_sessions(), "activePlayers": players,
@@ -794,6 +1774,150 @@ impl Engine {
             }
             "library-stats" => Ok(self.admin_library_stats()),
             "library-tracks" => Ok(self.admin_library_tracks(body)),
+            "artist-merges-overview" => Ok(self.store.artist_merge_overview()),
+            "artist-merge-batch" => {
+                let raw_groups = util::as_arr(body.get("groups"));
+                let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+                for g in raw_groups {
+                    let canon = util::st(g, "canonicalName");
+                    let aliases: Vec<String> = util::as_arr(g.get("aliases"))
+                        .iter()
+                        .map(util::py_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    if !canon.is_empty() && !aliases.is_empty() {
+                        groups.push((canon, aliases));
+                    }
+                }
+                let (merged_groups, merged_aliases) = self.store.merge_artists_batch(&groups)?;
+                self.logs.add(
+                    "INFO",
+                    "library",
+                    &format!("批量合并 {merged_groups} 组歌手（共 {merged_aliases} 个别名）"),
+                    current_user,
+                );
+                let mut ov = self.store.artist_merge_overview();
+                if let Value::Object(ref mut m) = ov {
+                    m.insert("ok".into(), json!(true));
+                    m.insert("mergedGroups".into(), json!(merged_groups));
+                    m.insert("mergedAliases".into(), json!(merged_aliases));
+                }
+                Ok(ov)
+            }
+            "artist-merge-ignore" => {
+                let restore_all = util::b(body, "restoreAll");
+                let sigs: Vec<String> = util::as_arr(body.get("sigs"))
+                    .iter()
+                    .map(util::py_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                let ignored_count = self.store.update_artist_merge_ignored(&sigs, restore_all);
+                let mut ov = self.store.artist_merge_overview();
+                if let Value::Object(ref mut m) = ov {
+                    m.insert("ok".into(), json!(true));
+                    m.insert("ignoredCount".into(), json!(ignored_count));
+                }
+                Ok(ov)
+            }
+            "artist-ai-suggest" => self.admin_artist_ai_suggest(current_user),
+            "library-ai-diagnose" => self.admin_library_ai_diagnose(current_user),
+            "library-apply-tag-mappings" => self.admin_library_apply_tag_mappings(body, current_user),
+            "library-ai-enrich-selected" => self.admin_library_ai_enrich_selected(body),
+            "library-apply-ai-enrich" => self.admin_library_apply_ai_enrich(body, current_user),
+            "library-governance-rules-get" => Ok(self.store.get_governance_rules()),
+            "library-governance-rules-save" => {
+                let auto_apply = body.get("autoApplyOnIngest").map(util::truthy);
+                let g_rules = body.get("genreRules").and_then(Value::as_object);
+                let c_rules = body.get("countryRules").and_then(Value::as_object);
+                let merge_mode = util::b(body, "merge");
+                let mut res = self.store.save_governance_rules(auto_apply, g_rules, c_rules, merge_mode);
+                if util::b(body, "applyNow") {
+                    if let Ok(applied) = self.store.apply_persisted_governance_rules_all() {
+                        if let Value::Object(ref mut m) = res {
+                            m.insert("updatedTracks".into(), applied.get("updatedTracks").cloned().unwrap_or(json!(0)));
+                        }
+                    }
+                }
+                self.logs.add("INFO", "library", "更新曲库自动入库治理规则", current_user);
+                Ok(res)
+            }
+            "library-governance-rules-apply" => {
+                let res = self.store.apply_persisted_governance_rules_all()?;
+                let n = util::i(&res, "updatedTracks", 0);
+                self.logs.add("INFO", "library", &format!("全库重跑持久化治理规则：更新 {n} 首曲目"), current_user);
+                Ok(res)
+            }
+            "library-albums-audit" => {
+                let filter = util::st(body, "filter");
+                let sid = util::st(body, "sourceId");
+                let q = util::st(body, "q");
+                let limit = util::i(body, "limit", 60).clamp(1, 200) as usize;
+                let offset = util::i(body, "offset", 0).max(0) as usize;
+                Ok(self.store.audit_albums_for_governance(&filter, &sid, &q, limit, offset))
+            }
+            "library-cover-search" => self.admin_library_cover_search(body),
+            "library-cover-apply" => self.admin_library_cover_apply(body, current_user),
+            "library-cover-batch-fill" => self.admin_library_cover_batch_fill(body, current_user),
+            "auto-scan-get" => Ok(self.auto_scan_config()),
+            "auto-scan-save" => Ok(self.save_auto_scan_config(body, current_user)),
+            "auto-scan-run-now" => {
+                let refresh = util::b_or(body, "refreshOpenlist", true);
+                let sids = body
+                    .get("sourceIds")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(util::py_str).filter(|s| !s.is_empty()).collect::<Vec<_>>())
+                    .filter(|v| !v.is_empty());
+                self.run_auto_scan_cycle(sids, refresh, current_user)
+            }
+            "source-refresh-openlist" => {
+                let sid = util::st(body, "sourceId");
+                if sid.is_empty() {
+                    return util::fail(400, "缺少 sourceId");
+                }
+                self.run_auto_scan_cycle(Some(vec![sid]), true, current_user)
+            }
+            "artist-merge" => {
+                let canon = util::st(body, "canonicalName");
+                let aliases: Vec<String> = util::as_arr(body.get("aliases"))
+                    .iter()
+                    .map(util::py_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                let count = self.store.merge_artists(&aliases, &canon)?;
+                self.logs.add(
+                    "INFO",
+                    "library",
+                    &format!("合并 {count} 个歌手别名至「{canon}」: {}", aliases.join(", ")),
+                    current_user,
+                );
+                let mut ov = self.store.artist_merge_overview();
+                if let Value::Object(ref mut m) = ov {
+                    m.insert("ok".into(), json!(true));
+                    m.insert("mergedCount".into(), json!(count));
+                }
+                Ok(ov)
+            }
+            "artist-unmerge" => {
+                let ak = util::st(body, "aliasKey");
+                let canon = util::st(body, "canonicalName");
+                let removed = if !ak.is_empty() {
+                    self.store.unmerge_artist_alias(&ak)? as usize
+                } else {
+                    self.store.unmerge_artist_canonical(&canon)?
+                };
+                self.logs.add(
+                    "INFO",
+                    "library",
+                    &format!("撤销歌手合并规则 ({removed} 条): {}", if !ak.is_empty() { ak } else { canon }),
+                    current_user,
+                );
+                let mut ov = self.store.artist_merge_overview();
+                if let Value::Object(ref mut m) = ov {
+                    m.insert("ok".into(), json!(true));
+                    m.insert("removedCount".into(), json!(removed));
+                }
+                Ok(ov)
+            }
             "library-edit-track" => self.admin_edit_track(body, current_user),
             "library-batch-meta" => self.admin_batch_meta(body, current_user),
             "library-delete-tracks" => self.admin_delete_tracks(util::as_arr(body.get("ids")), current_user),
@@ -808,7 +1932,7 @@ impl Engine {
             "release-radar-scan" => Ok(self.trigger_release_radar_scan(body.get("artists"), util::b(body, "sync"), current_user)),
             "release-radar-watchlist" => Ok(self.save_release_radar_config(body.get("watchlist"), body.get("autoScanHours"), current_user)),
             "listening-stats" => Ok(self.store.get_listening_stats(util::i(body, "days", 30), &util::s(body, "username"))),
-            "peq" => crate::services::peq_handle(&self.store, body, current_user),
+            "peq" => crate::services::peq_handle(&self.store, Some(&self.ai), body, current_user),
             "library-health-scan" => Ok(self.health.scan()),
             "library-dedupe-delete" => {
                 let me2 = self.clone();
@@ -822,9 +1946,9 @@ impl Engine {
             "zh-names-start" => self.zh_names.start(body, current_user),
             "zh-names-pause" => Ok(self.zh_names.pause()),
             "zh-names-cancel" => self.zh_names.cancel(body),
-            "zh-names-status" => Ok(self.zh_names.status(body)),
+            "zh-names-status" => self.zh_names.status_checked(body),
             "zh-names-jobs" => Ok(self.zh_names.jobs()),
-            "zh-names-issues" => Ok(self.zh_names.issues(body)),
+            "zh-names-issues" => self.zh_names.issues_checked(body),
             "zh-names-resolve" => self.zh_names.resolve(body, current_user),
             "zh-names-rollback" => self.zh_names.rollback(body, current_user),
             "zh-names-display-mode" => {

@@ -152,6 +152,7 @@ impl Health {
             present: BTreeSet<i64>,
             total: i64,
         }
+        let orig_map = self.store.zh_original_fields_map();
         let mut album_order: Vec<(String, String)> = Vec::new();
         let mut albums: HashMap<(String, String), AlbumB> = HashMap::new();
         for (tid, sid, rel, fname, fsize, cov, lrc, _te, fav, mj) in rows {
@@ -160,6 +161,13 @@ impl Health {
             let title = util::or(util::s(&meta, "title"), &fname).trim().to_string();
             let artist = util::st(&meta, "artist");
             let album = util::st(&meta, "album");
+            let (orig_t, orig_a) = match orig_map.get(&tid) {
+                Some((ot, oa, oaa, _)) => (
+                    if ot.is_empty() { title.as_str() } else { ot.as_str() },
+                    if !oa.is_empty() { oa.as_str() } else if !oaa.is_empty() { oaa.as_str() } else { artist.as_str() },
+                ),
+                None => (title.as_str(), artist.as_str()),
+            };
             let dur = util::i(&meta, "duration", 0);
             let has_lrc = !lrc.is_empty() || util::b(&meta, "lyrics");
             let has_cov = !cov.is_empty() || util::b(&meta, "hasEmbeddedArt") || util::b(&meta, "cover");
@@ -173,7 +181,7 @@ impl Health {
             if is_cls && (util::st(&meta, "composer").is_empty() || util::st(&meta, "work").is_empty()) {
                 miss_cls += 1;
             }
-            let (nt, na) = (norm_dedupe_text(&title), norm_dedupe_text(&artist));
+            let (nt, na) = (norm_dedupe_text(orig_t), norm_dedupe_text(orig_a));
             if !nt.is_empty() && !na.is_empty() {
                 let k = (na, nt);
                 if !dedupe.contains_key(&k) {
@@ -428,6 +436,12 @@ impl Health {
             if need_lrc && !lrc_title.is_empty() {
                 let client = reqwest::blocking::Client::new();
                 let mut items = lrclib_search(&client, format!("{lrc_title} {lrc_artist}").trim(), 8);
+                if items.is_empty() {
+                    let cleaned = crate::engine::clean_lyrics_title(lrc_title);
+                    if !cleaned.is_empty() && cleaned != *lrc_title {
+                        items = lrclib_search(&client, format!("{cleaned} {lrc_artist}").trim(), 8);
+                    }
+                }
                 if items.is_empty() && (lrc_title != &title || lrc_artist != &artist) && !title.is_empty() {
                     items = lrclib_search(&client, format!("{title} {artist}").trim(), 8);
                 }
@@ -462,8 +476,33 @@ impl Health {
                     } else if let Some((a, _)) = title.split_once(" - ") {
                         a.trim().to_string()
                     } else {
-                        album.clone()
+                        String::new()
                     };
+                }
+                // AI fallback when rule-based regex could not identify composer or work
+                if comp.is_empty() || work.is_empty() {
+                    let resp = self.ai.complete(&json!({
+                        "messages": [
+                            {"role": "system", "content": "你是古典音乐编目专家。请从曲名、艺人、专辑和路径中提取规范的作曲家(composer)与作品名(work)。仅返回合法 JSON：{\"composer\":\"...\",\"work\":\"...\"}"},
+                            {"role": "user", "content": format!("曲名={title} | 艺人={artist} | 专辑={album} | 路径={rel}")},
+                        ],
+                        "max_tokens": 160,
+                        "temperature": 0.1,
+                    }));
+                    if let Ok(r) = resp {
+                        let text = util::or(util::s(&r, "content"), &util::s(&r, "reply"));
+                        if let Some(parsed) = crate::engine::mood::extract_json_object(&text) {
+                            if comp.is_empty() {
+                                comp = util::clip(&util::st(&parsed, "composer"), 64);
+                            }
+                            if work.is_empty() {
+                                work = util::clip(&util::st(&parsed, "work"), 120);
+                            }
+                        }
+                    }
+                }
+                if work.is_empty() && !album.is_empty() {
+                    work = album.clone();
                 }
                 let comp_changed = !comp.is_empty() && meta.get("composer").and_then(Value::as_str) != Some(comp.as_str());
                 let work_changed = !work.is_empty() && meta.get("work").and_then(Value::as_str) != Some(work.as_str());
@@ -507,10 +546,20 @@ impl Health {
         if pending.is_empty() {
             return;
         }
+        let orig_map = self.store.zh_original_fields_map();
         let mut order: Vec<(String, String)> = Vec::new();
         let mut groups: HashMap<(String, String), Vec<(i64, Value, bool, bool)>> = HashMap::new();
         for item in pending {
-            let k = (util::or(util::s(&item.1, "albumArtist"), &util::s(&item.1, "artist")).trim().to_string(), util::st(&item.1, "album"));
+            let disp_art = util::or(util::s(&item.1, "albumArtist"), &util::s(&item.1, "artist")).trim().to_string();
+            let disp_alb = util::st(&item.1, "album");
+            let (eff_art, eff_alb) = match orig_map.get(&item.0) {
+                Some((_, oa, oaa, oalb)) => (
+                    if !oaa.is_empty() { oaa.clone() } else if !oa.is_empty() { oa.clone() } else { disp_art },
+                    if !oalb.is_empty() { oalb.clone() } else { disp_alb },
+                ),
+                None => (disp_art, disp_alb),
+            };
+            let k = (eff_art, eff_alb);
             if !groups.contains_key(&k) {
                 order.push(k.clone());
             }

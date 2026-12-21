@@ -42,6 +42,9 @@ struct Args {
     /// Audio read-ahead cache size limit in bytes.
     #[arg(long, default_value_t = 2_684_354_560, env = "WEB_PLAYER_CACHE_BYTES")]
     cache_bytes: u64,
+    /// One-shot admin CLI: scan the given storage source ID synchronously and exit.
+    #[arg(long)]
+    scan_source: Option<String>,
 }
 
 fn load_config(path: Option<&Path>) -> anyhow::Result<Value> {
@@ -94,7 +97,34 @@ fn bootstrap_default_sources(eng: &Arc<Engine>, seed_json: &Path) {
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
-    let args = Args::parse();
+    let mut args = Args::parse();
+    let root = args.data_dir.clone();
+    let pointer = root.join(".lr-current");
+    let candidate = std::env::var("LR_RESTORE_CANDIDATE").ok();
+    let active = match std::fs::read_to_string(&pointer) {
+        Ok(s) => {
+            let trimmed = s.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(id) = candidate.as_ref().or(active.as_ref()) {
+        anyhow::ensure!(id.len()==32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "invalid restore ID");
+        args.data_dir = root.join(format!(".lr-version-{id}"));
+        anyhow::ensure!(args.data_dir.join("web_player.sqlite3").is_file(), "missing restored library");
+        args.config = Some(args.data_dir.join("config.json"));
+    }
+    let restore_root = (cfg!(unix) && std::env::var("LR_ALLOW_RESTORE").as_deref()==Ok("1")).then_some(root.clone());
+    if candidate.is_none() {
+        cleanup_stale_restore_dirs(&root, active.as_deref());
+    }
+    if let Some(sid) = args.scan_source.as_deref() {
+        let store = listening_room_server::sources::store::Store::open(&args.data_dir)?;
+        let res = store.scan_source_sync(sid).map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        println!("{}", serde_json::to_string(&res)?);
+        return Ok(());
+    }
     let cfg = load_config(args.config.as_deref())?;
     if !util::s(&cfg, "netease_api_url").is_empty() {
         println!("[listening-room] netease_api_url is ignored: NetEase now runs in-process (the Node sidecar can be stopped).");
@@ -112,17 +142,87 @@ fn main() -> anyhow::Result<()> {
     bootstrap_default_sources(&eng, &args.seed_json);
     let null = Value::Null;
     let state = Arc::new(AppState {
+        restore_root,
+        backup_config: cfg.clone(),
         tidal: TidalBroker::new(cfg.get("tidal_device").unwrap_or(&null), cfg.get("tidal_hires").unwrap_or(&null), cfg.get("tidal_browser").unwrap_or(&null), &origin)?,
         eng,
         metrics: Default::default(),
     });
+    let shutdown_eng = state.eng.clone();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().max_blocking_threads(1024).build()?;
     rt.block_on(async move {
         let app = axum::Router::new().fallback(handle).with_state(state);
         let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
         let listener = tokio::net::TcpListener::bind(addr).await?;
+        if let Some(id) = candidate {
+            let mut temp = tempfile::NamedTempFile::new_in(&root)?;
+            std::io::Write::write_all(&mut temp, id.as_bytes())?;
+            temp.as_file().sync_all()?;
+            temp.persist(&pointer)?;
+        }
         println!("[listening-room] Serving lossless web player on http://{addr}");
-        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+        println!("[listening-room] Shutting down cleanly, checkpointing SQLite WALs...");
+        let _ = tokio::task::spawn_blocking(move || shutdown_eng.checkpoint_all_wals()).await;
         Ok::<_, anyhow::Error>(())
     })
+}
+
+fn cleanup_stale_restore_dirs(root: &Path, active_id: Option<&str>) {
+    let Ok(rd) = std::fs::read_dir(root) else { return };
+    let now = std::time::SystemTime::now();
+    let mut old_versions: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let path = entry.path();
+        if name.starts_with(".lr-upload-") {
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|age| age.as_secs() >= 7200)
+                .unwrap_or(false);
+            if stale {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        } else if let Some(vid) = name.strip_prefix(".lr-version-") {
+            if active_id == Some(vid) {
+                continue;
+            }
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                old_versions.push((mtime, path));
+            }
+        }
+    }
+    // Keep the most recent previous restore version as rollback safety, prune older ones.
+    if old_versions.len() > 1 {
+        old_versions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in old_versions.into_iter().skip(1) {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

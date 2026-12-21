@@ -11,7 +11,7 @@
 
 use crate::ai::Ai;
 use crate::services::AdminLog;
-use crate::sources::Store;
+use crate::sources::{canonical_artists_for_credit, CanonicalArtist, Store};
 use crate::text::rx;
 use crate::util::{self, ApiResult};
 use parking_lot::Mutex;
@@ -40,7 +40,8 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS zh_name_jobs (
     id TEXT PRIMARY KEY, status TEXT NOT NULL, phase TEXT NOT NULL DEFAULT '', actor TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER NOT NULL DEFAULT 0,
-    stats_json TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '');
+    stats_json TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '',
+    scope_artist_id TEXT NOT NULL DEFAULT '', scope_artist_name TEXT NOT NULL DEFAULT '', scope_fields TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS zh_name_job_tracks (
     job_id TEXT NOT NULL, track_id INTEGER NOT NULL, outcome TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (job_id, track_id));
@@ -48,11 +49,39 @@ CREATE TABLE IF NOT EXISTS zh_name_dict (
     kind TEXT NOT NULL, original TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'ai',
     job_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY (kind, original));
+CREATE TABLE IF NOT EXISTS zh_name_artist_dict (
+    artist_id TEXT NOT NULL, kind TEXT NOT NULL, original TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'mcp',
+    job_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY (artist_id, kind, original));
+CREATE INDEX IF NOT EXISTS idx_zh_name_artist_dict_artist ON zh_name_artist_dict(artist_id, status);
 CREATE TABLE IF NOT EXISTS zh_name_changes (
     track_id INTEGER NOT NULL, field TEXT NOT NULL, original TEXT NOT NULL, value TEXT NOT NULL, job_id TEXT NOT NULL,
-    applied_at INTEGER NOT NULL, rolled_back_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (track_id, field));
+    applied_at INTEGER NOT NULL, rolled_back_at INTEGER NOT NULL DEFAULT 0, overlay_only INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (track_id, field));
 CREATE INDEX IF NOT EXISTS idx_zh_name_changes_job ON zh_name_changes(job_id);
+CREATE INDEX IF NOT EXISTS idx_zh_name_changes_track ON zh_name_changes(track_id, rolled_back_at);
 ";
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, decl: &str) {
+    let has = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .and_then(|mut st| {
+            st.query_map([], |r| r.get::<_, String>(1))
+                .map(|it| it.flatten().any(|c| c == col))
+        })
+        .unwrap_or(false);
+    if !has {
+        let _ = conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), []);
+    }
+}
+
+fn ensure_schema(conn: &Connection) {
+    let _ = conn.execute_batch(SCHEMA);
+    ensure_column(conn, "zh_name_jobs", "scope_artist_id", "TEXT NOT NULL DEFAULT ''");
+    ensure_column(conn, "zh_name_jobs", "scope_artist_name", "TEXT NOT NULL DEFAULT ''");
+    ensure_column(conn, "zh_name_jobs", "scope_fields", "TEXT NOT NULL DEFAULT ''");
+    ensure_column(conn, "zh_name_changes", "overlay_only", "INTEGER NOT NULL DEFAULT 0");
+}
 
 // ─── Classification ─────────────────────────────────────────────────────────────────────────
 
@@ -251,6 +280,17 @@ fn load_dict(conn: &Connection) -> Dict {
         .unwrap_or_default()
 }
 
+fn load_artist_dict(conn: &Connection, artist_id: &str) -> Dict {
+    conn.prepare("SELECT kind, original, value, status, reason, attempts FROM zh_name_artist_dict WHERE artist_id = ?")
+        .and_then(|mut st| {
+            st.query_map([artist_id], |r| {
+                Ok(((r.get(0)?, r.get(1)?), Entry { value: r.get(2)?, status: r.get(3)?, reason: r.get(4)?, attempts: r.get(5)? }))
+            })
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default()
+}
+
 fn save_entry(conn: &Connection, kind: &str, original: &str, e: &Entry, source: &str, job: &str) {
     let _ = conn.execute(
         "INSERT INTO zh_name_dict (kind, original, value, status, reason, attempts, source, job_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -258,6 +298,26 @@ fn save_entry(conn: &Connection, kind: &str, original: &str, e: &Entry, source: 
          attempts=excluded.attempts, source=excluded.source, job_id=excluded.job_id, updated_at=excluded.updated_at",
         params![kind, original, e.value, e.status, e.reason, e.attempts, source, job, util::now_secs()],
     );
+}
+
+fn save_artist_entry(conn: &Connection, artist_id: &str, kind: &str, original: &str, e: &Entry, source: &str, job: &str) {
+    let _ = conn.execute(
+        "INSERT INTO zh_name_artist_dict (artist_id, kind, original, value, status, reason, attempts, source, job_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(artist_id, kind, original) DO UPDATE SET value=excluded.value, status=excluded.status, reason=excluded.reason,
+         attempts=excluded.attempts, source=excluded.source, job_id=excluded.job_id, updated_at=excluded.updated_at",
+        params![artist_id, kind, original, e.value, e.status, e.reason, e.attempts, source, job, util::now_secs()],
+    );
+}
+
+fn active_title_overrides(conn: &Connection) -> HashMap<i64, (String, String, bool)> {
+    conn.prepare("SELECT track_id, original, value, overlay_only FROM zh_name_changes WHERE rolled_back_at = 0 AND field = 'title'")
+        .and_then(|mut st| {
+            st.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3).unwrap_or(0) != 0)))
+            })
+            .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a name still has to go to the AI in this job.
@@ -293,8 +353,12 @@ impl Plan {
 }
 
 pub fn plan_track(meta: &Map<String, Value>, dict: &Dict) -> Plan {
+    plan_track_fields(meta, dict, &FIELDS)
+}
+
+pub fn plan_track_fields(meta: &Map<String, Value>, dict: &Dict, fields: &[&str]) -> Plan {
     let mut plan = Plan::default();
-    for f in FIELDS {
+    for &f in fields {
         let v = meta.get(f).map(util::py_str).unwrap_or_default();
         let v = v.trim();
         let class = classify(v);
@@ -317,6 +381,15 @@ pub fn plan_track(meta: &Map<String, Value>, dict: &Dict) -> Plan {
 }
 
 // ─── Prompt ─────────────────────────────────────────────────────────────────────────────────
+
+const ARTIST_TITLE_PROMPT: &str = "你是资深音乐资料编目编辑，正在为指定艺人的曲目定简体中文显示曲名（仅处理曲名 title，不翻译专辑名或艺人名）。\n\
+规则：\n\
+1. 已经是中文的曲名无需处理；仅翻译本次领取到的外文或中英混排曲名。\n\
+2. 中文拼音转写曲名必须按该艺人的正式中文曲名还原（例如 Wei Yi→唯一、Ai De Jiu Shi Ni→爱的就是你）；无法可靠确认正式中文曲名时必须写 sure=false 进入待复核，严禁猜译。\n\
+3. 保留现场版、伴奏版、重制版、专辑版、抒情版、浪漫版、不插电版、混音版、小样、豪华版、附赠曲等版本信息（如 Live→现场版，Remastered→重制版，Instrumental→伴奏版，Acoustic→不插电版，Album Version→专辑版），不得把不同版本合并成同一曲名。\n\
+4. 阿拉伯数字、作品编号与混排原文里的已有汉字必须原样保留。\n\
+5. 正式发行曲名本来就是英文或字母缩写且无通行中文名时，可原样返回原文表示保留。\n\
+6. 同一艺人下完全相同的曲名可共用译名；不同曲名变体须分别提交。";
 
 const SYSTEM_PROMPT: &str = "你是资深音乐资料编目编辑，负责把曲库里的曲名、艺人名、专辑名定为简体中文显示名称。\n\
 规则：\n\
@@ -432,7 +505,7 @@ impl ZhNames {
     pub fn with_translator(store: Arc<Store>, logs: Arc<AdminLog>, ai: Option<Arc<Ai>>, translate: Translate, pace: Duration) -> Arc<Self> {
         {
             let db = store.db();
-            let _ = db.execute_batch(SCHEMA);
+            ensure_schema(&db);
             // A job cut off by a restart continues only when an admin resumes it.
             let _ = db.execute(
                 "UPDATE zh_name_jobs SET status = 'paused', error = '服务重启中断，可继续执行', updated_at = ? WHERE status = 'running'",
@@ -440,6 +513,28 @@ impl ZhNames {
             );
         }
         Arc::new(Self { store, logs, ai, translate, pace, running: AtomicBool::new(false), stop: AtomicBool::new(false), live: Mutex::new(json!({})) })
+    }
+
+    fn arg_artist_id(body: &Value) -> String {
+        let a = util::st(body, "artistId");
+        if !a.is_empty() { a } else { util::st(body, "artist_id") }
+    }
+
+    fn arg_job_id(body: &Value) -> String {
+        let j = util::st(body, "jobId");
+        if !j.is_empty() { j } else { util::st(body, "job_id") }
+    }
+
+    fn scope_json(artist: &CanonicalArtist) -> Value {
+        json!({
+            "type": "artist",
+            "artistId": artist.id,
+            "artistName": artist.name,
+            "artistGroupId": artist.group_id,
+            "aliases": artist.aliases,
+            "fields": ["title"],
+            "overlayOnly": true,
+        })
     }
 
     fn rows(&self) -> Vec<(i64, Map<String, Value>)> {
@@ -450,6 +545,180 @@ impl ZhNames {
                     .map(|it| it.flatten().map(|(id, mj)| (id, util::parse_json_or(&mj, json!({})).as_object().cloned().unwrap_or_default())).collect())
             })
             .unwrap_or_default()
+    }
+
+    /// Tracks in enabled sources whose `artist` credit explicitly includes `canonical_artist_id`
+    /// after applying `artist_merges` (never matches title, album, or albumArtist).
+    fn rows_for_artist(&self, canonical_artist_id: &str) -> Vec<(i64, Map<String, Value>)> {
+        let merges = self.store.artist_merge_map();
+        let db = self.store.read_db();
+        db.prepare(
+            "SELECT st.id, st.meta_json FROM source_tracks st
+             JOIN sources s ON s.id = st.source_id
+             WHERE s.enabled = 1
+             ORDER BY st.id",
+        )
+        .and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map(|it| {
+                    it.flatten()
+                        .filter_map(|(id, mj)| {
+                            let meta = util::parse_json_or(&mj, json!({})).as_object().cloned().unwrap_or_default();
+                            let raw_artist = meta.get("artist").map(util::py_str).unwrap_or_default();
+                            let hits = canonical_artists_for_credit(&raw_artist, &merges)
+                                .iter()
+                                .any(|(k, _)| k == canonical_artist_id);
+                            hits.then_some((id, meta))
+                        })
+                        .collect()
+                })
+        })
+        .unwrap_or_default()
+    }
+
+    fn job_scope(&self, id: &str) -> Option<(String, String, String, String)> {
+        let db = self.store.read_db();
+        db.query_row(
+            "SELECT scope_artist_id, scope_artist_name, scope_fields, status FROM zh_name_jobs WHERE id = ?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    fn latest_job_id_for_artist(&self, artist_id: &str, statuses: Option<&[&str]>) -> Option<String> {
+        let db = self.store.read_db();
+        match statuses {
+            Some(list) if !list.is_empty() => {
+                let placeholders: Vec<&str> = list.iter().map(|_| "?").collect();
+                let sql = format!(
+                    "SELECT id FROM zh_name_jobs WHERE scope_artist_id = ? AND status IN ({}) ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    placeholders.join(",")
+                );
+                let mut vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + list.len());
+                vals.push(&artist_id);
+                for s in list {
+                    vals.push(s);
+                }
+                db.query_row(&sql, vals.as_slice(), |r| r.get(0)).optional().ok().flatten()
+            }
+            _ => db
+                .query_row(
+                    "SELECT id FROM zh_name_jobs WHERE scope_artist_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    [artist_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten(),
+        }
+    }
+
+    fn scoped_translated_track_count(&self, canonical_artist_id: &str) -> usize {
+        let rows = self.rows_for_artist(canonical_artist_id);
+        let overrides = {
+            let db = self.store.read_db();
+            active_title_overrides(&db)
+        };
+        rows.iter()
+            .filter(|(id, meta)| {
+                let title = meta.get("title").map(util::py_str).unwrap_or_default().trim().to_string();
+                overrides.get(id).is_some_and(|(orig, val, overlay_only)| {
+                    if *overlay_only { title == orig.trim() } else { title == val.trim() }
+                })
+            })
+            .count()
+    }
+
+    fn collect_pending_artist_titles(rows: &[(i64, Map<String, Value>)], dict: &Dict, artist: &CanonicalArtist) -> Vec<Item> {
+        let mut order: Vec<String> = Vec::new();
+        let mut meta_by_title: HashMap<String, (Class, usize, Vec<String>)> = HashMap::new();
+        for (_, meta) in rows {
+            let v = meta.get("title").map(util::py_str).unwrap_or_default().trim().to_string();
+            let class = classify(&v);
+            if !matches!(class, Class::Foreign | Class::Mixed) {
+                continue;
+            }
+            let key = ("title".to_string(), v.clone());
+            if !pending(dict.get(&key)) {
+                continue;
+            }
+            let album = meta.get("album").map(util::py_str).unwrap_or_default().trim().to_string();
+            let entry = meta_by_title.entry(v.clone()).or_insert_with(|| {
+                order.push(v.clone());
+                (class, 0, Vec::new())
+            });
+            entry.1 += 1;
+            if !album.is_empty() && !entry.2.iter().any(|a| a == &album) && entry.2.len() < 3 {
+                entry.2.push(album);
+            }
+        }
+        order.sort();
+        order
+            .into_iter()
+            .filter_map(|text| {
+                let (class, count, albums) = meta_by_title.remove(&text)?;
+                let mut context = Map::new();
+                context.insert("artist".into(), json!(artist.name));
+                context.insert("artistId".into(), json!(artist.id));
+                context.insert("trackCount".into(), json!(count));
+                if let Some(first) = albums.first() {
+                    context.insert("album".into(), json!(first));
+                }
+                if !albums.is_empty() {
+                    context.insert("albums".into(), json!(albums));
+                }
+                Some(Item { kind: "title".into(), text, class, context })
+            })
+            .collect()
+    }
+
+    /// Resolve an optional `(artist_id, job_id)` scope pair.
+    /// Returns `Ok(None)` when neither is provided (or `job_id` refers to a full-library job with no `artist_id`).
+    /// Rejects any mismatch between `job_id`'s locked artist and `artist_id`.
+    fn resolve_artist_scope(&self, body: &Value, require_artist_if_job_given: bool) -> ApiResult<Option<(CanonicalArtist, Option<String>)>> {
+        let raw_aid = Self::arg_artist_id(body);
+        let raw_jid = Self::arg_job_id(body);
+        if raw_aid.is_empty() && raw_jid.is_empty() {
+            return Ok(None);
+        }
+        if !raw_jid.is_empty() {
+            let Some((scope_aid, scope_aname, _, _)) = self.job_scope(&raw_jid) else {
+                return util::fail(404, format!("找不到任务：{raw_jid}"));
+            };
+            if scope_aid.is_empty() {
+                if !raw_aid.is_empty() {
+                    return util::fail(400, format!("任务 {raw_jid} 为全库任务，不能与 artist_id 混用"));
+                }
+                if require_artist_if_job_given {
+                    return util::fail(400, format!("任务 {raw_jid} 不是艺人范围任务"));
+                }
+                return Ok(None);
+            }
+            let artist = match self.store.resolve_canonical_artist(&scope_aid) {
+                Ok(a) => a,
+                Err(_) => CanonicalArtist {
+                    group_id: format!("{scope_aid}\0"),
+                    id: scope_aid.clone(),
+                    name: if scope_aname.is_empty() { scope_aid.clone() } else { scope_aname },
+                    aliases: vec![],
+                },
+            };
+            if !raw_aid.is_empty() {
+                let req = self.store.resolve_canonical_artist(&raw_aid)?;
+                if req.id != artist.id {
+                    return util::fail(
+                        400,
+                        format!("任务 {raw_jid} 已锁定艺人「{}」（{}），与请求的「{}」（{}）不一致", artist.name, artist.id, req.name, req.id),
+                    );
+                }
+            }
+            return Ok(Some((artist, Some(raw_jid))));
+        }
+        let artist = self.store.resolve_canonical_artist(&raw_aid)?;
+        Ok(Some((artist, None)))
     }
 
     fn service(&self) -> Value {
@@ -560,6 +829,11 @@ impl ZhNames {
     // ── Preview ──
 
     pub fn preview(&self, body: &Value) -> ApiResult<Value> {
+        let raw_aid = Self::arg_artist_id(body);
+        if !raw_aid.is_empty() {
+            let artist = self.store.resolve_canonical_artist(&raw_aid)?;
+            return self.preview_artist(&artist, body);
+        }
         let rows = self.rows();
         let dict = { let db = self.store.read_db(); load_dict(&db) };
         let mut field_counts: Map<String, Value> = Map::new();
@@ -674,20 +948,183 @@ impl ZhNames {
         }))
     }
 
+    fn preview_artist(&self, artist: &CanonicalArtist, body: &Value) -> ApiResult<Value> {
+        let rows = self.rows_for_artist(&artist.id);
+        let (dict, overrides) = {
+            let db = self.store.read_db();
+            (load_artist_dict(&db, &artist.id), active_title_overrides(&db))
+        };
+        let mut title_counts: Map<String, Value> = Map::new();
+        for c in [Class::Empty, Class::NoLetters, Class::Chinese, Class::Foreign, Class::Mixed, Class::Garbled] {
+            title_counts.insert(c.label().into(), json!(0));
+        }
+        let mut already_chinese = 0usize;
+        let mut non_letter_tracks = 0usize;
+        let mut tracks_needing = 0usize;
+        let mut tracks_pending_apply = 0usize;
+        let mut tracks_with_override = 0usize;
+        let mut garbled_tracks = 0usize;
+        let mut distinct_all: HashSet<String> = HashSet::new();
+        let mut distinct_chinese: HashSet<String> = HashSet::new();
+        let mut distinct_needing: HashSet<String> = HashSet::new();
+        let mut samples: HashMap<&'static str, Vec<Value>> = HashMap::new();
+
+        for (id, meta) in &rows {
+            let v = meta.get("title").map(util::py_str).unwrap_or_default().trim().to_string();
+            let c = classify(&v);
+            if let Some(n) = title_counts.get_mut(c.label()) {
+                *n = json!(n.as_i64().unwrap_or(0) + 1);
+            }
+            if !v.is_empty() {
+                distinct_all.insert(v.clone());
+            }
+            let active_ov = overrides.get(id).and_then(|(orig, val, overlay_only)| {
+                let matched = if *overlay_only { v == orig.trim() } else { v == val.trim() };
+                matched.then(|| val.clone())
+            });
+            if active_ov.is_some() {
+                tracks_with_override += 1;
+            }
+            match c {
+                Class::Chinese => {
+                    already_chinese += 1;
+                    distinct_chinese.insert(v.clone());
+                }
+                Class::Empty | Class::NoLetters => {
+                    non_letter_tracks += 1;
+                }
+                Class::Foreign | Class::Mixed | Class::Garbled => {
+                    tracks_needing += 1;
+                    if active_ov.is_none() {
+                        tracks_pending_apply += 1;
+                    }
+                    distinct_needing.insert(v.clone());
+                    if c == Class::Garbled {
+                        garbled_tracks += 1;
+                    }
+                }
+            }
+            let mut cats: Vec<&'static str> = Vec::new();
+            if c == Class::Chinese {
+                cats.push("chinese");
+            }
+            if c == Class::Foreign {
+                cats.push("foreign");
+            }
+            if c == Class::Mixed {
+                cats.push("mixed");
+            }
+            if c.needs_work() && VERSION_HINT.is_match(&v) {
+                cats.push("version");
+            }
+            if c == Class::Garbled {
+                cats.push("garbled");
+            }
+            let artist_raw = meta.get("artist").map(util::py_str).unwrap_or_default();
+            let album_raw = meta.get("album").map(util::py_str).unwrap_or_default();
+            for cat in cats {
+                let list = samples.entry(cat).or_default();
+                if list.len() < 5 {
+                    let decided = dict.get(&("title".to_string(), v.clone()));
+                    list.push(json!({
+                        "id": id,
+                        "title": v,
+                        "artist": artist_raw,
+                        "album": album_raw,
+                        "class": c.label(),
+                        "decided": decided.map(|e| json!({"value": e.value, "status": e.status, "reason": e.reason})).unwrap_or(Value::Null),
+                        "activeOverride": active_ov,
+                    }));
+                }
+            }
+        }
+
+        let pending_items = Self::collect_pending_artist_titles(&rows, &dict, artist);
+        let mut proposals: Vec<Value> = Vec::new();
+        if util::b(body, "translate") {
+            let wanted: HashSet<String> = samples.values().flatten().map(|s| util::s(s, "title")).collect();
+            let items: Vec<Item> = pending_items.iter().filter(|i| wanted.contains(&i.text)).take(60).cloned().collect();
+            for chunk in items.chunks(BATCH) {
+                match self.translate_batch(chunk, &dict) {
+                    Ok(entries) => {
+                        for (it, e) in chunk.iter().zip(entries) {
+                            proposals.push(json!({"kind": it.kind, "original": it.text, "value": e.value, "status": e.status, "reason": e.reason}));
+                        }
+                    }
+                    Err(e) => return util::fail(502, format!("样例翻译失败：{e}")),
+                }
+            }
+        }
+        let job = self.latest_job_id_for_artist(&artist.id, None).and_then(|id| self.job_row(&id)).unwrap_or(Value::Null);
+        let mut fields = Map::new();
+        fields.insert("title".into(), Value::Object(title_counts));
+        Ok(json!({
+            "ok": true,
+            "artistId": artist.id,
+            "artistName": artist.name,
+            "artistGroupId": artist.group_id,
+            "aliases": artist.aliases,
+            "scope": Self::scope_json(artist),
+            "totalTracks": rows.len(),
+            "alreadyChineseTracks": already_chinese,
+            "nonLetterTracks": non_letter_tracks,
+            "tracksNeedingTranslation": tracks_needing,
+            "tracksPendingApply": tracks_pending_apply,
+            "tracksWithActiveOverride": tracks_with_override,
+            "tracksNeedingWork": tracks_needing,
+            "tracksWithGarbled": garbled_tracks,
+            "distinctTitles": distinct_all.len(),
+            "distinctChineseTitles": distinct_chinese.len(),
+            "distinctNeedingTranslationTitles": distinct_needing.len(),
+            "fields": fields,
+            "pendingNames": {"artist": 0, "album": 0, "title": pending_items.len()},
+            "pendingNamesTotal": pending_items.len(),
+            "dictionarySize": dict.len(),
+            "samples": samples,
+            "proposals": proposals,
+            "job": job,
+        }))
+    }
+
     // ── Job control ──
 
     fn job_row(&self, id: &str) -> Option<Value> {
         let db = self.store.read_db();
         db.query_row(
-            "SELECT id, status, phase, actor, created_at, updated_at, finished_at, stats_json, error FROM zh_name_jobs WHERE id = ?",
+            "SELECT id, status, phase, actor, created_at, updated_at, finished_at, stats_json, error, scope_artist_id, scope_artist_name, scope_fields FROM zh_name_jobs WHERE id = ?",
             [id],
             |r| {
-                Ok(json!({
+                let scope_aid: String = r.get(9)?;
+                let scope_aname: String = r.get(10)?;
+                let scope_fields_raw: String = r.get(11)?;
+                let scope = if scope_aid.is_empty() {
+                    json!({"type": "library", "fields": FIELDS, "overlayOnly": false})
+                } else {
+                    let fields: Vec<String> = if scope_fields_raw.trim().is_empty() {
+                        vec!["title".into()]
+                    } else {
+                        scope_fields_raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+                    };
+                    json!({
+                        "type": "artist",
+                        "artistId": scope_aid,
+                        "artistName": if scope_aname.is_empty() { scope_aid.clone() } else { scope_aname.clone() },
+                        "fields": fields,
+                        "overlayOnly": true,
+                    })
+                };
+                let mut obj = json!({
                     "id": r.get::<_, String>(0)?, "status": r.get::<_, String>(1)?, "phase": r.get::<_, String>(2)?,
                     "actor": r.get::<_, String>(3)?, "createdAt": r.get::<_, i64>(4)?, "updatedAt": r.get::<_, i64>(5)?,
                     "finishedAt": r.get::<_, i64>(6)?, "stats": util::parse_json_or(&r.get::<_, String>(7)?, json!({})),
                     "error": r.get::<_, String>(8)?,
-                }))
+                    "scope": scope,
+                });
+                if !scope_aid.is_empty() {
+                    obj["artistId"] = json!(scope_aid);
+                    obj["artistName"] = json!(if scope_aname.is_empty() { scope_aid } else { scope_aname });
+                }
+                Ok(obj)
             },
         )
         .optional()
@@ -700,8 +1137,29 @@ impl ZhNames {
         db.query_row("SELECT id FROM zh_name_jobs ORDER BY created_at DESC, rowid DESC LIMIT 1", [], |r| r.get(0)).optional().ok().flatten()
     }
 
+    fn latest_library_job_id(&self) -> Option<String> {
+        let db = self.store.read_db();
+        db.query_row(
+            "SELECT id FROM zh_name_jobs WHERE scope_artist_id = '' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     pub fn status(&self, body: &Value) -> Value {
-        let id = util::or(util::s(body, "jobId"), &self.latest_job_id().unwrap_or_default());
+        self.status_checked(body).unwrap_or_else(|e| json!({"ok": false, "error": e.message}))
+    }
+
+    pub fn status_checked(&self, body: &Value) -> ApiResult<Value> {
+        let scope = self.resolve_artist_scope(body, false)?;
+        let id = match &scope {
+            Some((_, Some(jid))) => jid.clone(),
+            Some((artist, None)) => self.latest_job_id_for_artist(&artist.id, None).unwrap_or_default(),
+            None => util::or(Self::arg_job_id(body), &self.latest_job_id().unwrap_or_default()),
+        };
         let mut job = if id.is_empty() { Value::Null } else { self.job_row(&id).unwrap_or(Value::Null) };
         if let Some(o) = job.as_object_mut() {
             if util::s(&self.live.lock(), "id") == id {
@@ -710,13 +1168,20 @@ impl ZhNames {
                 }
             }
         }
-        json!({
+        let mut out = json!({
             "ok": true,
             "running": self.running.load(Ordering::SeqCst),
             "job": job,
             "displayMode": self.store.zh_display_mode(),
             "translatedTracks": self.store.zh_translated_track_count(),
-        })
+        });
+        if let Some((artist, _)) = scope {
+            out["artistId"] = json!(artist.id);
+            out["artistName"] = json!(artist.name);
+            out["scope"] = Self::scope_json(&artist);
+            out["scopedTranslatedTracks"] = json!(self.scoped_translated_track_count(&artist.id));
+        }
+        Ok(out)
     }
 
     pub fn jobs(&self) -> Value {
@@ -747,50 +1212,161 @@ impl ZhNames {
         }
         // external: the names come from an outside translator (claim/submit); the job only writes them back.
         let external = util::b(body, "external");
+        let scope = self.resolve_artist_scope(body, false)?;
         if !external && !self.service()["configured"].as_bool().unwrap_or(false) {
             return util::fail(503, "AI 大模型尚未配置，无法启动名称中文化任务");
         }
+        // Validate explicit job_id state before taking the running lock.
+        if let Some((_, Some(jid))) = &scope {
+            if let Some((_, _, _, st)) = self.job_scope(jid) {
+                if st == "completed" || st == "cancelled" {
+                    return util::fail(409, format!("任务 {jid} 状态为 {st}，请不传 job_id 或传 fresh=true 启动新的写回任务"));
+                }
+            }
+        }
         if self.running.swap(true, Ordering::SeqCst) {
-            return Ok(json!({"ok": true, "alreadyRunning": true, "job": self.status(&json!({}))["job"]}));
+            let cur = match &scope {
+                Some((artist, _)) => self.status(&json!({"artistId": artist.id}))["job"].clone(),
+                None => self.status(&json!({}))["job"].clone(),
+            };
+            return Ok(json!({"ok": true, "alreadyRunning": true, "job": cur}));
         }
         self.stop.store(false, Ordering::SeqCst);
-        let resume = self.latest_job_id().and_then(|id| self.job_row(&id)).filter(|j| {
-            util::s(j, "status") == "paused" && !util::b(body, "fresh") && (util::s(&j["stats"], "mode") == "external") == external
-        });
-        let id = match &resume {
-            Some(j) => util::s(j, "id"),
-            None => {
-                let id = format!("zh-{}-{}", util::now_secs(), util::token_hex(3));
-                let rows = self.rows();
-                let mut db = self.store.db();
-                let tx = db.transaction()?;
-                // Names that failed in an earlier job get fresh attempts.
-                tx.execute("UPDATE zh_name_dict SET attempts = 0 WHERE status = 'failed'", [])?;
-                tx.execute(
-                    "UPDATE zh_name_jobs SET status = 'cancelled', error = '已被新任务取代', finished_at = ? WHERE status = 'paused'",
-                    [util::now_secs()],
-                )?;
-                let now = util::now_secs();
-                tx.execute(
-                    "INSERT INTO zh_name_jobs (id, status, phase, actor, created_at, updated_at, stats_json) VALUES (?, 'running', 'snapshot', ?, ?, ?, ?)",
-                    params![id, actor, now, now, json!({"mode": if external { "external" } else { "ai" }}).to_string()],
-                )?;
-                {
-                    let mut ins = tx.prepare("INSERT OR IGNORE INTO zh_name_job_tracks (job_id, track_id) VALUES (?, ?)")?;
-                    for (tid, meta) in &rows {
-                        if FIELDS.iter().any(|f| classify(&meta.get(*f).map(util::py_str).unwrap_or_default()).needs_work()) {
-                            ins.execute(params![id, tid])?;
+
+        let fresh = util::b(body, "fresh");
+        let (id, resumed) = match &scope {
+            Some((artist, explicit_jid)) => {
+                let adopt_id = if let Some(jid) = explicit_jid {
+                    Some(jid.clone())
+                } else if !fresh {
+                    self.latest_job_id_for_artist(&artist.id, Some(&["claiming", "paused"]))
+                        .filter(|id| {
+                            self.job_row(id)
+                                .map(|j| (util::s(&j["stats"], "mode") == "external") == external)
+                                .unwrap_or(false)
+                        })
+                } else {
+                    None
+                };
+                match adopt_id {
+                    Some(jid) => {
+                        let now = util::now_secs();
+                        let db = self.store.db();
+                        let _ = db.execute(
+                            "UPDATE zh_name_artist_dict SET attempts = 0 WHERE artist_id = ? AND status = 'failed'",
+                            [&artist.id],
+                        );
+                        let _ = db.execute(
+                            "UPDATE zh_name_jobs SET status = 'running', phase = 'apply', error = '', updated_at = ? WHERE id = ?",
+                            params![now, jid],
+                        );
+                        (jid, true)
+                    }
+                    None => {
+                        let id = format!("zh-artist-{}-{}", util::now_secs(), util::token_hex(3));
+                        let rows = self.rows_for_artist(&artist.id);
+                        let res: ApiResult<()> = (|| {
+                            let mut db = self.store.db();
+                            let tx = db.transaction()?;
+                            tx.execute(
+                                "UPDATE zh_name_artist_dict SET attempts = 0 WHERE artist_id = ? AND status = 'failed'",
+                                [&artist.id],
+                            )?;
+                            tx.execute(
+                                "UPDATE zh_name_jobs SET status = 'cancelled', error = '已被新任务取代', finished_at = ? WHERE scope_artist_id = ? AND status IN ('paused', 'claiming')",
+                                params![util::now_secs(), artist.id],
+                            )?;
+                            let now = util::now_secs();
+                            let stats_init = json!({
+                                "mode": if external { "external" } else { "ai" },
+                                "scopeType": "artist",
+                                "artistId": artist.id,
+                                "artistName": artist.name,
+                                "fields": ["title"],
+                                "overlayOnly": true,
+                            });
+                            tx.execute(
+                                "INSERT INTO zh_name_jobs (id, status, phase, actor, created_at, updated_at, stats_json, scope_artist_id, scope_artist_name, scope_fields)
+                                 VALUES (?, 'running', 'snapshot', ?, ?, ?, ?, ?, ?, 'title')",
+                                params![id, actor, now, now, stats_init.to_string(), artist.id, artist.name],
+                            )?;
+                            {
+                                let mut ins = tx.prepare("INSERT OR IGNORE INTO zh_name_job_tracks (job_id, track_id) VALUES (?, ?)")?;
+                                for (tid, meta) in &rows {
+                                    let title = meta.get("title").map(util::py_str).unwrap_or_default();
+                                    if classify(&title).needs_work() {
+                                        ins.execute(params![id, tid])?;
+                                    }
+                                }
+                            }
+                            tx.commit()?;
+                            Ok(())
+                        })();
+                        if let Err(e) = res {
+                            self.running.store(false, Ordering::SeqCst);
+                            return Err(e);
                         }
+                        (id, false)
                     }
                 }
-                tx.commit()?;
-                id
+            }
+            None => {
+                let resume = self.latest_library_job_id().and_then(|id| self.job_row(&id)).filter(|j| {
+                    util::s(j, "status") == "paused" && !fresh && (util::s(&j["stats"], "mode") == "external") == external
+                });
+                match &resume {
+                    Some(j) => {
+                        let id = util::s(j, "id");
+                        let _ = self.store.db().execute(
+                            "UPDATE zh_name_jobs SET status = 'running', error = '', updated_at = ? WHERE id = ?",
+                            params![util::now_secs(), id],
+                        );
+                        (id, true)
+                    }
+                    None => {
+                        let id = format!("zh-{}-{}", util::now_secs(), util::token_hex(3));
+                        let rows = self.rows();
+                        let res: ApiResult<()> = (|| {
+                            let mut db = self.store.db();
+                            let tx = db.transaction()?;
+                            // Names that failed in an earlier job get fresh attempts.
+                            tx.execute("UPDATE zh_name_dict SET attempts = 0 WHERE status = 'failed'", [])?;
+                            tx.execute(
+                                "UPDATE zh_name_jobs SET status = 'cancelled', error = '已被新任务取代', finished_at = ? WHERE status = 'paused' AND scope_artist_id = ''",
+                                [util::now_secs()],
+                            )?;
+                            let now = util::now_secs();
+                            tx.execute(
+                                "INSERT INTO zh_name_jobs (id, status, phase, actor, created_at, updated_at, stats_json, scope_artist_id, scope_artist_name, scope_fields)
+                                 VALUES (?, 'running', 'snapshot', ?, ?, ?, ?, '', '', '')",
+                                params![id, actor, now, now, json!({"mode": if external { "external" } else { "ai" }}).to_string()],
+                            )?;
+                            {
+                                let mut ins = tx.prepare("INSERT OR IGNORE INTO zh_name_job_tracks (job_id, track_id) VALUES (?, ?)")?;
+                                for (tid, meta) in &rows {
+                                    if FIELDS.iter().any(|f| classify(&meta.get(*f).map(util::py_str).unwrap_or_default()).needs_work()) {
+                                        ins.execute(params![id, tid])?;
+                                    }
+                                }
+                            }
+                            tx.commit()?;
+                            Ok(())
+                        })();
+                        if let Err(e) = res {
+                            self.running.store(false, Ordering::SeqCst);
+                            return Err(e);
+                        }
+                        (id, false)
+                    }
+                }
             }
         };
-        if resume.is_some() {
-            let _ = self.store.db().execute("UPDATE zh_name_jobs SET status = 'running', error = '', updated_at = ? WHERE id = ?", params![util::now_secs(), id]);
-        }
-        self.logs.add("INFO", "library", &format!("{}名称中文化任务 {id}", if resume.is_some() { "继续" } else { "启动" }), actor);
+
+        let log_scope = match &scope {
+            Some((artist, _)) => format!("（艺人：{} / {}，仅曲名覆盖）", artist.name, artist.id),
+            None => String::new(),
+        };
+        self.logs.add("INFO", "library", &format!("{}名称中文化任务 {id}{log_scope}", if resumed { "继续" } else { "启动" }), actor);
         let me = self.clone();
         let job = id.clone();
         let actor = actor.to_string();
@@ -802,7 +1378,13 @@ impl ZhNames {
             self.running.store(false, Ordering::SeqCst);
             return util::fail(500, "无法启动后台任务");
         }
-        Ok(json!({"ok": true, "resumed": resume.is_some(), "job": self.job_row(&id)}))
+        let mut resp = json!({"ok": true, "resumed": resumed, "job": self.job_row(&id)});
+        if let Some((artist, _)) = scope {
+            resp["artistId"] = json!(artist.id);
+            resp["artistName"] = json!(artist.name);
+            resp["scope"] = Self::scope_json(&artist);
+        }
+        Ok(resp)
     }
 
     pub fn pause(&self) -> Value {
@@ -810,17 +1392,31 @@ impl ZhNames {
         json!({"ok": true, "stopping": self.running.load(Ordering::SeqCst)})
     }
 
-    /// Ends a paused job for good; its changes stay (use rollback to undo them).
+    /// Ends a paused or claiming job for good; applied changes stay (use rollback to undo them).
     pub fn cancel(&self, body: &Value) -> ApiResult<Value> {
         if self.running.load(Ordering::SeqCst) {
             return util::fail(409, "任务运行中，请先暂停");
         }
-        let id = util::or(util::s(body, "jobId"), &self.latest_job_id().unwrap_or_default());
+        let scope = self.resolve_artist_scope(body, false)?;
+        let id = match &scope {
+            Some((_, Some(jid))) => jid.clone(),
+            Some((artist, None)) => self.latest_job_id_for_artist(&artist.id, Some(&["claiming", "paused"])).unwrap_or_default(),
+            None => util::or(Self::arg_job_id(body), &self.latest_job_id().unwrap_or_default()),
+        };
+        if id.is_empty() {
+            return Ok(json!({"ok": false, "jobId": ""}));
+        }
         let n = self.store.db().execute(
-            "UPDATE zh_name_jobs SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ? AND status = 'paused'",
+            "UPDATE zh_name_jobs SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('paused', 'claiming')",
             params![util::now_secs(), util::now_secs(), id],
         )?;
-        Ok(json!({"ok": n > 0, "jobId": id}))
+        let mut resp = json!({"ok": n > 0, "jobId": id, "job": self.job_row(&id)});
+        if let Some((artist, _)) = scope {
+            resp["artistId"] = json!(artist.id);
+            resp["artistName"] = json!(artist.name);
+            resp["scope"] = Self::scope_json(&artist);
+        }
+        Ok(resp)
     }
 
     fn snapshot_rows(&self, job: &str, only_open: bool) -> Vec<(i64, Map<String, Value>)> {
@@ -839,6 +1435,8 @@ impl ZhNames {
 
     fn run(&self, job: &str, actor: &str) {
         let mut stats = self.job_row(job).map(|j| j["stats"].clone()).filter(Value::is_object).unwrap_or_else(|| json!({}));
+        let (scope_artist_id, scope_artist_name, _, _) = self.job_scope(job).unwrap_or_default();
+        let artist_scoped = !scope_artist_id.is_empty();
         let total: i64 = self.store.read_db().query_row("SELECT COUNT(*) FROM zh_name_job_tracks WHERE job_id = ?", [job], |r| r.get(0)).unwrap_or(0);
         stats["total"] = json!(total);
         for k in ["aiRequests", "aiErrors", "namesTranslated", "namesKept", "namesReview", "namesFailed"] {
@@ -855,8 +1453,21 @@ impl ZhNames {
         let mut consecutive = 0usize;
         for _round in 0..if external { 0 } else { MAX_ATTEMPTS } {
             let rows = self.snapshot_rows(job, true);
-            let mut dict = { let db = self.store.read_db(); load_dict(&db) };
-            let items = self.collect_pending(&rows, &dict);
+            let mut dict = {
+                let db = self.store.read_db();
+                if artist_scoped { load_artist_dict(&db, &scope_artist_id) } else { load_dict(&db) }
+            };
+            let items = if artist_scoped {
+                let ca = CanonicalArtist {
+                    group_id: format!("{scope_artist_id}\0"),
+                    id: scope_artist_id.clone(),
+                    name: if scope_artist_name.is_empty() { scope_artist_id.clone() } else { scope_artist_name.clone() },
+                    aliases: vec![],
+                };
+                Self::collect_pending_artist_titles(&rows, &dict, &ca)
+            } else {
+                self.collect_pending(&rows, &dict)
+            };
             stats["namesPending"] = json!(items.len());
             if items.is_empty() {
                 break;
@@ -883,7 +1494,11 @@ impl ZhNames {
                                 _ => "namesFailed",
                             };
                             bump(&mut stats, k, 1);
-                            save_entry(&db, &it.kind, &it.text, &e, "ai", job);
+                            if artist_scoped {
+                                save_artist_entry(&db, &scope_artist_id, &it.kind, &it.text, &e, "ai", job);
+                            } else {
+                                save_entry(&db, &it.kind, &it.text, &e, "ai", job);
+                            }
                             dict.insert((it.kind.clone(), it.text.clone()), e);
                         }
                     }
@@ -894,7 +1509,11 @@ impl ZhNames {
                         for it in chunk {
                             let before = dict.get(&(it.kind.clone(), it.text.clone())).map(|e| e.attempts).unwrap_or(0);
                             let e = Entry { value: String::new(), status: "failed".into(), reason: util::clip(&err, 200), attempts: before + 1 };
-                            save_entry(&db, &it.kind, &it.text, &e, "ai", job);
+                            if artist_scoped {
+                                save_artist_entry(&db, &scope_artist_id, &it.kind, &it.text, &e, "ai", job);
+                            } else {
+                                save_entry(&db, &it.kind, &it.text, &e, "ai", job);
+                            }
                             dict.insert((it.kind.clone(), it.text.clone()), e);
                         }
                     }
@@ -914,7 +1533,10 @@ impl ZhNames {
 
         // Phase 3: write the names back, track by track.
         self.save_job(job, "running", "apply", &stats, "");
-        let dict = { let db = self.store.read_db(); load_dict(&db) };
+        let dict = {
+            let db = self.store.read_db();
+            if artist_scoped { load_artist_dict(&db, &scope_artist_id) } else { load_dict(&db) }
+        };
         let open = self.snapshot_rows(job, true);
         let mut since_sync = 0usize;
         for chunk in open.chunks(APPLY_CHUNK) {
@@ -929,7 +1551,12 @@ impl ZhNames {
                 std::thread::sleep(Duration::from_secs(3));
             }
             let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
-            if let Err(e) = self.apply_tracks(job, &ids, &dict) {
+            let res = if artist_scoped {
+                self.apply_tracks_artist_overlay(job, &ids, &dict, &scope_artist_id)
+            } else {
+                self.apply_tracks(job, &ids, &dict)
+            };
+            if let Err(e) = res {
                 stats["lastError"] = json!(format!("写回失败：{}", e.message));
             }
             since_sync += chunk.len();
@@ -954,6 +1581,73 @@ impl ZhNames {
         );
     }
 
+    /// Writes display-only Chinese title overrides for an artist-scoped job.
+    /// Never modifies `source_tracks.meta_json`, files, filenames, embedded tags, or other artists.
+    fn apply_tracks_artist_overlay(&self, job: &str, ids: &[i64], dict: &Dict, canonical_artist_id: &str) -> ApiResult<()> {
+        let merges = self.store.artist_merge_map();
+        let mut db = self.store.db();
+        let tx = db.transaction()?;
+        let now = util::now_secs();
+        for tid in ids {
+            let mj: Option<String> = tx.query_row("SELECT meta_json FROM source_tracks WHERE id = ?", [tid], |r| r.get(0)).optional()?;
+            let Some(mj) = mj else {
+                tx.execute("UPDATE zh_name_job_tracks SET outcome = 'skipped', detail = '0|曲目已不在曲库' WHERE job_id = ? AND track_id = ?", params![job, tid])?;
+                continue;
+            };
+            let meta = util::parse_json_or(&mj, json!({})).as_object().cloned().unwrap_or_default();
+            let raw_artist = meta.get("artist").map(util::py_str).unwrap_or_default();
+            let in_scope = canonical_artists_for_credit(&raw_artist, &merges)
+                .iter()
+                .any(|(k, _)| k == canonical_artist_id);
+            if !in_scope {
+                tx.execute("UPDATE zh_name_job_tracks SET outcome = 'skipped', detail = '0|曲目不在任务艺人范围内' WHERE job_id = ? AND track_id = ?", params![job, tid])?;
+                continue;
+            }
+            let plan = plan_track_fields(&meta, dict, &["title"]);
+            let mut applied = 0usize;
+            for (field, original, value) in &plan.changes {
+                let existing: Option<(String, String, i64)> = tx
+                    .query_row(
+                        "SELECT original, value, overlay_only FROM zh_name_changes WHERE track_id = ? AND field = ? AND rolled_back_at = 0",
+                        params![tid, field],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if existing.as_ref().is_some_and(|(eo, ev, eo_only)| eo == original && ev == value && *eo_only == 1) {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO zh_name_changes (track_id, field, original, value, job_id, applied_at, rolled_back_at, overlay_only) VALUES (?, ?, ?, ?, ?, ?, 0, 1)
+                     ON CONFLICT(track_id, field) DO UPDATE SET original = excluded.original, value = excluded.value,
+                     job_id = excluded.job_id, applied_at = excluded.applied_at, rolled_back_at = 0, overlay_only = 1",
+                    params![tid, field, original, value, job, now],
+                )?;
+                applied += 1;
+            }
+            let outcome = if !plan.failed.is_empty() {
+                "failed"
+            } else if !plan.review.is_empty() {
+                "review"
+            } else if applied > 0 {
+                "succeeded"
+            } else {
+                "skipped"
+            };
+            let detail: Vec<String> = plan
+                .failed
+                .iter()
+                .map(|(f, r)| format!("{f}: 失败 {r}"))
+                .chain(plan.review.iter().map(|(f, r)| format!("{f}: 待复核 {r}")))
+                .collect();
+            tx.execute(
+                "UPDATE zh_name_job_tracks SET outcome = ?, detail = ? WHERE job_id = ? AND track_id = ?",
+                params![outcome, format!("{applied}|{}", detail.join("；")), job, tid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Writes the planned names of these tracks (reading each track's current values again).
     fn apply_tracks(&self, job: &str, ids: &[i64], dict: &Dict) -> ApiResult<()> {
         let mut db = self.store.db();
@@ -970,9 +1664,9 @@ impl ZhNames {
             for (field, original, value) in &plan.changes {
                 meta.insert(field.clone(), json!(value));
                 tx.execute(
-                    "INSERT INTO zh_name_changes (track_id, field, original, value, job_id, applied_at, rolled_back_at) VALUES (?, ?, ?, ?, ?, ?, 0)
+                    "INSERT INTO zh_name_changes (track_id, field, original, value, job_id, applied_at, rolled_back_at, overlay_only) VALUES (?, ?, ?, ?, ?, ?, 0, 0)
                      ON CONFLICT(track_id, field) DO UPDATE SET original = excluded.original, value = excluded.value,
-                     job_id = excluded.job_id, applied_at = excluded.applied_at, rolled_back_at = 0",
+                     job_id = excluded.job_id, applied_at = excluded.applied_at, rolled_back_at = 0, overlay_only = 0",
                     params![tid, field, original, value, job, now],
                 )?;
             }
@@ -1016,11 +1710,116 @@ impl ZhNames {
 
     // ── Outside translator (e.g. a local Codex session over MCP) ──
 
-    /// Names that still need a translation, with context and the naming rules. Nothing is
-    /// reserved: a name leaves the list once a translation for it is submitted.
-    pub fn claim(&self, body: &Value) -> Value {
+    /// Names that still need a translation, with context and the naming rules.
+    /// When `artist_id` (or a scoped `job_id`) is supplied, creates/reuses a persisted artist-scoped
+    /// claiming task locked to that canonical artist (title field only) and never touches other artists.
+    pub fn claim(&self, body: &Value) -> ApiResult<Value> {
         let limit = util::i(body, "limit", 60).clamp(1, 200) as usize;
         let kind = util::s(body, "kind");
+        if let Some((artist, explicit_jid)) = self.resolve_artist_scope(body, true)? {
+            if !kind.is_empty() && kind != "title" {
+                return util::fail(400, "按艺人范围中文化仅处理曲名（title），不翻译艺人名或专辑名");
+            }
+            let fresh = util::b(body, "fresh");
+            let job_id = match explicit_jid {
+                Some(jid) => {
+                    let status = self.job_scope(&jid).map(|(_, _, _, s)| s).unwrap_or_default();
+                    if status == "cancelled" {
+                        return util::fail(409, format!("任务 {jid} 已取消，请不传 job_id 重新领取"));
+                    }
+                    if status == "running" {
+                        return util::fail(409, format!("任务 {jid} 正在写回中"));
+                    }
+                    if status == "completed" {
+                        return util::fail(409, format!("任务 {jid} 已完成，请不传 job_id 或传 fresh=true 创建新批次"));
+                    }
+                    jid
+                }
+                None => {
+                    let existing = if !fresh {
+                        self.latest_job_id_for_artist(&artist.id, Some(&["claiming"]))
+                    } else {
+                        None
+                    };
+                    match existing {
+                        Some(jid) => jid,
+                        None => {
+                            let id = format!("zh-artist-{}-{}", util::now_secs(), util::token_hex(3));
+                            let rows = self.rows_for_artist(&artist.id);
+                            let mut db = self.store.db();
+                            let tx = db.transaction()?;
+                            if fresh {
+                                tx.execute(
+                                    "UPDATE zh_name_jobs SET status = 'cancelled', error = '已被新领取任务取代', finished_at = ? WHERE scope_artist_id = ? AND status = 'claiming'",
+                                    params![util::now_secs(), artist.id],
+                                )?;
+                            }
+                            let now = util::now_secs();
+                            let needing_ids: Vec<i64> = rows
+                                .iter()
+                                .filter(|(_, meta)| classify(&meta.get("title").map(util::py_str).unwrap_or_default()).needs_work())
+                                .map(|(tid, _)| *tid)
+                                .collect();
+                            let snapshot_count = needing_ids.len() as i64;
+                            let stats_init = json!({
+                                "mode": "external",
+                                "scopeType": "artist",
+                                "artistId": artist.id,
+                                "artistName": artist.name,
+                                "fields": ["title"],
+                                "overlayOnly": true,
+                                "total": snapshot_count,
+                            });
+                            tx.execute(
+                                "INSERT INTO zh_name_jobs (id, status, phase, actor, created_at, updated_at, stats_json, scope_artist_id, scope_artist_name, scope_fields)
+                                 VALUES (?, 'claiming', 'claim', 'MCP', ?, ?, ?, ?, ?, 'title')",
+                                params![id, now, now, stats_init.to_string(), artist.id, artist.name],
+                            )?;
+                            {
+                                let mut ins = tx.prepare("INSERT OR IGNORE INTO zh_name_job_tracks (job_id, track_id) VALUES (?, ?)")?;
+                                for tid in needing_ids {
+                                    ins.execute(params![id, tid])?;
+                                }
+                            }
+                            tx.commit()?;
+                            id
+                        }
+                    }
+                }
+            };
+            let rows = self.snapshot_rows(&job_id, false);
+            let dict = { let db = self.store.read_db(); load_artist_dict(&db, &artist.id) };
+            let pending = Self::collect_pending_artist_titles(&rows, &dict, &artist);
+            let items: Vec<Value> = pending
+                .iter()
+                .take(limit)
+                .map(|it| {
+                    json!({
+                        "kind": "title",
+                        "original": it.text,
+                        "class": it.class.label(),
+                        "artistId": artist.id,
+                        "artistName": artist.name,
+                        "context": it.context,
+                    })
+                })
+                .collect();
+            return Ok(json!({
+                "ok": true,
+                "jobId": job_id,
+                "artistId": artist.id,
+                "artistName": artist.name,
+                "artistGroupId": artist.group_id,
+                "aliases": artist.aliases,
+                "scope": Self::scope_json(&artist),
+                "remaining": pending.len(),
+                "returned": items.len(),
+                "rules": ARTIST_TITLE_PROMPT,
+                "submit": "用 action=submit 并携带 job_id 或 artist_id 交回，每项 {kind:\"title\", original, zh, sure}：original 原样照抄；zh 为简体中文曲名；与原文相同表示保留原文；拼音转写无法可靠确认正式中文曲名时写 sure=false 进入待复核。服务器将严格校验条目属于该任务锁定的艺人范围。",
+                "items": items,
+            }));
+        }
+
         let rows = self.rows();
         let dict = { let db = self.store.read_db(); load_dict(&db) };
         let pending: Vec<Item> = self.collect_pending(&rows, &dict).into_iter().filter(|i| kind.is_empty() || i.kind == kind).collect();
@@ -1036,17 +1835,19 @@ impl ZhNames {
                 json!({"kind": it.kind, "original": it.text, "class": it.class.label(), "context": ctx})
             })
             .collect();
-        json!({
+        Ok(json!({
             "ok": true,
             "remaining": pending.len(),
             "returned": items.len(),
             "rules": SYSTEM_PROMPT,
             "submit": "用 action=submit 交回，每项 {kind, original, zh, sure}：kind 与 original 原样照抄；zh 为简体中文名；与原文相同表示保留原文；拿不准写 sure=false。每个领取到的名称都要交回，否则会一直留在清单里。",
             "items": items,
-        })
+        }))
     }
 
     /// Translations from an outside translator, checked exactly like the AI's answers.
+    /// When scoped by `artist_id` / `job_id`, strictly validates every submitted item belongs to
+    /// that artist's locked title scope, rejects out-of-scope entries, and writes only to `zh_name_artist_dict`.
     pub fn submit(&self, body: &Value, actor: &str) -> ApiResult<Value> {
         let rows = util::as_arr(body.get("items"));
         if rows.is_empty() {
@@ -1056,6 +1857,109 @@ impl ZhNames {
             return util::fail(400, "每次最多提交 500 项");
         }
         let source = util::clip(&util::or(util::s(body, "source"), "external"), 32);
+
+        if let Some((artist, explicit_jid)) = self.resolve_artist_scope(body, true)? {
+            let locked_jid = match explicit_jid {
+                Some(jid) => {
+                    let st = self.job_scope(&jid).map(|(_, _, _, s)| s).unwrap_or_default();
+                    if st == "cancelled" {
+                        return util::fail(409, format!("任务 {jid} 已取消，无法提交译名"));
+                    }
+                    Some(jid)
+                }
+                None => self.latest_job_id_for_artist(&artist.id, Some(&["claiming", "paused"])),
+            };
+            let scoped_rows = match &locked_jid {
+                Some(jid) => self.snapshot_rows(jid, false),
+                None => self.rows_for_artist(&artist.id),
+            };
+            let allowed_titles: HashSet<String> = scoped_rows
+                .iter()
+                .filter_map(|(_, meta)| {
+                    let t = meta.get("title").map(util::py_str).unwrap_or_default().trim().to_string();
+                    matches!(classify(&t), Class::Foreign | Class::Mixed).then_some(t)
+                })
+                .collect();
+
+            let (mut counts, mut rejected) = (HashMap::<String, i64>::new(), Vec::new());
+            let mut out_of_scope_rejected = 0i64;
+            let mut decided = Vec::new();
+            for r in rows {
+                let kind = util::st(r, "kind");
+                let original = util::py_str(r.get("original").unwrap_or(&Value::Null)).trim().to_string();
+                if kind != "title" {
+                    out_of_scope_rejected += 1;
+                    rejected.push(json!({
+                        "kind": kind,
+                        "original": original,
+                        "code": "out_of_scope_kind",
+                        "reason": "艺人范围任务仅允许提交曲名（title），已拒绝非曲名条目",
+                    }));
+                    continue;
+                }
+                let class = classify(&original);
+                if !matches!(class, Class::Foreign | Class::Mixed) {
+                    rejected.push(json!({
+                        "kind": kind,
+                        "original": original,
+                        "reason": format!("该原文不需要翻译（{}）", class.label()),
+                    }));
+                    continue;
+                }
+                if !allowed_titles.contains(&original) {
+                    out_of_scope_rejected += 1;
+                    rejected.push(json!({
+                        "kind": kind,
+                        "original": original,
+                        "code": "out_of_scope",
+                        "reason": format!("该曲名不属于当前任务的艺人范围（{} / {}），已拒绝", artist.name, artist.id),
+                    }));
+                    continue;
+                }
+                let item = Item { kind: kind.clone(), text: original.clone(), class, context: Map::new() };
+                let sure = r.get("sure").map(util::truthy).unwrap_or(true);
+                let mut e = judge(&item, &util::st(r, "zh"), sure);
+                e.attempts = 0;
+                *counts.entry(e.status.clone()).or_default() += 1;
+                if e.status == "review" {
+                    rejected.push(json!({"kind": kind, "original": original, "zh": e.value, "reason": e.reason, "status": "review"}));
+                }
+                decided.push((kind, original, e));
+            }
+            {
+                let db = self.store.db();
+                let jid_str = locked_jid.as_deref().unwrap_or("");
+                for (kind, original, e) in &decided {
+                    save_artist_entry(&db, &artist.id, kind, original, e, &source, jid_str);
+                }
+            }
+            let c = |k: &str| counts.get(k).copied().unwrap_or(0);
+            self.logs.add(
+                "INFO",
+                "library",
+                &format!(
+                    "名称中文化（艺人：{} / {}）：外部翻译（{source}）提交 {} 项：采用 {}，保留原文 {}，待复核 {}，越界拒收 {}",
+                    artist.name, artist.id, decided.len(), c("ok"), c("keep"), c("review"), out_of_scope_rejected
+                ),
+                actor,
+            );
+            let dict = { let db = self.store.read_db(); load_artist_dict(&db, &artist.id) };
+            let remaining = Self::collect_pending_artist_titles(&scoped_rows, &dict, &artist).len();
+            return Ok(json!({
+                "ok": true,
+                "jobId": locked_jid,
+                "artistId": artist.id,
+                "artistName": artist.name,
+                "scope": Self::scope_json(&artist),
+                "accepted": c("ok"),
+                "kept": c("keep"),
+                "review": c("review"),
+                "outOfScopeRejected": out_of_scope_rejected,
+                "rejected": rejected,
+                "remaining": remaining,
+            }));
+        }
+
         let (mut counts, mut rejected) = (HashMap::<String, i64>::new(), Vec::new());
         let mut decided = Vec::new();
         for r in rows {
@@ -1098,9 +2002,61 @@ impl ZhNames {
 
     /// Names awaiting review or that failed, with how many tracks use them.
     pub fn issues(&self, body: &Value) -> Value {
+        self.issues_checked(body).unwrap_or_else(|e| json!({"ok": false, "error": e.message}))
+    }
+
+    pub fn issues_checked(&self, body: &Value) -> ApiResult<Value> {
         let status = util::or(util::s(body, "status"), "review");
         let statuses: Vec<&str> = if status == "all" { vec!["review", "failed"] } else { vec![status.as_str()] };
         let limit = util::i(body, "limit", 200).clamp(1, 2000) as usize;
+        let scope = self.resolve_artist_scope(body, false)?;
+
+        if let Some((artist, explicit_jid)) = scope {
+            let rows = match &explicit_jid {
+                Some(jid) => self.snapshot_rows(jid, false),
+                None => self.rows_for_artist(&artist.id),
+            };
+            let mut uses: HashMap<(String, String), Vec<i64>> = HashMap::new();
+            let mut garbled: Vec<Value> = Vec::new();
+            for (id, meta) in &rows {
+                let v = meta.get("title").map(util::py_str).unwrap_or_default().trim().to_string();
+                let c = classify(&v);
+                if c == Class::Garbled && statuses.contains(&"review") && garbled.len() < limit {
+                    garbled.push(json!({"kind": "title", "field": "title", "original": v, "status": "review", "reason": "疑似乱码", "value": "", "tracks": 1, "trackIds": [id]}));
+                }
+                if matches!(c, Class::Foreign | Class::Mixed) {
+                    uses.entry(("title".to_string(), v)).or_default().push(*id);
+                }
+            }
+            let dict = { let db = self.store.read_db(); load_artist_dict(&db, &artist.id) };
+            let mut items: Vec<Value> = dict
+                .iter()
+                .filter(|((k, _), e)| k == "title" && statuses.contains(&e.status.as_str()))
+                .filter_map(|((kind, original), e)| {
+                    let ids = uses.get(&(kind.clone(), original.clone()))?;
+                    Some(json!({
+                        "kind": kind, "original": original, "status": e.status, "reason": e.reason, "value": e.value,
+                        "attempts": e.attempts, "tracks": ids.len(), "trackIds": ids.iter().take(20).collect::<Vec<_>>(),
+                        "artistId": artist.id, "artistName": artist.name,
+                    }))
+                })
+                .collect();
+            items.sort_by(|a, b| util::i(b, "tracks", 0).cmp(&util::i(a, "tracks", 0)).then_with(|| util::s(a, "original").cmp(&util::s(b, "original"))));
+            let total = items.len() + garbled.len();
+            items.truncate(limit);
+            return Ok(json!({
+                "ok": true,
+                "artistId": artist.id,
+                "artistName": artist.name,
+                "scope": Self::scope_json(&artist),
+                "jobId": explicit_jid,
+                "status": status,
+                "total": total,
+                "items": items,
+                "garbled": garbled,
+            }));
+        }
+
         let rows = self.rows();
         let mut uses: HashMap<(String, String), Vec<i64>> = HashMap::new();
         let mut garbled: Vec<Value> = Vec::new();
@@ -1131,7 +2087,7 @@ impl ZhNames {
         items.sort_by(|a, b| util::i(b, "tracks", 0).cmp(&util::i(a, "tracks", 0)).then_with(|| util::s(a, "original").cmp(&util::s(b, "original"))));
         let total = items.len() + garbled.len();
         items.truncate(limit);
-        json!({"ok": true, "status": status, "total": total, "items": items, "garbled": garbled})
+        Ok(json!({"ok": true, "status": status, "total": total, "items": items, "garbled": garbled}))
     }
 
     /// An admin's decision for a name: use `value` (or keep the original when `keep`). Applied
@@ -1142,6 +2098,15 @@ impl ZhNames {
         if !["title", "artist", "album"].contains(&kind.as_str()) || original.is_empty() {
             return util::fail(400, "请指定名称类别与原文");
         }
+        let raw_aid = Self::arg_artist_id(body);
+        let artist = if !raw_aid.is_empty() {
+            if kind != "title" {
+                return util::fail(400, "按艺人范围人工确认仅支持曲名（title）");
+            }
+            Some(self.store.resolve_canonical_artist(&raw_aid)?)
+        } else {
+            None
+        };
         let (status, value) = if util::b(body, "keep") {
             ("keep", original.clone())
         } else {
@@ -1152,13 +2117,28 @@ impl ZhNames {
             ("ok", v)
         };
         let e = Entry { value: value.clone(), status: status.into(), reason: format!("人工确认（{actor}）"), attempts: 0 };
+        if let Some(a) = &artist {
+            save_artist_entry(&self.store.db(), &a.id, &kind, &original, &e, "manual", "");
+            self.logs.add("INFO", "library", &format!("名称中文化（艺人：{}）：人工确认曲名 「{original}」→「{value}」", a.name), actor);
+            return Ok(json!({
+                "ok": true,
+                "artistId": a.id,
+                "artistName": a.name,
+                "scope": Self::scope_json(a),
+                "kind": kind,
+                "original": original,
+                "value": value,
+                "status": status,
+            }));
+        }
         save_entry(&self.store.db(), &kind, &original, &e, "manual", "");
         self.logs.add("INFO", "library", &format!("名称中文化：人工确认{} 「{original}」→「{value}」", kind_label(&kind)), actor);
         Ok(json!({"ok": true, "kind": kind, "original": original, "value": value, "status": status}))
     }
 
-    /// Restores the original value of every field a job changed, unless the field was edited
-    /// since (then it is left alone and counted as a conflict). Only the four name fields.
+    /// Restores the original value of every field a job changed (or disables its display overrides
+    /// for `overlay_only` jobs), unless the field was edited since (then it is left alone and counted
+    /// as a conflict). Respects and enforces the job's artist scope when `artist_id` is supplied.
     pub fn rollback(&self, body: &Value, actor: &str) -> ApiResult<Value> {
         if !util::b(body, "confirm") {
             return util::fail(400, "请确认回滚");
@@ -1166,21 +2146,32 @@ impl ZhNames {
         if self.running.load(Ordering::SeqCst) {
             return util::fail(409, "任务运行中，请先暂停再回滚");
         }
-        let job = util::st(body, "jobId");
+        let job = Self::arg_job_id(body);
         if job.is_empty() || self.job_row(&job).is_none() {
             return util::fail(404, "找不到该任务");
+        }
+        let (scope_aid, scope_aname, _, _) = self.job_scope(&job).unwrap_or_default();
+        let raw_aid = Self::arg_artist_id(body);
+        if !raw_aid.is_empty() {
+            let req = self.store.resolve_canonical_artist(&raw_aid)?;
+            if scope_aid != req.id {
+                return util::fail(
+                    400,
+                    format!("任务 {job} 不属于艺人「{}」（{}），拒绝回滚", req.name, req.id),
+                );
+            }
         }
         let (restored, conflicts, tracks) = {
             let mut db = self.store.db();
             let tx = db.transaction()?;
-            let changes: Vec<(i64, String, String, String)> = tx
-                .prepare("SELECT track_id, field, original, value FROM zh_name_changes WHERE job_id = ? AND rolled_back_at = 0 ORDER BY track_id")?
-                .query_map([&job], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            let changes: Vec<(i64, String, String, String, bool)> = tx
+                .prepare("SELECT track_id, field, original, value, overlay_only FROM zh_name_changes WHERE job_id = ? AND rolled_back_at = 0 ORDER BY track_id")?
+                .query_map([&job], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4).unwrap_or(0) != 0)))?
                 .flatten()
                 .collect();
-            let mut by_track: HashMap<i64, Vec<(String, String, String)>> = HashMap::new();
-            for (t, f, o, v) in changes {
-                by_track.entry(t).or_default().push((f, o, v));
+            let mut by_track: HashMap<i64, Vec<(String, String, String, bool)>> = HashMap::new();
+            for (t, f, o, v, ov) in changes {
+                by_track.entry(t).or_default().push((f, o, v, ov));
             }
             let (mut restored, mut conflicts) = (0i64, 0i64);
             let now = util::now_secs();
@@ -1188,9 +2179,17 @@ impl ZhNames {
                 let mj: Option<String> = tx.query_row("SELECT meta_json FROM source_tracks WHERE id = ?", [tid], |r| r.get(0)).optional()?;
                 let mut meta = mj.map(|m| util::parse_json_or(&m, json!({})).as_object().cloned().unwrap_or_default());
                 let mut changed = false;
-                for (f, original, value) in fields {
+                for (f, original, value, overlay_only) in fields {
                     if let Some(m) = meta.as_mut() {
-                        if m.get(f).map(util::py_str).unwrap_or_default().trim() == value {
+                        let cur = m.get(f).map(util::py_str).unwrap_or_default();
+                        let cur = cur.trim();
+                        if *overlay_only {
+                            if cur == original.trim() {
+                                restored += 1;
+                            } else {
+                                conflicts += 1;
+                            }
+                        } else if cur == value.trim() {
                             m.insert(f.clone(), json!(original));
                             changed = true;
                             restored += 1;
@@ -1198,7 +2197,10 @@ impl ZhNames {
                             conflicts += 1;
                         }
                     }
-                    tx.execute("UPDATE zh_name_changes SET rolled_back_at = ? WHERE track_id = ? AND field = ?", params![now, tid, f])?;
+                    tx.execute(
+                        "UPDATE zh_name_changes SET rolled_back_at = ? WHERE track_id = ? AND field = ? AND job_id = ?",
+                        params![now, tid, f, job],
+                    )?;
                 }
                 if changed {
                     tx.execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", params![util::to_json(&Value::Object(meta.unwrap())), tid])?;
@@ -1209,7 +2211,20 @@ impl ZhNames {
         };
         self.store.sync_mirror_from_db();
         self.logs.add("WARN", "library", &format!("回滚名称中文化任务 {job}：恢复 {restored} 个字段（{tracks} 首），{conflicts} 个字段已被修改而保留"), actor);
-        Ok(json!({"ok": true, "jobId": job, "tracks": tracks, "restored": restored, "conflicts": conflicts}))
+        let mut resp = json!({"ok": true, "jobId": job, "tracks": tracks, "restored": restored, "conflicts": conflicts});
+        if !scope_aid.is_empty() {
+            let cname = if scope_aname.is_empty() { scope_aid.clone() } else { scope_aname };
+            resp["artistId"] = json!(scope_aid);
+            resp["artistName"] = json!(cname);
+            resp["scope"] = json!({
+                "type": "artist",
+                "artistId": scope_aid,
+                "artistName": cname,
+                "fields": ["title"],
+                "overlayOnly": true,
+            });
+        }
+        Ok(resp)
     }
 }
 
@@ -1481,7 +2496,7 @@ mod tests {
     #[test]
     fn outside_translator_claims_submits_and_applies() {
         let f = fixture();
-        let claimed = f.names.claim(&json!({"limit": 200}));
+        let claimed = f.names.claim(&json!({"limit": 200})).unwrap();
         let names: Vec<(String, String)> = util::as_arr(claimed.get("items")).iter().map(|i| (util::s(i, "kind"), util::s(i, "original"))).collect();
         assert_eq!(claimed["remaining"], names.len());
         assert!(names.contains(&("artist".into(), "Coldplay".into())));
@@ -1509,7 +2524,7 @@ mod tests {
         assert_eq!(submitted["review"], 2); // lost "现场版"; unsure
         assert_eq!(util::as_arr(submitted.get("rejected")).len(), 4);
         assert_eq!(submitted["remaining"], names.len() - 5);
-        assert_eq!(f.names.claim(&json!({"kind": "artist"}))["items"][0]["kind"], "artist");
+        assert_eq!(f.names.claim(&json!({"kind": "artist"})).unwrap()["items"][0]["kind"], "artist");
 
         // Write back without calling the AI; names not translated yet are listed as failed.
         let before = f.calls.load(Ordering::SeqCst);
@@ -1565,5 +2580,265 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(meta(&f.store, 1)["title"], "黄色");
+    }
+
+    #[test]
+    fn artist_scoped_wang_leehom_end_to_end_isolation_rescan_and_rollback() {
+        let base = std::env::temp_dir().join(format!("zh_artist_scope_{}", util::token_hex(6)));
+        let music = base.join("music");
+        std::fs::create_dir_all(music.join("Leehom Wang - The One and Only")).unwrap();
+        let real_file = music.join("Leehom Wang - The One and Only/01 Wei Yi.flac");
+        std::fs::write(&real_file, b"dummy flac v1").unwrap();
+
+        let store = Store::open(&base.join("data")).unwrap();
+        store
+            .db()
+            .execute(
+                "INSERT INTO sources (id, name, kind, config_json) VALUES ('s_local', '本地源', 'local', ?)",
+                [json!({"path": music.to_string_lossy()}).to_string()],
+            )
+            .unwrap();
+        store.scan_source_sync("s_local").unwrap();
+        let scanned_tid: i64 = store
+            .db()
+            .query_row("SELECT id FROM source_tracks WHERE source_id = 's_local'", [], |r| r.get(0))
+            .unwrap();
+        // Normalize scanned track's metadata to Leehom Wang / Wei Yi (as if probed from tags).
+        {
+            let mut m = meta(&store, scanned_tid);
+            m["title"] = json!("Wei Yi");
+            m["artist"] = json!("Leehom Wang");
+            m["albumArtist"] = json!("Leehom Wang");
+            m["album"] = json!("The One and Only");
+            store
+                .db()
+                .execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", params![m.to_string(), scanned_tid])
+                .unwrap();
+        }
+        // Add synthetic source tracks covering solo, collab, already-Chinese, excluded feat-in-title,
+        // excluded albumArtist-only, and colliding titles on other artists.
+        {
+            let db = store.db();
+            db.execute("INSERT INTO sources (id, name, kind, config_json) VALUES ('s2', '云盘源', 'local', '{}')", []).unwrap();
+            let extra = [
+                (-101i64, json!({"title": "Wei Yi", "artist": "Leehom Wang", "albumArtist": "Leehom Wang", "album": "Best Selection"})),
+                (-102, json!({"title": "Wei Yi (Live)", "artist": "Leehom Wang", "albumArtist": "Leehom Wang", "album": "2006 Live"})),
+                (-103, json!({"title": "Beautiful", "artist": "Leehom Wang", "albumArtist": "Leehom Wang", "album": "18 Martial Arts"})),
+                (-104, json!({"title": "Shangri-La", "artist": "Leehom Wang", "albumArtist": "Leehom Wang", "album": "Shangri-la"})),
+                (-105, json!({"title": "火力全开 + 爱错 (Live)", "artist": "王力宏", "albumArtist": "天赐的声音", "album": "天赐的声音"})),
+                (-106, json!({"title": "唯一", "artist": "王力宏", "albumArtist": "王力宏", "album": "唯一"})),
+                (-107, json!({"title": "缘分一道桥", "artist": "王力宏, 李芷婷", "albumArtist": "王力宏, 李芷婷", "album": "巅峰之夜"})),
+                (-108, json!({"title": "Another Heaven", "artist": "Leehom Wang / Jane Zhang", "albumArtist": "Various Artists", "album": "Our Love Songs"})),
+                (-109, json!({"title": "Mystery Pinyin", "artist": "Leehom Wang", "albumArtist": "Leehom Wang", "album": "Unknown"})),
+                // Excluded: feat. 王力宏 only in title, artist is 林俊杰
+                (-201, json!({"title": "One Shot (小提琴特别演奏) [feat. 王力宏]", "artist": "林俊杰", "albumArtist": "林俊杰", "album": "因你而在"})),
+                // Excluded: albumArtist is Leehom Wang only, artist is Tony Bennett
+                (-202, json!({"title": "If I Ruled the World", "artist": "Tony Bennett", "albumArtist": "Leehom Wang", "album": "Leehom XX"})),
+                // Colliding titles owned by OTHER artists (must NEVER change!)
+                (-301, json!({"title": "Beautiful", "artist": "Secret Garden", "albumArtist": "Secret Garden", "album": "Storyteller"})),
+                (-302, json!({"title": "Shangri-La", "artist": "Aretha Franklin", "albumArtist": "Aretha Franklin", "album": "Soft and Beautiful"})),
+            ];
+            for (id, m) in extra {
+                db.execute(
+                    "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (?, 's2', ?, ?, ?)",
+                    params![id, format!("b/{id}.flac"), format!("{id}.flac"), m.to_string()],
+                )
+                .unwrap();
+            }
+        }
+        // Merge Leehom Wang -> 王力宏 (canonical artist identity).
+        store.merge_artists(&["Leehom Wang".into()], "王力宏").unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let noop: Translate = Arc::new(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"items": []}).to_string())
+        });
+        let names = ZhNames::with_translator(store.clone(), Arc::new(AdminLog::new(100)), None, noop, Duration::ZERO);
+
+        // 1. Canonical resolution: "Leehom Wang", "王力宏", and mirror group ID "王力宏\0" resolve identically.
+        let p_alias = names.preview(&json!({"artist_id": "Leehom Wang"})).unwrap();
+        let p_canon = names.preview(&json!({"artist_id": "王力宏"})).unwrap();
+        let p_group = names.preview(&json!({"artist_id": "王力宏\0"})).unwrap();
+        for p in [&p_alias, &p_canon, &p_group] {
+            assert_eq!(p["artistId"], "王力宏");
+            assert_eq!(p["artistName"], "王力宏");
+            assert_eq!(p["scope"]["type"], "artist");
+            assert_eq!(p["scope"]["fields"], json!(["title"]));
+            assert_eq!(p["scope"]["overlayOnly"], true);
+            assert_eq!(p["totalTracks"], 10); // scanned_tid + -101..-109 (excludes -201, -202, -301, -302)
+            assert_eq!(p["alreadyChineseTracks"], 2); // -106, -107
+            assert_eq!(p["tracksNeedingTranslation"], 8); // scanned_tid, -101..-105, -108, -109
+            assert_eq!(p["distinctTitles"], 9); // 7 needing distinct + 2 Chinese distinct (Wei Yi shared by 2 tracks)
+            assert_eq!(p["distinctNeedingTranslationTitles"], 7);
+            assert_eq!(p["pendingNames"]["artist"], 0);
+            assert_eq!(p["pendingNames"]["album"], 0);
+            assert_eq!(p["pendingNames"]["title"], 7);
+        }
+        // Substring / unknown artist must be rejected (never matches or falls back to full library).
+        assert!(names.preview(&json!({"artist_id": "Wang"})).is_err());
+        assert!(names.preview(&json!({"artist_id": "力宏"})).is_err());
+
+        // 2. Claim locks artist scope on returned job_id and only hands out Wang Leehom titles.
+        assert!(names.claim(&json!({"artist_id": "王力宏", "kind": "album"})).is_err());
+        let claimed = names.claim(&json!({"artist_id": "Leehom Wang", "limit": 200})).unwrap();
+        let job_id = util::s(&claimed, "jobId");
+        assert!(job_id.starts_with("zh-artist-"));
+        assert_eq!(claimed["artistId"], "王力宏");
+        assert_eq!(claimed["artistName"], "王力宏");
+        let claimed_originals: Vec<String> = util::as_arr(claimed.get("items"))
+            .iter()
+            .map(|i| {
+                assert_eq!(i["kind"], "title");
+                util::s(i, "original")
+            })
+            .collect();
+        assert_eq!(claimed_originals.len(), 7);
+        assert!(claimed_originals.contains(&"Wei Yi".to_string()));
+        assert!(claimed_originals.contains(&"Wei Yi (Live)".to_string()));
+        assert!(claimed_originals.contains(&"Beautiful".to_string()));
+        assert!(claimed_originals.contains(&"Shangri-La".to_string()));
+        assert!(claimed_originals.contains(&"火力全开 + 爱错 (Live)".to_string()));
+        assert!(claimed_originals.contains(&"Another Heaven".to_string()));
+        assert!(!claimed_originals.iter().any(|s| s.contains("One Shot") || s.contains("If I Ruled") || s == "唯一" || s == "缘分一道桥"));
+
+        // 3. Submit validates artist scope, rejects out-of-scope titles and non-title kinds, isolates dict.
+        assert!(names.submit(&json!({"job_id": job_id, "artist_id": "Secret Garden", "items": [{"kind": "title", "original": "Beautiful", "zh": "美"}]}), "MCP").is_err());
+        let sub = names
+            .submit(
+                &json!({
+                    "job_id": job_id,
+                    "items": [
+                        {"kind": "title", "original": "Wei Yi", "zh": "唯一", "sure": true},
+                        {"kind": "title", "original": "Wei Yi (Live)", "zh": "唯一（现场版）", "sure": true},
+                        {"kind": "title", "original": "Beautiful", "zh": "美丽", "sure": true},
+                        {"kind": "title", "original": "Shangri-La", "zh": "香格里拉", "sure": true},
+                        {"kind": "title", "original": "火力全开 + 爱错 (Live)", "zh": "火力全开 + 爱错（现场版）", "sure": true},
+                        {"kind": "title", "original": "Another Heaven", "zh": "另一个天堂", "sure": true},
+                        {"kind": "title", "original": "Mystery Pinyin", "zh": "", "sure": false},
+                        // Out-of-scope entries: MUST BE REJECTED
+                        {"kind": "title", "original": "One Shot (小提琴特别演奏) [feat. 王力宏]", "zh": "一击", "sure": true},
+                        {"kind": "title", "original": "If I Ruled the World", "zh": "如果我统治世界", "sure": true},
+                        {"kind": "album", "original": "18 Martial Arts", "zh": "十八般武艺", "sure": true},
+                        {"kind": "artist", "original": "Leehom Wang", "zh": "王力宏", "sure": true},
+                    ]
+                }),
+                "MCP",
+            )
+            .unwrap();
+        assert_eq!(sub["artistId"], "王力宏");
+        assert_eq!(sub["accepted"], 6);
+        assert_eq!(sub["review"], 1); // Mystery Pinyin sure=false
+        assert_eq!(sub["outOfScopeRejected"], 4);
+        assert_eq!(sub["remaining"], 0);
+        // Global zh_name_dict MUST remain completely empty!
+        let global_dict_cnt: i64 = store.db().query_row("SELECT COUNT(*) FROM zh_name_dict", [], |r| r.get(0)).unwrap();
+        assert_eq!(global_dict_cnt, 0);
+
+        // Issues strictly reflects Wang Leehom's review item only.
+        let iss = names.issues_checked(&json!({"artist_id": "Leehom Wang", "status": "review"})).unwrap();
+        assert_eq!(iss["artistId"], "王力宏");
+        assert_eq!(iss["total"], 1);
+        assert_eq!(iss["items"][0]["original"], "Mystery Pinyin");
+
+        // 4. Apply writes ONLY overlay overrides for Wang Leehom (no AI calls, no full-library job).
+        names.start(&json!({"confirm": true, "external": true, "job_id": job_id}), "MCP").unwrap();
+        for _ in 0..500 {
+            if !names.running.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "external apply never calls AI");
+        let st = names.status_checked(&json!({"artist_id": "Leehom Wang"})).unwrap();
+        assert_eq!(st["artistId"], "王力宏");
+        assert_eq!(st["job"]["id"], job_id);
+        assert_eq!(st["job"]["status"], "completed");
+        assert_eq!(st["job"]["stats"]["succeeded"], 7); // scanned_tid + -101..-105 + -108
+        assert_eq!(st["job"]["stats"]["review"], 1); // -109
+        assert_eq!(st["scopedTranslatedTracks"], 7);
+
+        // Source metadata in source_tracks.meta_json MUST stay untouched!
+        assert_eq!(meta(&store, scanned_tid)["title"], "Wei Yi");
+        assert_eq!(meta(&store, -101)["title"], "Wei Yi");
+        assert_eq!(meta(&store, -103)["title"], "Beautiful");
+        assert_eq!(meta(&store, -103)["album"], "18 Martial Arts");
+        assert_eq!(meta(&store, -103)["artist"], "Leehom Wang");
+
+        // Display in "zh" mode shows Chinese for Wang Leehom, while colliding other artists stay UNCHANGED!
+        assert_eq!(store.zh_display_mode(), "zh");
+        assert_eq!(util::s(&store.get_remote_track(scanned_tid).unwrap(), "title"), "唯一");
+        assert_eq!(util::s(&store.get_remote_track(-101).unwrap(), "title"), "唯一");
+        assert_eq!(util::s(&store.get_remote_track(-102).unwrap(), "title"), "唯一（现场版）");
+        assert_eq!(util::s(&store.get_remote_track(-103).unwrap(), "title"), "美丽");
+        assert_eq!(util::s(&store.get_remote_track(-103).unwrap(), "album"), "18 Martial Arts"); // album NOT translated
+        assert_eq!(util::s(&store.get_remote_track(-104).unwrap(), "title"), "香格里拉");
+        assert_eq!(util::s(&store.get_remote_track(-105).unwrap(), "title"), "火力全开 + 爱错（现场版）");
+        assert_eq!(util::s(&store.get_remote_track(-108).unwrap(), "title"), "另一个天堂");
+        assert_eq!(util::s(&store.get_remote_track(-109).unwrap(), "title"), "Mystery Pinyin"); // unsure -> unchanged
+        // Excluded & colliding other artists MUST remain unchanged!
+        assert_eq!(util::s(&store.get_remote_track(-201).unwrap(), "title"), "One Shot (小提琴特别演奏) [feat. 王力宏]");
+        assert_eq!(util::s(&store.get_remote_track(-202).unwrap(), "title"), "If I Ruled the World");
+        assert_eq!(util::s(&store.get_remote_track(-301).unwrap(), "title"), "Beautiful");
+        assert_eq!(util::s(&store.get_remote_track(-302).unwrap(), "title"), "Shangri-La");
+
+        // Bilingual search finds Wang Leehom's track by both Chinese display name and original title!
+        let found = |q: &str| -> Vec<i64> {
+            let extra = crate::mirror::LocalFocusExtra {
+                zh_dict_pairs: store.zh_dict_pairs(),
+                ..Default::default()
+            };
+            let r = store.mirror.query_local_with_extra(crate::sources::store::DEVICE_ID, &json!({"query": q}), &extra).unwrap();
+            util::as_arr(r.get("tracks")).iter().map(|t| t["id"].as_i64().unwrap()).collect()
+        };
+        assert!(found("唯一").contains(&scanned_tid));
+        assert!(found("Wei Yi").contains(&scanned_tid));
+        assert!(found("香格里拉").contains(&-104));
+        assert!(found("Shangri-La").contains(&-104));
+
+        // Original mode shows original names while Chinese search still works.
+        store.set_zh_display_mode("orig");
+        assert_eq!(util::s(&store.get_remote_track(scanned_tid).unwrap(), "title"), "Wei Yi");
+        assert_eq!(util::s(&store.get_remote_track(-103).unwrap(), "title"), "Beautiful");
+        assert!(found("唯一").contains(&scanned_tid));
+        assert!(found("Wei Yi").contains(&scanned_tid));
+        store.set_zh_display_mode("zh");
+        assert_eq!(util::s(&store.get_remote_track(scanned_tid).unwrap(), "title"), "唯一");
+
+        // 5. Rescan & mirror sync preserve the Chinese display overlay and keep source meta_json original.
+        std::fs::write(&real_file, b"dummy flac v2 modified").unwrap();
+        store.scan_source_sync("s_local").unwrap();
+        // Because dummy file has no embedded ID3 tags, probe derives title "Wei Yi" from filename "01 Wei Yi.flac".
+        assert_eq!(meta(&store, scanned_tid)["title"], "Wei Yi");
+        assert_eq!(util::s(&store.get_remote_track(scanned_tid).unwrap(), "title"), "唯一");
+        store.sync_mirror_from_db();
+        assert_eq!(util::s(&store.get_remote_track(scanned_tid).unwrap(), "title"), "唯一");
+
+        // 6. Rollback enforces artist_id scope and restores Wang Leehom titles back to original.
+        assert!(names.rollback(&json!({"job_id": job_id, "artist_id": "Secret Garden", "confirm": true}), "MCP").is_err());
+        let rb = names.rollback(&json!({"job_id": job_id, "artist_id": "Leehom Wang", "confirm": true}), "MCP").unwrap();
+        assert_eq!(rb["artistId"], "王力宏");
+        assert_eq!(rb["restored"], 7);
+        assert_eq!(rb["conflicts"], 0);
+        assert_eq!(util::s(&store.get_remote_track(scanned_tid).unwrap(), "title"), "Wei Yi");
+        assert_eq!(util::s(&store.get_remote_track(-103).unwrap(), "title"), "Beautiful");
+        assert_eq!(util::s(&store.get_remote_track(-104).unwrap(), "title"), "Shangri-La");
+        assert_eq!(util::s(&store.get_remote_track(-301).unwrap(), "title"), "Beautiful");
+        assert!(!found("香格里拉").contains(&-104), "rolled-back Chinese title no longer matches");
+        assert!(found("Shangri-La").contains(&-104));
+
+        // 7. Cancel test on a fresh claiming task.
+        let c2 = names.claim(&json!({"artist_id": "王力宏", "fresh": true})).unwrap();
+        let j2 = util::s(&c2, "jobId");
+        let cancelled = names.cancel(&json!({"job_id": j2, "artist_id": "Leehom Wang"})).unwrap();
+        assert_eq!(cancelled["ok"], true);
+        assert_eq!(cancelled["job"]["status"], "cancelled");
+
+        // Ensure NO full-library job was ever created throughout the entire flow.
+        let full_jobs: i64 = store.db().query_row("SELECT COUNT(*) FROM zh_name_jobs WHERE scope_artist_id = ''", [], |r| r.get(0)).unwrap();
+        assert_eq!(full_jobs, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -278,10 +278,13 @@ pub fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    static ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_extension(format!(
-        "{}tmp{}",
+        "{}tmp{}.{}",
         path.extension().and_then(|e| e.to_str()).map(|e| format!("{e}.")).unwrap_or_default(),
-        std::process::id()
+        std::process::id(),
+        seq
     ));
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)
@@ -295,11 +298,20 @@ pub fn gzip_bytes(data: &[u8]) -> Vec<u8> {
     enc.finish().unwrap_or_default()
 }
 
-pub fn gunzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
+pub fn gunzip_bytes_limited(data: &[u8], max_bytes: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut out = Vec::new();
-    flate2::read::GzDecoder::new(data).read_to_end(&mut out)?;
+    flate2::read::GzDecoder::new(data)
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "gzip payload exceeds limit"));
+    }
     Ok(out)
+}
+
+pub fn gunzip_bytes(data: &[u8]) -> std::io::Result<Vec<u8>> {
+    gunzip_bytes_limited(data, 32 * 1024 * 1024)
 }
 
 /// Serialize compactly with non-ASCII preserved (`json.dumps(..., ensure_ascii=False, separators=(",", ":"))`).
@@ -310,6 +322,11 @@ pub fn to_json(v: &Value) -> String {
 /// Parse JSON text, falling back to `default` on error.
 pub fn parse_json_or(text: &str, default: Value) -> Value {
     serde_json::from_str(text).unwrap_or(default)
+}
+
+/// Enable incremental auto-vacuum on newly created SQLite databases (must run before creating tables).
+pub fn enable_sqlite_incremental_vacuum(conn: &rusqlite::Connection) {
+    let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
 }
 
 /// Apply balanced WAL + memory-bounded SQLite PRAGMAs to a writer connection.
@@ -324,8 +341,47 @@ pub fn tune_sqlite_writer(conn: &rusqlite::Connection, cache_kb: i64) {
     let _ = conn.pragma_update(None, "journal_size_limit", 8_388_608i64);
 }
 
-/// Run a non-blocking/truncating WAL checkpoint, returning `(busy, log_pages, checkpointed_pages)`.
+/// Reclaim bloated freelist pages on startup (before read pools open) and enable INCREMENTAL auto-vacuum.
+pub fn compact_sqlite_if_bloated(conn: &rusqlite::Connection, db_path: &std::path::Path) {
+    let auto_vac: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap_or(0);
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap_or(0);
+    let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).unwrap_or(0);
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap_or(4096);
+    if freelist <= 0 {
+        return;
+    }
+    if auto_vac == 2 {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum(4096);");
+        return;
+    }
+    let free_bytes = (freelist as u64).saturating_mul(page_size.max(512) as u64);
+    let bloated = free_bytes >= 16 * 1024 * 1024 || (freelist >= 1024 && freelist.saturating_mul(2) >= page_count);
+    if !bloated {
+        return;
+    }
+    let db_size = std::fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+    if let Some(parent) = db_path.parent() {
+        if let Some((_, avail, _)) = crate::audio::cache_disk(parent) {
+            if avail < db_size.saturating_mul(2).saturating_add(64 * 1024 * 1024) {
+                tracing::warn!(path = %db_path.display(), avail, db_size, "Skipping SQLite VACUUM due to low free disk space");
+                return;
+            }
+        }
+    }
+    if let Err(err) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+        tracing::warn!(path = %db_path.display(), err = %err, "SQLite startup compaction failed");
+    } else {
+        tracing::info!(
+            path = %db_path.display(),
+            reclaimed_mb = free_bytes / (1024 * 1024),
+            "Compacted SQLite database and enabled incremental auto-vacuum"
+        );
+    }
+}
+
+/// Run an incremental vacuum pass plus truncating WAL checkpoint, returning `(busy, log_pages, checkpointed_pages)`.
 pub fn checkpoint_sqlite_wal(conn: &rusqlite::Connection) -> (i64, i64, i64) {
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum(2000);");
     conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
     })

@@ -7,6 +7,8 @@
 //! server's own network library (WebDAV/SMB/local sources) in memory-only mode.
 
 pub mod heur;
+mod ingest;
+mod releases;
 
 use crate::catalogue;
 use crate::labels;
@@ -63,6 +65,7 @@ pub struct MTrack {
     pub orig_names: String,
     /// The original album-artist credit (or artist when there is none), when it was translated.
     pub orig_credit: String,
+    pub is_cue: bool,
 }
 
 /// `_int_or`: ints pass, "3/12" strings parse their head, everything else is the default.
@@ -148,11 +151,40 @@ pub fn normalize_track(raw: &Value) -> Option<MTrack> {
         label: clip_field(raw, "label", 160),
         orig_names: clip_field(raw, "origNames", 1200),
         orig_credit: clip_field(raw, "origCredit", 300),
+        is_cue: !util::s(raw, "cueSheet").is_empty() || util::b(raw, "isCue"),
     };
     if t.country.is_empty() {
         t.country = infer_region(&t);
     }
     Some(t)
+}
+
+fn normalize_playlists(raw_playlists: Option<&Value>, contains: impl Fn(i64) -> bool) -> Vec<(String, Vec<i64>)> {
+    let mut playlists: Vec<(String, Vec<i64>)> = Vec::new();
+    if let Some(Value::Object(pl)) = raw_playlists {
+        for (name, ids) in pl.iter().take(MAX_PLAYLISTS) {
+            if name.trim().is_empty() {
+                continue;
+            }
+            if let Value::Array(ids) = ids {
+                let ids: Vec<i64> = ids
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Number(n) if n.is_i64() || n.is_u64() => n.as_i64(),
+                        _ => None,
+                    })
+                    .filter(|id| contains(*id))
+                    .collect();
+                let key = util::clip(name, 64);
+                if let Some(existing) = playlists.iter_mut().find(|p| p.0 == key) {
+                    existing.1 = ids;
+                } else {
+                    playlists.push((key, ids));
+                }
+            }
+        }
+    }
+    playlists
 }
 
 pub fn album_artwork_token(art_secret: &str, t: &MTrack) -> String {
@@ -183,6 +215,9 @@ pub fn to_remote_track(t: &MTrack, art_secret: &str) -> Map<String, Value> {
     out.insert("duration".into(), json!(t.duration));
     out.insert("lyrics".into(), json!(t.lyrics));
     out.insert("lossless".into(), json!(t.lossless));
+    if t.is_cue {
+        out.insert("isCue".into(), json!(true));
+    }
     if t.track_number > 0 {
         out.insert("trackNumber".into(), json!(t.track_number));
     }
@@ -248,22 +283,28 @@ pub struct Entry {
     pub tracks: Vec<Arc<MTrack>>,
     pub by_id: HashMap<i64, usize>,
     pub album_count: usize,
-    pub search: Vec<String>,
+    pub search: Vec<Arc<str>>,
     pub facets: Value,
     pub playlists: Vec<(String, Vec<i64>)>,
+    // Only populated by a live server-side sync. A device reloaded from mirror_devices
+    // alone has no local tracks on disk and cannot serve as a patch baseline.
+    local_rows: Option<Vec<ingest::LocalRow>>,
     classical_index: OnceLock<Arc<ClassicalIndex>>,
 }
 
 impl Entry {
-    fn build(rev: &str, art_secret: &str, tracks: Vec<Arc<MTrack>>, playlists: Vec<(String, Vec<i64>)>, updated_at: Option<i64>) -> Self {
+    fn build(
+        rev: &str, art_secret: &str, tracks: Vec<Arc<MTrack>>, playlists: Vec<(String, Vec<i64>)>,
+        updated_at: Option<i64>, local_rows: Option<Vec<ingest::LocalRow>>,
+    ) -> Self {
         let by_id = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
-        let search = tracks.iter().map(|t| standard_hay(t)).collect();
-        let album_count = tracks.iter().map(|t| group_for(t, 1).0).collect::<HashSet<_>>().len();
-        let mut facets = build_local_facets(&tracks);
-        if let Value::Object(ref mut m) = facets {
-            let hires_tracks = tracks.iter().filter(|t| !is_classical(t) && is_hi_res(t)).count();
-            m.insert("hiResCount".into(), json!(hires_tracks));
-        }
+        let search = tracks.iter().map(|t| Arc::from(standard_hay(t))).collect();
+        let (album_count, facets) = if let Some(rows) = &local_rows {
+            ingest::local_facets(&tracks, rows)
+        } else {
+            let rows: Vec<_> = tracks.iter().map(|t| TrackFacets::new(t)).collect();
+            aggregate_facets(tracks.iter().map(|t| t.as_ref()).zip(rows.iter()))
+        };
         Entry {
             rev: rev.to_string(),
             art_secret: art_secret.to_string(),
@@ -274,6 +315,7 @@ impl Entry {
             facets,
             playlists,
             tracks,
+            local_rows,
             classical_index: OnceLock::new(),
         }
     }
@@ -302,11 +344,16 @@ struct Store {
 
 pub struct LibraryMirror {
     store: ReentrantMutex<RefCell<Store>>,
+    #[allow(dead_code)]
     readers: Option<util::SqliteReadPool>,
-    fts5_ready: bool,
     artwork_dir: Option<PathBuf>,
     build_lock: Mutex<()>,
 }
+
+const UPSERT_ART: &str =
+    "INSERT INTO mirror_artworks (token, device_id, sample_track_id, status, updated_at) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(token) DO UPDATE SET sample_track_id=excluded.sample_track_id,
+     status=CASE WHEN excluded.status = 1 THEN 1 WHEN mirror_artworks.status = -1 THEN 0 ELSE mirror_artworks.status END";
 
 const TRACK_COLUMNS: &[(&str, &str)] = &[
     ("audio_format", "TEXT NOT NULL DEFAULT ''"),
@@ -348,6 +395,7 @@ impl LibraryMirror {
         };
         let conn = if memory { Connection::open_in_memory()? } else { Connection::open(db_path)? };
         if !memory {
+            util::enable_sqlite_incremental_vacuum(&conn);
             util::tune_sqlite_writer(&conn, 4000);
         } else {
             let _ = conn.pragma_update(None, "cache_size", -4000);
@@ -369,7 +417,8 @@ impl LibraryMirror {
              CREATE TABLE IF NOT EXISTS mirror_artworks (
                 token TEXT PRIMARY KEY, device_id TEXT NOT NULL, sample_track_id INTEGER NOT NULL,
                 status INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS idx_mirror_artworks_device ON mirror_artworks(device_id);",
+             CREATE INDEX IF NOT EXISTS idx_mirror_artworks_device ON mirror_artworks(device_id);
+             CREATE INDEX IF NOT EXISTS idx_mirror_artworks_dev_status ON mirror_artworks(device_id, status);",
         )?;
         let dev_cols = crate::auth::table_columns(&conn, "mirror_devices")?;
         if !dev_cols.iter().any(|c| c == "art_secret") {
@@ -381,24 +430,11 @@ impl LibraryMirror {
                 conn.execute(&format!("ALTER TABLE mirror_tracks ADD COLUMN {col} {ddl}"), [])?;
             }
         }
-        let fts5_ready = conn
-            .execute_batch(
-                "CREATE VIRTUAL TABLE IF NOT EXISTS mirror_tracks_fts
-                 USING fts5(device_id UNINDEXED, track_id UNINDEXED, body, tokenize='trigram');",
-            )
-            .is_ok();
-        if fts5_ready {
-            let fts_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM mirror_tracks_fts", [], |r| r.get(0)).unwrap_or(0);
-            let trk_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM mirror_tracks", [], |r| r.get(0)).unwrap_or(0);
-            if fts_cnt == 0 && trk_cnt > 0 {
-                let _ = conn.execute(
-                    "INSERT INTO mirror_tracks_fts (device_id, track_id, body)
-                     SELECT device_id, id,
-                            lower(title || ' ' || artist || ' ' || album || ' ' || album_artist || ' ' || genre || ' ' || country || ' ' || year || ' ' || composer || ' ' || work || ' ' || conductor || ' ' || ensemble)
-                     FROM mirror_tracks",
-                    [],
-                );
-            }
+        // Retire the unused write-only trigram FTS5 table (all queries use the richer in-memory
+        // Entry.search index with pinyin, diacritic & bilingual support) and reclaim bloated freelists.
+        let _ = conn.execute_batch("DROP TABLE IF EXISTS mirror_tracks_fts;");
+        if !memory {
+            util::compact_sqlite_if_bloated(&conn, db_path);
         }
         let readers = if memory { None } else { util::SqliteReadPool::open(db_path, 4, 2000).ok() };
         Ok(Self {
@@ -409,14 +445,13 @@ impl LibraryMirror {
                 mem_artworks: HashMap::new(),
             })),
             readers,
-            fts5_ready,
             artwork_dir,
             build_lock: Mutex::new(()),
         })
     }
 
     pub fn fts5_enabled(&self) -> bool {
-        self.fts5_ready
+        false
     }
 
     pub fn checkpoint_wal(&self) -> (i64, i64, i64) {
@@ -495,9 +530,6 @@ impl LibraryMirror {
         }
         let _ = s.conn.execute("DELETE FROM mirror_artworks WHERE device_id = ?", [device_id]);
         let _ = s.conn.execute("DELETE FROM mirror_tracks WHERE device_id = ?", [device_id]);
-        if self.fts5_ready {
-            let _ = s.conn.execute("DELETE FROM mirror_tracks_fts WHERE device_id = ?", [device_id]);
-        }
         let _ = s.conn.execute("DELETE FROM mirror_devices WHERE device_id = ?", [device_id]);
     }
 
@@ -581,36 +613,13 @@ impl LibraryMirror {
                 }
             }
         }
-        let mut playlists: Vec<(String, Vec<i64>)> = Vec::new();
-        if let Some(Value::Object(pl)) = raw_playlists {
-            for (name, ids) in pl.iter().take(MAX_PLAYLISTS) {
-                if name.trim().is_empty() {
-                    continue;
-                }
-                if let Value::Array(ids) = ids {
-                    let ids: Vec<i64> = ids
-                        .iter()
-                        .filter_map(|v| match v {
-                            Value::Number(n) if n.is_i64() || n.is_u64() => n.as_i64(),
-                            _ => None,
-                        })
-                        .filter(|id| seen.contains(id))
-                        .collect();
-                    let key = util::clip(name, 64);
-                    if let Some(existing) = playlists.iter_mut().find(|p| p.0 == key) {
-                        existing.1 = ids;
-                    } else {
-                        playlists.push((key, ids));
-                    }
-                }
-            }
-        }
+        let playlists = normalize_playlists(raw_playlists, |id| seen.contains(&id));
         let now = util::now_secs();
-        let (art_secret, dev_exists) = {
+        let art_secret = {
             let g = self.store.lock();
             let s = g.borrow();
             match s.cache.get(device_id).filter(|c| !c.art_secret.is_empty()) {
-                Some(c) => (c.art_secret.clone(), true),
+                Some(c) => c.art_secret.clone(),
                 None => {
                     let existing: Option<String> = s
                         .conn
@@ -618,23 +627,26 @@ impl LibraryMirror {
                         .optional()
                         .ok()
                         .flatten();
-                    let exists = existing.is_some();
-                    (existing.filter(|s| !s.is_empty()).unwrap_or_else(|| util::token_urlsafe(18)), exists)
+                    existing.filter(|s| !s.is_empty()).unwrap_or_else(|| util::token_urlsafe(18))
                 }
             }
         };
         let mut album_samples: Vec<(String, i64)> = Vec::new();
         let mut album_track_ids: HashMap<String, Vec<i64>> = HashMap::new();
         let mut sample_seen = HashSet::new();
+        let mut local_rows = (!persist_tracks).then(|| Vec::with_capacity(tracks.len()));
         for t in &tracks {
             let tok = album_artwork_token(&art_secret, t);
+            if let Some(rows) = &mut local_rows {
+                rows.push(ingest::LocalRow::new(t, &tok));
+            }
             album_track_ids.entry(tok.clone()).or_default().push(t.id);
             if sample_seen.insert(tok.clone()) {
                 album_samples.push((tok, t.id));
             }
         }
         let count = tracks.len();
-        let new_entry = Arc::new(Entry::build(&rev, &art_secret, tracks, playlists, Some(now)));
+        let new_entry = Entry::build(&rev, &art_secret, tracks, playlists, Some(now), local_rows);
         let g = self.store.lock();
         let mut s = g.borrow_mut();
         // Reuse cached artwork across album renames when any track in the album already has a cached cover.
@@ -646,40 +658,9 @@ impl LibraryMirror {
                     .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
-        let reuse_cover = |tok: &str, mem_artworks: &mut HashMap<String, Vec<u8>>| -> i64 {
-            if let Some(d) = &self.artwork_dir {
-                let dst = d.join(format!("{tok}.jpg"));
-                if dst.exists() {
-                    return 1;
-                }
-                if let Some(tids) = album_track_ids.get(tok) {
-                    for tid in tids {
-                        if let Some(old_tok) = cached_by_track.get(tid) {
-                            if old_tok != tok {
-                                let src = d.join(format!("{old_tok}.jpg"));
-                                if let Ok(bytes) = std::fs::read(&src) {
-                                    if !bytes.is_empty() && util::atomic_write(&dst, &bytes).is_ok() {
-                                        return 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if let Some(tids) = album_track_ids.get(tok) {
-                if mem_artworks.contains_key(tok) {
-                    return 1;
-                }
-                for tid in tids {
-                    if let Some(old_tok) = cached_by_track.get(tid) {
-                        if let Some(bytes) = mem_artworks.get(old_tok).cloned() {
-                            mem_artworks.insert(tok.to_string(), bytes);
-                            return 1;
-                        }
-                    }
-                }
-            }
-            0
+        let reuse_cover = |tok: &str, mem_artworks: &mut HashMap<String, Vec<u8>>| {
+            let previous = album_track_ids[tok].iter().filter_map(|id| cached_by_track.get(id).map(String::as_str));
+            self.reuse_cover(tok, previous, mem_artworks)
         };
         if persist_tracks {
             let playlists_json = {
@@ -692,9 +673,6 @@ impl LibraryMirror {
             let reused_statuses: Vec<i64> = album_samples.iter().map(|(tok, _)| reuse_cover(tok, &mut s.mem_artworks)).collect();
             let tx = s.conn.transaction()?;
             tx.execute("DELETE FROM mirror_tracks WHERE device_id = ?", [device_id])?;
-            if self.fts5_ready {
-                tx.execute("DELETE FROM mirror_tracks_fts WHERE device_id = ?", [device_id])?;
-            }
             {
                 let mut ins = tx.prepare(
                     "INSERT INTO mirror_tracks (device_id, ord, id, title, artist, album, album_artist, genre, year,
@@ -702,27 +680,15 @@ impl LibraryMirror {
                      bit_depth, sample_rate, bitrate, classical, composer, work, part, conductor, ensemble, disc_subtitle, country, label)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )?;
-                let mut ins_fts = if self.fts5_ready {
-                    Some(tx.prepare("INSERT INTO mirror_tracks_fts (device_id, track_id, body) VALUES (?, ?, ?)")?)
-                } else {
-                    None
-                };
-                for ((ord, t), hay) in new_entry.tracks.iter().enumerate().zip(new_entry.search.iter()) {
+                for (ord, t) in new_entry.tracks.iter().enumerate() {
                     ins.execute(params![
                         device_id, ord as i64, t.id, t.title, t.artist, t.album, t.album_artist, t.genre, t.year,
                         t.duration, t.track_number, t.disc_number, t.lossless as i64, t.lyrics, t.audio_format,
                         t.audio_badge, t.audio_summary, t.bit_depth, t.sample_rate, t.bitrate, t.classical,
                         t.composer, t.work, t.part, t.conductor, t.ensemble, t.disc_subtitle, t.country_explicit, t.label
                     ])?;
-                    if let Some(st) = ins_fts.as_mut() {
-                        let _ = st.execute(params![device_id, t.id, hay]);
-                    }
                 }
-                let mut art = tx.prepare(
-                    "INSERT INTO mirror_artworks (token, device_id, sample_track_id, status, updated_at) VALUES (?, ?, ?, ?, ?)
-                     ON CONFLICT(token) DO UPDATE SET sample_track_id=excluded.sample_track_id,
-                     status=CASE WHEN excluded.status = 1 THEN 1 WHEN mirror_artworks.status = -1 THEN 0 ELSE mirror_artworks.status END",
-                )?;
+                let mut art = tx.prepare(UPSERT_ART)?;
                 for ((tok, sid), st) in album_samples.iter().zip(reused_statuses.iter()) {
                     art.execute(params![tok, device_id, sid, st, now])?;
                 }
@@ -748,42 +714,21 @@ impl LibraryMirror {
                 let known = &s.known_art_tokens[device_id];
                 album_samples.iter().filter(|(t, _)| !known.contains(t)).cloned().collect()
             };
-            if !dev_exists || !new_art.is_empty() {
-                let reused_statuses: Vec<i64> = new_art.iter().map(|(tok, _)| reuse_cover(tok, &mut s.mem_artworks)).collect();
-                let tx = s.conn.transaction()?;
-                for ((tok, sid), st) in new_art.iter().zip(reused_statuses.iter()) {
-                    tx.execute(
-                        "INSERT INTO mirror_artworks (token, device_id, sample_track_id, status, updated_at) VALUES (?, ?, ?, ?, ?)
-                         ON CONFLICT(token) DO UPDATE SET sample_track_id=excluded.sample_track_id,
-                         status=CASE WHEN excluded.status = 1 THEN 1 WHEN mirror_artworks.status = -1 THEN 0 ELSE mirror_artworks.status END",
-                        params![tok, device_id, sid, st, now],
-                    )?;
-                }
-                if !dev_exists {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO mirror_devices (device_id, revision, updated_at, playlists_json, art_secret) VALUES (?, ?, ?, '{}', ?)",
-                        params![device_id, rev, now, art_secret],
-                    )?;
-                }
-                tx.commit()?;
-                let known = s.known_art_tokens.get_mut(device_id).unwrap();
-                for (t, _) in new_art {
-                    known.insert(t);
-                }
+            let reused_statuses: Vec<i64> = new_art.iter().map(|(tok, _)| reuse_cover(tok, &mut s.mem_artworks)).collect();
+            let tx = s.conn.transaction()?;
+            for ((tok, sid), st) in new_art.iter().zip(reused_statuses.iter()) {
+                tx.execute(UPSERT_ART, params![tok, device_id, sid, st, now])?;
             }
-            if self.fts5_ready {
-                if let Ok(tx) = s.conn.transaction() {
-                    let _ = tx.execute("DELETE FROM mirror_tracks_fts WHERE device_id = ?", [device_id]);
-                    if let Ok(mut ins_fts) = tx.prepare("INSERT INTO mirror_tracks_fts (device_id, track_id, body) VALUES (?, ?, ?)") {
-                        for (t, hay) in new_entry.tracks.iter().zip(new_entry.search.iter()) {
-                            let _ = ins_fts.execute(params![device_id, t.id, hay]);
-                        }
-                    }
-                    let _ = tx.commit();
-                }
-            }
+            tx.execute(
+                "INSERT INTO mirror_devices (device_id, revision, updated_at, playlists_json, art_secret) VALUES (?, ?, ?, '{}', ?)
+                 ON CONFLICT(device_id) DO UPDATE SET revision=excluded.revision, updated_at=excluded.updated_at, art_secret=excluded.art_secret",
+                params![device_id, rev, now, art_secret],
+            )?;
+            tx.commit()?;
+            let known = s.known_art_tokens.get_mut(device_id).unwrap();
+            known.extend(new_art.into_iter().map(|(token, _)| token));
         }
-        let old = s.cache.insert(device_id.to_string(), new_entry);
+        let old = s.cache.insert(device_id.to_string(), Arc::new(new_entry));
         drop(s);
         drop(g);
         drop(old);
@@ -887,7 +832,7 @@ impl LibraryMirror {
             _ => vec![],
         };
         drop(s);
-        let entry = Arc::new(Entry::build(&rev, &art_secret, tracks, playlists, None));
+        let entry = Arc::new(Entry::build(&rev, &art_secret, tracks, playlists, None, None));
         g.borrow_mut().cache.insert(device_id.to_string(), entry.clone());
         Some(entry)
     }
@@ -911,40 +856,26 @@ impl LibraryMirror {
 
     // --------------------------------------------------------------------------- queries
 
-    /// Query the FTS5 trigram index via the concurrent read-only pool for any token >= 3 chars.
-    /// Returns `None` when FTS5 is unavailable, no token is >= 3 chars, or the device has no FTS rows.
+    /// In-memory substring match against the normalized search index (replaces the retired
+    /// SQLite FTS5 trigram table, avoiding ~68 MB index bloat and 150 MB freelist fragmentation).
     pub fn fts_search(&self, device_id: &str, tokens: &[&str]) -> Option<HashSet<i64>> {
-        if !self.fts5_ready {
+        let needles: Vec<String> = tokens
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if needles.is_empty() {
             return None;
         }
-        let match_expr = util::fts5_trigram_query(tokens)?;
-        let run = |conn: &Connection| -> Option<HashSet<i64>> {
-            let has_rows: i64 = conn
-                .query_row("SELECT 1 FROM mirror_tracks_fts WHERE device_id = ? LIMIT 1", [device_id], |r| r.get(0))
-                .optional()
-                .ok()
-                .flatten()?;
-            if has_rows == 0 {
-                return None;
-            }
-            let mut st = conn
-                .prepare("SELECT track_id FROM mirror_tracks_fts WHERE device_id = ? AND body MATCH ?")
-                .ok()?;
-            let ids: HashSet<i64> = st
-                .query_map(params![device_id, match_expr], |r| r.get::<_, i64>(0))
-                .ok()?
-                .flatten()
-                .collect();
-            Some(ids)
-        };
-        if let Some(pool) = &self.readers {
-            let conn = pool.get();
-            run(&conn)
-        } else {
-            let g = self.store.lock();
-            let s = g.borrow();
-            run(&s.conn)
-        }
+        let entry = self.load(device_id)?;
+        let ids: HashSet<i64> = entry
+            .tracks
+            .iter()
+            .zip(entry.search.iter())
+            .filter(|(_, hay)| needles.iter().all(|n| hay.contains(n.as_str())))
+            .map(|(t, _)| t.id)
+            .collect();
+        Some(ids)
     }
 
     pub fn query_local(&self, device_id: &str, command: &Value) -> Option<Value> {
@@ -999,6 +930,28 @@ impl LibraryMirror {
         idx
     }
 
+    /// Resolve work identity from the catalogue rather than trusting player input.
+    pub fn playback_track(&self, device_id: &str, id: i64) -> Option<Value> {
+        let entry = self.load(device_id)?;
+        let track = entry.track(id)?;
+        if is_classical(track) {
+            let idx = self.classical_index(&entry);
+            if let Some(&(wi, pi, mi)) = idx.positions.get(&id) {
+                let work = &idx.works[wi];
+                let perf = &work.perf_list[pi];
+                let mut out = fmt_track(track, &perf.tracks[mi].1, &entry.art_secret, &work.title, &work.key);
+                out["classical"] = json!(true);
+                out["composer"] = json!(work.composer);
+                out["composerKey"] = json!(work.composer_key);
+                out["movementIndex"] = json!(mi + 1);
+                out["movementCount"] = json!(perf.tracks.len());
+                out["versionCount"] = json!(work.version_count);
+                return Some(out);
+            }
+        }
+        Some(Value::Object(to_remote_track(track, &entry.art_secret)))
+    }
+
     pub fn query_classical(&self, device_id: &str, command: &Value) -> Option<Value> {
         self.query_classical_with_dict(device_id, command, &[])
     }
@@ -1030,7 +983,7 @@ impl LibraryMirror {
             return None;
         }
         let seed_work: Option<&Arc<Work>> = if seed_track_id != 0 {
-            idx.works.iter().find(|w| w.perf_list.iter().any(|p| p.tracks.iter().any(|(t, _)| t.id == seed_track_id)))
+            idx.positions.get(&seed_track_id).map(|&(wi, _, _)| &idx.works[wi])
         } else {
             None
         };
@@ -1043,18 +996,7 @@ impl LibraryMirror {
         let seed_comp = seed_work.map(|w| w.composer_key.as_str()).unwrap_or("");
 
         fn choose_perf<'a>(w: &'a Work, preferred: &HashMap<String, String>) -> Option<&'a Perf> {
-            let pref = preferred.get(&w.key).map(|s| s.as_str()).unwrap_or("");
-            if !pref.is_empty() {
-                w.perf_list
-                    .iter()
-                    .find(|p| {
-                        let ak = if p.album_key.is_empty() { name_key(&p.album) } else { p.album_key.clone() };
-                        ak == pref
-                    })
-                    .or_else(|| w.perf_list.first())
-            } else {
-                w.perf_list.first()
-            }
+            w.preferred(preferred).or_else(|| w.perf_list.first())
         }
 
         let mut scored: Vec<(i32, &Arc<Work>, &Perf)> = Vec::new();
@@ -1127,15 +1069,6 @@ impl LibraryMirror {
             return json!({"totalPlays": 0, "totalMinutes": 0, "eras": [], "forms": [], "topComposers": [], "recentWorks": []});
         };
         let idx = self.classical_index(&entry);
-        let mut track_to_work: HashMap<i64, &Arc<Work>> = HashMap::new();
-        for w in &idx.works {
-            for p in &w.perf_list {
-                for (t, _) in &p.tracks {
-                    track_to_work.entry(t.id).or_insert(w);
-                }
-            }
-        }
-
         let mut total_plays = 0usize;
         let mut total_ms = 0i64;
         let mut comp_stats: HashMap<String, (String, String, usize, i64)> = HashMap::new();
@@ -1147,7 +1080,8 @@ impl LibraryMirror {
 
         for (tid, ev_comp, ev_title, played_ms, played_at) in events {
             let ms = (*played_ms).max(0);
-            if let Some(w) = track_to_work.get(tid) {
+            if let Some(&(wi, _, _)) = idx.positions.get(tid) {
+                let w = &idx.works[wi];
                 total_plays += 1;
                 total_ms += ms;
                 seen_works.insert(w.key.clone());
@@ -1326,8 +1260,40 @@ pub fn query_local_entry(entry: &Entry, command: &Value) -> Value {
     query_local_entry_with_fts(entry, command, None, &LocalFocusExtra::default())
 }
 
-pub fn query_local_entry_with_fts(
-    entry: &Entry,
+/// Normalize a caller-supplied `group` key when exact `in_group` finds 0 matches
+/// (e.g. missing trailing `\0`, uppercase/Traditional characters, or legacy `album\0artist` keys).
+fn normalize_group_key(group_key: &str, category: i64) -> Option<String> {
+    if group_key.trim().is_empty() {
+        return None;
+    }
+    let norm = if category == 5 || category == 6 {
+        if !group_key.contains('\0') {
+            format!("{}\0", group_key.trim().to_lowercase())
+        } else {
+            group_key.to_lowercase()
+        }
+    } else if !group_key.contains('\0') {
+        format!("{}\0", name_key(group_key))
+    } else if let Some(stem) = group_key.strip_suffix('\0').filter(|s| !s.contains('\0')) {
+        format!("{}\0", name_key(stem))
+    } else if category == 1 {
+        if let Some((head, _)) = group_key.split_once('\0') {
+            if name_key(head) != "未知专辑" {
+                format!("{}\0", name_key(head))
+            } else {
+                group_key.to_lowercase()
+            }
+        } else {
+            group_key.to_lowercase()
+        }
+    } else {
+        group_key.to_lowercase()
+    };
+    (norm != group_key).then_some(norm)
+}
+
+pub fn query_local_entry_with_fts<'a>(
+    entry: &'a Entry,
     command: &Value,
     fts_candidates: Option<&HashSet<i64>>,
     extra: &LocalFocusExtra,
@@ -1354,17 +1320,164 @@ pub fn query_local_entry_with_fts(
     let offset = int_or(command.get("offset"), 0).clamp(0, 100_000) as usize;
     let limit = int_or(command.get("limit"), 50).clamp(1, 500) as usize;
 
+    let ex_genre = util::clip(&util::st(command, "excludeGenre"), 120);
+    let ex_country = util::clip(&util::st(command, "excludeCountry"), 64);
+    let ex_artist = util::clip(&util::st(command, "excludeArtist"), 160);
+    let ex_decade = util::clip(&util::st(command, "excludeDecade"), 32);
+    let ex_hi_res = util::b(command, "excludeHiRes");
+    let played_filter = util::st(command, "playedFilter").to_lowercase();
+
+    let matches_entities = |t: &MTrack, set: &HashSet<String>| -> bool {
+        if set.contains(&format!("track:{}", t.id)) {
+            return true;
+        }
+        let alb_key = group_for(t, 1).0;
+        set.contains(&format!("album:{alb_key}")) || set.contains(&alb_key)
+    };
+
+    let apply_filters = |mut list: Vec<&'a Arc<MTrack>>| -> Vec<&'a Arc<MTrack>> {
+        if !artist_filter.is_empty() {
+            let target = name_key(&artist_filter);
+            let af_low = artist_filter.to_lowercase();
+            let af_bq = crate::text::BroadQuery::parse(&artist_filter, &extra.zh_dict_pairs);
+            let mut exact = Vec::new();
+            let mut partial = Vec::new();
+            for t in list {
+                let mut matched_exact = false;
+                let mut matched_partial = false;
+                'cats: for cat in [3, 4] {
+                    for (_, label, _) in groups_for(t, cat) {
+                        let disp = labels::display_credit(&label);
+                        if name_key(&label) == target || name_key(&disp) == target {
+                            matched_exact = true;
+                            break 'cats;
+                        }
+                        if label.to_lowercase().contains(&af_low) || disp.to_lowercase().contains(&af_low) {
+                            matched_partial = true;
+                        }
+                    }
+                }
+                if !matched_exact && !matched_partial {
+                    let credit_raw = format!("{} {} {} {} {}", t.artist, t.album_artist, t.orig_credit, t.composer, t.orig_names);
+                    let credit_norm = crate::text::search_norm(&credit_raw);
+                    let credit_cmp: String = credit_norm.chars().filter(|c| !c.is_whitespace()).collect();
+                    if af_bq.matches_strict(&credit_norm, &credit_cmp) {
+                        matched_partial = true;
+                    }
+                }
+                if matched_exact {
+                    exact.push(t);
+                } else if matched_partial {
+                    partial.push(t);
+                }
+            }
+            list = if !exact.is_empty() { exact } else { partial };
+        }
+        if !genre_filter.is_empty() {
+            if genre_filter == "__empty__" {
+                list.retain(|t| t.genre.trim().is_empty());
+            } else {
+                let g = genre_filter.to_lowercase();
+                let exact: Vec<_> = list.iter().filter(|t| t.genre.trim().to_lowercase() == g).cloned().collect();
+                list = if !exact.is_empty() { exact } else { list.into_iter().filter(|t| t.genre.trim().to_lowercase().contains(&g)).collect() };
+            }
+        }
+        if !country_filter.is_empty() {
+            let c = country_filter.to_lowercase();
+            let exact: Vec<_> = list.iter().filter(|t| t.country.trim().to_lowercase() == c).cloned().collect();
+            list = if !exact.is_empty() { exact } else { list.into_iter().filter(|t| t.country.trim().to_lowercase().contains(&c)).collect() };
+        }
+        if !decade_filter.is_empty() {
+            if decade_filter.ends_with('s') || decade_filter == "1960s及以前" {
+                list.retain(|t| decade_of_year(&t.year) == decade_filter);
+            } else {
+                list.retain(|t| t.year.contains(&decade_filter));
+            }
+        }
+        if hi_res_filter {
+            list.retain(|t| is_hi_res(t));
+        }
+        // Roon Focus NOT (exclusion) filters
+        if !ex_genre.is_empty() {
+            if ex_genre == "__empty__" {
+                list.retain(|t| !t.genre.trim().is_empty());
+            } else {
+                let g = ex_genre.to_lowercase();
+                list.retain(|t| !t.genre.trim().to_lowercase().contains(&g));
+            }
+        }
+        if !ex_country.is_empty() {
+            let c = ex_country.to_lowercase();
+            list.retain(|t| !t.country.trim().to_lowercase().contains(&c));
+        }
+        if !ex_artist.is_empty() {
+            let target = name_key(&ex_artist);
+            let low = ex_artist.to_lowercase();
+            list.retain(|t| {
+                for cat in [3, 4] {
+                    for (_, label, _) in groups_for(t, cat) {
+                        let disp = labels::display_credit(&label);
+                        if name_key(&label) == target || name_key(&disp) == target || label.to_lowercase().contains(&low) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+        }
+        if !ex_decade.is_empty() {
+            if ex_decade.ends_with('s') || ex_decade == "1960s及以前" {
+                list.retain(|t| decade_of_year(&t.year) != ex_decade);
+            } else {
+                list.retain(|t| !t.year.contains(&ex_decade));
+            }
+        }
+        if ex_hi_res {
+            list.retain(|t| !is_hi_res(t));
+        }
+        // Played / Unplayed Focus filter
+        if let Some(played) = extra.played_ids.as_ref() {
+            if played_filter == "unplayed" {
+                list.retain(|t| !played.contains(&t.id));
+            } else if played_filter == "played" {
+                list.retain(|t| played.contains(&t.id));
+            }
+        }
+        // User Tags include / exclude filter
+        if let Some(inc) = extra.include_tag_entities.as_ref() {
+            list.retain(|t| matches_entities(t, inc));
+        }
+        if let Some(exc) = extra.exclude_tag_entities.as_ref() {
+            list.retain(|t| !matches_entities(t, exc));
+        }
+        list
+    };
+
     let bq = crate::text::BroadQuery::parse(&query, &extra.zh_dict_pairs);
     let include_cls = extra.include_classical || util::b(command, "includeClassical");
-    let mut tracks: Vec<&Arc<MTrack>> = if !playlist.is_empty() {
-        let base: Vec<&Arc<MTrack>> = match entry.playlists.iter().find(|p| p.0 == playlist) {
+    let is_grouped_cat = category == 1 || (3..=6).contains(&category);
+    let has_group = is_grouped_cat && !group_key.is_empty();
+    let norm_group = if has_group { normalize_group_key(&group_key, category) } else { None };
+    let filter_group = |list: &[&'a Arc<MTrack>]| -> Vec<&'a Arc<MTrack>> {
+        let exact: Vec<&'a Arc<MTrack>> = list.iter().copied().filter(|t| in_group(t, &group_key, category)).collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+        if let Some(ref nk) = norm_group {
+            return list.iter().copied().filter(|t| in_group(t, nk, category)).collect();
+        }
+        exact
+    };
+
+    let mut tracks: Vec<&'a Arc<MTrack>> = if !playlist.is_empty() {
+        let base: Vec<&'a Arc<MTrack>> = match entry.playlists.iter().find(|p| p.0 == playlist) {
             None => vec![],
             Some((_, ids)) => ids.iter().filter_map(|id| entry.track(*id)).collect(),
         };
-        if bq.is_empty() {
+        let matched = if bq.is_empty() {
             base
         } else {
-            let strict: Vec<&Arc<MTrack>> = base
+            let strict: Vec<&'a Arc<MTrack>> = base
                 .iter()
                 .copied()
                 .filter(|t| {
@@ -1375,7 +1488,7 @@ pub fn query_local_entry_with_fts(
             if !strict.is_empty() {
                 strict
             } else {
-                let mut scored: Vec<(u32, &Arc<MTrack>)> = base
+                let mut scored: Vec<(u32, &'a Arc<MTrack>)> = base
                     .into_iter()
                     .filter_map(|t| {
                         let hay = standard_hay(t);
@@ -1386,11 +1499,13 @@ pub fn query_local_entry_with_fts(
                 scored.sort_by(|a, b| b.0.cmp(&a.0));
                 scored.into_iter().take(80).map(|(_, t)| t).collect()
             }
-        }
+        };
+        let filtered = apply_filters(matched);
+        if has_group { filter_group(&filtered) } else { filtered }
     } else if !bq.is_empty() {
         let _ = fts_candidates;
         // Tier 1: All-token + bilingual synonym + diacritic + pinyin strict match
-        let mut matched: Vec<&Arc<MTrack>> = entry
+        let mut matched: Vec<&'a Arc<MTrack>> = entry
             .tracks
             .iter()
             .zip(entry.search.iter())
@@ -1409,7 +1524,7 @@ pub fn query_local_entry_with_fts(
         }
         // Tier 2: Broadened partial-token & Chinese bigram scored fallback (never miss slightly different translations)
         if matched.is_empty() {
-            let mut scored: Vec<(u32, &Arc<MTrack>)> = entry
+            let mut scored: Vec<(u32, &'a Arc<MTrack>)> = entry
                 .tracks
                 .iter()
                 .zip(entry.search.iter())
@@ -1421,143 +1536,70 @@ pub fn query_local_entry_with_fts(
             scored.sort_by(|a, b| b.0.cmp(&a.0));
             matched = scored.into_iter().take(120).map(|(_, t)| t).collect();
         }
-        matched
+        let filtered = apply_filters(matched);
+        let mut out = if has_group { filter_group(&filtered) } else { filtered };
+        if out.is_empty() && !include_cls && (has_group || !artist_filter.is_empty()) {
+            let mut cls_matched: Vec<&'a Arc<MTrack>> = entry
+                .tracks
+                .iter()
+                .zip(entry.search.iter())
+                .filter(|(t, hay)| is_classical(t) && bq.matches_strict(hay, ""))
+                .map(|(t, _)| t)
+                .collect();
+            if cls_matched.is_empty() {
+                let mut scored: Vec<(u32, &'a Arc<MTrack>)> = entry
+                    .tracks
+                    .iter()
+                    .zip(entry.search.iter())
+                    .filter(|(t, _)| is_classical(t))
+                    .filter_map(|(t, hay)| {
+                        let sc = bq.broad_score(hay, "");
+                        (sc > 0).then_some((sc, t))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0));
+                cls_matched = scored.into_iter().take(120).map(|(_, t)| t).collect();
+            }
+            let cls_filtered = apply_filters(cls_matched);
+            out = if has_group { filter_group(&cls_filtered) } else { cls_filtered };
+        }
+        out
     } else if include_cls {
-        entry.tracks.iter().collect()
+        let filtered = apply_filters(entry.tracks.iter().collect());
+        if has_group { filter_group(&filtered) } else { filtered }
     } else {
-        entry.tracks.iter().filter(|t| !is_classical(t)).collect()
+        let std_filtered = apply_filters(entry.tracks.iter().filter(|t| !is_classical(t)).collect());
+        if has_group {
+            let exact_std: Vec<&'a Arc<MTrack>> = std_filtered.iter().copied().filter(|t| in_group(t, &group_key, category)).collect();
+            if !exact_std.is_empty() {
+                exact_std
+            } else {
+                // Opening a specific album/group that only lives in the classical library
+                // (e.g. surfaced from search, quick-search, artist detail or home-discover)
+                // falls back to classical tracks, matching Android's cachedPopularGroupMembers.
+                let cls_filtered = apply_filters(entry.tracks.iter().filter(|t| is_classical(t)).collect());
+                let exact_cls: Vec<&'a Arc<MTrack>> = cls_filtered.iter().copied().filter(|t| in_group(t, &group_key, category)).collect();
+                if !exact_cls.is_empty() {
+                    exact_cls
+                } else if let Some(ref nk) = norm_group {
+                    let norm_std: Vec<&'a Arc<MTrack>> = std_filtered.iter().copied().filter(|t| in_group(t, nk, category)).collect();
+                    if !norm_std.is_empty() {
+                        norm_std
+                    } else {
+                        cls_filtered.into_iter().filter(|t| in_group(t, nk, category)).collect()
+                    }
+                } else {
+                    vec![]
+                }
+            }
+        } else if std_filtered.is_empty() && (!artist_filter.is_empty() || extra.include_tag_entities.is_some()) {
+            apply_filters(entry.tracks.iter().filter(|t| is_classical(t)).collect())
+        } else {
+            std_filtered
+        }
     };
 
-    if !artist_filter.is_empty() {
-        let target = name_key(&artist_filter);
-        let af_low = artist_filter.to_lowercase();
-        let af_bq = crate::text::BroadQuery::parse(&artist_filter, &extra.zh_dict_pairs);
-        let mut exact = Vec::new();
-        let mut partial = Vec::new();
-        for t in tracks {
-            let mut matched_exact = false;
-            let mut matched_partial = false;
-            'cats: for cat in [3, 4] {
-                for (_, label, _) in groups_for(t, cat) {
-                    let disp = labels::display_credit(&label);
-                    if name_key(&label) == target || name_key(&disp) == target {
-                        matched_exact = true;
-                        break 'cats;
-                    }
-                    if label.to_lowercase().contains(&af_low) || disp.to_lowercase().contains(&af_low) {
-                        matched_partial = true;
-                    }
-                }
-            }
-            if !matched_exact && !matched_partial {
-                let credit_raw = format!("{} {} {} {} {}", t.artist, t.album_artist, t.orig_credit, t.composer, t.orig_names);
-                let credit_norm = crate::text::search_norm(&credit_raw);
-                let credit_cmp: String = credit_norm.chars().filter(|c| !c.is_whitespace()).collect();
-                if af_bq.matches_strict(&credit_norm, &credit_cmp) {
-                    matched_partial = true;
-                }
-            }
-            if matched_exact {
-                exact.push(t);
-            } else if matched_partial {
-                partial.push(t);
-            }
-        }
-        tracks = if !exact.is_empty() { exact } else { partial };
-    }
-    if !genre_filter.is_empty() {
-        if genre_filter == "__empty__" {
-            tracks.retain(|t| t.genre.trim().is_empty());
-        } else {
-            let g = genre_filter.to_lowercase();
-            let exact: Vec<_> = tracks.iter().filter(|t| t.genre.trim().to_lowercase() == g).cloned().collect();
-            tracks = if !exact.is_empty() { exact } else { tracks.into_iter().filter(|t| t.genre.trim().to_lowercase().contains(&g)).collect() };
-        }
-    }
-    if !country_filter.is_empty() {
-        let c = country_filter.to_lowercase();
-        let exact: Vec<_> = tracks.iter().filter(|t| t.country.trim().to_lowercase() == c).cloned().collect();
-        tracks = if !exact.is_empty() { exact } else { tracks.into_iter().filter(|t| t.country.trim().to_lowercase().contains(&c)).collect() };
-    }
-    if !decade_filter.is_empty() {
-        if decade_filter.ends_with('s') || decade_filter == "1960s及以前" {
-            tracks.retain(|t| decade_of_year(&t.year) == decade_filter);
-        } else {
-            tracks.retain(|t| t.year.contains(&decade_filter));
-        }
-    }
-    if hi_res_filter {
-        tracks.retain(|t| is_hi_res(t));
-    }
-
-    // Roon Focus NOT (exclusion) filters
-    let ex_genre = util::clip(&util::st(command, "excludeGenre"), 120);
-    if !ex_genre.is_empty() {
-        if ex_genre == "__empty__" {
-            tracks.retain(|t| !t.genre.trim().is_empty());
-        } else {
-            let g = ex_genre.to_lowercase();
-            tracks.retain(|t| !t.genre.trim().to_lowercase().contains(&g));
-        }
-    }
-    let ex_country = util::clip(&util::st(command, "excludeCountry"), 64);
-    if !ex_country.is_empty() {
-        let c = ex_country.to_lowercase();
-        tracks.retain(|t| !t.country.trim().to_lowercase().contains(&c));
-    }
-    let ex_artist = util::clip(&util::st(command, "excludeArtist"), 160);
-    if !ex_artist.is_empty() {
-        let target = name_key(&ex_artist);
-        let low = ex_artist.to_lowercase();
-        tracks.retain(|t| {
-            for cat in [3, 4] {
-                for (_, label, _) in groups_for(t, cat) {
-                    let disp = labels::display_credit(&label);
-                    if name_key(&label) == target || name_key(&disp) == target || label.to_lowercase().contains(&low) {
-                        return false;
-                    }
-                }
-            }
-            true
-        });
-    }
-    let ex_decade = util::clip(&util::st(command, "excludeDecade"), 32);
-    if !ex_decade.is_empty() {
-        if ex_decade.ends_with('s') || ex_decade == "1960s及以前" {
-            tracks.retain(|t| decade_of_year(&t.year) != ex_decade);
-        } else {
-            tracks.retain(|t| !t.year.contains(&ex_decade));
-        }
-    }
-    if util::b(command, "excludeHiRes") {
-        tracks.retain(|t| !is_hi_res(t));
-    }
-    // Played / Unplayed Focus filter
-    let played_filter = util::st(command, "playedFilter").to_lowercase();
-    if let Some(played) = extra.played_ids.as_ref() {
-        if played_filter == "unplayed" {
-            tracks.retain(|t| !played.contains(&t.id));
-        } else if played_filter == "played" {
-            tracks.retain(|t| played.contains(&t.id));
-        }
-    }
-    // User Tags include / exclude filter
-    let matches_entities = |t: &MTrack, set: &HashSet<String>| -> bool {
-        if set.contains(&format!("track:{}", t.id)) {
-            return true;
-        }
-        let alb_key = group_for(t, 1).0;
-        set.contains(&format!("album:{alb_key}")) || set.contains(&alb_key)
-    };
-    if let Some(inc) = extra.include_tag_entities.as_ref() {
-        tracks.retain(|t| matches_entities(t, inc));
-    }
-    if let Some(exc) = extra.exclude_tag_entities.as_ref() {
-        tracks.retain(|t| !matches_entities(t, exc));
-    }
-
-    if category == 1 || (3..=6).contains(&category) {
-        if group_key.is_empty() {
+    if is_grouped_cat && group_key.is_empty() {
             let mut order: Vec<String> = Vec::new();
             let mut grouped: HashMap<String, (String, String, Vec<&Arc<MTrack>>)> = HashMap::new();
             for t in &tracks {
@@ -1715,6 +1757,9 @@ pub fn query_local_entry_with_fts(
                 item.insert("detail".into(), json!(gm.eff_detail));
                 item.insert("alpha".into(), json!(gm.alpha.to_string()));
                 item.insert("count".into(), json!(members.len()));
+                if members.iter().any(|m| is_classical(m)) {
+                    item.insert("includeClassical".into(), json!(true));
+                }
                 if let Some(first) = members.first() {
                     item.insert("artwork_id".into(), json!(first.id));
                     item.insert("cover".into(), json!(format!("/artwork/m/{}.jpg", album_artwork_token(&entry.art_secret, first))));
@@ -1753,8 +1798,6 @@ pub fn query_local_entry_with_fts(
                 resp.insert("facets".into(), entry.facets.clone());
             }
             return Value::Object(resp);
-        }
-        tracks.retain(|t| in_group(t, &group_key, category));
     }
 
     if !sort.is_empty() && sort != "added" {
@@ -1858,6 +1901,7 @@ fn cluster_classical_releases(raw: &[Arc<MTrack>]) -> (Vec<Arc<MTrack>>, HashMap
         tracks: Vec<&'a Arc<MTrack>>,
         pos: HashSet<(i64, i64)>,
         sigs: HashSet<Sig>,
+        disc: Option<&'static str>,
         yr: String,
     }
     let d1 = |t: &MTrack| if t.disc_number != 0 { t.disc_number } else { 1 };
@@ -1890,8 +1934,15 @@ fn cluster_classical_releases(raw: &[Arc<MTrack>]) -> (Vec<Arc<MTrack>>, HashMap
                 uniq.push(st);
             }
             let pos: HashSet<(i64, i64)> = uniq.iter().filter(|s| s.track_number > 0).map(|s| (d1(s), s.track_number)).collect();
+            // Guest soloists may change the album credit on just one movement.
+            // Keep it with its identified recording even when another set has an open slot.
+            let disc = uniq.first().and_then(|t| releases::known_id(t))
+                .filter(|id| uniq.iter().all(|t| releases::known_id(t) == Some(*id)));
             let mut best: Option<(usize, (usize, i32))> = None;
             for (ci, cl) in clusters.iter().enumerate() {
+                if disc.is_some() && cl.disc.is_some() && disc != cl.disc {
+                    continue;
+                }
                 let overlap = pos.intersection(&cl.pos).count();
                 if overlap >= 2 {
                     continue;
@@ -1908,6 +1959,7 @@ fn cluster_classical_releases(raw: &[Arc<MTrack>]) -> (Vec<Arc<MTrack>>, HashMap
             match best {
                 Some((ci, _)) => {
                     let cl = &mut clusters[ci];
+                    cl.disc = cl.disc.or(disc);
                     for st in uniq {
                         let sig = (d1(st), st.track_number, name_key(&st.title));
                         if st.track_number > 0 && cl.sigs.contains(&sig) {
@@ -1922,7 +1974,7 @@ fn cluster_classical_releases(raw: &[Arc<MTrack>]) -> (Vec<Arc<MTrack>>, HashMap
                 }
                 None => {
                     let sigs = uniq.iter().map(|s| (d1(s), s.track_number, name_key(&s.title))).collect();
-                    clusters.push(Cluster { tracks: uniq, pos, sigs, yr: yr.clone() });
+                    clusters.push(Cluster { tracks: uniq, pos, sigs, disc, yr: yr.clone() });
                 }
             }
         }
@@ -1985,6 +2037,8 @@ pub fn is_hi_res(t: &MTrack) -> bool {
 }
 
 pub struct Perf {
+    release_id: &'static str,
+    pub recording_key: String,
     pub album: String,
     pub album_key: String,
     pub performer_line: String,
@@ -1998,6 +2052,16 @@ pub struct Perf {
     pub tracks: Vec<(Arc<MTrack>, String)>,
     pub duration: i64,
     pub credits: Vec<Credit>,
+}
+
+impl Perf {
+    fn rehearsal(&self) -> bool {
+        self.recording_key.ends_with("\0rehearsal")
+    }
+
+    fn detail_album_key(&self) -> String {
+        if self.album_key.is_empty() { name_key(&self.album) } else { self.album_key.clone() }
+    }
 }
 
 pub struct Work {
@@ -2022,6 +2086,16 @@ pub struct Work {
     pub search_hay: String,
 }
 
+impl Work {
+    // Legacy preferences contain a release key. Use it only as a fallback:
+    // boxed sets can include multiple recordings of one work on one release.
+    fn preferred(&self, preferences: &HashMap<String, String>) -> Option<&Perf> {
+        let key = preferences.get(&self.key)?;
+        self.perf_list.iter().find(|p| p.recording_key == *key)
+            .or_else(|| self.perf_list.iter().find(|p| p.album_key == *key))
+    }
+}
+
 pub struct ComposerItem {
     pub key: String,
     pub name: String,
@@ -2040,11 +2114,13 @@ pub struct PerformerItem {
     pub name: String,
     pub source_name: String,
     pub role: String,
+    pub cover: String,
     pub work_count: usize,
     pub track_count: usize,
 }
 
 pub struct AlbumItem {
+    release_id: &'static str,
     pub key: String,
     pub title: String,
     pub composer: String,
@@ -2074,6 +2150,8 @@ pub struct ClassicalIndex {
     pub track_count: usize,
     pub works: Vec<Arc<Work>>,
     pub works_by_key: HashMap<String, Arc<Work>>,
+    // Track id -> work, performance and movement positions in this immutable index.
+    positions: HashMap<i64, (usize, usize, usize)>,
     pub composers: Vec<Arc<ComposerItem>>,
     pub composers_by_key: HashMap<String, Arc<ComposerItem>>,
     pub performers: Vec<Arc<PerformerItem>>,
@@ -2094,6 +2172,7 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
     let art_secret = entry.art_secret.clone();
     let raw: Vec<Arc<MTrack>> = entry.tracks.iter().filter(|t| is_classical(t)).cloned().collect();
     let (classical, release_keys) = cluster_classical_releases(&raw);
+    let discography = releases::index(&classical, &release_keys);
     let refs: Vec<&MTrack> = classical.iter().map(|t| t.as_ref()).collect();
     let mut hints = Hints::new();
     let identities = resolve_classical_identities(&refs, &mut hints);
@@ -2112,6 +2191,8 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
     struct PerformerB {
         name: String,
         role: String,
+        cover: String,
+        art_rank: i32,
         works: HashSet<String>,
         track_count: usize,
     }
@@ -2162,6 +2243,12 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
                 k
             }
         });
+        let disc = discography.get(release_key.as_str());
+        let label = if t.label.trim().is_empty() {
+            disc.map_or(&t.label, |r| &r.label)
+        } else {
+            &t.label
+        };
         let mut album_key = release_key.clone();
         if let Some(ed) = edition_tokens.get(&t.id) {
             album_key = format!("{album_key}\0{ed}");
@@ -2215,8 +2302,8 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
         if trk_hi_res {
             w.hi_res = true;
         }
-        if !t.label.is_empty() {
-            w.labels.insert(t.label.clone());
+        if !label.is_empty() {
+            w.labels.insert(label.clone());
         }
         w.source_titles.insert(work_title.clone());
         if art_rank > w.art_rank {
@@ -2225,7 +2312,7 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
         }
         if !w.performances.contains_key(&album_key) {
             w.perf_order.push(album_key.clone());
-            let meta = [t.year.as_str(), t.label.as_str(), t.album.as_str(), t.audio_badge.as_str()]
+            let meta = [t.year.as_str(), label.as_str(), t.album.as_str(), t.audio_badge.as_str()]
                 .iter()
                 .filter(|x| !x.is_empty())
                 .cloned()
@@ -2234,11 +2321,13 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
             w.performances.insert(
                 album_key.clone(),
                 Perf {
+                    release_id: disc.map_or("", |r| r.id.as_str()),
+                    recording_key: album_key.clone(),
                     album: if t.album.is_empty() { "未知专辑".into() } else { t.album.clone() },
                     album_key: release_key.clone(),
                     performer_line: perf_line.clone(),
                     edition_meta: meta,
-                    label: t.label.clone(),
+                    label: label.clone(),
                     year: t.year.clone(),
                     audio_badge: t.audio_badge.clone(),
                     hi_res: trk_hi_res,
@@ -2255,8 +2344,8 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
                 pb.cover = cover.clone();
                 pb.art_rank = art_rank;
             }
-            if pb.label.is_empty() && !t.label.is_empty() {
-                pb.label = t.label.clone();
+            if pb.label.is_empty() && !label.is_empty() {
+                pb.label = label.clone();
             }
             if pb.year.is_empty() && !t.year.is_empty() {
                 pb.year = t.year.clone();
@@ -2282,9 +2371,16 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
             w.performer_keys.insert(pk.clone());
             if !performers_map.contains_key(pk) {
                 performer_order.push(pk.clone());
-                performers_map.insert(pk.clone(), PerformerB { name: pname.clone(), role: prole.clone(), works: HashSet::new(), track_count: 0 });
+                performers_map.insert(pk.clone(), PerformerB {
+                    name: pname.clone(), role: prole.clone(), cover: cover.clone(), art_rank,
+                    works: HashSet::new(), track_count: 0,
+                });
             }
             let p = performers_map.get_mut(pk).unwrap();
+            if art_rank > p.art_rank {
+                p.cover = cover.clone();
+                p.art_rank = art_rank;
+            }
             p.works.insert(wkey.clone());
             p.track_count += 1;
         }
@@ -2318,8 +2414,8 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
         if !w_form.is_empty() {
             cb.forms.insert(w_form.clone());
         }
-        if !t.label.is_empty() {
-            cb.labels.insert(t.label.clone());
+        if !label.is_empty() {
+            cb.labels.insert(label.clone());
         }
         if trk_hi_res {
             cb.hi_res = true;
@@ -2336,7 +2432,7 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
                     composer_keys: vec![],
                     composer_pairs: vec![],
                     forms: HashSet::new(),
-                    label: t.label.clone(),
+                    label: label.clone(),
                     hi_res: trk_hi_res,
                     performer_keys: HashSet::new(),
                     performer_line: perf_line.clone(),
@@ -2360,8 +2456,8 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
         if ab.year.is_empty() && !t.year.is_empty() {
             ab.year = t.year.clone();
         }
-        if ab.label.is_empty() && !t.label.is_empty() {
-            ab.label = t.label.clone();
+        if ab.label.is_empty() && !label.is_empty() {
+            ab.label = label.clone();
         }
         if !w_form.is_empty() {
             ab.forms.insert(w_form);
@@ -2429,9 +2525,17 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
         for pk in std::mem::take(&mut w.perf_order) {
             let mut p = w.performances.remove(&pk).unwrap();
             p.tracks.sort_by_cached_key(|(t, _)| track_order_key(t));
+            if p.tracks.iter().any(|(t, _)| t.duration <= 0) {
+                p.duration = 0; // A partial sum is not a comparable recording duration.
+            }
             perf_list.push(p);
         }
-        perf_list.sort_by(|a, b| b.tracks.len().cmp(&a.tracks.len()).then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase())));
+        perf_list.sort_by(|a, b| {
+            a.rehearsal().cmp(&b.rehearsal())
+                .then_with(|| b.tracks.len().cmp(&a.tracks.len()))
+                .then_with(|| b.art_rank.cmp(&a.art_rank))
+                .then_with(|| a.album.to_lowercase().cmp(&b.album.to_lowercase()))
+        });
         w.movement_count = perf_list.first().map(|p| p.tracks.len()).unwrap_or(0);
         w.version_count = perf_list.len();
         w.performer_line = perf_list.first().map(|p| p.performer_line.clone()).unwrap_or_default();
@@ -2483,6 +2587,7 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
                 name: display_performer(&p.name),
                 source_name: p.name.clone(),
                 role: p.role.clone(),
+                cover: p.cover.clone(),
                 work_count: p.works.len(),
                 track_count: p.track_count,
             })
@@ -2519,6 +2624,7 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
         let hay = format!("{} {} {} {} {} {}", a.title, a.composers.join(" "), a.performer_line, a.year, a.label, before).to_lowercase();
         let alb_creds = album_credits.remove(k).unwrap_or_default();
         albums.push(Arc::new(AlbumItem {
+            release_id: discography.get(k.as_str()).map_or("", |r| r.id.as_str()),
             key: k.clone(),
             title: a.title,
             composer: comp_str,
@@ -2546,7 +2652,16 @@ fn build_classical_index(entry: &Entry, art_status: &HashMap<String, i64>) -> Cl
     albums.sort_by(|a, b| {
         a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.year.cmp(&b.year)).then_with(|| b.track_count.cmp(&a.track_count))
     });
+    let mut positions = HashMap::with_capacity(classical.len());
+    for (wi, work) in works_list.iter().enumerate() {
+        for (pi, perf) in work.perf_list.iter().enumerate() {
+            for (mi, (track, _)) in perf.tracks.iter().enumerate() {
+                positions.insert(track.id, (wi, pi, mi));
+            }
+        }
+    }
     ClassicalIndex {
+        positions,
         art_secret,
         track_count: classical.len(),
         works_by_key,
@@ -2572,6 +2687,22 @@ fn fmt_track(t: &MTrack, mov: &str, art_secret: &str, work_title: &str, w_key: &
     Value::Object(rt)
 }
 
+fn fmt_credit((key, name, role): &Credit) -> Value {
+    json!({"key": key, "name": display_performer(name), "role": role})
+}
+
+fn performer_recording(w: &Work, p: &Perf) -> Option<Value> {
+    let (first, _) = p.tracks.first()?;
+    Some(json!({
+        "workKey": w.key, "title": w.title, "composer": w.composer, "composerKey": w.composer_key,
+        "versionCount": w.version_count, "recordingKey": p.recording_key,
+        "albumKey": p.detail_album_key(), "album": p.album, "cover": p.cover,
+        "year": p.year, "label": p.label, "releaseId": p.release_id, "duration": p.duration, "movementCount": p.tracks.len(),
+        "performerLine": p.performer_line, "rehearsal": p.rehearsal(), "firstTrackId": first.id.to_string(),
+        "credits": p.credits.iter().map(fmt_credit).collect::<Vec<_>>(),
+    }))
+}
+
 pub fn query_classical_index(
     _entry: &Entry,
     idx: &ClassicalIndex,
@@ -2581,7 +2712,11 @@ pub fn query_classical_index(
     let art = &idx.art_secret;
     let work_key_q = util::s(command, "workKey");
     let album_key = util::s(command, "albumKey");
-    let composer_key = util::s(command, "composerKey");
+    // The shared portrait and guide use the Android key. Keep existing library keys intact.
+    let composer_key = match util::s(command, "composerKey").as_str() {
+        "saint_saens" => "saint-saens".to_owned(),
+        key => key.to_owned(),
+    };
     let performer_key = util::s(command, "performerKey");
     let era_q = util::st(command, "era");
     let form_q = util::st(command, "form");
@@ -2600,7 +2735,7 @@ pub fn query_classical_index(
         creds
             .iter()
             .take(12)
-            .map(|(k, n, r)| json!({"key": k, "name": display_performer(n), "role": r}))
+            .map(fmt_credit)
             .collect()
     };
 
@@ -2611,42 +2746,62 @@ pub fn query_classical_index(
             "key": a.key, "title": a.title, "composer": a.composer, "composerKey": a.composer_key,
             "composers": a.composer_pairs.iter().map(|(ck, cn)| json!({"key": ck, "name": cn.split(" · ").next().unwrap_or(cn)})).collect::<Vec<_>>(),
             "credits": fmt_credits(&a.credits),
-            "era": a.era, "label": a.label, "hiRes": a.hi_res,
+            "era": a.era, "label": a.label, "releaseId": a.release_id, "hiRes": a.hi_res,
             "performerLine": a.performer_line, "year": a.year, "audioBadge": a.audio_badge, "cover": a.cover,
             "workCount": a.work_count, "duration": a.duration,
             "tracks": a.raw_tracks.iter().map(|(t, ml, wt, wk)| fmt_track(t, ml, art, wt, wk)).collect::<Vec<_>>(),
         });
     }
-    if !work_key_q.is_empty() {
-        let Some(w) = idx.works_by_key.get(&work_key_q) else {
-            return json!({"key": work_key_q, "title": "未找到作品", "composer": "", "performances": []});
-        };
-        let pref_alb = preferred_map.get(&w.key).cloned().unwrap_or_default();
+    // Render each requested work from the same immutable catalogue and preference snapshot.
+    let work_detail = |w: &Work| {
+        let preferred = w.preferred(&preferred_map);
+        let pref_alb = preferred.map(|p| p.album_key.as_str()).unwrap_or("");
+        let is_preferred = |p: &Perf| preferred.is_some_and(|pref| p.recording_key == pref.recording_key);
         let mut ordered: Vec<&Perf> = w.perf_list.iter().collect();
-        if !pref_alb.is_empty() {
-            ordered.sort_by_key(|p| {
-                let ak = if p.album_key.is_empty() { name_key(&p.album) } else { p.album_key.clone() };
-                if ak == pref_alb { 0usize } else { 1usize }
-            });
-        }
-        return json!({
+        ordered.sort_by_key(|p| !is_preferred(p));
+        json!({
             "key": w.key, "title": w.title, "composer": w.composer, "composerKey": w.composer_key,
             "era": w.era, "form": w.form, "preferredAlbumKey": pref_alb,
             "streamingQuery": classical_streaming_query(&w.composer_key, &w.composer, &w.title),
             "performances": ordered.iter().map(|p| {
-                let ak = if p.album_key.is_empty() { name_key(&p.album) } else { p.album_key.clone() };
                 json!({
                     "album": p.album,
-                    "albumKey": ak,
-                    "preferred": !pref_alb.is_empty() && ak == pref_alb,
-                    "performerLine": p.performer_line, "editionMeta": p.edition_meta, "label": p.label,
+                    "albumKey": p.detail_album_key(),
+                    "preferred": is_preferred(p), "recordingKey": p.recording_key, "rehearsal": p.rehearsal(),
+                    "performerLine": p.performer_line, "editionMeta": p.edition_meta, "label": p.label, "releaseId": p.release_id,
                     "year": p.year, "audioBadge": p.audio_badge, "hiRes": p.hi_res,
                     "credits": fmt_credits(&p.credits),
                     "duration": p.duration, "cover": p.cover,
                     "tracks": p.tracks.iter().map(|(t, ml)| fmt_track(t, ml, art, &w.title, &w.key)).collect::<Vec<_>>(),
                 })
             }).collect::<Vec<_>>(),
-        });
+        })
+    };
+    if !work_key_q.is_empty() {
+        let Some(w) = idx.works_by_key.get(&work_key_q) else {
+            return json!({"key": work_key_q, "title": "未找到作品", "composer": "", "performances": []});
+        };
+        return work_detail(w);
+    }
+    if let Some(request) = command.get("workKeys") {
+        let mut out = json!({"workDetails": []});
+        let Some(keys) = request.as_array().filter(|v| (1..=16).contains(&v.len())) else { return out };
+        let mut ordered = Vec::with_capacity(keys.len());
+        for raw in keys {
+            let Some(key) = raw.as_str() else { return out };
+            let key = key.trim();
+            // Match the Android remote's single-work key limit (UTF-16 units).
+            if key.is_empty() || key.encode_utf16().count() > 1024 {
+                return out;
+            }
+            if !ordered.contains(&key) {
+                ordered.push(key);
+            }
+        }
+        out["workDetails"] = Value::Array(
+            ordered.into_iter().filter_map(|key| idx.works_by_key.get(key)).map(|w| work_detail(w)).collect()
+        );
+        return out;
     }
     let mut works: Vec<&Arc<Work>> = idx.works.iter().collect();
     let mut composers: Vec<&Arc<ComposerItem>> = idx.composers.iter().collect();
@@ -2707,9 +2862,20 @@ pub fn query_classical_index(
             filter_title = p.name.clone();
             let mut comp_counts: HashMap<String, usize> = HashMap::new();
             let mut label_counts_p: HashMap<String, usize> = HashMap::new();
+            let mut recordings = (command["includeRecordings"] == true).then(Vec::new);
             for w in &works {
                 if !w.composer_key.is_empty() { *comp_counts.entry(w.composer_key.clone()).or_default() += 1; }
-                for lb in &w.labels { *label_counts_p.entry(lb.clone()).or_default() += 1; }
+                // Other recordings of this work may have entirely different artists and labels.
+                let mut labels = HashSet::new();
+                for perf in &w.perf_list {
+                    if !perf.credits.iter().any(|c| c.0 == performer_key) { continue; }
+                    if !perf.label.is_empty() && labels.insert(&perf.label) {
+                        *label_counts_p.entry(perf.label.clone()).or_default() += 1;
+                    }
+                    if let Some(list) = &mut recordings {
+                        list.extend(performer_recording(w, perf));
+                    }
+                }
             }
             let mut top_comps: Vec<(String, usize)> = comp_counts.into_iter().collect();
             top_comps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -2725,12 +2891,14 @@ pub fn query_classical_index(
             let mut top_lbs: Vec<(String, usize)> = label_counts_p.into_iter().filter(|(k, v)| !k.is_empty() && *v > 0).collect();
             top_lbs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let labels_json: Vec<Value> = top_lbs.into_iter().take(8).map(|(name, count)| json!({"name": name, "count": count})).collect();
-            let hero_cover = albums.first().map(|a| a.cover.as_str()).unwrap_or("");
             performer_profile = json!({
-                "key": p.key, "name": p.name, "role": p.role, "cover": hero_cover,
+                "key": p.key, "name": p.name, "role": p.role, "cover": p.cover,
                 "workCount": works.len(), "albumCount": albums.len(), "trackCount": p.track_count,
                 "topComposers": top_comps_json, "labels": labels_json,
             });
+            if let Some(recordings) = recordings {
+                performer_profile["recordings"] = Value::Array(recordings);
+            }
         } else {
             filter_title = performer_key.clone();
         }
@@ -2797,12 +2965,18 @@ pub fn query_classical_index(
             && (skip == "label" || label_q.is_empty() || a.label == label_q)
             && (skip == "hiRes" || !hi_res_q || a.hi_res)
     };
+    // All recording-specific filters must match the same performance. Otherwise
+    // a label from one release and the resolution of another can produce false hits.
+    let recording_matches = |p: &Perf, skip: &str| {
+        (skip == "label" || label_q.is_empty() || p.label == label_q)
+            && (skip == "hiRes" || !hi_res_q || p.hi_res)
+            && (performer_key.is_empty() || p.credits.iter().any(|c| c.0 == performer_key))
+    };
     let match_work = |w: &&Arc<Work>, skip: &str| -> bool {
         (skip == "era" || era_q.is_empty() || w.era == era_q)
             && (skip == "form" || form_q.is_empty() || w.form == form_q)
-            && (skip == "label" || label_q.is_empty() || w.labels.contains(&label_q))
-            && (skip == "hiRes" || !hi_res_q || w.hi_res)
             && (skip == "multiOnly" || !multi_only_q || w.version_count > 1)
+            && w.perf_list.iter().any(|p| recording_matches(p, skip))
     };
 
     let era_totals = json!({
@@ -2847,7 +3021,8 @@ pub fn query_classical_index(
     }
     let mut lb_work: HashMap<String, usize> = HashMap::new();
     for w in works.iter().filter(|w| match_work(w, "label")) {
-        for lb in &w.labels {
+        let labels: HashSet<_> = w.perf_list.iter().filter(|p| recording_matches(p, "label")).map(|p| &p.label).collect();
+        for lb in labels {
             *lb_work.entry(lb.clone()).or_default() += 1;
         }
     }
@@ -2856,7 +3031,7 @@ pub fn query_classical_index(
         "hiRes": {
             "composers": composers.iter().filter(|c| match_comp(c, "hiRes") && c.hi_res).count(),
             "albums": albums.iter().filter(|a| match_alb(a, "hiRes") && a.hi_res).count(),
-            "works": works.iter().filter(|w| match_work(w, "hiRes") && w.hi_res).count(),
+            "works": works.iter().filter(|w| match_work(w, "hiRes") && w.perf_list.iter().any(|p| p.hi_res && recording_matches(p, "hiRes"))).count(),
         },
         "multiOnly": {
             "works": works.iter().filter(|w| match_work(w, "multiOnly") && w.version_count > 1).count(),
@@ -2868,39 +3043,52 @@ pub fn query_classical_index(
     works.retain(|w| match_work(w, ""));
 
     let filtered = !composer_key.is_empty() || !performer_key.is_empty() || !query.is_empty();
-    let need_works = filtered || !["composers", "performers", "albums"].contains(&tab.as_str());
+    // The compact catalogue sends summaries, never partial movement lists.
+    // Legacy clients still consume primaryTracks directly.
+    let compact = util::b(command, "compact");
+    let primary = |w: &Work| {
+        let pref = w.preferred(&preferred_map).map(|p| &p.recording_key);
+        w.perf_list.iter().enumerate()
+            .filter(|(_, p)| recording_matches(p, ""))
+            .min_by_key(|(_, p)| pref != Some(&p.recording_key))
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    };
+    let summary = |w: &Work| {
+        let Some(p) = w.perf_list.get(primary(w)) else { return Value::Null };
+        let preferred = w.preferred(&preferred_map).filter(|v| v.recording_key == p.recording_key);
+        let mut item = json!({
+            "key": w.key, "title": w.title, "composer": w.composer, "composerKey": w.composer_key,
+            "era": w.era, "form": w.form, "label": p.label, "releaseId": p.release_id, "hiRes": p.hi_res,
+            "preferredAlbumKey": preferred.map(|v| v.album_key.as_str()).unwrap_or(""),
+            "primaryAlbumKey": p.album_key, "recordingKey": p.recording_key, "duration": p.duration, "year": p.year, "rehearsal": p.rehearsal(),
+            "versionCount": w.version_count, "movementCount": p.tracks.len(),
+            "performerLine": p.performer_line, "cover": p.cover,
+        });
+        if !compact {
+            item["primaryTracks"] = Value::Array(p.tracks.iter().map(|(t, ml)| fmt_track(t, ml, art, &w.title, &w.key)).collect());
+        }
+        item
+    };
+    let need_works = (!compact && filtered) || !["composers", "performers", "albums"].contains(&tab.as_str());
     let work_items: Vec<Value> = if need_works {
-        works
-            .iter()
-            .take(120)
-            .map(|w| {
-                let pref_alb = preferred_map.get(&w.key).map(|s| s.as_str()).unwrap_or("");
-                let chosen_perf = if !pref_alb.is_empty() {
-                    w.perf_list.iter().find(|p| {
-                        let ak = if p.album_key.is_empty() { name_key(&p.album) } else { p.album_key.clone() };
-                        ak == pref_alb
-                    }).or_else(|| w.perf_list.first())
-                } else {
-                    w.perf_list.first()
-                };
-                let primary: &[(Arc<MTrack>, String)] = chosen_perf.map(|p| p.tracks.as_slice()).unwrap_or(&[]);
-                let primary_label = chosen_perf.map(|p| p.label.as_str()).unwrap_or("");
-                let primary_perf = chosen_perf.map(|p| p.performer_line.as_str()).filter(|s| !s.is_empty()).unwrap_or(w.performer_line.as_str());
-                let primary_cover = chosen_perf.map(|p| p.cover.as_str()).filter(|s| !s.is_empty()).unwrap_or(w.cover.as_str());
-                json!({
-                    "key": w.key, "title": w.title, "composer": w.composer, "composerKey": w.composer_key,
-                    "era": w.era, "form": w.form, "label": primary_label, "hiRes": w.hi_res,
-                    "preferredAlbumKey": pref_alb,
-                    "versionCount": w.version_count,
-                    "movementCount": primary.len().max(w.movement_count), "performerLine": primary_perf, "cover": primary_cover,
-                    "primaryTracks": primary.iter().take(80).map(|(t, ml)| fmt_track(t, ml, art, &w.title, &w.key)).collect::<Vec<_>>(),
-                })
-            })
-            .collect()
+        works.iter().take(if compact { works.len() } else { 120 }).map(|w| summary(w)).collect()
     } else {
         vec![]
     };
-    let album_items: Vec<Value> = if tab == "albums" || filtered {
+    // A small, diverse selection from the existing version-ranked index.
+    let mut spotlight = Vec::new();
+    if compact && tab == "composers" && !filtered && era_q.is_empty() && form_q.is_empty() && label_q.is_empty() && !hi_res_q {
+        let mut seen = HashSet::new();
+        for w in &works {
+            if w.title.is_empty() || w.perf_list.is_empty() || !seen.insert(&w.composer_key) { continue; }
+            let mut item = summary(w);
+            item["otherCover"] = json!(w.perf_list.iter().filter(|p| p.cover != item["cover"] && p.art_rank > 0).max_by_key(|p| p.art_rank).map(|p| &p.cover));
+            spotlight.push(item);
+            if spotlight.len() == 8 { break; }
+        }
+    }
+    let album_items: Vec<Value> = if tab == "albums" || (!compact && filtered) {
         albums
             .iter()
             .map(|a| {
@@ -2908,7 +3096,7 @@ pub fn query_classical_index(
                 eras_vec.sort();
                 json!({
                     "key": a.key, "title": a.title, "composer": a.composer, "composerKey": a.composer_key,
-                    "era": a.era, "eras": eras_vec, "label": a.label, "hiRes": a.hi_res,
+                    "era": a.era, "eras": eras_vec, "label": a.label, "releaseId": a.release_id, "hiRes": a.hi_res,
                     "performerLine": a.performer_line, "year": a.year, "audioBadge": a.audio_badge, "cover": a.cover,
                     "workCount": a.work_count, "trackCount": a.track_count, "duration": a.duration,
                 })
@@ -2918,16 +3106,10 @@ pub fn query_classical_index(
         vec![]
     };
     let mut shuffled = Vec::new();
-    if !works.is_empty() {
-        let mut pool: Vec<&&Arc<Work>> = works.iter().take(200).collect();
-        pool.shuffle(&mut rand::thread_rng());
-        'outer: for w in pool {
-            let Some(p) = w.perf_list.first() else { continue };
-            for (t, ml) in &p.tracks {
-                shuffled.push(fmt_track(t, ml, art, &w.title, &w.key));
-                if shuffled.len() >= 40 {
-                    break 'outer;
-                }
+    if !compact {
+        if let Some(w) = works.choose(&mut rand::thread_rng()) {
+            if let Some(p) = w.perf_list.get(primary(w)) {
+                shuffled.extend(p.tracks.iter().map(|(t, ml)| fmt_track(t, ml, art, &w.title, &w.key)));
             }
         }
     }
@@ -2936,7 +3118,8 @@ pub fn query_classical_index(
         "cover": c.cover, "workCount": c.work_count, "trackCount": c.track_count
     });
     let performer_json = |p: &&Arc<PerformerItem>| {
-        json!({"key": p.key, "name": p.name, "sourceName": p.source_name, "role": p.role, "workCount": p.work_count, "trackCount": p.track_count})
+        json!({"key": p.key, "name": p.name, "sourceName": p.source_name, "role": p.role,
+            "cover": p.cover, "workCount": p.work_count, "trackCount": p.track_count})
     };
     json!({
         "filterTitle": filter_title,
@@ -2954,10 +3137,11 @@ pub fn query_classical_index(
             "works": build_label_list(lb_work),
         },
         "focusCounts": focus_counts,
-        "composers": if tab.is_empty() || tab == "composers" || !query.is_empty() { composers.iter().take(400).map(composer_json).collect::<Vec<_>>() } else { vec![] },
-        "performers": if tab.is_empty() || tab == "performers" || !query.is_empty() { performers.iter().take(120).map(performer_json).collect::<Vec<_>>() } else { vec![] },
+        "composers": if tab.is_empty() || tab == "composers" || !query.is_empty() { composers.iter().take(if compact { composers.len() } else { 400 }).map(composer_json).collect::<Vec<_>>() } else { vec![] },
+        "performers": if tab.is_empty() || tab == "performers" || !query.is_empty() { performers.iter().take(if compact { performers.len() } else { 120 }).map(performer_json).collect::<Vec<_>>() } else { vec![] },
         "albums": album_items,
         "works": work_items,
+        "spotlight": spotlight,
         "shuffledTracks": shuffled,
     })
 }
@@ -2995,7 +3179,7 @@ mod roon_classical_tests {
             assert_eq!(result["total"], json!(1), "query: {q}");
             assert_eq!(result["tracks"][0]["id"], json!(1));
         }
-        let entry = Entry::build("r", "", vec![Arc::new(normalize_track(&tracks[0]).unwrap())], vec![("精选".into(), vec![1])], None);
+        let entry = Entry::build("r", "", vec![Arc::new(normalize_track(&tracks[0]).unwrap())], vec![("精选".into(), vec![1])], None, None);
         assert_eq!(query_local_entry(&entry, &json!({"playlist": "精选", "query": "张学友"}))["total"], json!(1));
         assert_eq!(entry.tracks[0].artist, "張學友");
     }
@@ -3045,6 +3229,274 @@ mod roon_classical_tests {
         assert_eq!(classify_work_form("哥德堡变奏曲，BWV 988"), "独奏与组曲");
         assert!(classical_streaming_query("beethoven", "贝多芬 · L. v. Beethoven", "降E大调第5号钢琴协奏曲，Op. 73").contains("Op. 73"));
         assert!(classical_streaming_query("bach", "巴赫 · J. S. Bach", "b小调弥撒，BWV 232").contains("BWV 232"));
+    }
+
+    #[test]
+    fn rehearsals_are_not_appended_to_the_main_performance() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let mut bonus = sample_tracks()[0].clone();
+        bonus["id"] = json!(-201);
+        bonus["title"] = json!("Piano Concerto No. 5, Op. 73: I. Allegro (in Rehearsal)");
+        bonus["trackNumber"] = json!(7);
+        let tracks = json!([sample_tracks()[0], bonus]);
+        mirror.sync("dev", &json!("r1"), &tracks, None, true).unwrap();
+        let result = mirror.query_classical("dev", &json!({"tab":"works"})).unwrap();
+        assert_eq!(result["works"][0]["versionCount"], 2);
+        assert_eq!(result["works"][0]["movementCount"], 1);
+        assert_eq!(result["shuffledTracks"][0]["id"], -101);
+    }
+
+    #[test]
+    fn compact_catalogue_and_recording_filters() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let mut tracks = sample_tracks();
+        tracks[1]["label"] = json!("Sony");
+        mirror.sync("dev", &json!("r1"), &tracks, None, true).unwrap();
+        let query = |q: Value| mirror.query_classical("dev", &q).unwrap();
+        let root = query(json!({"tab":"composers", "compact":true}));
+        assert_eq!(root["spotlight"].as_array().unwrap().len(), 2);
+        assert!(root["works"].as_array().unwrap().is_empty());
+        let filtered = query(json!({"tab":"works", "compact":true, "label":"Sony"}));
+        let row = &filtered["works"][0];
+        assert_eq!(row["duration"], 1260);
+        assert!(row.get("primaryTracks").is_none());
+        let detail = query(json!({"workKey":row["key"]}));
+        let matched = detail["performances"].as_array().unwrap().iter().find(|p| p["recordingKey"] == row["recordingKey"]).unwrap();
+        assert_eq!(matched["tracks"][0]["id"], -102);
+        let now = mirror.playback_track("dev", -102).unwrap();
+        assert_eq!(now["workKey"], row["key"]);
+        assert_eq!(now["movementIndex"], 1);
+        assert_eq!(now["versionCount"], 2);
+        assert_eq!(now["composerKey"], "beethoven");
+        let combo = query(json!({"tab":"works", "label":"Sony", "hiRes":true}));
+        assert_eq!(combo["stats"]["works"], 0);
+        assert_eq!(filtered["focusCounts"]["hiRes"]["works"], 0);
+        let legacy = query(json!({"tab":"works", "label":"Sony"}));
+        assert_eq!(legacy["shuffledTracks"].as_array().unwrap().len(), 1);
+        assert_eq!(legacy["shuffledTracks"][0]["id"], -102);
+    }
+
+    #[test]
+    fn karajan_same_title_cycles_keep_release_ids_without_rewriting_tags() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let album = "Beethoven: 9 Symphonies";
+        let label = "Deutsche Grammophon";
+        // Two overlapping disc positions distinguish the two releases during clustering.
+        let track = |id: i64, number: i32, year: &str, marker: &str| {
+            let movement = if number == 1 { "I. Adagio molto – Allegro con brio" } else { "II. Andante cantabile con moto" };
+            json!({
+                "id": id, "album": album, "year": year, "classical": 1,
+                "artist": "Berliner Philharmoniker", "albumArtist": "Berliner Philharmoniker",
+                "discNumber": 1, "trackNumber": number,
+                "title": format!("Beethoven: Symphony No. 1 in C Major, Op. 21: {movement}{marker}"),
+            })
+        };
+        let tracks = json!([
+            track(-1, 1, "", " (Recorded 1977)"), track(-2, 2, "", " (Recorded 1977)"),
+            track(-3, 1, "2014", ""), track(-4, 2, "2014", ""),
+        ]);
+        mirror.sync("dev", &json!("r1"), &tracks, None, true).unwrap();
+        let entry = mirror.load("dev").unwrap();
+        let index = mirror.classical_index(&entry);
+        let query = |q: Value| query_classical_index(&entry, &index, &q, &[]);
+        let albums = query(json!({"tab":"albums", "compact":true, "label":label}));
+        let discs = albums["albums"].as_array().unwrap();
+        assert_eq!(discs.len(), 2);
+        assert_ne!(discs[0]["key"], discs[1]["key"]);
+        assert_eq!(albums["labelCounts"]["albums"], json!([{"name":label, "count":2}]));
+        assert_eq!(albums["labelCounts"]["works"], json!([{"name":label, "count":1}]));
+        let works = query(json!({"tab":"works", "compact":true, "label":label}));
+        assert_eq!(works["stats"]["works"], 1);
+        assert_eq!(query(json!({"label":"Sony Classical"}))["stats"]["works"], 0);
+        let work = &works["works"][0];
+        assert_eq!(work["versionCount"], 2);
+        let detail = query(json!({"workKey":work["key"]}));
+        let versions = detail["performances"].as_array().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_ne!(versions[0]["recordingKey"], versions[1]["recordingKey"]);
+
+        // These are the production releases.json identifiers, not generated album keys.
+        for (year, release, start) in [("", "d8b710cbe7df9", 0usize), ("2014", "da85efa62117a", 2)] {
+            let disc = discs.iter().find(|d| d["year"] == year).unwrap();
+            let page = query(json!({"albumKey":disc["key"]}));
+            let version = versions.iter().find(|v| v["albumKey"] == disc["key"]).unwrap();
+            for item in [disc, &page, version] {
+                assert_eq!(item["releaseId"], release);
+                assert_eq!(item["label"], label);
+                assert_eq!(item["year"], year);
+            }
+            assert_eq!(page["title"], album);
+            assert_eq!(page["tracks"], version["tracks"]);
+            assert_eq!(version["tracks"].as_array().unwrap().len(), 2);
+            for i in 0..2 {
+                let src = &tracks[start + i];
+                let row = &version["tracks"][i];
+                assert_eq!(row["id"], src["id"]);
+                assert_eq!(row["title"], src["title"]);
+                assert_eq!(row["year"].as_str().unwrap_or_default(), year);
+                assert!(row.get("label").is_none());
+                let raw = entry.track(src["id"].as_i64().unwrap()).unwrap();
+                assert!(raw.label.is_empty());
+                assert_eq!(raw.year, year);
+                assert_eq!(raw.title, src["title"]);
+            }
+            let pref = json!({(work["key"].as_str().unwrap()):version["recordingKey"]});
+            let selected = query(json!({"tab":"works", "compact":true, "label":label, "_preferred":pref}));
+            assert_eq!(selected["works"][0]["releaseId"], release);
+        }
+
+        // The missing year alone does not identify the later cycle.
+        mirror.sync("dev", &json!("r2"), &json!([track(-5, 1, "", "")]), None, true).unwrap();
+        let unknown = mirror.query_classical("dev", &json!({"tab":"albums"})).unwrap();
+        assert_eq!(unknown["albums"][0]["releaseId"], "");
+        assert_eq!(unknown["albums"][0]["label"], "");
+    }
+
+    #[test]
+    fn performer_recordings_require_opt_in_and_match_the_credited_version() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let mut tracks = sample_tracks();
+        tracks[0]["id"] = json!(-9007199254740993_i64);
+        tracks[1]["label"] = json!("Sony");
+        mirror.sync("dev", &json!("r1"), &tracks, None, true).unwrap();
+        let query = |q: Value| mirror.query_classical("dev", &q).unwrap();
+        let list = query(json!({"tab":"performers", "compact":true, "includeRecordings":true}));
+        assert!(list["performerProfile"].is_null());
+        let person = list["performers"].as_array().unwrap().iter()
+            .find(|p| p["sourceName"] == tracks[0]["conductor"]).unwrap();
+        let pk = &person["key"];
+        let original = query(json!({"performerKey":pk, "compact":true}));
+        let profile = &original["performerProfile"];
+        assert!(profile.get("recordings").is_none());
+        assert_eq!(profile["cover"], person["cover"]);
+        assert!(!person["cover"].as_str().unwrap().is_empty());
+        assert_eq!(profile["albumCount"], 1);
+        assert_eq!(profile["workCount"], 1);
+        assert_eq!(profile["trackCount"], 1);
+        assert_eq!(profile["labels"], json!([{"name":tracks[0]["label"], "count":1}]));
+        for flag in [json!(false), json!("true"), json!(1)] {
+            assert_eq!(query(json!({"performerKey":pk, "compact":true, "includeRecordings":flag})), original);
+        }
+
+        let result = query(json!({"performerKey":pk, "compact":true, "includeRecordings":true}));
+        let recordings = result["performerProfile"]["recordings"].as_array().unwrap();
+        assert_eq!(recordings.len(), 1);
+        let r = &recordings[0];
+        assert_eq!(r["versionCount"], 2);
+        assert_eq!(r["movementCount"], 1);
+        assert_eq!(r["firstTrackId"], "-9007199254740993");
+        assert!(r.get("tracks").is_none());
+        assert_eq!(r["workKey"], original["works"][0]["key"]);
+        let detail = query(json!({"workKey":r["workKey"]}));
+        for field in ["title", "composer", "composerKey"] {
+            assert_eq!(r[field], detail[field]);
+        }
+        let perf = detail["performances"].as_array().unwrap().iter()
+            .find(|p| p["tracks"][0]["id"] == tracks[0]["id"]).unwrap();
+        for field in ["recordingKey", "albumKey", "album", "cover", "year", "label", "duration",
+                      "performerLine", "rehearsal", "credits"] {
+            assert_eq!(r[field], perf[field], "{field}");
+        }
+        assert!(r["credits"].as_array().unwrap().iter().any(|c| c["key"] == *pk));
+        assert_eq!(query(json!({"albumKey":r["albumKey"]}))["tracks"][0]["id"], tracks[0]["id"]);
+        let unknown = query(json!({"performerKey":"unknown", "includeRecordings":true}));
+        assert!(unknown["performerProfile"].is_null());
+        assert_eq!(unknown["works"], json!([]));
+        assert_eq!(unknown["albums"], json!([]));
+        assert_eq!(unknown["shuffledTracks"], json!([]));
+    }
+
+    #[test]
+    fn performer_recordings_keep_rehearsals_separate_on_one_album() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let mut bonus = sample_tracks()[0].clone();
+        bonus["id"] = json!(-201);
+        bonus["title"] = json!("Piano Concerto No. 5, Op. 73: I. Allegro (in Rehearsal)");
+        bonus["trackNumber"] = json!(7);
+        mirror.sync("dev", &json!("r1"), &json!([sample_tracks()[0], bonus]), None, true).unwrap();
+        let query = |q: Value| mirror.query_classical("dev", &q).unwrap();
+        let person = &query(json!({"tab":"performers"}))["performers"][0];
+        let result = query(json!({"performerKey":person["key"], "includeRecordings":true}));
+        let profile = &result["performerProfile"];
+        assert_eq!(profile["workCount"], 1);
+        assert_eq!(profile["albumCount"], 1);
+        assert_eq!(profile["trackCount"], 2);
+        let rows = profile["recordings"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["albumKey"], rows[1]["albumKey"]);
+        assert_ne!(rows[0]["recordingKey"], rows[1]["recordingKey"]);
+        assert!(rows.iter().any(|r| r["rehearsal"] == true && r["firstTrackId"] == "-201"));
+        assert!(rows.iter().any(|r| r["rehearsal"] == false && r["firstTrackId"] == "-101"));
+    }
+
+    #[test]
+    fn batch_work_details_keep_order_preferences_and_single_lookup_semantics() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        mirror.sync("dev", &json!("r1"), &sample_tracks(), None, true).unwrap();
+        let query = |q: Value| mirror.query_classical("dev", &q).unwrap();
+        let list = query(json!({"tab":"works", "compact":true}));
+        let works = list["works"].as_array().unwrap();
+        let key = |n| works.iter().find(|w| w["versionCount"] == n).unwrap()["key"].as_str().unwrap();
+        let (a, b) = (key(1), key(2));
+        let original = query(json!({"workKey":b}));
+        let pref = json!({(b):original["performances"][1]["recordingKey"]});
+        let first = query(json!({"workKey":a, "_preferred":pref}));
+        let second = query(json!({"workKey":b, "_preferred":pref}));
+        assert_eq!(second["performances"][0]["preferred"], true);
+        let batch = query(json!({"workKeys":[a, "missing", b, a], "compact":true, "_preferred":pref}));
+        assert_eq!(batch, json!({"workDetails":[first, second]}));
+
+        // Existing detail calls take precedence even with malformed batch input.
+        assert_eq!(query(json!({"workKey":b, "workKeys":false})), original);
+        let album = &original["performances"][0]["albumKey"];
+        assert_eq!(query(json!({"albumKey":album, "workKeys":[a]})), query(json!({"albumKey":album})));
+    }
+
+    #[test]
+    fn batch_work_details_reject_invalid_input_without_returning_the_catalogue() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        mirror.sync("dev", &json!("r1"), &sample_tracks(), None, true).unwrap();
+        let query = |q: Value| mirror.query_classical("dev", &q).unwrap();
+        let list = query(json!({"tab":"works", "compact":true}));
+        let key = &list["works"][0]["key"];
+        let mut keys = vec![key.clone()];
+        keys.extend((1..16).map(|n| json!(format!("missing-{n}"))));
+        assert_eq!(query(json!({"workKeys":keys}))["workDetails"].as_array().unwrap().len(), 1);
+        keys.push(json!("missing-16"));
+        for invalid in [
+            json!(null), json!("key"), json!([]), json!([key, 1]), json!([key, "   "]),
+            json!([key, "x".repeat(1025)]), json!(keys),
+        ] {
+            assert_eq!(query(json!({"workKeys":invalid})), json!({"workDetails":[]}));
+        }
+    }
+
+    #[test]
+    fn preferences_distinguish_two_cycles_in_one_release() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let tracks: Vec<_> = ["Aria", "Variation 2", "Aria", "Variation 2"].iter().enumerate().map(|(i, part)| {
+            json!({"id":i+1, "title":part, "part":part, "trackNumber":i+1, "classical":1,
+                "album":"Goldberg Variations", "composer":"J. S. Bach", "artist":"Glenn Gould",
+                "work":"Goldberg Variations BWV 988", "duration":180})
+        }).collect();
+        mirror.sync("dev", &json!("r1"), &json!(tracks), None, true).unwrap();
+        let query = |q: Value| mirror.query_classical("dev", &q).unwrap();
+        let list = query(json!({"tab":"works", "compact":true}));
+        let wk = list["works"][0]["key"].as_str().unwrap();
+        let detail = query(json!({"workKey":wk}));
+        let versions = detail["performances"].as_array().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0]["albumKey"], versions[1]["albumKey"]);
+        let key = &versions[1]["recordingKey"];
+        assert_ne!(versions[0]["recordingKey"], *key);
+        let pref = json!({(wk):key});
+        let selected = query(json!({"workKey":wk, "_preferred":pref}));
+        assert_eq!(selected["performances"][0]["recordingKey"], *key);
+        assert_eq!(selected["performances"][0]["preferred"], true);
+        assert_eq!(selected["performances"][1]["preferred"], false);
+        assert_eq!(query(json!({"workKeys":[wk], "_preferred":pref}))["workDetails"][0], selected);
+        let summary = query(json!({"tab":"works", "compact":true, "_preferred":pref}));
+        assert_eq!(summary["works"][0]["recordingKey"], *key);
     }
 
     #[test]
@@ -3185,5 +3637,67 @@ mod roon_classical_tests {
         let cls = mirror.query_classical_with_dict("dev_broad", &json!({"query": "Dvorak Karajan"}), &extra.zh_dict_pairs).unwrap();
         assert_eq!(cls["works"].as_array().unwrap().len(), 1);
         assert_eq!(cls["albums"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opening_classical_album_or_artist_from_local_query_returns_tracks() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let tracks = json!([
+            {
+                "id": 100, "title": "Yellow", "artist": "Coldplay", "album": "Parachutes",
+                "albumArtist": "Coldplay", "year": "2000", "classical": 0
+            },
+            {
+                "id": 201, "title": "Carnival of the Animals, R. 125: Introduction and Royal March of the Lion",
+                "artist": "Philippe Entremont", "album": "Saint-Saens: Carnival of the Animals (Remastered)",
+                "albumArtist": "Yo-Yo Ma", "composer": "Camille Saint-Saëns", "genre": "Classique",
+                "year": "2015", "discNumber": 1, "trackNumber": 1, "classical": 1
+            },
+            {
+                "id": 202, "title": "Carnival of the Animals, R. 125: Pianists",
+                "artist": "Gaby Casadesus", "album": "Saint-Saens: Carnival of the Animals (Remastered)",
+                "albumArtist": "Yo-Yo Ma", "composer": "Camille Saint-Saëns", "genre": "Classique",
+                "year": "2015", "discNumber": 1, "trackNumber": 11, "classical": 1
+            },
+            {
+                "id": 203, "title": "Polonaise, Op. 77",
+                "artist": "Philippe Entremont", "album": "Saint-Saens: Carnival of the Animals (Remastered)",
+                "albumArtist": "Yo-Yo Ma", "composer": "Camille Saint-Saëns", "genre": "Classique",
+                "year": "2015", "discNumber": 1, "trackNumber": 16, "classical": 1
+            }
+        ]);
+        mirror.sync("dev_cls_open", &json!("r1"), &tracks, None, true).unwrap();
+
+        // Standard album browsing (no query/group/artist) still excludes classical tracks.
+        let std_browse = mirror.query_local("dev_cls_open", &json!({"category": 1})).unwrap();
+        assert_eq!(std_browse["total"], json!(1));
+        assert_eq!(std_browse["groups"][0]["title"], json!("Parachutes"));
+        assert!(std_browse["groups"][0].get("includeClassical").is_none());
+
+        // Searching local albums surfaces the classical album and tags it with includeClassical: true.
+        let searched = mirror.query_local("dev_cls_open", &json!({"category": 1, "query": "Carnival of the Animals"})).unwrap();
+        assert_eq!(searched["total"], json!(1));
+        let group_id = searched["groups"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(searched["groups"][0]["count"], json!(3));
+        assert_eq!(searched["groups"][0]["includeClassical"], json!(true));
+
+        // Opening that classical album WITHOUT includeClassical: true still returns all 3 tracks in order.
+        let opened = mirror.query_local("dev_cls_open", &json!({"category": 1, "group": group_id, "limit": 500})).unwrap();
+        assert_eq!(opened["total"], json!(3));
+        let ids: Vec<i64> = opened["tracks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![201, 202, 203]);
+
+        // Opening with a normalized group key (missing trailing \0 or mixed case) also resolves the album.
+        let opened_no_nul = mirror
+            .query_local("dev_cls_open", &json!({"category": 1, "group": "Saint-Saens: Carnival of the Animals (Remastered)"}))
+            .unwrap();
+        assert_eq!(opened_no_nul["total"], json!(3));
+
+        // Opening a classical-only artist without includeClassical: true returns their albums and tracks.
+        let art_albums = mirror.query_local("dev_cls_open", &json!({"category": 1, "artist": "Philippe Entremont"})).unwrap();
+        assert_eq!(art_albums["total"], json!(1));
+        assert_eq!(art_albums["groups"][0]["includeClassical"], json!(true));
+        let art_tracks = mirror.query_local("dev_cls_open", &json!({"artist": "Philippe Entremont"})).unwrap();
+        assert_eq!(art_tracks["total"], json!(2));
     }
 }

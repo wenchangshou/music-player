@@ -357,7 +357,7 @@
  },
  {
   "name": "storage_sources",
-  "description": "管理听音室挂载的存储源（支持本地文件夹 local、WebDAV 网盘 webdav、局域网 Samba smb）：查看列表、新增/修改存储目录、测试连接或触发增量扫描。",
+  "description": "管理听音室挂载的存储源（支持本地文件夹 local、WebDAV 网盘 webdav、局域网 Samba smb）：查看列表、新增/修改存储目录、测试连接、按更新的文件/目录精准刷新音乐信息（refresh_paths）或触发增量/全量扫描（scan）。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -368,13 +368,40 @@
       "save",
       "test",
       "scan",
-      "delete"
+      "refresh_paths",
+      "delete",
+      "webdav_list",
+      "webdav_save",
+      "webdav_delete",
+      "webdav_browse"
      ],
-     "description": "操作类型"
+     "description": "操作类型：webdav_list/webdav_save/webdav_delete/webdav_browse 管理共享 WebDAV 连接并浏览目录；save 挂载音乐目录（WebDAV 目录可在 config 中直接传 {connectionId, subpath} 引用连接）；refresh_paths 按更新路径精准刷新；scan 触发增量或全量扫描"
     },
     "id": {
      "type": "string",
-     "description": "存储源 ID（修改、扫描单个源或删除时传入；新增可留空自动生成）"
+     "description": "存储源 ID（修改、扫描、refresh_paths 或删除时传入；新增可留空自动生成，仅传 track_ids 或只有单个源时也可留空）"
+    },
+    "paths": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "action=refresh_paths 时传入更新后的文件或目录路径列表（相对存储源根路径或包含 subpath 前缀均可，如 ['Artist/Album/01.flac', 'Artist/Album2']）"
+    },
+    "track_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "action=refresh_paths 时可选：直接传入要重读标签/封面/歌词的曲目 ID 列表（负数本地/云端 ID）"
+    },
+    "probe_tags": {
+     "type": "boolean",
+     "description": "action=refresh_paths 时是否强制按 Range 重读音频内嵌标签与码率（默认 true；适合原地修改标签/重压文件后刷新）"
+    },
+    "full": {
+     "type": "boolean",
+     "description": "action=scan 时是否强制全量遍历目录（默认 false 增量扫描）"
     },
     "name": {
      "type": "string",
@@ -506,7 +533,7 @@
  },
  {
   "name": "library_zh_names",
-  "description": "线上曲库名称中文化（曲名、艺人、专辑艺人、专辑的展示名称；不改音频文件、文件名和内嵌标签）。外部翻译流程：preview 看统计 → claim 领取待翻译名称（附规则与参考信息）→ 按 rules 翻译 → submit 交回（服务器按规则校验，不合格进待复核）→ 反复 claim/submit 直到 remaining 为 0 → apply 写回曲库（需 confirm=true）→ status 看进度。issues 列出待复核/失败，rollback 按任务回滚（需 confirm=true）。",
+  "description": "线上曲库名称中文化（不改音频文件、文件名和内嵌标签）。支持不传 artist_id 的全库流程（曲名/艺人/专辑艺人/专辑），以及传入 artist_id 的单艺人隔离流程（仅处理该规范艺人的曲目名 title，使用按艺人隔离词典并仅写入展示覆盖，不改源曲目名，也不影响其他艺人的同名曲目）。外部翻译流程：preview 看范围统计与样例 → claim 领取待翻译名称（带 artist_id 时返回并锁定 job_id 与艺人范围）→ 按 rules 翻译 → submit 交回（带范围校验，拒绝越界条目）→ 反复 claim/submit 直到 remaining 为 0 → apply 写回（需 confirm=true）→ status/issues 查看进度与待复核；cancel 取消未完成任务；rollback 按任务回滚（需 confirm=true）。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -518,11 +545,16 @@
       "submit",
       "apply",
       "pause",
+      "cancel",
       "status",
       "issues",
       "rollback"
      ],
      "description": "操作类型"
+    },
+    "artist_id": {
+     "type": "string",
+     "description": "可选：规范艺人 ID、合并后艺人名、合并前别名或曲库艺人组 ID。传入后仅限定该艺人的曲目名（title）范围，按艺人隔离词典并以仅覆盖展示名的方式写回；不传则保持全库流程。"
     },
     "limit": {
      "type": "integer",
@@ -535,7 +567,7 @@
       "album",
       "title"
      ],
-     "description": "claim 时只领取某一类"
+     "description": "claim 时只领取某一类（带 artist_id 时仅支持 title）"
     },
     "items": {
      "type": "array",
@@ -574,11 +606,15 @@
     },
     "job_id": {
      "type": "string",
-     "description": "status / rollback 的任务 ID"
+     "description": "任务 ID：可用于 claim（续领已锁定范围的任务）、submit、apply、cancel、status、issues、rollback"
     },
     "confirm": {
      "type": "boolean",
      "description": "apply、rollback 必须为 true"
+    },
+    "fresh": {
+     "type": "boolean",
+     "description": "claim / apply 时忽略旧的未完成任务并新建任务"
     }
    },
    "additionalProperties": false,

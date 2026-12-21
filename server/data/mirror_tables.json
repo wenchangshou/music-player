@@ -74,6 +74,8 @@
 "柴可夫斯基 · P. I. Tchaikovsky",
 [
 "tchaikovsky",
+"tchaïkovski",
+"tchaikovski",
 "tschaikowsky",
 "柴可夫斯基",
 "柴科夫斯基"
@@ -158,7 +160,20 @@
 "肖斯塔科维奇 · D. Shostakovich",
 [
 "shostakovich",
-"肖斯塔科维奇"
+"shostakovitch",
+"肖斯塔科维奇",
+"萧斯塔高维契"
+]
+],
+[
+"tormis",
+"托尔米斯 · Veljo Tormis",
+[
+"veljo tormis",
+"tormis",
+"托尔米斯",
+"托爾米斯",
+"托米斯"
 ]
 ],
 [
@@ -174,8 +189,41 @@
 "德沃夏克 · Antonín Dvořák",
 [
 "dvorak",
+"dvorák",
+"dvořak",
 "dvořák",
-"德沃夏克"
+"德沃夏克",
+"德弗札克"
+]
+],
+[
+"tartini",
+"塔尔蒂尼 · Giuseppe Tartini",
+[
+"giuseppe tartini",
+"塔尔蒂尼"
+]
+],
+[
+"field",
+"约翰·菲尔德 · John Field",
+[
+"john field",
+"field, john",
+"约翰·菲尔德",
+"约翰菲尔德",
+"約翰·菲爾德"
+]
+],
+[
+"bruch",
+"马克斯·布鲁赫 · Max Bruch",
+[
+"max bruch",
+"bruch, max",
+"马克斯·布鲁赫",
+"马克斯布鲁赫",
+"馬克斯·布魯赫"
 ]
 ],
 [
@@ -1065,6 +1113,18 @@
 "hans graf"
 ],
 "汉斯·格拉夫"
+],
+[
+[
+"emanuel ax"
+],
+"艾克斯"
+],
+[
+[
+"seiji ozawa"
+],
+"小泽征尔"
 ],
 [
 [

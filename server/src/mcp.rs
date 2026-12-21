@@ -344,7 +344,35 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
             let act = util::or(util::s(a, "action"), "list");
             match act.as_str() {
                 "list" => ctl(eng, json!({"op": "sources", "action": "list"})),
-                "scan" | "delete" => ctl(eng, json!({"op": "sources", "action": act, "id": util::s(a, "id")})),
+                "scan" => ctl(eng, json!({"op": "sources", "action": "scan", "id": util::s(a, "id"), "full": util::b(a, "full")})),
+                "refresh_paths" => ctl(eng, json!({
+                    "op": "sources",
+                    "action": "refresh_paths",
+                    "id": util::s(a, "id"),
+                    "paths": a.get("paths").cloned().unwrap_or(json!([])),
+                    "trackIds": a.get("track_ids").cloned().unwrap_or(json!([])),
+                    "probeTags": a.get("probe_tags").map(util::truthy).unwrap_or(true),
+                })),
+                "delete" => ctl(eng, json!({"op": "sources", "action": "delete", "id": util::s(a, "id")})),
+                "webdav_list" => ctl(eng, json!({"op": "sources", "action": "webdav-list"})),
+                "webdav_save" => {
+                    let cfg = a.get("config").filter(|c| c.is_object()).cloned().unwrap_or(json!({}));
+                    ctl(eng, json!({
+                        "op": "sources",
+                        "action": "webdav-save",
+                        "id": util::s(a, "id"),
+                        "name": util::s(a, "name"),
+                        "url": util::or(util::s(a, "url"), &util::s(&cfg, "url")),
+                        "username": util::or(util::s(a, "username"), &util::s(&cfg, "username")),
+                        "password": util::or(util::s(a, "password"), &util::s(&cfg, "password")),
+                        "direct302": a.get("direct302").or_else(|| cfg.get("direct302")).map(util::truthy).unwrap_or(true),
+                        "rateLimited": a.get("rate_limited").map(util::truthy).unwrap_or(true),
+                        "notes": util::s(a, "notes"),
+                        "keepPassword": true,
+                    }))
+                }
+                "webdav_delete" => ctl(eng, json!({"op": "sources", "action": "webdav-delete", "id": util::s(a, "id")})),
+                "webdav_browse" => ctl(eng, json!({"op": "sources", "action": "webdav-browse", "id": util::s(a, "id"), "path": util::s(a, "path")})),
                 "test" => ctl(eng, json!({"op": "sources", "action": "test", "id": util::s(a, "id"), "kind": util::or(util::s(a, "kind"), "webdav"), "config": a.get("config").filter(|c| util::truthy(c)).cloned().unwrap_or(json!({}))})),
                 "save" => ctl(eng, json!({
                     "op": "sources", "action": "save", "id": util::s(a, "id"), "name": util::s(a, "name"),
@@ -404,16 +432,44 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
         "library_zh_names" => {
             let z = &eng.zh_names;
             let act = util::or(util::s(a, "action"), "status");
-            let job = json!({"jobId": util::s(a, "job_id")});
+            let artist_id = util::s(a, "artist_id");
+            let job_id = util::s(a, "job_id");
             match act.as_str() {
-                "preview" => Ok(z.preview(&json!({}))?),
-                "claim" => Ok(z.claim(&json!({"limit": util::i(a, "limit", 60), "kind": util::s(a, "kind")}))),
-                "submit" => Ok(z.submit(&json!({"items": a.get("items").cloned().unwrap_or(json!([])), "source": "mcp"}), "MCP")?),
-                "apply" => Ok(z.start(&json!({"confirm": util::b(a, "confirm"), "external": true, "fresh": util::b(a, "fresh")}), "MCP")?),
+                "preview" => Ok(z.preview(&json!({"artistId": artist_id}))?),
+                "claim" => Ok(z.claim(&json!({
+                    "limit": util::i(a, "limit", 60),
+                    "kind": util::s(a, "kind"),
+                    "artistId": artist_id,
+                    "jobId": job_id,
+                    "fresh": util::b(a, "fresh"),
+                }))?),
+                "submit" => Ok(z.submit(&json!({
+                    "items": a.get("items").cloned().unwrap_or(json!([])),
+                    "source": "mcp",
+                    "artistId": artist_id,
+                    "jobId": job_id,
+                }), "MCP")?),
+                "apply" => Ok(z.start(&json!({
+                    "confirm": util::b(a, "confirm"),
+                    "external": true,
+                    "fresh": util::b(a, "fresh"),
+                    "artistId": artist_id,
+                    "jobId": job_id,
+                }), "MCP")?),
                 "pause" => Ok(z.pause()),
-                "status" => Ok(z.status(&job)),
-                "issues" => Ok(z.issues(&json!({"status": util::or(util::s(a, "status"), "review"), "limit": util::i(a, "limit", 200)}))),
-                "rollback" => Ok(z.rollback(&json!({"jobId": util::s(a, "job_id"), "confirm": util::b(a, "confirm")}), "MCP")?),
+                "cancel" => Ok(z.cancel(&json!({"jobId": job_id, "artistId": artist_id}))?),
+                "status" => Ok(z.status_checked(&json!({"jobId": job_id, "artistId": artist_id}))?),
+                "issues" => Ok(z.issues_checked(&json!({
+                    "status": util::or(util::s(a, "status"), "review"),
+                    "limit": util::i(a, "limit", 200),
+                    "artistId": artist_id,
+                    "jobId": job_id,
+                }))?),
+                "rollback" => Ok(z.rollback(&json!({
+                    "jobId": job_id,
+                    "artistId": artist_id,
+                    "confirm": util::b(a, "confirm"),
+                }), "MCP")?),
                 _ => Err(inv(format!("未知 library_zh_names action: {act}"))),
             }
         }

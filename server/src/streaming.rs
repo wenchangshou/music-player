@@ -63,6 +63,60 @@ pub fn normalize_proxy_url(raw: &str) -> ApiResult<String> {
 }
 
 static NUMBER_TPL: LazyLock<Regex> = LazyLock::new(|| rx(r"\$Number(?:%0(\d+)d)?\$"));
+static TIDAL_CLOUD_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"^(search|tracks|albums|artists|playlists|mixes|pages|users/\{user\})(/[A-Za-z0-9_./-]*)?(\?[^#\s]*)?$")
+});
+static TIDAL_PLAYBACKINFO_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"^tracks/(\d{1,20})/playbackinfopostpaywall(\?[^#\s]*)?$")
+});
+
+/// Validates a proxied TIDAL API path from an authorized mobile/desktop client.
+/// Returns `Ok(true)` when the path is a `playbackinfopostpaywall` stream lookup,
+/// `Ok(false)` for standard catalogue/library/favourite endpoints.
+pub fn validate_tidal_cloud_path(method: &str, path: &str, form: Option<&str>) -> ApiResult<bool> {
+    let m = method.trim().to_ascii_uppercase();
+    let p = path.trim();
+    if p.is_empty() || p.len() > 800 || p.contains("..") || !TIDAL_CLOUD_PATH.is_match(p) {
+        return util::fail(400, "不支持的 TIDAL 请求路径");
+    }
+    let lower = p.to_ascii_lowercase();
+    if lower.contains("countrycode=") || lower.contains("streamurl") || lower.contains("urlpostpaywall") {
+        return util::fail(400, "不支持的 TIDAL 请求参数");
+    }
+    if let Some(f) = form {
+        if f.len() > 400 {
+            return util::fail(400, "TIDAL 请求内容过长");
+        }
+    }
+    if TIDAL_PLAYBACKINFO_PATH.is_match(p) {
+        if m != "GET" {
+            return util::fail(400, "TIDAL 音频流解析仅支持 GET");
+        }
+        return Ok(true);
+    }
+    if lower.contains("playbackinfo") {
+        return util::fail(400, "不支持的 TIDAL 音频流请求");
+    }
+    let favourite = p.starts_with("users/{user}/favorites/");
+    if m != "GET" && !(favourite && (m == "POST" || m == "DELETE")) {
+        return util::fail(400, "不支持的 TIDAL 请求方法");
+    }
+    Ok(false)
+}
+
+pub fn validate_qobuz_cloud_path(path: &str) -> ApiResult<()> {
+    match path.trim().trim_start_matches('/') {
+        "track/get"
+        | "catalog/search"
+        | "album/get"
+        | "artist/get"
+        | "playlist/get"
+        | "favorite/getUserFavorites"
+        | "album/getFeatured"
+        | "track/getFileUrl" => Ok(()),
+        _ => util::fail(400, "不支持的 Qobuz 请求路径"),
+    }
+}
 
 /// Ordered [init, seg1, …] URLs and codec from a TIDAL DASH MPD.
 pub fn parse_tidal_dash_segments(mpd: &str) -> ApiResult<(Vec<String>, String)> {
@@ -256,7 +310,16 @@ pub fn format_tidal_collection(item: &Value, kind: &str) -> Option<Value> {
     if cid.is_empty() {
         return None;
     }
-    let title = if kind == "ARTIST" { util::py_str(&g(item, "name")) } else { util::s(item, "title") };
+    let mut title = if kind == "ARTIST" { util::py_str(&g(item, "name")) } else { util::s(item, "title") };
+    let ver = util::st(item, "version");
+    if kind == "ALBUM"
+        && !ver.is_empty()
+        && !ver.eq_ignore_ascii_case("null")
+        && !is_pure_audio_spec_tag(&ver)
+        && !title.to_lowercase().contains(&ver.to_lowercase())
+    {
+        title = format!("{title} ({ver})");
+    }
     let artist = {
         let a = obj_or_empty(item.get("artist"));
         if a.as_object().map(|m| m.is_empty()).unwrap_or(true) { obj_or_empty(util::as_arr(item.get("artists")).first()) } else { a }
@@ -270,11 +333,37 @@ pub fn format_tidal_collection(item: &Value, kind: &str) -> Option<Value> {
         _ => util::s(item, "cover"),
     };
     let tags: Vec<String> = util::as_arr(item.get("mediaMetadata").and_then(|m| m.get("tags"))).iter().map(util::py_str).collect();
-    let q = if tags.iter().any(|t| t == "HIRES_LOSSLESS" || t == "HI_RES_LOSSLESS") { "Max" } else if tags.iter().any(|t| t == "LOSSLESS") { "High" } else { "" };
+    let modes: Vec<String> = util::as_arr(item.get("audioModes")).iter().map(util::py_str).collect();
+    let aq = util::s(item, "audioQuality");
+    let has_tag = |s: &str| tags.iter().any(|t| t.eq_ignore_ascii_case(s));
+    let has_mode = |s: &str| modes.iter().any(|m| m.eq_ignore_ascii_case(s));
+    let is_atmos = has_mode("DOLBY_ATMOS") || has_tag("DOLBY_ATMOS") || ver.to_lowercase().contains("dolby atmos");
+    let is_360 = has_mode("SONY_360RA") || has_tag("SONY_360RA") || ver.to_lowercase().contains("360 reality");
+    let is_max = has_tag("HIRES_LOSSLESS") || has_tag("HI_RES_LOSSLESS") || aq.eq_ignore_ascii_case("HI_RES_LOSSLESS") || aq.eq_ignore_ascii_case("HIRES_LOSSLESS");
+    let is_high = !is_max && (has_tag("LOSSLESS") || aq.eq_ignore_ascii_case("LOSSLESS"));
+    let is_low = !is_max && !is_high && (aq.eq_ignore_ascii_case("HIGH") || aq.eq_ignore_ascii_case("LOW"));
+    let (q, q_tier, audio_mode) = if kind != "ALBUM" {
+        ("", "", "")
+    } else if is_max {
+        ("Max", "HI_RES_LOSSLESS", "STEREO")
+    } else if is_high {
+        ("High", "LOSSLESS", "STEREO")
+    } else if is_atmos {
+        ("Dolby Atmos", "DOLBY_ATMOS", "DOLBY_ATMOS")
+    } else if is_360 {
+        ("360 Audio", "SONY_360RA", "SONY_360RA")
+    } else if is_low {
+        ("Low", if aq.eq_ignore_ascii_case("LOW") { "LOW" } else { "HIGH" }, "STEREO")
+    } else {
+        ("", "", "STEREO")
+    };
+    let explicit = util::b(item, "explicit");
+    let track_count = util::i(item, "numberOfTracks", 0).max(0);
     Some(json!({
         "id": cid, "uuid": if kind == "PLAYLIST" { cid.clone() } else { String::new() }, "kind": "tidal", "source": "tidal",
         "sourceName": "TIDAL", "title": title, "name": title, "artist": author, "year": year, "subtitle": sub,
-        "cover": cover, "qualityLabel": q, "volumes": util::i(item, "numberOfVolumes", 1),
+        "cover": cover, "qualityLabel": q, "qualityTier": q_tier, "audioQuality": aq, "audioMode": audio_mode,
+        "explicit": explicit, "trackCount": track_count, "volumes": util::i(item, "numberOfVolumes", 1),
     }))
 }
 
@@ -362,6 +451,8 @@ pub fn format_qobuz_collection(c: &Value, kind: &str) -> Option<Value> {
     let img = obj_or_empty(c.get("image"));
     let mut cover = first_of(&img, &["large", "small", "thumbnail"]).replace("_230.", "_600.");
     let (title, sub, author, year);
+    let (mut bd, mut sr, mut track_count, mut explicit) = (0i64, 0i64, 0i64, false);
+    let (mut q_label, mut q_tier) = (String::new(), String::new());
     if k == "ARTIST" {
         title = util::s(c, "name");
         sub = "Qobuz 艺人".to_string();
@@ -380,18 +471,39 @@ pub fn format_qobuz_collection(c: &Value, kind: &str) -> Option<Value> {
     } else {
         let mut t = util::s(c, "title");
         let ver = util::st(c, "version");
-        if !ver.is_empty() && ver.to_lowercase() != "null" && !t.contains(&ver) {
+        if !ver.is_empty()
+            && !ver.eq_ignore_ascii_case("null")
+            && !is_pure_audio_spec_tag(&ver)
+            && !t.to_lowercase().contains(&ver.to_lowercase())
+        {
             t = format!("{t} ({ver})");
         }
         title = t;
         author = util::s(&obj_or_empty(c.get("artist")), "name");
         year = year_of(&util::s(c, "release_date_original"));
         sub = format!("{author} · {year}").trim_matches(|ch| ch == ' ' || ch == '·').to_string();
+        bd = util::i(c, "maximum_bit_depth", 0).max(0);
+        let raw_sr = util::f(c, "maximum_sampling_rate", 0.0);
+        sr = if raw_sr > 0.0 { util::py_round(raw_sr * 1000.0) } else { 0 };
+        let hires = util::b(c, "hires") || util::b(c, "hires_streamable") || bd > 16 || sr > 48000;
+        track_count = util::i(c, "tracks_count", 0).max(0);
+        explicit = util::b(c, "parental_warning");
+        if hires {
+            q_label = if bd > 0 && sr > 0 { format!("Hi-Res {bd}/{}k", khz(sr)) } else { "Hi-Res".into() };
+            q_tier = if sr > 96000 { "27".into() } else { "7".into() };
+        } else if bd >= 16 && sr > 0 {
+            q_label = format!("CD {bd}/{}k", khz(sr));
+            q_tier = "6".into();
+        } else if bd >= 16 || util::b(c, "streamable") {
+            q_label = "CD".into();
+            q_tier = "6".into();
+        }
     }
     Some(json!({
         "id": cid, "uuid": if k == "PLAYLIST" { cid.clone() } else { String::new() }, "kind": "qobuz", "source": "qobuz",
         "sourceName": "Qobuz", "title": title, "name": title, "artist": author, "year": year, "subtitle": sub, "cover": cover,
-        "volumes": util::i(c, "media_count", 1).max(1),
+        "qualityLabel": q_label, "qualityTier": q_tier, "bitDepth": bd, "sampleRate": sr, "audioMode": "STEREO",
+        "explicit": explicit, "trackCount": track_count, "volumes": util::i(c, "media_count", 1).max(1),
     }))
 }
 
@@ -773,6 +885,208 @@ impl StreamingHub {
         })
     }
 
+    /// Compact cloud-shared streaming availability filtered by a user's RBAC permissions.
+    /// Never leaks third-party tokens or cookies.
+    pub fn shared_status_for(&self, is_admin: bool, perms: &Map<String, Value>) -> Value {
+        let allow = |k: &str| is_admin || perms.get(k).map(util::truthy).unwrap_or(false);
+        let tidal = self.load_session("tidal_session");
+        let qobuz = self.load_session("qobuz_session");
+        let netease = self.load_session("netease_session");
+        let tidal_ok = allow("allowTidal") && util::b(&tidal, "access_token");
+        let pool = normalize_qobuz_pool(&qobuz, util::now_secs());
+        let active: Vec<&Value> = pool.iter().filter(|a| util::s(a, "status") == "active").collect();
+        let qobuz_ok = allow("allowQobuz") && !active.is_empty();
+        let primary = active.first().copied();
+        let qobuz_label = if !qobuz_ok {
+            String::new()
+        } else if active.len() > 1 {
+            format!("{} 个共享账号", active.len())
+        } else {
+            primary
+                .map(|a| {
+                    let lbl = util::s(a, "label");
+                    let ctry = util::s(a, "country");
+                    match (lbl.is_empty(), ctry.is_empty()) {
+                        (false, false) => format!("{lbl} · {ctry}"),
+                        (false, true) => lbl,
+                        (true, false) => ctry,
+                        (true, true) => first_of(a, &["name", "user_id"]),
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let netease_ok = allow("allowNetease") && util::b(&netease, "session");
+        json!({
+            "tidal": tidal_ok,
+            "tidalUser": if tidal_ok { util::s(&tidal, "username") } else { String::new() },
+            "tidalCountry": if tidal_ok { util::s(&tidal, "country_code") } else { String::new() },
+            "tidalHiRes": tidal_ok && (util::b(&tidal, "hires_token") || util::b(&tidal, "refresh_token")),
+            "qobuz": qobuz_ok,
+            "qobuzLabel": qobuz_label,
+            "qobuzHiRes": qobuz_ok && active.iter().any(|a| util::b(a, "hires")),
+            "netease": netease_ok,
+            "neteaseNickname": if netease_ok { util::s(&netease, "nickname") } else { String::new() },
+        })
+    }
+
+    pub fn netease_shared_session(&self) -> String {
+        util::s(&self.load_session("netease_session"), "session")
+    }
+
+    /// Proxy a validated TIDAL API request using the server's shared TIDAL session and proxy.
+    /// Returns `(upstream_status, raw_body_text)` so mobile clients keep exact parsing & error semantics.
+    pub fn tidal_cloud_proxy(&self, method: &str, path: &str, form: Option<&str>) -> ApiResult<(u16, String)> {
+        let is_playbackinfo = validate_tidal_cloud_path(method, path, form)?;
+        let (mut token, country, user) = self.ensure_tidal_token(false)?;
+        let p = path.trim();
+        if is_playbackinfo {
+            let caps = TIDAL_PLAYBACKINFO_PATH.captures(p).ok_or_else(|| ApiError::bad("无效的 TIDAL 曲目路径"))?;
+            let track_id = &caps[1];
+            let query_str = caps.get(2).map(|m| m.as_str().trim_start_matches('?')).unwrap_or("");
+            let mut quality = "LOSSLESS".to_string();
+            for (k, v) in url::form_urlencoded::parse(query_str.as_bytes()) {
+                if k.eq_ignore_ascii_case("audioquality") && !v.trim().is_empty() {
+                    quality = v.trim().to_ascii_uppercase();
+                }
+            }
+            let hires = if quality == "HI_RES_LOSSLESS" || quality == "LOSSLESS" {
+                self.ensure_tidal_hires_token()
+            } else {
+                String::new()
+            };
+            let url = format!("https://api.tidal.com/v1/tracks/{track_id}/playbackinfopostpaywall");
+            let fetch = |tok: &str, q: &str| -> ApiResult<(u16, String)> {
+                let resp = self
+                    .tidal_client()
+                    .get(&url)
+                    .query(&[
+                        ("playbackmode", "STREAM"),
+                        ("assetpresentation", "FULL"),
+                        ("audioquality", q),
+                        ("countryCode", country.as_str()),
+                    ])
+                    .bearer_auth(tok)
+                    .timeout(Duration::from_secs(30))
+                    .send()?;
+                let s = resp.status().as_u16();
+                let text = resp.text().unwrap_or_default();
+                Ok((s, text))
+            };
+            if !hires.is_empty() {
+                let (s, text) = fetch(&hires, &quality)?;
+                let j: Value = serde_json::from_str(&text).unwrap_or(json!({}));
+                let aq = util::s(&j, "audioQuality");
+                let acceptable = s == 200
+                    && (quality != "HI_RES_LOSSLESS" || aq == "HI_RES_LOSSLESS" || aq == "LOSSLESS");
+                if acceptable {
+                    return Ok((s, text));
+                }
+            }
+            let (mut s, mut text) = fetch(&token, &quality)?;
+            if s == 401 {
+                token = self.ensure_tidal_token(true)?.0;
+                (s, text) = fetch(&token, &quality)?;
+            }
+            return Ok((s, text));
+        }
+
+        let resolved = p.replace("{user}", &user);
+        let sep = if resolved.contains('?') { "&" } else { "?" };
+        let url = format!("https://api.tidal.com/v1/{}{sep}countryCode={}", resolved.trim_start_matches('/'), country);
+        let m_str = method.trim().to_ascii_uppercase();
+        let m = reqwest::Method::from_bytes(m_str.as_bytes()).unwrap_or(reqwest::Method::GET);
+        let send = |tok: &str| -> ApiResult<Response> {
+            let mut rb = self
+                .tidal_client()
+                .request(m.clone(), &url)
+                .header("Accept", "application/json")
+                .bearer_auth(tok)
+                .timeout(Duration::from_secs(30));
+            if m_str == "POST" {
+                if let Some(f) = form {
+                    rb = rb
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .body(f.to_string());
+                }
+            }
+            Ok(rb.send()?)
+        };
+        let mut resp = send(&token)?;
+        if resp.status().as_u16() == 401 {
+            token = self.ensure_tidal_token(true)?.0;
+            resp = send(&token)?;
+        }
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        Ok((status, text))
+    }
+
+    /// Proxy a validated Qobuz API call using the server's multi-account pool, region failover & proxy.
+    pub fn qobuz_cloud_proxy(&self, path: &str, params: &[(String, String)]) -> ApiResult<Value> {
+        let clean_path = path.trim().trim_start_matches('/');
+        validate_qobuz_cloud_path(clean_path)?;
+        if clean_path == "track/getFileUrl" {
+            let mut tid: i64 = 0;
+            let mut format_id: i64 = 27;
+            for (k, v) in params {
+                if k == "track_id" {
+                    tid = v.trim().parse::<i64>().unwrap_or(0);
+                } else if k == "format_id" {
+                    format_id = v.trim().parse::<i64>().unwrap_or(27);
+                }
+            }
+            if tid <= 0 {
+                return util::fail(400, "缺少有效的 track_id");
+            }
+            let sinfo = self.qobuz_resolve_stream(tid, format_id)?;
+            let sr = util::i(&sinfo, "sampleRate", 44100);
+            let bd = util::i(&sinfo, "bitDepth", 16);
+            return Ok(json!({
+                "url": util::s(&sinfo, "url"),
+                "mime_type": util::s(&sinfo, "mime"),
+                "bit_depth": bd,
+                "sampling_rate": (sr as f64) / 1000.0,
+                "format_id": format_id,
+                "sample": false,
+                "restrictions": [],
+            }));
+        }
+        let filtered: Vec<(&str, String)> = params
+            .iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "app_id" | "request_ts" | "request_sig" | "user_auth_token"
+                )
+            })
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        if clean_path == "track/get" {
+            let tid = filtered
+                .iter()
+                .find(|(k, _)| *k == "track_id")
+                .and_then(|(_, v)| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            let pref = if tid > 0 { self.preferred_track_regions(tid) } else { Vec::new() };
+            let (region, raw) = self.qobuz_call_region_failover(clean_path, &filtered, &pref, false)?;
+            if tid > 0 && raw.get("streamable").and_then(Value::as_bool).unwrap_or(true) {
+                self.record_track_region(tid, &region);
+            }
+            return Ok(raw);
+        }
+        if clean_path == "album/get" {
+            let cid = filtered
+                .iter()
+                .find(|(k, _)| *k == "album_id")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let pref = if !cid.is_empty() { self.preferred_album_regions(&cid) } else { Vec::new() };
+            let (_, raw) = self.qobuz_call_region_failover(clean_path, &filtered, &pref, false)?;
+            return Ok(raw);
+        }
+        self.qobuz_call(clean_path, &filtered, true, false, "", false)
+    }
+
     fn load_session(&self, key: &str) -> Value {
         match self.store.get_kv_json(key) {
             v @ Value::Object(_) => v,
@@ -1025,7 +1339,7 @@ impl StreamingHub {
             let r = self.tidal_api("GET", &format!("users/{{user}}/favorites/{sub}"), &[("limit", "50".into()), ("offset", offset.to_string())], None)?;
             util::as_arr(r.get("items")).to_vec()
         };
-        Ok(items
+        let mapped: Vec<Value> = items
             .iter()
             .filter_map(|x| {
                 let mut col = format_tidal_collection(x, &k)?;
@@ -1033,7 +1347,8 @@ impl StreamingHub {
                 col["regions"] = json!([region]);
                 Some(col)
             })
-            .collect())
+            .collect();
+        Ok(if k == "ALBUM" { collapse_album_editions(mapped) } else { mapped })
     }
 
     pub fn tidal_collection_tracks(&self, kind: &str, cid: &str, offset: i64) -> ApiResult<Vec<Value>> {
@@ -1050,9 +1365,58 @@ impl StreamingHub {
         Ok(map_tracks(util::as_arr(r.get("items")), |x| format_tidal_track(x, album_meta.as_ref())))
     }
 
+    fn tidal_artist_album_pages(&self, artist_id: &str, filter: Option<&str>, region: &str) -> ApiResult<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0usize;
+        let page_size = 100usize;
+        while offset < 5000 {
+            let mut params = vec![("limit", page_size.to_string()), ("offset", offset.to_string())];
+            if let Some(f) = filter {
+                params.push(("filter", f.to_string()));
+            }
+            let r = self.tidal_api("GET", &format!("artists/{artist_id}/albums"), &params, None)?;
+            let items = util::as_arr(r.get("items"));
+            let total = util::i(&r, "totalNumberOfItems", 0).max(0) as usize;
+            let mut added = 0usize;
+            for x in items {
+                if let Some(mut col) = format_tidal_collection(x, "ALBUM") {
+                    let id = util::s(&col, "id");
+                    if seen.insert(id) {
+                        col["region"] = json!(region);
+                        col["regions"] = json!([region]);
+                        if let Some(f) = filter {
+                            col["releaseType"] = json!(f);
+                        }
+                        out.push(col);
+                        added += 1;
+                    }
+                }
+            }
+            if items.is_empty() || added == 0 || items.len() < page_size {
+                break;
+            }
+            offset += items.len();
+            if total > 0 && offset >= total {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn tidal_artist_albums(&self, artist_id: &str) -> ApiResult<Vec<Value>> {
-        let r = self.tidal_api("GET", &format!("artists/{artist_id}/albums"), &[("limit", "50".into()), ("offset", "0".into())], None)?;
-        Ok(util::as_arr(r.get("items")).iter().filter_map(|x| format_tidal_collection(x, "ALBUM")).collect())
+        let country = normalize_region(&util::s(&self.load_session("tidal_session"), "country_code"));
+        let region = if country.is_empty() { "US".to_string() } else { country };
+        let mut all = self.tidal_artist_album_pages(artist_id, None, &region)?;
+        if let Ok(singles) = self.tidal_artist_album_pages(artist_id, Some("EPSANDSINGLES"), &region) {
+            let mut seen: HashSet<String> = all.iter().map(|c| util::s(c, "id")).collect();
+            for s in singles {
+                if seen.insert(util::s(&s, "id")) {
+                    all.push(s);
+                }
+            }
+        }
+        Ok(collapse_album_editions(all))
     }
 
     pub fn tidal_favorites(&self, offset: i64) -> ApiResult<Value> {
@@ -1193,6 +1557,35 @@ impl StreamingHub {
     }
 
     // ------------------------------------------------------------------ Qobuz
+
+    fn persist_qobuz_pool_if_changed(&self, sess: &mut Value, pool: Vec<Value>) {
+        let before = sess.clone();
+        let active: Vec<&Value> = pool.iter().filter(|a| util::s(a, "status") == "active").collect();
+        let head = active.first().cloned().cloned().or_else(|| pool.first().cloned());
+        let n_active = active.len();
+        if let Some(o) = sess.as_object_mut() {
+            o.insert("accounts".into(), Value::Array(pool.clone()));
+            match head {
+                Some(h) => {
+                    o.insert("token".into(), h["token"].clone());
+                    for (k, src) in [("user_id", "user_id"), ("name", "name"), ("label", "label"), ("country", "country")] {
+                        o.insert(k.into(), json!(util::s(&h, src)));
+                    }
+                    o.insert("hires".into(), json!(util::b(&h, "hires")));
+                    o.insert("auth_expired".into(), json!(n_active == 0));
+                    o.insert("refreshed_at".into(), json!(util::i(&h, "refreshed_at", 0)));
+                }
+                None => {
+                    for k in ["token", "user_id", "name", "label", "country", "hires", "auth_expired", "refreshed_at"] {
+                        o.remove(k);
+                    }
+                }
+            }
+        }
+        if *sess != before {
+            self.save_session("qobuz_session", sess);
+        }
+    }
 
     fn persist_qobuz_pool(&self, sess: &mut Value, pool: Vec<Value>) {
         let active: Vec<&Value> = pool.iter().filter(|a| util::s(a, "status") == "active").collect();
@@ -1609,7 +2002,7 @@ impl StreamingHub {
             if pool.is_empty() {
                 return Err(rt_err("请先在「流媒体账号与代理」中添加 Qobuz 账号"));
             }
-            self.persist_qobuz_pool(&mut sess, pool.clone());
+            self.persist_qobuz_pool_if_changed(&mut sess, pool.clone());
             pool
         };
         let rr_start = {
@@ -1741,7 +2134,7 @@ impl StreamingHub {
                 }
                 let picked = self.pick_next_qobuz_account(&pool, &tried, prefer_hires);
                 if picked.is_some() {
-                    self.persist_qobuz_pool(&mut sess, pool);
+                    self.persist_qobuz_pool_if_changed(&mut sess, pool);
                 }
                 picked
             };
@@ -2001,7 +2394,8 @@ impl StreamingHub {
             }
             buckets.push((region, items));
         }
-        Ok(merge_qobuz_collections(buckets))
+        let merged = merge_qobuz_collections(buckets);
+        Ok(if qtype == "albums" { collapse_album_editions(merged) } else { merged })
     }
 
     pub fn qobuz_collection_tracks(&self, kind: &str, cid: &str, offset: i64) -> ApiResult<Vec<Value>> {
@@ -2096,24 +2490,65 @@ impl StreamingHub {
 
     pub fn qobuz_artist_albums(&self, cid: &str) -> ApiResult<Vec<Value>> {
         let raw = cid.strip_prefix("qobuz:").unwrap_or(cid).to_string();
-        let per_region = self.qobuz_call_all_regions(
-            "artist/get",
-            &[("artist_id", raw), ("extra", "albums".into()), ("limit", "80".into())],
-        )?;
-        let mut buckets: Vec<(String, Vec<Value>)> = Vec::with_capacity(per_region.len());
-        for (region, a) in per_region {
-            let mut items = Vec::new();
-            for raw_alb in util::as_arr(a.get("albums").and_then(|t| t.get("items"))) {
-                if let Some(col) = format_qobuz_collection(raw_alb, "ALBUM") {
-                    let id_str = util::s(&col, "id");
-                    let raw_id = id_str.strip_prefix("qobuz:").unwrap_or(&id_str);
-                    self.record_album_region(raw_id, &region);
-                    items.push(col);
+        let page_size = 100usize;
+        let mut region_order: Vec<String> = Vec::new();
+        let mut by_region: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut seen_by_region: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut offset = 0usize;
+        while offset < 5000 {
+            let per_region = match self.qobuz_call_all_regions(
+                "artist/get",
+                &[
+                    ("artist_id", raw.clone()),
+                    ("extra", "albums".into()),
+                    ("limit", page_size.to_string()),
+                    ("offset", offset.to_string()),
+                ],
+            ) {
+                Ok(r) => r,
+                Err(_) if offset > 0 => break,
+                Err(e) => return Err(e),
+            };
+            let mut any_more = false;
+            let mut any_added = false;
+            for (region, a) in per_region {
+                if !by_region.contains_key(&region) {
+                    region_order.push(region.clone());
+                }
+                let list = by_region.entry(region.clone()).or_default();
+                let seen = seen_by_region.entry(region.clone()).or_default();
+                let alb_obj = a.get("albums");
+                let total = alb_obj.map(|o| util::i(o, "total", 0).max(0) as usize).unwrap_or(0);
+                let raw_items = util::as_arr(alb_obj.and_then(|t| t.get("items")));
+                let mut added_here = 0usize;
+                for raw_alb in raw_items {
+                    if let Some(col) = format_qobuz_collection(raw_alb, "ALBUM") {
+                        let id_str = util::s(&col, "id");
+                        if seen.insert(id_str.clone()) {
+                            let raw_id = id_str.strip_prefix("qobuz:").unwrap_or(&id_str);
+                            self.record_album_region(raw_id, &region);
+                            list.push(col);
+                            added_here += 1;
+                        }
+                    }
+                }
+                if added_here > 0 {
+                    any_added = true;
+                }
+                if raw_items.len() >= page_size && added_here > 0 && (total == 0 || offset + raw_items.len() < total) {
+                    any_more = true;
                 }
             }
-            buckets.push((region, items));
+            if !any_more || !any_added {
+                break;
+            }
+            offset += page_size;
         }
-        Ok(merge_qobuz_collections(buckets))
+        let buckets: Vec<(String, Vec<Value>)> = region_order
+            .into_iter()
+            .filter_map(|r| by_region.remove(&r).map(|v| (r, v)))
+            .collect();
+        Ok(collapse_album_editions(merge_qobuz_collections(buckets)))
     }
 
     pub fn qobuz_track_info(&self, track_id: i64) -> ApiResult<Value> {
@@ -2149,10 +2584,13 @@ impl StreamingHub {
                         ];
                         match self.qobuz_attempt_account(&app_id, "track/getFileUrl", &params, false, true, acct) {
                             QobuzAttempt::Ok(res) => {
-                                let mut sess = self.load_session("qobuz_session");
-                                if util::s(&sess, "secret") != sec {
-                                    sess["secret"] = json!(sec);
-                                    self.save_session("qobuz_session", &sess);
+                                {
+                                    let _g = self.lock.lock();
+                                    let mut sess = self.load_session("qobuz_session");
+                                    if util::s(&sess, "secret") != sec {
+                                        sess["secret"] = json!(sec);
+                                        self.save_session("qobuz_session", &sess);
+                                    }
                                 }
                                 let url = util::s(&res, "url");
                                 if url.is_empty() || util::b(&res, "sample") {
@@ -2311,7 +2749,11 @@ impl StreamingHub {
             _ => ("10", "albums"),
         };
         let r = self.netease_get("cloudsearch", &[("keywords", query.into()), ("type", st.into()), ("limit", "40".into()), ("offset", offset.to_string())], &[])?;
-        Ok(util::as_arr(r.get("result").and_then(|x| x.get(key))).iter().filter_map(|x| format_netease_collection(x, &k)).collect())
+        let mapped: Vec<Value> = util::as_arr(r.get("result").and_then(|x| x.get(key)))
+            .iter()
+            .filter_map(|x| format_netease_collection(x, &k))
+            .collect();
+        Ok(if k == "ALBUM" { collapse_album_editions(mapped) } else { mapped })
     }
 
     pub fn netease_collection_tracks(&self, kind: &str, cid: &str, offset: i64) -> ApiResult<Vec<Value>> {
@@ -2344,8 +2786,37 @@ impl StreamingHub {
 
     pub fn netease_artist_albums(&self, cid: &str) -> ApiResult<Vec<Value>> {
         let clean = cid.strip_prefix("netease:").unwrap_or(cid).to_string();
-        let r = self.netease_get("artist/album", &[("id", clean), ("limit", "50".into()), ("offset", "0".into())], &[])?;
-        Ok(util::as_arr(r.get("hotAlbums")).iter().filter_map(|x| format_netease_collection(x, "ALBUM")).collect())
+        let page_size = 100usize;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut offset = 0usize;
+        while offset < 5000 {
+            let r = match self.netease_get(
+                "artist/album",
+                &[("id", clean.clone()), ("limit", page_size.to_string()), ("offset", offset.to_string())],
+                &[],
+            ) {
+                Ok(v) => v,
+                Err(_) if offset > 0 => break,
+                Err(e) => return Err(e),
+            };
+            let items = util::as_arr(r.get("hotAlbums"));
+            let mut added = 0usize;
+            for x in items {
+                if let Some(col) = format_netease_collection(x, "ALBUM") {
+                    if seen.insert(util::s(&col, "id")) {
+                        out.push(col);
+                        added += 1;
+                    }
+                }
+            }
+            let more = util::b(&r, "more");
+            if items.is_empty() || added == 0 || (!more && items.len() < page_size) {
+                break;
+            }
+            offset += items.len();
+        }
+        Ok(collapse_album_editions(out))
     }
 
     pub fn netease_lyrics(&self, track_id: i64) -> Value {
@@ -2382,6 +2853,7 @@ impl StreamingHub {
             "kind": "direct", "url": url, "mime": mime, "ext": ext,
             "bitDepth": if lvl == "hires" || lvl == "jymaster" { 24 } else if ext == "flac" { 16 } else { 0 },
             "sampleRate": sr, "bitrate": br,
+            "reportedLevel": util::s(&data, "level"),
             "resolution": format!("网易云 {} · {} {}kbps", lvl.to_uppercase(), ext.to_uppercase(), util::py_round(br as f64 / 1000.0)),
             "overseas": false,
         }))
@@ -2549,6 +3021,269 @@ pub fn merge_qobuz_collections(per_region: Vec<(String, Vec<Value>)>) -> Vec<Val
             col
         })
         .collect()
+}
+
+static PURE_AUDIO_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"(?i)^(?:dolby\s*atmos|atmos|sony\s*360(?:\s*reality\s*audio)?|360\s*reality\s*audio|360\s*audio|hi[\s-]?res(?:\s*audio|\s*lossless)?|mqa|master|lossless|flac|spatial\s*audio|\d{2}\s*bit(?:\s*/\s*\d+(?:\.\d+)?\s*k?hz)?)$")
+});
+static TRAILING_AUDIO_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    rx(r"(?i)\s*[\(\[]\s*(?:dolby\s*atmos|atmos|sony\s*360(?:\s*reality\s*audio)?|360\s*reality\s*audio|360\s*audio|hi[\s-]?res(?:\s*audio|\s*lossless)?|mqa|master|lossless|flac|spatial\s*audio|\d{2}\s*bit(?:\s*/\s*\d+(?:\.\d+)?\s*k?hz)?)\s*[\)\]]\s*$")
+});
+
+fn is_pure_audio_spec_tag(raw: &str) -> bool {
+    PURE_AUDIO_TAG_RE.is_match(raw.trim())
+}
+
+fn clean_album_title_for_grouping(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    loop {
+        let next = TRAILING_AUDIO_PAREN_RE.replace(&s, "").trim().to_string();
+        if next.len() == s.len() || next.is_empty() {
+            break;
+        }
+        s = next;
+    }
+    s
+}
+
+fn norm_album_group_text(raw: &str) -> String {
+    crate::text::to_simplified(raw)
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn edition_rank(col: &Value) -> (i64, i64, i64, usize, i64) {
+    let label = util::st(col, "qualityLabel").to_lowercase();
+    let tier = util::st(col, "qualityTier").to_uppercase();
+    let mode = util::st(col, "audioMode").to_uppercase();
+    let bd = util::i(col, "bitDepth", 0);
+    let sr = util::i(col, "sampleRate", 0);
+    let regions_n = util::as_arr(col.get("regions")).len();
+    let has_cover = i64::from(!util::st(col, "cover").is_empty());
+
+    let base_rank = if mode == "DOLBY_ATMOS" || tier == "DOLBY_ATMOS" || label.contains("atmos") {
+        15
+    } else if mode == "SONY_360RA" || tier == "SONY_360RA" || label.contains("360") {
+        10
+    } else if tier == "HI_RES_LOSSLESS" || tier == "27" || label == "max" || label.starts_with("hi-res") {
+        if sr > 96000 { 55 } else { 50 }
+    } else if tier == "7" {
+        50
+    } else if tier == "LOSSLESS" || tier == "6" || label == "high" || label.starts_with("cd") || label == "sq" {
+        40
+    } else if tier == "HIGH" || tier == "LOW" || tier == "5" || label == "low" || label.contains("mp3") {
+        20
+    } else {
+        25
+    };
+    (base_rank, bd, sr, regions_n, has_cover)
+}
+
+fn edition_spec_dedup_key(col: &Value) -> (String, String, i64, i64) {
+    (
+        util::st(col, "qualityLabel").to_lowercase(),
+        util::st(col, "audioMode").to_uppercase(),
+        util::i(col, "bitDepth", 0),
+        util::i(col, "sampleRate", 0),
+    )
+}
+
+fn build_edition_entry(col: &Value) -> Value {
+    let mut regions: Vec<String> = util::as_arr(col.get("regions"))
+        .iter()
+        .map(util::py_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if regions.is_empty() {
+        let r = util::st(col, "region");
+        if !r.is_empty() {
+            regions.push(r);
+        }
+    }
+    let label = {
+        let l = util::st(col, "qualityLabel");
+        if !l.is_empty() {
+            l
+        } else {
+            let src = util::st(col, "source").to_lowercase();
+            match src.as_str() {
+                "tidal" => "标准".into(),
+                "qobuz" => "CD".into(),
+                _ => "默认".into(),
+            }
+        }
+    };
+    json!({
+        "id": util::s(col, "id"),
+        "qualityLabel": label,
+        "qualityTier": util::st(col, "qualityTier"),
+        "audioQuality": util::st(col, "audioQuality"),
+        "audioMode": util::or(util::st(col, "audioMode"), "STEREO"),
+        "bitDepth": util::i(col, "bitDepth", 0),
+        "sampleRate": util::i(col, "sampleRate", 0),
+        "trackCount": util::i(col, "trackCount", 0),
+        "explicit": util::b(col, "explicit"),
+        "year": util::st(col, "year"),
+        "regions": regions,
+    })
+}
+
+fn albums_compatible_for_merge(a: &Value, b: &Value) -> bool {
+    let ya = util::st(a, "year").parse::<i32>().ok();
+    let yb = util::st(b, "year").parse::<i32>().ok();
+    if let (Some(y1), Some(y2)) = (ya, yb) {
+        if (y1 - y2).abs() > 1 {
+            return false;
+        }
+    }
+    let ta = util::i(a, "trackCount", 0);
+    let tb = util::i(b, "trackCount", 0);
+    if ta > 0 && tb > 0 && (ta - tb).abs() > 1 {
+        return false;
+    }
+    true
+}
+
+/// Collapse multiple audio-spec editions of the same album release (e.g., TIDAL Low/High/Max/Atmos,
+/// Qobuz 16/44.1 vs 24/96 vs 24/192) into a single album entry while preserving genuinely distinct
+/// releases (Deluxe, Live, Remastered, Explicit vs Clean, different years/track counts).
+/// Each collapsed album keeps its highest lossless edition as the primary `id` and attaches all
+/// selectable specs in `editions[]` sorted from highest quality to lowest.
+pub fn collapse_album_editions(items: Vec<Value>) -> Vec<Value> {
+    if items.is_empty() {
+        return items;
+    }
+    let mut clusters: Vec<Vec<Value>> = Vec::with_capacity(items.len());
+    let mut buckets: HashMap<(String, String, String, bool), Vec<usize>> = HashMap::new();
+
+    for item in items {
+        let src = util::st(&item, "source").to_lowercase();
+        let clean_title = clean_album_title_for_grouping(&util::st(&item, "title"));
+        let norm_title = norm_album_group_text(&clean_title);
+        let norm_artist = norm_album_group_text(&util::st(&item, "artist"));
+        let explicit = util::b(&item, "explicit");
+        if norm_title.is_empty() {
+            clusters.push(vec![item]);
+            continue;
+        }
+        let key = (src, norm_title, norm_artist, explicit);
+        let mut target_idx = None;
+        if let Some(cands) = buckets.get(&key) {
+            for &ci in cands {
+                if clusters[ci].iter().all(|existing| albums_compatible_for_merge(existing, &item)) {
+                    target_idx = Some(ci);
+                    break;
+                }
+            }
+        }
+        if let Some(ci) = target_idx {
+            clusters[ci].push(item);
+        } else {
+            let ci = clusters.len();
+            clusters.push(vec![item]);
+            buckets.entry(key).or_default().push(ci);
+        }
+    }
+
+    let mut out = Vec::with_capacity(clusters.len());
+    for mut group in clusters {
+        let mut by_id: Vec<Value> = Vec::with_capacity(group.len());
+        let mut id_pos: HashMap<String, usize> = HashMap::new();
+        for item in group.drain(..) {
+            let id = util::s(&item, "id");
+            if let Some(&pos) = id_pos.get(&id) {
+                let mut regs: Vec<String> = util::as_arr(by_id[pos].get("regions")).iter().map(util::py_str).collect();
+                for r in util::as_arr(item.get("regions")).iter().map(util::py_str) {
+                    if !r.is_empty() && !regs.contains(&r) {
+                        regs.push(r);
+                    }
+                }
+                if !regs.is_empty() {
+                    by_id[pos]["region"] = json!(regs[0]);
+                    by_id[pos]["regions"] = json!(regs);
+                }
+            } else {
+                id_pos.insert(id, by_id.len());
+                by_id.push(item);
+            }
+        }
+
+        by_id.sort_by(|a, b| edition_rank(b).cmp(&edition_rank(a)));
+
+        let mut unique_specs: Vec<Value> = Vec::with_capacity(by_id.len());
+        let mut spec_pos: HashMap<(String, String, i64, i64), usize> = HashMap::new();
+        let mut merged_regions: Vec<String> = Vec::new();
+        let mut fallback_cover = String::new();
+        let mut fallback_year = String::new();
+        for item in by_id {
+            if fallback_cover.is_empty() {
+                fallback_cover = util::st(&item, "cover");
+            }
+            if fallback_year.is_empty() {
+                fallback_year = util::st(&item, "year");
+            }
+            for r in util::as_arr(item.get("regions")).iter().map(util::py_str) {
+                if !r.is_empty() && !merged_regions.contains(&r) {
+                    merged_regions.push(r);
+                }
+            }
+            let r_single = util::st(&item, "region");
+            if !r_single.is_empty() && !merged_regions.contains(&r_single) {
+                merged_regions.push(r_single);
+            }
+            let skey = edition_spec_dedup_key(&item);
+            if let Some(&pos) = spec_pos.get(&skey) {
+                let mut regs: Vec<String> = util::as_arr(unique_specs[pos].get("regions")).iter().map(util::py_str).collect();
+                for r in util::as_arr(item.get("regions")).iter().map(util::py_str) {
+                    if !r.is_empty() && !regs.contains(&r) {
+                        regs.push(r);
+                    }
+                }
+                if !regs.is_empty() {
+                    unique_specs[pos]["region"] = json!(regs[0]);
+                    unique_specs[pos]["regions"] = json!(regs);
+                }
+            } else {
+                spec_pos.insert(skey, unique_specs.len());
+                unique_specs.push(item);
+            }
+        }
+
+        let mut primary = unique_specs[0].clone();
+        let clean_title = clean_album_title_for_grouping(&util::st(&primary, "title"));
+        if !clean_title.is_empty() {
+            primary["title"] = json!(clean_title);
+            primary["name"] = json!(clean_title);
+        }
+        if util::st(&primary, "cover").is_empty() && !fallback_cover.is_empty() {
+            primary["cover"] = json!(fallback_cover);
+        }
+        if util::st(&primary, "year").is_empty() && !fallback_year.is_empty() {
+            primary["year"] = json!(fallback_year);
+        }
+        if !merged_regions.is_empty() {
+            primary["region"] = json!(merged_regions[0]);
+            primary["regions"] = json!(merged_regions);
+        }
+        let editions: Vec<Value> = unique_specs.iter().map(build_edition_entry).collect();
+        let mut labels: Vec<String> = Vec::new();
+        for ed in &editions {
+            let l = util::st(ed, "qualityLabel");
+            if !l.is_empty() && !labels.contains(&l) {
+                labels.push(l);
+            }
+        }
+        let spec_summary = labels.join(" / ");
+        primary["editions"] = json!(editions);
+        primary["editionCount"] = json!(unique_specs.len());
+        if !spec_summary.is_empty() {
+            primary["specSummary"] = json!(spec_summary);
+        }
+        out.push(primary);
+    }
+    out
 }
 
 pub fn normalize_qobuz_pool(sess: &Value, now: i64) -> Vec<Value> {
@@ -2831,5 +3566,115 @@ mod tests {
         assert_eq!(latest[1]["status"], "active");
         assert_eq!(latest[2]["id"], "qbz_3");
         assert_eq!(latest[2]["token"], "new3");
+    }
+
+    #[test]
+    fn cloud_proxy_path_validation_enforces_allowlist() {
+        // TIDAL catalogue & favorites allowed
+        assert_eq!(validate_tidal_cloud_path("GET", "search?types=TRACKS&query=bach", None).unwrap(), false);
+        assert_eq!(validate_tidal_cloud_path("GET", "users/{user}/favorites/tracks?limit=50", None).unwrap(), false);
+        assert_eq!(validate_tidal_cloud_path("POST", "users/{user}/favorites/tracks", Some("trackIds=123")).unwrap(), false);
+        assert_eq!(validate_tidal_cloud_path("DELETE", "users/{user}/favorites/tracks/123", None).unwrap(), false);
+        assert_eq!(validate_tidal_cloud_path("GET", "tracks/12345/playbackinfopostpaywall?playbackmode=STREAM&audioquality=HI_RES_LOSSLESS", None).unwrap(), true);
+
+        // TIDAL disallowed paths/methods/params rejected
+        assert!(validate_tidal_cloud_path("POST", "tracks/12345/playbackinfopostpaywall", None).is_err());
+        assert!(validate_tidal_cloud_path("POST", "albums/123", None).is_err());
+        assert!(validate_tidal_cloud_path("GET", "users/999/profile", None).is_err());
+        assert!(validate_tidal_cloud_path("GET", "tracks/123?countryCode=JP", None).is_err());
+        assert!(validate_tidal_cloud_path("GET", "tracks/../secret", None).is_err());
+        assert!(validate_tidal_cloud_path("GET", "tracks/123/urlpostpaywall", None).is_err());
+
+        // Qobuz allowlist
+        assert!(validate_qobuz_cloud_path("catalog/search").is_ok());
+        assert!(validate_qobuz_cloud_path("track/getFileUrl").is_ok());
+        assert!(validate_qobuz_cloud_path("favorite/getUserFavorites").is_ok());
+        assert!(validate_qobuz_cloud_path("user/login").is_err());
+        assert!(validate_qobuz_cloud_path("user/get").is_err());
+        assert!(validate_qobuz_cloud_path("oauth/callback").is_err());
+    }
+
+    #[test]
+    fn collapse_tidal_album_editions_merges_audio_specs_and_keeps_distinct_releases() {
+        let raw = vec![
+            format_tidal_collection(&json!({
+                "id": 103, "title": "Random Access Memories", "releaseDate": "2013-05-17",
+                "artist": {"name": "Daft Punk"}, "audioQuality": "HIGH", "numberOfTracks": 13, "explicit": false
+            }), "ALBUM").unwrap(),
+            format_tidal_collection(&json!({
+                "id": 102, "title": "Random Access Memories", "releaseDate": "2013-05-17",
+                "artist": {"name": "Daft Punk"}, "mediaMetadata": {"tags": ["LOSSLESS"]}, "numberOfTracks": 13, "explicit": false
+            }), "ALBUM").unwrap(),
+            format_tidal_collection(&json!({
+                "id": 101, "title": "Random Access Memories", "releaseDate": "2013-05-17",
+                "artist": {"name": "Daft Punk"}, "mediaMetadata": {"tags": ["HIRES_LOSSLESS", "LOSSLESS"]}, "numberOfTracks": 13, "explicit": false
+            }), "ALBUM").unwrap(),
+            format_tidal_collection(&json!({
+                "id": 104, "title": "Random Access Memories (Dolby Atmos)", "releaseDate": "2013-05-17",
+                "artist": {"name": "Daft Punk"}, "audioModes": ["DOLBY_ATMOS"], "numberOfTracks": 13, "explicit": false
+            }), "ALBUM").unwrap(),
+            // Distinct release editions must stay separate!
+            format_tidal_collection(&json!({
+                "id": 201, "title": "Random Access Memories", "version": "10th Anniversary Edition", "releaseDate": "2023-05-12",
+                "artist": {"name": "Daft Punk"}, "mediaMetadata": {"tags": ["HIRES_LOSSLESS"]}, "numberOfTracks": 22, "explicit": false
+            }), "ALBUM").unwrap(),
+            format_tidal_collection(&json!({
+                "id": 202, "title": "Random Access Memories (Deluxe Edition)", "releaseDate": "2013-05-17",
+                "artist": {"name": "Daft Punk"}, "mediaMetadata": {"tags": ["LOSSLESS"]}, "numberOfTracks": 16, "explicit": false
+            }), "ALBUM").unwrap(),
+            format_tidal_collection(&json!({
+                "id": 203, "title": "Random Access Memories (Live)", "releaseDate": "2013-05-17",
+                "artist": {"name": "Daft Punk"}, "mediaMetadata": {"tags": ["LOSSLESS"]}, "numberOfTracks": 13, "explicit": false
+            }), "ALBUM").unwrap(),
+        ];
+        let collapsed = collapse_album_editions(raw);
+        assert_eq!(collapsed.len(), 4);
+        assert_eq!(collapsed[0]["id"], "101");
+        assert_eq!(collapsed[0]["qualityLabel"], "Max");
+        assert_eq!(collapsed[0]["editionCount"], 4);
+        assert_eq!(collapsed[0]["specSummary"], "Max / High / Low / Dolby Atmos");
+        let eds = collapsed[0]["editions"].as_array().unwrap();
+        assert_eq!(eds[0]["id"], "101");
+        assert_eq!(eds[1]["id"], "102");
+        assert_eq!(eds[2]["id"], "103");
+        assert_eq!(eds[3]["id"], "104");
+        assert_eq!(collapsed[1]["id"], "201");
+        assert_eq!(collapsed[2]["id"], "202");
+        assert_eq!(collapsed[3]["id"], "203");
+    }
+
+    #[test]
+    fn collapse_qobuz_album_editions_ranks_hires_above_cd_and_dedups_identical_spec() {
+        let mut cd_us = format_qobuz_collection(&json!({
+            "id": "cd_us", "title": "Kind of Blue", "release_date_original": "1959-08-17",
+            "artist": {"name": "Miles Davis"}, "maximum_bit_depth": 16, "maximum_sampling_rate": 44.1, "tracks_count": 5
+        }), "ALBUM").unwrap();
+        cd_us["regions"] = json!(["US"]);
+        let mut cd_jp = format_qobuz_collection(&json!({
+            "id": "cd_jp", "title": "Kind of Blue", "release_date_original": "1959-08-17",
+            "artist": {"name": "Miles Davis"}, "maximum_bit_depth": 16, "maximum_sampling_rate": 44.1, "tracks_count": 5
+        }), "ALBUM").unwrap();
+        cd_jp["regions"] = json!(["JP"]);
+        let mut hr96 = format_qobuz_collection(&json!({
+            "id": "hr96", "title": "Kind of Blue", "release_date_original": "1959-08-17",
+            "artist": {"name": "Miles Davis"}, "maximum_bit_depth": 24, "maximum_sampling_rate": 96.0, "hires": true, "tracks_count": 5
+        }), "ALBUM").unwrap();
+        hr96["regions"] = json!(["US"]);
+        let mut hr192 = format_qobuz_collection(&json!({
+            "id": "hr192", "title": "Kind of Blue", "release_date_original": "1959-08-17",
+            "artist": {"name": "Miles Davis"}, "maximum_bit_depth": 24, "maximum_sampling_rate": 192.0, "hires": true, "tracks_count": 5
+        }), "ALBUM").unwrap();
+        hr192["regions"] = json!(["JP"]);
+
+        let collapsed = collapse_album_editions(vec![cd_us, cd_jp, hr96, hr192]);
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(collapsed[0]["id"], "qobuz:hr192");
+        assert_eq!(collapsed[0]["qualityLabel"], "Hi-Res 24/192k");
+        assert_eq!(collapsed[0]["editionCount"], 3);
+        let eds = collapsed[0]["editions"].as_array().unwrap();
+        assert_eq!(eds[0]["qualityLabel"], "Hi-Res 24/192k");
+        assert_eq!(eds[1]["qualityLabel"], "Hi-Res 24/96k");
+        assert_eq!(eds[2]["qualityLabel"], "CD 16/44.1k");
+        assert_eq!(eds[2]["regions"], json!(["US", "JP"]));
     }
 }

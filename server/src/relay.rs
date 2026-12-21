@@ -537,6 +537,15 @@ impl RelayHub {
         for (id, user, platform, name) in rows {
             let dev = Self::get_or_create(&mut inner, &id, &name, &platform, &user);
             let online = dev.online();
+            let volume = if online { dev.state.get("volume").cloned().unwrap_or(Value::Null) } else { Value::Null };
+            let queue_total = if online {
+                dev.state
+                    .get("queueTotal")
+                    .cloned()
+                    .unwrap_or_else(|| json!(util::as_arr(dev.state.get("queue")).len()))
+            } else {
+                json!(0)
+            };
             listing.push(json!({
                 "id": id,
                 "name": dev.name,
@@ -545,6 +554,8 @@ impl RelayHub {
                 "version": util::s(&Value::Object(dev.state.clone()), "version"),
                 "self": id == current_session_id,
                 "lastSeenAgo": dev.last_seen.map(|t| (mono() - t) as i64),
+                "volume": volume,
+                "queueTotal": queue_total,
                 "nowPlaying": if online { now_playing_summary(&dev.state) } else { Value::Null },
                 "mirror": self.mirror.summary(&id),
             }));
@@ -573,7 +584,34 @@ impl RelayHub {
             let mirrored = self.mirror.summary(&dref.id);
             if mirrored.get("tracks").and_then(Value::as_i64).unwrap_or(0) > 0 {
                 if let Some(res) = self.mirror.query_local(&dref.id, command) {
-                    return Ok(json!({"ok": true, "result": res, "mirrored": true}));
+                    let cid = format!("m_{}", util::token_urlsafe(10));
+                    let now = mono();
+                    let receipt_body = json!({
+                        "ok": true,
+                        "pending": false,
+                        "id": cid,
+                        "result": res,
+                        "mirrored": true
+                    });
+                    {
+                        let mut inner = self.inner.lock();
+                        let dev = inner.devices.entry(dref.id.clone()).or_insert_with(|| RelayDevice {
+                            name: dref.name.clone(),
+                            platform: dref.platform.clone(),
+                            username: dref.username.clone(),
+                            ..Default::default()
+                        });
+                        dev.cleanup(now);
+                        dev.receipts.insert(cid.clone(), (now + RECEIPT_TTL, receipt_body));
+                    }
+                    return Ok(json!({
+                        "ok": true,
+                        "id": cid,
+                        "command": cid,
+                        "queued": false,
+                        "result": res,
+                        "mirrored": true
+                    }));
                 }
             }
         }
@@ -585,6 +623,26 @@ impl RelayHub {
             return util::fail(409, "设备离线");
         }
         dev.cleanup(now);
+        let wants_ordered_play = (op == "library"
+            && command.get("action").and_then(Value::as_str) == Some("play-list")
+            && !util::b(command, "shuffle")
+            && !util::b(command, "orderedCycle"))
+            || (op == "tracks"
+                && util::or(util::s(command, "mode"), "play") == "play"
+                && !util::b(command, "shuffle"));
+        if wants_ordered_play
+            && dev.state.get("shuffle").and_then(Value::as_bool) == Some(true)
+            && !dev.pending.iter().any(|(_, _, c)| util::s(c, "op") == "shuffle")
+            && !dev.inflight.keys().any(|k| k.starts_with("sh_"))
+        {
+            // Older Android builds keep their persistent `shuffle` toggle on during `play-list`
+            // with `shuffle: false`, scrambling every track after index 0. Queue a synchronous
+            // `shuffle` toggle first (non-async on Android, so it runs before the next poll
+            // fetches `play-list`).
+            let scid = format!("sh_{}", util::token_urlsafe(8));
+            dev.pending.push((now + COMMAND_TTL, scid, json!({"op": "shuffle"})));
+            dev.state.insert("shuffle".into(), json!(false));
+        }
         dev.pending.push((now + COMMAND_TTL, cid.clone(), command.clone()));
         self.signal.notify_all();
         // "command" is the field name the classic phone remote (/remote) reads.
@@ -867,5 +925,64 @@ mod tests {
         assert!(library_rev_differs(Some("v3:41"), &json!("v2:42")));
         assert!(library_rev_differs(None, &json!("v2:1")));
         assert!(!library_rev_differs(None, &json!("")));
+    }
+
+    #[test]
+    fn ordered_playlist_clears_active_device_shuffle_once() {
+        let dir = std::env::temp_dir().join(format!("lr-relay-{}", util::token_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let auth = Arc::new(Auth::open(&dir.join("accounts.db")).unwrap());
+        let hub = RelayHub::new(auth, &dir, "").unwrap();
+        let dref = DeviceRef {
+            id: "dev_m7".into(),
+            name: "Shanling M7".into(),
+            platform: "android".into(),
+            username: "wcs".into(),
+        };
+        {
+            let mut inner = hub.inner.lock();
+            let dev = RelayHub::get_or_create(&mut inner, &dref.id, &dref.name, &dref.platform, &dref.username);
+            dev.last_seen = Some(mono());
+            dev.state.insert("shuffle".into(), json!(true));
+        }
+
+        // First ordered play-list prepends a single synchronous `shuffle` toggle before `play-list`.
+        let cmd = json!({"op": "library", "action": "play-list", "tracks": [{"id": -1}, {"id": -2}], "shuffle": false, "index": 0});
+        hub.control(&dref, &cmd).unwrap();
+        // A rapid second ordered play-list must NOT queue another toggle.
+        hub.control(&dref, &cmd).unwrap();
+
+        let p1 = hub.poll(&dref, &json!({"wait": false})).unwrap();
+        assert_eq!(p1["command"]["op"], json!("shuffle"));
+        let sh_id = p1["id"].as_str().unwrap().to_string();
+        assert!(sh_id.starts_with("sh_"));
+
+        // Even while `sh_*` is inflight and a stale heartbeat reports shuffle=true, do not toggle again.
+        let _ = hub.poll(&dref, &json!({"wait": false, "state": {"shuffle": true}})).unwrap();
+        {
+            let inner = hub.inner.lock();
+            let dev = &inner.devices["dev_m7"];
+            assert!(dev.inflight.contains_key(&sh_id));
+        }
+        hub.control(&dref, &cmd).unwrap();
+        {
+            let inner = hub.inner.lock();
+            let dev = &inner.devices["dev_m7"];
+            assert!(!dev.pending.iter().any(|(_, _, c)| util::s(c, "op") == "shuffle"));
+        }
+
+        // Explicit shuffle: true should never prepend a shuffle-off toggle.
+        {
+            let mut inner = hub.inner.lock();
+            let dev = inner.devices.get_mut("dev_m7").unwrap();
+            dev.pending.clear();
+            dev.inflight.clear();
+            dev.state.insert("shuffle".into(), json!(true));
+        }
+        let shuf_cmd = json!({"op": "library", "action": "play-list", "tracks": [{"id": -1}, {"id": -2}], "shuffle": true, "index": 0});
+        hub.control(&dref, &shuf_cmd).unwrap();
+        let p_shuf = hub.poll(&dref, &json!({"wait": false})).unwrap();
+        assert_eq!(p_shuf["command"]["action"], json!("play-list"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

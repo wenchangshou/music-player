@@ -4,7 +4,7 @@
 //! range downloads, DASH remux, cover + lyrics + tag embedding and FUSE failover uploads.
 
 use crate::probe;
-use crate::sources::{Driver, Store};
+use crate::sources::{DownloadIngest, Driver, Store};
 use crate::streaming::{classify_online_track_id, StreamingHub};
 use crate::text::rx;
 use crate::util::{self, ApiResult};
@@ -72,25 +72,368 @@ pub fn format_cover_1000_jpeg(raw: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Spec-compliant (RFC 9639) streaming FLAC metadata rewriter.
+/// Avoids `lofty 0.22.4`'s FLAC write bug where missing end-PADDING causes `last_block_info`
+/// to overwrite the first audio frame's `0xFF` sync byte while leaving `is_last=1` on SEEKTABLE.
+fn write_flac_metadata(path: &Path, new_tags: &[(&str, String)], cover: Option<&[u8]>) -> anyhow::Result<()> {
+    use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+
+    const MAX_BLOCK: usize = 0x00FF_FFFF;
+
+    let mut src = BufReader::new(std::fs::File::open(path)?);
+    let mut magic = [0u8; 4];
+    src.read_exact(&mut magic)?;
+    if &magic != b"fLaC" {
+        anyhow::bail!("not a FLAC file");
+    }
+
+    let mut streaminfo: Option<Vec<u8>> = None;
+    let mut preserved: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut existing_vendor = String::new();
+    let mut existing_comments: Vec<(String, String)> = Vec::new();
+    let mut existing_pictures: Vec<Vec<u8>> = Vec::new();
+
+    loop {
+        let mut hdr = [0u8; 4];
+        src.read_exact(&mut hdr)?;
+        let is_last = (hdr[0] & 0x80) != 0;
+        let btype = hdr[0] & 0x7F;
+        let blen = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+        if btype == 127 {
+            anyhow::bail!("invalid FLAC metadata block type 127");
+        }
+        let mut payload = vec![0u8; blen];
+        src.read_exact(&mut payload)?;
+
+        match btype {
+            0 => {
+                if payload.len() != 34 {
+                    anyhow::bail!("invalid STREAMINFO length {}", payload.len());
+                }
+                streaminfo = Some(payload);
+            }
+            1 => {} // old PADDING will be replaced with a clean trailing PADDING block
+            4 => {
+                // Parse Vorbis Comments so we preserve vendor + any extra tags (e.g. ReplayGain)
+                if payload.len() >= 8 {
+                    let vlen = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+                    if 4 + vlen + 4 <= payload.len() {
+                        if let Ok(v) = std::str::from_utf8(&payload[4..4 + vlen]) {
+                            if !v.is_empty() {
+                                existing_vendor = v.to_string();
+                            }
+                        }
+                        let mut off = 4 + vlen;
+                        let count = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
+                        off += 4;
+                        for _ in 0..count.min(4096) {
+                            if off + 4 > payload.len() {
+                                break;
+                            }
+                            let clen = u32::from_le_bytes(payload[off..off + 4].try_into().unwrap()) as usize;
+                            off += 4;
+                            if off + clen > payload.len() {
+                                break;
+                            }
+                            if let Ok(entry) = std::str::from_utf8(&payload[off..off + clen]) {
+                                if let Some((k, v)) = entry.split_once('=') {
+                                    existing_comments.push((k.to_string(), v.to_string()));
+                                }
+                            }
+                            off += clen;
+                        }
+                    }
+                }
+            }
+            6 => {
+                // Keep non-front-cover pictures; if no new cover is given, keep existing front cover too
+                let pic_type = if payload.len() >= 4 {
+                    u32::from_be_bytes(payload[0..4].try_into().unwrap())
+                } else {
+                    0
+                };
+                if cover.is_none() || pic_type != 3 {
+                    existing_pictures.push(payload);
+                }
+            }
+            _ => {
+                // Preserve SEEKTABLE (3), APPLICATION (2), CUESHEET (5), etc. untouched
+                preserved.push((btype, payload));
+            }
+        }
+        if is_last {
+            break;
+        }
+    }
+
+    let Some(si) = streaminfo else {
+        anyhow::bail!("missing STREAMINFO block");
+    };
+    let audio_offset = src.stream_position()?;
+
+    // Verify audio frames actually start with a valid FLAC frame sync (0xFF 0xF8..0xFB)
+    let mut sync = [0u8; 2];
+    src.read_exact(&mut sync)?;
+    if sync[0] != 0xFF || (sync[1] & 0xFC) != 0xF8 {
+        anyhow::bail!("unexpected audio sync {:02x} {:02x} at offset {audio_offset}", sync[0], sync[1]);
+    }
+    src.seek(SeekFrom::Start(audio_offset))?;
+
+    // Merge Vorbis Comments (new_tags override matching keys case-insensitively)
+    let override_keys: HashSet<String> = new_tags
+        .iter()
+        .filter(|(_, v)| !v.is_empty() && v != "0")
+        .map(|(k, _)| k.to_ascii_uppercase())
+        .collect();
+    let mut final_comments: Vec<(String, String)> = existing_comments
+        .into_iter()
+        .filter(|(k, _)| !override_keys.contains(&k.to_ascii_uppercase()))
+        .collect();
+    for (k, v) in new_tags {
+        if !v.is_empty() && v != "0" {
+            final_comments.push(((*k).to_string(), v.clone()));
+        }
+    }
+
+    let mut vc = Vec::new();
+    let vendor = if existing_vendor.is_empty() { "ListeningRoom" } else { existing_vendor.as_str() };
+    vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    vc.extend_from_slice(vendor.as_bytes());
+    vc.extend_from_slice(&(final_comments.len() as u32).to_le_bytes());
+    for (k, v) in &final_comments {
+        let entry = format!("{k}={v}");
+        vc.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        vc.extend_from_slice(entry.as_bytes());
+    }
+
+    let mut blocks: Vec<(u8, Vec<u8>)> = Vec::new();
+    blocks.push((0, si));
+    if vc.len() <= MAX_BLOCK {
+        blocks.push((4, vc));
+    }
+    if let Some(jpeg) = cover {
+        let mime = b"image/jpeg";
+        let desc = b"Cover (front)";
+        let mut pic = Vec::with_capacity(32 + mime.len() + desc.len() + jpeg.len());
+        pic.extend_from_slice(&3u32.to_be_bytes()); // Cover (front)
+        pic.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+        pic.extend_from_slice(mime);
+        pic.extend_from_slice(&(desc.len() as u32).to_be_bytes());
+        pic.extend_from_slice(desc);
+        pic.extend_from_slice(&0u32.to_be_bytes()); // width
+        pic.extend_from_slice(&0u32.to_be_bytes()); // height
+        pic.extend_from_slice(&0u32.to_be_bytes()); // color depth
+        pic.extend_from_slice(&0u32.to_be_bytes()); // indexed colors
+        pic.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+        pic.extend_from_slice(jpeg);
+        if pic.len() <= MAX_BLOCK {
+            blocks.push((6, pic));
+        }
+    }
+    for pic in existing_pictures {
+        if pic.len() <= MAX_BLOCK {
+            blocks.push((6, pic));
+        }
+    }
+    for (bt, p) in preserved {
+        if p.len() <= MAX_BLOCK {
+            blocks.push((bt, p));
+        }
+    }
+    blocks.push((1, vec![0u8; 1024])); // Clean trailing PADDING block
+
+    let tmp_path = path.with_extension("flac.tagtmp");
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut dst = BufWriter::new(std::fs::File::create(&tmp_path)?);
+        dst.write_all(b"fLaC")?;
+        let last_idx = blocks.len() - 1;
+        for (i, (btype, payload)) in blocks.iter().enumerate() {
+            let hdr0 = (*btype & 0x7F) | if i == last_idx { 0x80 } else { 0 };
+            let len = payload.len() as u32;
+            dst.write_all(&[hdr0, ((len >> 16) & 0xFF) as u8, ((len >> 8) & 0xFF) as u8, (len & 0xFF) as u8])?;
+            dst.write_all(payload)?;
+        }
+        std::io::copy(&mut src, &mut dst)?;
+        dst.flush()?;
+        Ok(())
+    })();
+    drop(src);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+/// Fast, strict RFC 9639 FLAC container check run right after tagging and before moving/uploading
+/// any downloaded FLAC to local disk or 115 Cloud. Rejects truncated blocks, premature `is_last`,
+/// or a missing `0xFF 0xF8..0xFB` first audio frame sync so a corrupted file can never enter the library.
+pub fn verify_flac_container(path: &Path) -> anyhow::Result<()> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    let meta = std::fs::metadata(path)?;
+    if meta.len() < 46 {
+        anyhow::bail!("FLAC 文件过小 ({} bytes)", meta.len());
+    }
+    let mut r = BufReader::new(std::fs::File::open(path)?);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != b"fLaC" {
+        anyhow::bail!("缺少 fLaC 文件头");
+    }
+    let mut saw_streaminfo = false;
+    loop {
+        let mut hdr = [0u8; 4];
+        r.read_exact(&mut hdr)?;
+        let is_last = (hdr[0] & 0x80) != 0;
+        let btype = hdr[0] & 0x7F;
+        let blen = ((hdr[1] as u64) << 16) | ((hdr[2] as u64) << 8) | (hdr[3] as u64);
+        if btype == 127 {
+            anyhow::bail!("非法 FLAC 元数据块类型 127");
+        }
+        if btype == 0 {
+            if blen != 34 {
+                anyhow::bail!("STREAMINFO 长度异常 ({blen})");
+            }
+            saw_streaminfo = true;
+        }
+        r.seek(SeekFrom::Current(blen as i64))?;
+        if is_last {
+            break;
+        }
+    }
+    if !saw_streaminfo {
+        anyhow::bail!("缺少 STREAMINFO 元数据块");
+    }
+    let audio_pos = r.stream_position()?;
+    if audio_pos + 2 > meta.len() {
+        anyhow::bail!("FLAC 缺少音频帧数据");
+    }
+    let mut sync = [0u8; 2];
+    r.read_exact(&mut sync)?;
+    if sync[0] != 0xFF || (sync[1] & 0xFC) != 0xF8 {
+        anyhow::bail!("FLAC 首帧同步头损坏 ({:02x} {:02x} @ {audio_pos})", sync[0], sync[1]);
+    }
+    Ok(())
+}
+
+const NETEASE_DOWNLOAD_LEVEL: &str = "lossless";
+
+fn netease_download_stream(info: Value) -> ApiResult<Value> {
+    if !util::s(&info, "reportedLevel").eq_ignore_ascii_case(NETEASE_DOWNLOAD_LEVEL)
+        || !util::s(&info, "ext").eq_ignore_ascii_case("flac")
+        || util::i(&info, "sampleRate", 0) >= 192_000
+    {
+        return util::fail(422, "网易云仅接受普通无损 FLAC，拒绝增强档、192 kHz 及有损音源");
+    }
+    Ok(info)
+}
+
+fn validate_netease_header(head: &[u8]) -> anyhow::Result<()> {
+    let info = probe::probe_header_bytes(head, "track.flac", 0);
+    let rate = info.get("sampleRate").and_then(Value::as_i64).unwrap_or(0);
+    if !head.starts_with(b"fLaC") || !(1..192_000).contains(&rate) {
+        anyhow::bail!("网易云 FLAC 采样率不符合要求（{rate} Hz），已拒绝保存");
+    }
+    Ok(())
+}
+
+fn validate_download_format(platform: &str, ext: &str) -> anyhow::Result<()> {
+    if platform == "netease" && !ext.eq_ignore_ascii_case("flac") {
+        anyhow::bail!("网易云未返回无损 FLAC（返回格式：{}），已拒绝下载", ext);
+    }
+    Ok(())
+}
+
+fn normalize_requested_quality(raw: &str) -> String {
+    match raw.trim().to_uppercase().as_str() {
+        "" | "BEST" => String::new(),
+        "MAX" | "HI_RES_LOSSLESS" | "HIRES_LOSSLESS" | "HI-RES" | "27" => "HI_RES_LOSSLESS".into(),
+        "7" | "24/96" | "HI_RES_96" => "QOBUZ_7".into(),
+        "HIGH" | "LOSSLESS" | "CD" | "SQ" | "6" => "LOSSLESS".into(),
+        "LOW" | "AAC" | "EXHIGH" | "320K" => "HIGH".into(),
+        "LOW96" | "LOW_96" | "STANDARD" | "128K" | "5" | "MP3" => "LOW".into(),
+        "DOLBY_ATMOS" | "ATMOS" => "DOLBY_ATMOS".into(),
+        "SONY_360RA" | "360" => "SONY_360RA".into(),
+        other => other.into(),
+    }
+}
+
+fn requested_quality_allows_lossy(req_q: &str) -> bool {
+    matches!(req_q, "HIGH" | "LOW")
+}
+
+fn tidal_stream_quality_for(req_q: &str) -> &'static str {
+    match req_q {
+        "LOSSLESS" => "LOSSLESS",
+        "HIGH" => "HIGH",
+        "LOW" => "LOW",
+        _ => "HI_RES_LOSSLESS",
+    }
+}
+
+fn qobuz_format_for(req_q: &str) -> i64 {
+    match req_q {
+        "QOBUZ_7" => 7,
+        "LOSSLESS" => 6,
+        "HIGH" | "LOW" => 5,
+        _ => 27,
+    }
+}
+
+fn netease_level_for(req_q: &str) -> &'static str {
+    match req_q {
+        "HIGH" => "exhigh",
+        "LOW" => "standard",
+        _ => NETEASE_DOWNLOAD_LEVEL,
+    }
+}
+
 /// Embed audiophile tags and the cover into FLAC / MP3 files.
 pub fn embed_audio_metadata(path: &Path, ext: &str, track: &Value, cover: Option<&[u8]>) {
+    let s = |k: &str| util::s(track, k);
+    let aa = { let a = s("albumArtist"); if a.is_empty() { s("artist") } else { a } };
+
+    if ext == "flac" {
+        let tags = [
+            ("TITLE", s("title")),
+            ("ARTIST", s("artist")),
+            ("ALBUM", s("album")),
+            ("ALBUMARTIST", aa),
+            ("TRACKNUMBER", s("trackNumber")),
+            ("DISCNUMBER", s("discNumber")),
+            ("DATE", s("year")),
+            ("GENRE", s("genre")),
+            ("COMPOSER", s("composer")),
+            ("WORK", s("work")),
+            ("MOVEMENTNAME", s("part")),
+            ("CONDUCTOR", s("conductor")),
+            ("ENSEMBLE", s("ensemble")),
+            ("ISRC", s("isrc")),
+            ("COPYRIGHT", s("copyright")),
+        ];
+        if let Err(e) = write_flac_metadata(path, &tags, cover) {
+            tracing::warn!(path = %path.display(), err = %e, "FLAC metadata embed skipped (keeping original audio intact)");
+        }
+        return;
+    }
+
+    if ext != "mp3" {
+        return;
+    }
+
     use lofty::config::WriteOptions;
     use lofty::file::TaggedFileExt;
     use lofty::picture::{MimeType, Picture, PictureType};
     use lofty::tag::{ItemKey, Tag, TagExt, TagType};
     let _ = (|| -> Option<()> {
-        let tag_type = match ext {
-            "flac" => TagType::VorbisComments,
-            "mp3" => TagType::Id3v2,
-            _ => return None,
-        };
+        let tag_type = TagType::Id3v2;
         let mut tf = lofty::read_from_path(path).ok()?;
         if tf.tag(tag_type).is_none() {
             tf.insert_tag(Tag::new(tag_type));
         }
         let tag = tf.tag_mut(tag_type)?;
-        let s = |k: &str| util::s(track, k);
-        let aa = { let a = s("albumArtist"); if a.is_empty() { s("artist") } else { a } };
         let mut set = |key: ItemKey, v: String| {
             if !v.is_empty() && v != "0" {
                 tag.insert_text(key, v);
@@ -104,15 +447,6 @@ pub fn embed_audio_metadata(path: &Path, ext: &str, track: &Value, cover: Option
         set(ItemKey::RecordingDate, s("year"));
         set(ItemKey::Genre, s("genre"));
         set(ItemKey::Composer, s("composer"));
-        if ext == "flac" {
-            set(ItemKey::DiscNumber, s("discNumber"));
-            set(ItemKey::Work, s("work"));
-            set(ItemKey::Movement, s("part"));
-            set(ItemKey::Conductor, s("conductor"));
-            set(ItemKey::Unknown("ENSEMBLE".into()), s("ensemble"));
-            set(ItemKey::Isrc, s("isrc"));
-            set(ItemKey::CopyrightMessage, s("copyright"));
-        }
         if let Some(c) = cover {
             tag.remove_picture_type(PictureType::CoverFront);
             tag.push_picture(Picture::new_unchecked(PictureType::CoverFront, Some(MimeType::Jpeg), Some("Cover (front)".into()), c.to_vec()));
@@ -121,8 +455,43 @@ pub fn embed_audio_metadata(path: &Path, ext: &str, track: &Value, cover: Option
     })();
 }
 
+// A single consumer can coalesce consecutive tracks even with one transfer slot.
+// The first item's deadline never slides forward as more tracks arrive.
+const INGEST_LIMIT: usize = 12;
+const INGEST_WINDOW: Duration = Duration::from_millis(2400);
+const PLAYBACK_WINDOW: Duration = Duration::from_secs(4);
+
+struct PendingIngest {
+    item: DownloadIngest,
+    ready: Instant,
+    deadline: Instant,
+}
+
+// Only this persistence-only representation includes probe results. No pending
+// data enters a job map returned by list/info, including on crash recovery.
+#[derive(serde::Serialize)]
+struct JobSnapshot<'a> {
+    #[serde(flatten)]
+    job: &'a Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_ingest: Option<&'a DownloadIngest>,
+}
+
+#[derive(Default, Clone)]
+struct ExpandProgress {
+    active: bool,
+    label: String,
+    done: usize,
+    total: usize,
+    queued: usize,
+    skipped: usize,
+    failed: usize,
+}
+
 #[derive(Default)]
 struct Inner {
+    pending: HashMap<String, PendingIngest>,
+    committing: HashSet<String>,
     jobs: HashMap<String, Map<String, Value>>,
     order: Vec<String>,
     cancel: HashSet<String>,
@@ -140,6 +509,7 @@ struct Inner {
     qobuz_mode: String,
     paused: bool,
     active_workers: usize,
+    expanding: ExpandProgress,
 }
 
 pub struct Downloads {
@@ -181,10 +551,221 @@ fn err_msg(e: &anyhow::Error) -> String {
     }
 }
 
+struct TransferMeter {
+    sample: (Instant, i64),
+    burst: (Instant, i64),
+    speed: f64,
+}
+
+impl TransferMeter {
+    fn new() -> Self {
+        let start = (Instant::now(), 0);
+        Self { sample: start, burst: start, speed: 0.0 }
+    }
+
+    // Bound work spent updating queue JSON. During playback, space out fast
+    // bursts of staging and target I/O, without delaying slower transfers.
+    fn observe(&mut self, bytes: i64, total: i64, playing: bool) -> Option<i64> {
+        if bytes < self.sample.1 || bytes < self.burst.1 {
+            *self = Self::new();
+        }
+        if bytes - self.burst.1 >= 512 * 1024 {
+            if playing {
+                let pause = Duration::from_millis(16).saturating_sub(self.burst.0.elapsed());
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+            }
+            self.burst = (Instant::now(), bytes);
+        }
+        if total > 0 && bytes >= total {
+            return Some(0);
+        }
+        let elapsed = self.sample.0.elapsed().as_secs_f64();
+        if elapsed < 0.15 {
+            return None;
+        }
+        let inst = (bytes - self.sample.1) as f64 / elapsed;
+        self.speed = if self.speed <= 0.0 { inst } else { self.speed * 0.55 + inst * 0.45 };
+        self.sample = (Instant::now(), bytes);
+        Some(self.speed.round() as i64)
+    }
+}
+
+fn transfer_rates(j: &Map<String, Value>) -> (i64, i64) {
+    if jget(j, "state") != "transferring" {
+        return (0, 0);
+    }
+    let total = util::py_int(jget(j, "total"), 0);
+    if total > 0 && util::py_int(jget(j, "bytes"), 0) >= total {
+        return (0, 0);
+    }
+    let speed = util::py_int(jget(j, "speedBps"), 0).max(0);
+    match jget(j, "stage").as_str() {
+        Some("downloading") => (speed, 0),
+        Some("uploading") => (0, speed),
+        _ => (0, 0),
+    }
+}
+
+fn worker_limit(configured: usize, playing: bool) -> usize {
+    if playing { 1 } else { configured }
+}
+
+impl Inner {
+    fn snapshot(&self) -> serde_json::Result<String> {
+        let start = self.order.len().saturating_sub(5000);
+        let jobs: Vec<_> = self.order.iter().enumerate().filter_map(|(index, id)| {
+            let job = self.jobs.get(id)?;
+            let pending_ingest = self.pending.get(id).map(|p| &p.item);
+            let active = matches!(jstate(job).as_str(), "" | "queued" | "preparing" | "transferring" | "waiting");
+            (index >= start || active || pending_ingest.is_some()).then_some(JobSnapshot { job, pending_ingest })
+        }).collect();
+        serde_json::to_string(&jobs)
+    }
+
+    fn restore(&mut self, mut j: Map<String, Value>) {
+        let id = util::py_str(jget(&j, "id"));
+        if id.is_empty() || self.jobs.contains_key(&id) {
+            return;
+        }
+        let pending = j.remove("pending_ingest").and_then(|v| serde_json::from_value::<DownloadIngest>(v).ok());
+        j.insert("speedBps".into(), json!(0));
+        j.insert("stage".into(), json!(""));
+        if let Some(item) = pending {
+            self.pending.insert(id.clone(), PendingIngest { item, ready: Instant::now(), deadline: Instant::now() });
+            if jget(&j, "state") == "transferring" || (!self.paused && jget(&j, "state") == "queued") {
+                j.insert("state".into(), json!("transferring"));
+                // The upsert may already have committed when the process died.
+                // Replay the same source/path; never fetch or upload it again.
+                j.insert("stage".into(), json!("database"));
+            }
+        } else if matches!(jget(&j, "state").as_str(), Some("transferring" | "preparing")) {
+            reset_job(&mut j);
+        }
+        self.jobs.insert(id.clone(), j);
+        self.order.push(id);
+    }
+
+    fn park_running(&mut self) {
+        let running: Vec<_> = self.jobs.iter()
+            .filter(|(_, j)| matches!(jget(j, "state").as_str(), Some("preparing" | "transferring")))
+            .map(|(id, _)| id.clone()).collect();
+        for id in running {
+            if !self.committing.contains(&id) && !self.queue_pending(&id) {
+                // Only the interrupted worker consumes this marker. Resume
+                // may arrive first, while the old transfer is still unwinding.
+                self.pause_requeue.insert(id.clone());
+                self.cancel.insert(id);
+            }
+        }
+    }
+
+    fn queue_pending(&mut self, id: &str) -> bool {
+        let Some(p) = self.pending.get_mut(id) else { return false };
+        let Some(j) = self.jobs.get_mut(id) else { return false };
+        p.ready = Instant::now();
+        p.deadline = p.ready;
+        j.insert("state".into(), json!(if self.paused { "queued" } else { "transferring" }));
+        j.insert("stage".into(), json!(if self.paused { "" } else { "database" }));
+        j.insert("failure".into(), json!(""));
+        j.insert("error".into(), json!(""));
+        true
+    }
+
+    fn stage_ingest(&mut self, id: &str, item: DownloadIngest, resolution: &str, playing: bool) -> anyhow::Result<()> {
+        if self.cancel.contains(id) {
+            anyhow::bail!("已取消");
+        }
+        let j = self.jobs.get_mut(id).filter(|j| jget(j, "state") == "transferring").ok_or_else(|| anyhow::anyhow!("已取消"))?;
+        j.insert("stage".into(), json!("database"));
+        j.insert("speedBps".into(), json!(0));
+        j.insert("savedPath".into(), json!(item.rel_path));
+        j.insert("resolution".into(), json!(resolution));
+        let ready = Instant::now();
+        let deadline = ready + if playing { PLAYBACK_WINDOW } else { INGEST_WINDOW };
+        self.pending.insert(id.into(), PendingIngest { item, ready, deadline });
+        Ok(())
+    }
+
+    fn ready_count(&self) -> usize {
+        self.pending.keys().filter(|id| self.jobs.get(*id).is_some_and(|j| jget(j, "state") == "transferring")).count()
+    }
+
+    fn ingest_batch(&mut self) -> Result<Vec<String>, Duration> {
+        let mut ready: Vec<_> = self.pending.iter().filter_map(|(id, p)| {
+            let j = self.jobs.get(id)?;
+            (jget(j, "state") == "transferring" && !self.committing.contains(id)).then_some((p.ready, id))
+        }).collect();
+        ready.sort_unstable();
+        let Some(&(_, id)) = ready.first() else { return Err(Duration::MAX) };
+        let first_job = &self.jobs[id];
+        let batch = jget(first_job, "batch");
+        let album = jget(first_job, "album");
+        let deadline = self.pending[id].deadline;
+        if ready.len() < INGEST_LIMIT && Instant::now() < deadline {
+            // Skip the delay for a single track and for an album's last track.
+            let more = self.jobs.iter().any(|(other, j)| {
+                !self.pending.contains_key(other)
+                    && (matches!(jget(j, "state").as_str(), Some("preparing" | "transferring"))
+                        || (!self.paused && jget(j, "state") == "queued" && !self.paused_auth.contains(classify_online_track_id(jtrack(j)).0)))
+                    && ((util::truthy(batch) && jget(j, "batch") == batch)
+                        || (util::truthy(album) && jget(j, "album") == album && jget(j, "artist") == jget(first_job, "artist")))
+            });
+            if more {
+                return Err(deadline.saturating_duration_since(Instant::now()));
+            }
+        }
+        let ids: Vec<_> = ready.into_iter().take(INGEST_LIMIT).map(|(_, id)| id.clone()).collect();
+        // Cancellation and pause can still park an item while it is waiting,
+        // but never report it cancelled once the transaction has begun.
+        self.committing.extend(ids.iter().cloned());
+        Ok(ids)
+    }
+
+    fn finish_ingest(&mut self, id: &str, result: ApiResult<i64>) {
+        self.committing.remove(id);
+        let Some(j) = self.jobs.get_mut(id) else { return };
+        j.insert("stage".into(), json!(""));
+        j.insert("speedBps".into(), json!(0));
+        match result {
+            Ok(_) => {
+                self.pending.remove(id);
+                j.insert("state".into(), json!("complete"));
+                j.insert("completedAt".into(), json!(util::now_ms()));
+            }
+            Err(err) => {
+                // Retain the uploaded file and metadata for an explicit retry.
+                j.insert("state".into(), json!("failed"));
+                j.insert("failure".into(), json!("other"));
+                j.insert("error".into(), json!(err.message));
+            }
+        }
+    }
+}
+
 impl Downloads {
     pub fn new(store: Arc<Store>, hub: Arc<StreamingHub>) -> Arc<Self> {
         let staging = store.data_dir.join("dl_staging");
         let _ = std::fs::create_dir_all(&staging);
+        // Reclaim orphaned staging directories/files left behind by crashes or SIGKILL.
+        if let Ok(rd) = std::fs::read_dir(&staging) {
+            let mut removed = 0usize;
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let ok = if p.is_dir() {
+                    std::fs::remove_dir_all(&p).is_ok()
+                } else {
+                    std::fs::remove_file(&p).is_ok()
+                };
+                if ok {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                tracing::info!(removed, path = %staging.display(), "Cleaned orphaned download staging entries on startup");
+            }
+        }
         let me = Arc::new(Self { store, hub, staging, inner: Mutex::new(Inner { revision: 1, ..Default::default() }), wake: Condvar::new() });
         let cfg = me.get_settings();
         {
@@ -193,23 +774,15 @@ impl Downloads {
             i.qobuz_mode = util::s(&cfg, "qobuzSafeMode");
             i.paused = util::b(&cfg, "paused");
             if let Value::Array(arr) = me.store.get_kv_json("download_jobs_v1") {
-                for j in arr.into_iter().take(5000) {
-                    let Value::Object(mut j) = j else { continue };
-                    let id = util::py_str(jget(&j, "id"));
-                    if id.is_empty() {
-                        continue;
+                for job in arr {
+                    if let Value::Object(j) = job {
+                        i.restore(j);
                     }
-                    if ["transferring", "preparing"].contains(&jstate(&j).as_str()) {
-                        j.insert("state".into(), json!("queued"));
-                        j.insert("bytes".into(), json!(0));
-                    }
-                    j.insert("speedBps".into(), json!(0));
-                    j.insert("stage".into(), json!(""));
-                    i.jobs.insert(id.clone(), j);
-                    i.order.push(id);
                 }
             }
         }
+        let consumer = me.clone();
+        std::thread::Builder::new().name("dl-ingest".into()).spawn(move || consumer.ingest_loop()).expect("start download ingest worker");
         for n in 0..4 {
             let w = me.clone();
             std::thread::Builder::new().name(format!("dl-worker-{n}")).spawn(move || w.worker_loop()).ok();
@@ -276,6 +849,17 @@ impl Downloads {
             let mut i = self.inner.lock();
             i.parallel = util::i(&merged, "parallel", 2) as usize;
             i.paused = util::b(&merged, "paused");
+            if i.paused && util::b(update, "stopRunning") {
+                // Park waiting files before waking the consumer, under the
+                // same lock as the pause flag. Started transactions drain.
+                i.park_running();
+                self.persist(&mut i);
+            } else if !i.paused {
+                let waiting: Vec<_> = i.pending.keys().filter(|id| jget(&i.jobs[*id], "state") == "queued").cloned().collect();
+                for id in waiting {
+                    i.queue_pending(&id);
+                }
+            }
             if i.qobuz_mode != q {
                 i.qobuz_mode = q.clone();
                 if q == "fast" {
@@ -288,7 +872,7 @@ impl Downloads {
                 let ids: Vec<String> = i.jobs.keys().cloned().collect();
                 for id in ids {
                     let (st, meta) = { let j = &i.jobs[&id]; (jstate(j), jget(j, "trackMeta").clone()) };
-                    if st == "queued" || st == "waiting" {
+                    if (st == "queued" || st == "waiting") && !i.pending.contains_key(&id) {
                         if let Ok(sid) = self.pick_target(&meta, "") {
                             let label = self.target_label(&sid);
                             let j = i.jobs.get_mut(&id).unwrap();
@@ -370,9 +954,9 @@ impl Downloads {
 
     fn persist(&self, i: &mut Inner) {
         i.revision += 1;
-        let start = i.order.len().saturating_sub(5000);
-        let snap: Vec<Value> = i.order[start..].iter().filter_map(|id| i.jobs.get(id)).map(|j| Value::Object(j.clone())).collect();
-        self.store.set_kv("download_jobs_v1", &util::to_json(&Value::Array(snap)));
+        if let Ok(snap) = i.snapshot() {
+            self.store.set_kv("download_jobs_v1", &snap);
+        }
     }
 
     pub fn has_active(&self) -> bool {
@@ -414,10 +998,70 @@ impl Downloads {
         }
     }
 
-    pub fn enqueue_request(&self, body: &Value) -> ApiResult<Value> {
+    fn enqueue_tracks_batch(&self, tracks: &[Value], batch: &str, explicit: &str, req_quality: &str) -> ApiResult<(usize, usize)> {
+        let (mut queued, mut skipped) = (0, 0);
+        let mut i = self.inner.lock();
+        let mut active: HashSet<i64> =
+            i.jobs.values().filter(|j| ["queued", "preparing", "transferring", "complete"].contains(&jstate(j).as_str())).map(jtrack).collect();
+        for tr in tracks {
+            let tid = util::py_int(tr.get("id").unwrap_or(&Value::Null), 0);
+            if tid == 0 || active.contains(&tid) {
+                skipped += 1;
+                continue;
+            }
+            let sid = self.pick_target(tr, explicit)?;
+            let plat = classify_online_track_id(tid).0;
+            let pname = match plat {
+                "netease" => "网易云",
+                "qobuz" => "Qobuz",
+                _ => "TIDAL",
+            };
+            let q_label = if !req_quality.is_empty() {
+                match req_quality {
+                    "HI_RES_LOSSLESS" => "Max".to_string(),
+                    "QOBUZ_7" => "Hi-Res 24/96".to_string(),
+                    "LOSSLESS" => "High (无损)".to_string(),
+                    "HIGH" => "Low (高品)".to_string(),
+                    "LOW" => "Low (标准)".to_string(),
+                    "DOLBY_ATMOS" => "Dolby Atmos".to_string(),
+                    "SONY_360RA" => "360 Audio".to_string(),
+                    _ => util::or(util::s(tr, "qualityLabel"), "无损 FLAC"),
+                }
+            } else {
+                util::or(util::s(tr, "qualityLabel"), "无损 FLAC")
+            };
+            let jid = format!("dl_{tid}_{}", &util::token_hex(3));
+            let job = json!({
+                "id": jid, "track": tid, "title": util::s(tr, "title"), "artist": util::s(tr, "artist"),
+                "album": util::s(tr, "album"), "cover": util::s(tr, "cover"), "source": pname,
+                "quality": q_label, "requestedQuality": req_quality, "resolution": "", "state": "queued",
+                "stage": "", "bytes": 0, "total": 0, "speedBps": 0, "priority": 0,
+                "batch": if batch.is_empty() { util::s(tr, "album") } else { batch.to_string() },
+                "targetSourceId": sid, "targetLabel": self.target_label(&sid), "savedPath": "", "error": "",
+                "failure": "", "attempts": 0, "trackMeta": tr, "createdAt": util::now_secs(),
+            });
+            if let Value::Object(m) = job {
+                i.jobs.insert(jid.clone(), m);
+            }
+            i.order.push(jid);
+            active.insert(tid);
+            queued += 1;
+        }
+        if queued > 0 {
+            self.persist(&mut i);
+        }
+        drop(i);
+        if queued > 0 {
+            self.wake.notify_all();
+        }
+        Ok((queued, skipped))
+    }
+
+    pub fn enqueue_request(self: &Arc<Self>, body: &Value) -> ApiResult<Value> {
         let explicit = util::st(body, "targetSourceId");
         let src = util::st(body, "source").to_lowercase();
         let kind = util::st(body, "kind").to_uppercase();
+        let req_quality = normalize_requested_quality(&util::st(body, "quality"));
         let mut tracks: Vec<Value> = Vec::new();
         let mut batch = String::new();
         let nonempty_list = |k: &str| matches!(body.get(k), Some(Value::Array(a)) if !a.is_empty());
@@ -452,9 +1096,106 @@ impl Downloads {
             batch = format!("alb:{}:{aid}", util::or(src.clone(), "tidal"));
             tracks.extend(self.collection(&src, "ALBUM", &aid)?);
         } else if tracks.is_empty() && nonempty_list("albums") {
-            for a in util::as_arr(body.get("albums")).iter().take(20) {
-                tracks.extend(self.collection(&src, "ALBUM", &util::py_str(a))?);
+            // Support unlimited artist/multi-album downloads; each entry may be an ID string
+            // or `{ id, quality }` so multi-spec albums can carry their chosen edition & quality.
+            let mut album_specs: Vec<(String, String)> = Vec::new();
+            let mut seen_aids = HashSet::new();
+            for a in util::as_arr(body.get("albums")) {
+                let (aid, aq) = if let Some(obj) = a.as_object() {
+                    let id = obj.get("id").map(util::py_str).unwrap_or_default().trim().to_string();
+                    let q = obj.get("quality").map(util::py_str).unwrap_or_default();
+                    let q_norm = if q.is_empty() { req_quality.clone() } else { normalize_requested_quality(&q) };
+                    (id, q_norm)
+                } else {
+                    (util::py_str(a).trim().to_string(), req_quality.clone())
+                };
+                if !aid.is_empty() && seen_aids.insert(aid.clone()) {
+                    album_specs.push((aid, aq));
+                }
             }
+            if album_specs.is_empty() {
+                return util::fail(400, "没有找到可下载的专辑");
+            }
+            // Large batches (> 5 albums) expand asynchronously in the background so HTTP requests
+            // never time out and workers begin downloading the first albums immediately.
+            if album_specs.len() > 5 {
+                let total_albums = album_specs.len();
+                let label = util::or(util::st(body, "title"), &format!("{total_albums} 张专辑"));
+                {
+                    let mut i = self.inner.lock();
+                    i.expanding = ExpandProgress {
+                        active: true,
+                        label: label.clone(),
+                        done: 0,
+                        total: total_albums,
+                        queued: 0,
+                        skipped: 0,
+                        failed: 0,
+                    };
+                    i.revision += 1;
+                }
+                let me = self.clone();
+                let src_bg = src.clone();
+                let explicit_bg = explicit.clone();
+                std::thread::Builder::new()
+                    .name("dl-expand-albums".into())
+                    .spawn(move || {
+                        let pace = Duration::from_millis(if src_bg == "qobuz" { 250 } else { 120 });
+                        for (idx, (aid, aq)) in album_specs.into_iter().enumerate() {
+                            if idx > 0 {
+                                std::thread::sleep(pace);
+                            }
+                            let bkey = format!("alb:{}:{aid}", util::or(src_bg.clone(), "tidal"));
+                            match me.collection(&src_bg, "ALBUM", &aid) {
+                                Ok(alb_tracks) if !alb_tracks.is_empty() => {
+                                    match me.enqueue_tracks_batch(&alb_tracks, &bkey, &explicit_bg, &aq) {
+                                        Ok((q, sk)) => {
+                                            let mut i = me.inner.lock();
+                                            i.expanding.done += 1;
+                                            i.expanding.queued += q;
+                                            i.expanding.skipped += sk;
+                                            i.revision += 1;
+                                        }
+                                        Err(_) => {
+                                            let mut i = me.inner.lock();
+                                            i.expanding.done += 1;
+                                            i.expanding.failed += 1;
+                                            i.revision += 1;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let mut i = me.inner.lock();
+                                    i.expanding.done += 1;
+                                    i.expanding.failed += 1;
+                                    i.revision += 1;
+                                }
+                            }
+                        }
+                        let mut i = me.inner.lock();
+                        i.expanding.active = false;
+                        i.revision += 1;
+                    })
+                    .ok();
+                let mut res = self.list_jobs(300);
+                res["queued"] = json!(0);
+                res["skipped"] = json!(0);
+                res["expanding"] = json!(true);
+                res["queuedAlbums"] = json!(total_albums);
+                return Ok(res);
+            }
+            let (mut total_q, mut total_sk) = (0usize, 0usize);
+            for (aid, aq) in &album_specs {
+                let alb_tracks = self.collection(&src, "ALBUM", aid)?;
+                let bkey = format!("alb:{}:{aid}", util::or(src.clone(), "tidal"));
+                let (q, sk) = self.enqueue_tracks_batch(&alb_tracks, &bkey, &explicit, aq)?;
+                total_q += q;
+                total_sk += sk;
+            }
+            let mut res = self.list_jobs(300);
+            res["queued"] = json!(total_q);
+            res["skipped"] = json!(total_sk);
+            return Ok(res);
         } else if tracks.is_empty() && util::b(body, "playlist") {
             let pid = util::s(body, "playlist");
             batch = format!("pl:{}:{pid}", util::or(src.clone(), "tidal"));
@@ -463,44 +1204,7 @@ impl Downloads {
         if tracks.is_empty() {
             return util::fail(400, "没有找到可下载的曲目");
         }
-        let (mut queued, mut skipped) = (0, 0);
-        {
-            let mut i = self.inner.lock();
-            let mut active: HashSet<i64> =
-                i.jobs.values().filter(|j| ["queued", "preparing", "transferring", "complete"].contains(&jstate(j).as_str())).map(jtrack).collect();
-            for tr in &tracks {
-                let tid = util::py_int(tr.get("id").unwrap_or(&Value::Null), 0);
-                if active.contains(&tid) {
-                    skipped += 1;
-                    continue;
-                }
-                let sid = self.pick_target(tr, &explicit)?;
-                let plat = classify_online_track_id(tid).0;
-                let pname = match plat {
-                    "netease" => "网易云",
-                    "qobuz" => "Qobuz",
-                    _ => "TIDAL",
-                };
-                let jid = format!("dl_{tid}_{}", &util::token_hex(3));
-                let job = json!({
-                    "id": jid, "track": tid, "title": util::s(tr, "title"), "artist": util::s(tr, "artist"),
-                    "album": util::s(tr, "album"), "cover": util::s(tr, "cover"), "source": pname,
-                    "quality": util::or(util::s(tr, "qualityLabel"), "无损 FLAC"), "resolution": "", "state": "queued",
-                    "stage": "", "bytes": 0, "total": 0, "speedBps": 0, "priority": 0,
-                    "batch": if batch.is_empty() { util::s(tr, "album") } else { batch.clone() },
-                    "targetSourceId": sid, "targetLabel": self.target_label(&sid), "savedPath": "", "error": "",
-                    "failure": "", "attempts": 0, "trackMeta": tr, "createdAt": util::now_secs(),
-                });
-                if let Value::Object(m) = job {
-                    i.jobs.insert(jid.clone(), m);
-                }
-                i.order.push(jid);
-                active.insert(tid);
-                queued += 1;
-            }
-            self.persist(&mut i);
-        }
-        self.wake.notify_all();
+        let (queued, skipped) = self.enqueue_tracks_batch(&tracks, &batch, &explicit, &req_quality)?;
         let mut res = self.list_jobs(300);
         res["queued"] = json!(queued);
         res["skipped"] = json!(skipped);
@@ -528,7 +1232,8 @@ impl Downloads {
     pub fn list_jobs_in(&self, limit: i64, group: &str) -> Value {
         let settings = self.get_settings();
         let i = self.inner.lock();
-        let (mut n_active, mut n_trans, mut n_failed, mut n_complete, mut speed) = (0, 0, 0, 0, 0i64);
+        let (mut n_active, mut n_trans, mut n_failed, mut n_complete) = (0, 0, 0, 0);
+        let (mut download_bps, mut write_bps) = (0i64, 0i64);
         let mut scored: Vec<(i64, i64, i64, &Map<String, Value>)> = Vec::new();
         let (mut g_active, mut g_complete, mut g_failed) = (0usize, 0usize, 0usize);
         for (fifo, id) in i.order.iter().enumerate() {
@@ -546,7 +1251,9 @@ impl Downloads {
                 "transferring" => {
                     n_active += 1;
                     n_trans += 1;
-                    speed += util::py_int(jget(j, "speedBps"), 0);
+                    let (down, write) = transfer_rates(j);
+                    download_bps += down;
+                    write_bps += write;
                     (0, fifo)
                 }
                 "preparing" => {
@@ -586,8 +1293,12 @@ impl Downloads {
             p.insert("version".into(), json!(util::s(tm, "version")));
             p.insert("canLower".into(), json!(false));
             let st = jstate(j);
-            if st != "transferring" {
-                p.insert("speedBps".into(), json!(0));
+            let (down, write) = transfer_rates(j);
+            p.insert("speedBps".into(), json!(down + write));
+            if matches!(jget(j, "stage").as_str(), Some("sidecars" | "database" | "indexing")) {
+                // Older clients render a percentage for any positive total.
+                // The real file size remains available via info and on completion.
+                p.insert("total".into(), json!(0));
             }
             let pv = Value::Object(p.clone());
             if util::b(&pv, "targetLabel") && st == "complete" {
@@ -603,14 +1314,24 @@ impl Downloads {
             items.push(Value::Object(p));
         }
         let qobuz_paused = i.paused_auth.contains("qobuz");
+        let expanding = if i.expanding.active {
+            json!({
+                "active": true, "label": i.expanding.label, "done": i.expanding.done, "total": i.expanding.total,
+                "queued": i.expanding.queued, "skipped": i.expanding.skipped, "failed": i.expanding.failed,
+            })
+        } else {
+            Value::Null
+        };
         json!({
             "jobs": items, "total": g_active + g_complete + g_failed, "matched": scored.len(), "group": group,
             "groupCounts": {"all": g_active + g_complete + g_failed, "active": g_active, "complete": g_complete, "failed": g_failed},
             "counts": {"all": g_active + g_complete + g_failed, "active": n_active, "failed": n_failed, "complete": n_complete},
-            "perTrack": true, "transferring": n_trans, "speedBps": speed, "paused": i.paused,
+            "perTrack": true, "transferring": n_trans, "speedBps": download_bps, "paused": i.paused,
+            "downloadBps": download_bps, "writeBps": write_bps,
             "qobuzCooldownSec": if i.paused || qobuz_paused { 0 } else { wait },
             "qobuzCooldownReason": if i.paused || wait <= 0 { String::new() } else { util::or(i.qobuz_reason.clone(), "防封护航随机间隔") },
             "parallel": i.parallel, "maxParallel": 4, "revision": i.revision, "settings": settings,
+            "expanding": expanding,
         })
     }
 
@@ -657,7 +1378,24 @@ impl Downloads {
                 let tgt = util::as_arr(st.get("sources")).iter().find(|s| s["id"] == st["targetSourceId"]).cloned();
                 let desc = tgt.map(|t| format!("{} [{}]", util::s(&t, "name"), util::s(&t, "kind").to_uppercase())).unwrap_or_else(|| "默认音源目录".into());
                 let note = if util::b(&st, "autoRouteClassical") { "\n（已开启古典自动分流：古典专辑将自动归入古典音乐馆目录）" } else { "" };
-                Ok(json!({"preview": {"queue": 1, "unavailable": [], "summary": format!("将以最高可用无损音质（Hi-Res / FLAC）下载，自动内嵌 1000×1000 封面与歌词，并直接写入：\n📁 {desc}{note}")}}))
+                let req_q = normalize_requested_quality(&util::st(body, "quality"));
+                let q_desc = match req_q.as_str() {
+                    "HI_RES_LOSSLESS" => "Max（Hi-Res 无损 FLAC）",
+                    "QOBUZ_7" => "Hi-Res 24-bit/96kHz FLAC",
+                    "LOSSLESS" => "High（CD 16-bit 无损 FLAC）",
+                    "HIGH" => "Low（高品 AAC / 320k）",
+                    "LOW" => "Low（标准音质）",
+                    "DOLBY_ATMOS" => "Dolby Atmos",
+                    "SONY_360RA" => "360 Reality Audio",
+                    _ => "最高可用无损音质（Hi-Res / FLAC）",
+                };
+                let album_cnt = util::as_arr(body.get("albums")).len();
+                let batch_note = if album_cnt > 5 {
+                    format!("\n（共 {album_cnt} 张专辑，将在后台分批展开曲目并立即开始下载，不限制数量）")
+                } else {
+                    String::new()
+                };
+                Ok(json!({"preview": {"queue": album_cnt.max(1), "unavailable": [], "summary": format!("将以{q_desc}下载，自动内嵌 1000×1000 封面与歌词，并直接写入：\n📁 {desc}{note}{batch_note}")}}))
             }
             "parallel" => {
                 self.save_settings(&json!({"parallel": util::py_int(body.get("count").unwrap_or(&json!(2)), 2).clamp(1, 4)}));
@@ -671,7 +1409,7 @@ impl Downloads {
                         let mut i = self.inner.lock();
                         for id in &ids {
                             let ok = i.jobs.get(id).map(|j| ["queued", "preparing", "transferring", "waiting"].contains(&jstate(j).as_str())).unwrap_or(false);
-                            if ok {
+                            if ok && !i.committing.contains(id) {
                                 i.cancel.insert(id.clone());
                                 let j = i.jobs.get_mut(id).unwrap();
                                 j.insert("state".into(), json!("cancelled"));
@@ -689,29 +1427,22 @@ impl Downloads {
                     r["skipped"] = json!(skipped);
                     return Ok(r);
                 }
-                self.save_settings(&json!({"paused": true}));
-                if util::b_or(body, "stopRunning", true) {
-                    let mut i = self.inner.lock();
-                    let running: Vec<String> = i.jobs.iter().filter(|(_, j)| ["preparing", "transferring"].contains(&jstate(j).as_str())).map(|(k, _)| k.clone()).collect();
-                    for id in running {
-                        i.pause_requeue.insert(id.clone());
-                        i.cancel.insert(id);
-                    }
-                    i.revision += 1;
-                }
-                self.wake.notify_all();
+                self.save_settings(&json!({"paused": true, "stopRunning": util::b_or(body, "stopRunning", true)}));
                 Ok(self.list_jobs_in(limit, &group))
             }
             "resume" | "resume-all" => {
                 {
                     let mut i = self.inner.lock();
-                    i.pause_requeue.clear();
                     let ids: Vec<String> = i.jobs.keys().cloned().collect();
                     let mut resumed = false;
                     for id in ids {
                         let ok = { let j = &i.jobs[&id]; jstate(j) == "cancelled" && ["已暂停", "纯本地模式已暂停"].contains(&util::py_str(jget(j, "error")).as_str()) };
                         if ok {
                             i.cancel.remove(&id);
+                            if i.queue_pending(&id) {
+                                resumed = true;
+                                continue;
+                            }
                             let mut j = i.jobs.remove(&id).unwrap();
                             reset_job(&mut j);
                             self.retarget(&mut j);
@@ -779,7 +1510,8 @@ impl Downloads {
                         let Some(st) = i.jobs.get(&id).map(jstate) else { continue };
                         match action.as_str() {
                             "cancel" => {
-                                if ["queued", "preparing", "transferring"].contains(&st.as_str()) {
+                                if ["queued", "preparing", "transferring"].contains(&st.as_str()) && !i.committing.contains(&id) {
+                                    i.pending.remove(&id);
                                     i.cancel.insert(id.clone());
                                     let j = i.jobs.get_mut(&id).unwrap();
                                     j.insert("state".into(), json!("cancelled"));
@@ -795,6 +1527,9 @@ impl Downloads {
                                     let plat = classify_online_track_id(jtrack(&i.jobs[&id])).0.to_string();
                                     i.paused_auth.remove(&plat);
                                     i.cancel.remove(&id);
+                                    if i.queue_pending(&id) {
+                                        continue;
+                                    }
                                     let mut j = i.jobs.remove(&id).unwrap();
                                     self.retarget(&mut j);
                                     reset_job(&mut j);
@@ -807,6 +1542,7 @@ impl Downloads {
                                 if st == "transferring" || st == "preparing" {
                                     skipped += 1;
                                 } else {
+                                    i.pending.remove(&id);
                                     i.jobs.remove(&id);
                                     i.order.retain(|x| *x != id);
                                 }
@@ -825,6 +1561,7 @@ impl Downloads {
                     let mut i = self.inner.lock();
                     let drop: Vec<String> = i.jobs.iter().filter(|(_, j)| ["complete", "failed", "cancelled"].contains(&jstate(j).as_str())).map(|(k, _)| k.clone()).collect();
                     for id in drop {
+                        i.pending.remove(&id);
                         i.jobs.remove(&id);
                         i.order.retain(|x| *x != id);
                     }
@@ -843,7 +1580,9 @@ impl Downloads {
                         let ok = { let j = &i.jobs[&id]; util::py_str(jget(j, "batch")) == batch && ["failed", "cancelled"].contains(&jstate(j).as_str()) };
                         if ok {
                             i.cancel.remove(&id);
-                            reset_job(i.jobs.get_mut(&id).unwrap());
+                            if !i.queue_pending(&id) {
+                                reset_job(i.jobs.get_mut(&id).unwrap());
+                            }
                             repaired += 1;
                         }
                     }
@@ -876,7 +1615,7 @@ impl Downloads {
                         && classify_online_track_id(jtrack(j)).0 == plat
                         && ["401", "authentication", "令牌已过期", "请先在", "签名密钥失效", "user_blocked", "风控封禁"].iter().any(|k| e.contains(k))
                 };
-                if ok {
+                if ok && !i.pending.contains_key(&id) {
                     let mut j = i.jobs.remove(&id).unwrap();
                     self.retarget(&mut j);
                     reset_job(&mut j);
@@ -929,7 +1668,7 @@ impl Downloads {
     }
 
     fn next_queued(&self, i: &mut Inner) -> Option<(String, Map<String, Value>)> {
-        if i.paused || i.active_workers >= i.parallel {
+        if i.paused || i.active_workers >= worker_limit(i.parallel, self.store.prefer_playback()) || i.ready_count() >= INGEST_LIMIT * 2 {
             return None;
         }
         let now = mono();
@@ -950,7 +1689,7 @@ impl Downloads {
         let mut best: Option<(String, i64)> = None;
         for id in &i.order {
             let Some(j) = i.jobs.get(id) else { continue };
-            if jstate(j) != "queued" {
+            if jstate(j) != "queued" || i.pending.contains_key(id) {
                 continue;
             }
             let plat = classify_online_track_id(jtrack(j)).0;
@@ -983,6 +1722,45 @@ impl Downloads {
         }
         i.revision += 1;
         Some((id, snap))
+    }
+
+    fn ingest_loop(self: Arc<Self>) {
+        loop {
+            let (ids, items) = {
+                let mut i = self.inner.lock();
+                let ids = match i.ingest_batch() {
+                    Ok(ids) => ids,
+                    Err(Duration::MAX) => {
+                        self.wake.wait(&mut i);
+                        continue;
+                    }
+                    Err(delay) => {
+                        self.wake.wait_for(&mut i, delay);
+                        continue;
+                    }
+                };
+                let items: Vec<_> = ids.iter().map(|id| i.pending[id].item.clone()).collect();
+                (ids, items)
+            };
+            // No queue lock across either SQLite writes or mirror publication.
+            let results = self.store.ingest_download_batch(&items, || {
+                let mut i = self.inner.lock();
+                for id in &ids {
+                    if let Some(j) = i.jobs.get_mut(id) {
+                        j.insert("stage".into(), json!("indexing"));
+                    }
+                }
+                i.revision += 1;
+            });
+            let mut i = self.inner.lock();
+            let mut results = results.into_iter();
+            for id in ids {
+                i.finish_ingest(&id, results.next().unwrap_or_else(|| util::fail(500, "缺少曲库入库结果")));
+            }
+            self.persist(&mut i);
+            drop(i);
+            self.wake.notify_all();
+        }
     }
 
     fn worker_loop(self: Arc<Self>) {
@@ -1080,6 +1858,9 @@ impl Downloads {
 
     fn set_job(&self, id: &str, kv: &[(&str, Value)]) {
         let mut i = self.inner.lock();
+        if i.cancel.contains(id) {
+            return;
+        }
         if let Some(j) = i.jobs.get_mut(id) {
             for (k, v) in kv {
                 j.insert(k.to_string(), v.clone());
@@ -1224,7 +2005,7 @@ impl Downloads {
                     wf.write_all(&buf[..n])?;
                     chunk_bytes += n as i64;
                     downloaded += n as i64;
-                    progress(downloaded, if total > 0 { total } else { downloaded });
+                    progress(downloaded, total);
                 }
                 wf.flush()?;
                 if status == 200 {
@@ -1299,16 +2080,25 @@ impl Downloads {
         if self.cancelled(id) {
             anyhow::bail!("已取消");
         }
+        let req_q = normalize_requested_quality(&util::py_str(jget(job, "requestedQuality")));
+        let allow_lossy = requested_quality_allows_lossy(&req_q);
         let resolve = || -> ApiResult<Value> {
             match plat {
-                "tidal" => self.hub.tidal_resolve_stream(tid, "HI_RES_LOSSLESS"),
-                "qobuz" => self.hub.qobuz_resolve_stream(tid, 27),
-                _ => self.hub.netease_resolve_stream(tid, "jymaster"),
+                "tidal" => self.hub.tidal_resolve_stream(tid, tidal_stream_quality_for(&req_q)),
+                "qobuz" => self.hub.qobuz_resolve_stream(tid, qobuz_format_for(&req_q)),
+                _ => {
+                    let level = netease_level_for(&req_q);
+                    let res = self.hub.netease_resolve_stream(tid, level)?;
+                    if allow_lossy { Ok(res) } else { netease_download_stream(res) }
+                }
             }
         };
         let sinfo = resolve().map_err(|e| anyhow::anyhow!(e.message))?;
         let overseas = plat != "netease";
         let ext = util::or(util::s(&sinfo, "ext"), "flac");
+        if !allow_lossy {
+            validate_download_format(plat, &ext)?;
+        }
         let mut upd = vec![
             ("state", json!("transferring")),
             ("stage", json!("downloading")),
@@ -1327,19 +2117,11 @@ impl Downloads {
         std::fs::create_dir_all(&tmp_root)?;
         let result = (|| -> anyhow::Result<()> {
             let audio = tmp_root.join(format!("audio.{ext}"));
-            let start = Instant::now();
-            let (mut sample_t, mut sample_b, mut ema) = (Instant::now(), 0i64, 0.0f64);
+            let mut meter = TransferMeter::new();
             let mut progress = |cur: i64, total: i64| {
-                let dt = sample_t.elapsed().as_secs_f64();
-                if dt >= 0.25 {
-                    let inst = ((cur - sample_b) as f64 / dt).max(0.0);
-                    ema = if ema <= 0.0 { inst } else { ema * 0.55 + inst * 0.45 };
-                    sample_t = Instant::now();
-                    sample_b = cur;
-                } else if ema <= 0.0 && start.elapsed().as_secs_f64() >= 0.05 {
-                    ema = cur as f64 / start.elapsed().as_secs_f64().max(0.05);
+                if let Some(speed) = meter.observe(cur, total, self.store.prefer_playback()) {
+                    self.set_job(id, &[("bytes", json!(cur)), ("total", json!(total)), ("speedBps", json!(speed))]);
                 }
-                self.set_job(id, &[("bytes", json!(cur)), ("total", json!(total)), ("speedBps", json!(ema.round() as i64))]);
             };
             if util::s(&sinfo, "kind") == "dash" {
                 let urls: Vec<String> = util::as_arr(sinfo.get("urls")).iter().map(util::py_str).collect();
@@ -1376,7 +2158,7 @@ impl Downloads {
                     if idx >= 1 && est == 0 {
                         est = (downloaded / idx as i64).max(65536);
                     }
-                    let est_total = if est > 0 { downloaded.max(est * urls.len() as i64) } else { downloaded };
+                    let est_total = if idx + 1 == urls.len() { downloaded } else if est > 0 { downloaded.max(est * urls.len() as i64) } else { 0 };
                     progress(downloaded, est_total);
                 }
                 drop(wf);
@@ -1399,9 +2181,22 @@ impl Downloads {
             if fsize < 1024 {
                 anyhow::bail!("下载的音频文件为空或损坏");
             }
+            if plat == "netease" && !allow_lossy {
+                let mut header = [0u8; 42];
+                std::fs::File::open(&audio)?.read_exact(&mut header)?;
+                validate_netease_header(&header)?;
+            }
+            if self.cancelled(id) {
+                anyhow::bail!("已取消");
+            }
             self.set_job(id, &[("stage", json!("tagging")), ("speedBps", json!(0))]);
             let cover = self.fetch_cover(&track);
             embed_audio_metadata(&audio, &ext, &track, cover.as_deref());
+            if ext == "flac" {
+                if let Err(e) = verify_flac_container(&audio) {
+                    anyhow::bail!("FLAC 完整性校验失败（已拦截入库，避免写入损坏文件）: {e}");
+                }
+            }
             let lrc = self.fetch_lrc(tid, plat, &track);
             let fsize = std::fs::metadata(&audio).map(|m| m.len() as i64).unwrap_or(fsize);
             let mut head = Vec::new();
@@ -1432,6 +2227,9 @@ impl Downloads {
                     }
                 }
             }
+            if self.cancelled(id) {
+                anyhow::bail!("已取消");
+            }
             self.set_job(id, &[("stage", json!("uploading")), ("bytes", json!(0)), ("total", json!(fsize)), ("speedBps", json!(0))]);
             let mut target_sid = util::py_str(jget(job, "targetSourceId"));
             {
@@ -1455,24 +2253,18 @@ impl Downloads {
             let mut cover_rel = if cover.is_some() { format!("{album_dir}/cover.jpg") } else { String::new() };
             let mut lrc_rel = if lrc.is_empty() { String::new() } else { format!("{stem}.lrc") };
             let mime = probe::mime_by_ext(&format!(".{ext}")).unwrap_or("application/octet-stream");
-            let up_start = Instant::now();
-            let up_state = Mutex::new((Instant::now(), 0i64, 0.0f64));
+            let up_state = Mutex::new(TransferMeter::new());
             let up_progress = |sent: u64, tot: u64| {
-                let mut s = up_state.lock();
-                let dt = s.0.elapsed().as_secs_f64();
-                if dt >= 0.25 {
-                    let inst = ((sent as i64 - s.1) as f64 / dt).max(0.0);
-                    s.2 = if s.2 <= 0.0 { inst } else { s.2 * 0.55 + inst * 0.45 };
-                    s.0 = Instant::now();
-                    s.1 = sent as i64;
-                } else if s.2 <= 0.0 && up_start.elapsed().as_secs_f64() >= 0.05 {
-                    s.2 = sent as f64 / up_start.elapsed().as_secs_f64().max(0.05);
+                let total = if tot > 0 { tot as i64 } else { fsize };
+                let speed = up_state.lock().observe(sent as i64, total, self.store.prefer_playback());
+                if let Some(speed) = speed {
+                    self.set_job(id, &[("bytes", json!(sent)), ("total", json!(total)), ("speedBps", json!(speed))]);
                 }
-                let speed = s.2.round() as i64;
-                drop(s);
-                self.set_job(id, &[("bytes", json!(sent)), ("total", json!(if tot > 0 { tot as i64 } else { fsize })), ("speedBps", json!(speed))]);
             };
             if let Err(e) = drv.upload_file(&audio_rel, &audio, mime, Some(&up_progress), 0) {
+                if self.cancelled(id) {
+                    anyhow::bail!("已取消");
+                }
                 let errno = e.downcast_ref::<std::io::Error>().and_then(|io| io.raw_os_error());
                 let txt = e.to_string().to_lowercase();
                 let fuse_dead = matches!(errno, Some(5 | 95 | 107 | 131))
@@ -1481,6 +2273,7 @@ impl Downloads {
                 let Some(alt) = alt else { return Err(e) };
                 let alt_drv = self.store.get_driver(&alt).map_err(|e| anyhow::anyhow!(e.message))?;
                 self.set_job(id, &[("bytes", json!(0)), ("speedBps", json!(0))]);
+                *up_state.lock() = TransferMeter::new();
                 alt_drv.upload_file(&audio_rel, &audio, mime, Some(&up_progress), 0)?;
                 target_sid = alt.clone();
                 drv = alt_drv;
@@ -1492,13 +2285,18 @@ impl Downloads {
             if self.cancelled(id) {
                 anyhow::bail!("已取消");
             }
+            self.set_job(id, &[("stage", json!("sidecars")), ("bytes", json!(fsize)), ("total", json!(fsize)), ("speedBps", json!(0))]);
             if let Some(c) = &cover {
                 let key = format!("{target_sid}:{cover_rel}");
                 if !self.inner.lock().uploaded_covers.contains(&key) {
                     let ctmp = tmp_root.join("cover.jpg");
                     std::fs::write(&ctmp, c)?;
                     if drv.upload_file(&cover_rel, &ctmp, "image/jpeg", None, 0).is_ok() {
-                        self.inner.lock().uploaded_covers.insert(key);
+                        let mut i = self.inner.lock();
+                        if i.uploaded_covers.len() >= 4096 {
+                            i.uploaded_covers.clear();
+                        }
+                        i.uploaded_covers.insert(key);
                     } else {
                         cover_rel.clear();
                     }
@@ -1507,23 +2305,10 @@ impl Downloads {
             if !lrc.is_empty() && drv.write_text(&lrc_rel, &lrc).is_err() {
                 lrc_rel.clear();
             }
-            self.store.ingest_downloaded_track(&target_sid, &audio_rel, fsize, &cover_rel, &lrc_rel, &merged).map_err(|e| anyhow::anyhow!(e.message))?;
-            let mv = Value::Object(merged);
+            let resolution = util::or(util::or(util::s(&mv, "audioBadge"), &util::s(&sinfo, "resolution")), &ext.to_uppercase());
+            let item = DownloadIngest { source_id: target_sid, rel_path: audio_rel, file_size: fsize, cover_rel, lrc_rel, meta: merged };
             let mut i = self.inner.lock();
-            if let Some(j) = i.jobs.get_mut(id) {
-                for (k, v) in [
-                    ("state", json!("complete")),
-                    ("stage", json!("")),
-                    ("speedBps", json!(0)),
-                    ("completedAt", json!(util::now_ms())),
-                    ("bytes", json!(fsize)),
-                    ("total", json!(fsize)),
-                    ("savedPath", json!(audio_rel)),
-                    ("resolution", json!(util::or(util::or(util::s(&mv, "audioBadge"), &util::s(&sinfo, "resolution")), &ext.to_uppercase()))),
-                ] {
-                    j.insert(k.into(), v);
-                }
-            }
+            i.stage_ingest(id, item, &resolution, self.store.prefer_playback())?;
             self.persist(&mut i);
             Ok(())
         })();
@@ -1548,11 +2333,281 @@ pub fn lrclib_search(client: &Client, q: &str, timeout_secs: u64) -> Vec<Value> 
 
 #[cfg(test)]
 mod tests {
+    fn queued(i: &mut Inner, id: &str) {
+        let job = json!({"id":id,"batch":"album:42","state":"queued","stage":"","speedBps":0});
+        i.restore(job.as_object().unwrap().clone());
+    }
+
+    fn staged(i: &mut Inner, id: &str, playing: bool) {
+        if !i.jobs.contains_key(id) {
+            queued(i, id);
+        }
+        i.jobs.get_mut(id).unwrap().insert("state".into(), json!("transferring"));
+        let item = DownloadIngest {
+            source_id: "local".into(),
+            rel_path: format!("album/{id}.flac"),
+            file_size: 4096,
+            cover_rel: "album/cover.jpg".into(),
+            lrc_rel: String::new(),
+            meta: json!({"title":id, "probe":"private"}).as_object().unwrap().clone(),
+        };
+        i.stage_ingest(id, item, "FLAC", playing).unwrap();
+    }
+
+    #[test]
+    fn ingest_leaves_single_tracks_and_tail_latency_free() {
+        for playing in [false, true] {
+            let mut i = Inner::default();
+            staged(&mut i, "one", playing);
+            assert_eq!(i.ingest_batch().unwrap(), ["one"]);
+            assert_eq!(jstate(&i.jobs["one"]), "transferring");
+            assert!(i.committing.contains("one"));
+            i.finish_ingest("one", Ok(42));
+            assert_eq!(jstate(&i.jobs["one"]), "complete");
+            assert!(i.pending.is_empty());
+            assert_eq!(i.ingest_batch(), Err(Duration::MAX));
+        }
+    }
+
+    #[test]
+    fn ingest_coalesces_serial_downloads_and_bounds_wait_and_size() {
+        for playing in [false, true] {
+            let mut i = Inner { parallel: 1, ..Default::default() };
+            queued(&mut i, "two");
+            queued(&mut i, "three");
+            staged(&mut i, "one", playing);
+            let max_wait = if playing { PLAYBACK_WINDOW } else { INGEST_WINDOW };
+            assert!(i.ingest_batch().unwrap_err() <= max_wait);
+            let deadline = i.pending["one"].deadline;
+            staged(&mut i, "two", playing);
+            assert_eq!(i.pending["one"].deadline, deadline);
+            assert!(i.ingest_batch().is_err());
+            i.pending.get_mut("one").unwrap().deadline = Instant::now();
+            assert_eq!(i.ingest_batch().unwrap(), ["one", "two"]);
+            i.finish_ingest("one", Ok(1));
+            i.finish_ingest("two", util::fail(400, "missing source"));
+            assert!(i.pending.contains_key("two"));
+            assert_eq!(jstate(&i.jobs["two"]), "failed");
+            assert!(i.queue_pending("two"));
+            staged(&mut i, "three", playing);
+            assert_eq!(i.ingest_batch().unwrap(), ["two", "three"]);
+        }
+        let mut i = Inner::default();
+        for k in 0..INGEST_LIMIT + 2 {
+            staged(&mut i, &format!("track{k}"), false);
+        }
+        assert_eq!(i.ingest_batch().unwrap().len(), INGEST_LIMIT);
+    }
+
+    #[test]
+    fn ingest_recovers_private_payload_without_retransferring_or_resuming_paused_jobs() {
+        let mut i = Inner::default();
+        staged(&mut i, "one", false);
+        staged(&mut i, "two", false);
+        i.paused = true;
+        assert!(i.queue_pending("two"));
+        assert_eq!(i.ingest_batch().unwrap(), ["one"]);
+        i.jobs.get_mut("one").unwrap().insert("stage".into(), json!("indexing"));
+        let mut restart = Inner { paused: true, ..Default::default() };
+        let restored: Vec<Map<String, Value>> = serde_json::from_str(&i.snapshot().unwrap()).unwrap();
+        for j in restored {
+            restart.restore(j);
+        }
+        assert!(!serde_json::to_string(&restart.jobs).unwrap().contains("private"));
+        assert_eq!(restart.pending["one"].item.meta["probe"], "private");
+        assert_eq!(restart.jobs["one"]["stage"], "database");
+        assert_eq!(restart.ingest_batch().unwrap(), ["one"]);
+        assert_eq!(restart.jobs["two"]["state"], "queued");
+        restart.paused = false;
+        assert!(restart.queue_pending("two"));
+        assert_eq!(restart.ingest_batch().unwrap(), ["two"]);
+        restart.finish_ingest("one", Ok(1));
+        restart.finish_ingest("two", Ok(2));
+        assert!(!restart.snapshot().unwrap().contains("pending_ingest"));
+    }
+
+    #[test]
+    fn pause_parks_waiting_files_and_interrupts_workers_but_drains_a_commit() {
+        let mut i = Inner::default();
+        staged(&mut i, "committing", false);
+        assert_eq!(i.ingest_batch().unwrap(), ["committing"]);
+        staged(&mut i, "pending", false);
+        queued(&mut i, "downloading");
+        i.jobs.get_mut("downloading").unwrap().insert("state".into(), json!("transferring"));
+        i.paused = true;
+        i.park_running();
+        assert!(i.cancel.contains("downloading") && i.pause_requeue.contains("downloading"));
+        assert_eq!(i.jobs["pending"]["state"], "queued");
+        assert_eq!(i.jobs["committing"]["state"], "transferring");
+        assert_eq!(i.ingest_batch(), Err(Duration::MAX));
+        i.finish_ingest("committing", Ok(1));
+        i.paused = false;
+        assert!(i.queue_pending("pending"));
+        assert_eq!(i.ingest_batch().unwrap(), ["pending"]);
+        assert!(i.pause_requeue.contains("downloading"));
+    }
+
+    #[test]
+    fn playback_limits_workers_without_stalling_and_rates_are_per_stage() {
+        assert_eq!(worker_limit(4, true), 1);
+        assert_eq!(worker_limit(4, false), 4);
+        assert_eq!(worker_limit(1, true), 1);
+        let mut j = json!({"state":"transferring", "speedBps":120, "bytes":10, "total":100});
+        for (stage, rates) in [
+            ("downloading", (120, 0)), ("uploading", (0, 120)), ("tagging", (0, 0)),
+            ("sidecars", (0, 0)), ("database", (0, 0)), ("indexing", (0, 0)),
+        ] {
+            j["stage"] = json!(stage);
+            assert_eq!(transfer_rates(j.as_object().unwrap()), rates);
+            j["bytes"] = json!(100);
+            assert_eq!(transfer_rates(j.as_object().unwrap()), (0, 0));
+            j["bytes"] = json!(10);
+        }
+    }
+
+    #[test]
+    fn netease_only_standard_lossless() {
+        for level in ["lossless", "jymaster", "jyeffect", "sky", "hires", "exhigh", ""] {
+            let info = json!({"reportedLevel":level,"ext":"flac","sampleRate":44100});
+            assert_eq!(netease_download_stream(info).is_ok(), level == "lossless");
+        }
+        assert!(netease_download_stream(json!({"reportedLevel":"lossless","ext":"flac","sampleRate":192000})).is_err());
+        assert!(netease_download_stream(json!({"reportedLevel":"lossless","ext":"mp3"})).is_err());
+        let mut head = [0u8; 42];
+        assert!(validate_netease_header(&head).is_err());
+        head[..8].copy_from_slice(b"fLaC\x80\0\0\x22");
+        for rate in [0u64, 44100, 48000, 192000, 384000] {
+            head[18..26].copy_from_slice(&((rate << 44) | (15 << 36)).to_be_bytes());
+            assert_eq!(validate_netease_header(&head).is_ok(), matches!(rate, 44100 | 48000));
+        }
+    }
+    #[test]
+    fn requested_quality_maps_all_platforms() {
+        assert_eq!(normalize_requested_quality(""), "");
+        assert_eq!(normalize_requested_quality("BEST"), "");
+        assert_eq!(normalize_requested_quality("Max"), "HI_RES_LOSSLESS");
+        assert_eq!(normalize_requested_quality("High"), "LOSSLESS");
+        assert_eq!(normalize_requested_quality("Low"), "HIGH");
+        assert_eq!(normalize_requested_quality("7"), "QOBUZ_7");
+        assert_eq!(normalize_requested_quality("6"), "LOSSLESS");
+        assert_eq!(normalize_requested_quality("5"), "LOW");
+        assert_eq!(tidal_stream_quality_for(""), "HI_RES_LOSSLESS");
+        assert_eq!(tidal_stream_quality_for("LOSSLESS"), "LOSSLESS");
+        assert_eq!(tidal_stream_quality_for("HIGH"), "HIGH");
+        assert_eq!(qobuz_format_for(""), 27);
+        assert_eq!(qobuz_format_for("QOBUZ_7"), 7);
+        assert_eq!(qobuz_format_for("LOSSLESS"), 6);
+        assert_eq!(qobuz_format_for("LOW"), 5);
+        assert!(!requested_quality_allows_lossy("LOSSLESS"));
+        assert!(requested_quality_allows_lossy("HIGH"));
+        assert!(requested_quality_allows_lossy("LOW"));
+    }
+
+    #[test]
+    fn netease_download_rejects_lossy_formats() {
+        assert!(super::validate_download_format("netease", "flac").is_ok());
+        assert!(super::validate_download_format("netease", "FLAC").is_ok());
+        assert!(super::validate_download_format("netease", "mp3").is_err());
+        assert!(super::validate_download_format("netease", "aac").is_err());
+        assert!(super::validate_download_format("qobuz", "mp3").is_ok());
+    }
     use super::*;
 
     #[test]
     fn filenames() {
         assert_eq!(sanitize_filename(" a/b:c? ", "X"), "a_b_c_");
         assert_eq!(sanitize_filename("  ..  ", "X"), "X");
+    }
+
+    #[test]
+    fn flac_metadata_writer_never_corrupts_seektable_or_first_audio_frame() {
+        let dir = std::env::temp_dir().join(format!("lr-flac-test-{}", util::token_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fake_streaminfo = [0x12u8; 34];
+        let fake_seektable = vec![0xAAu8; 558]; // 31 seekpoints, exact layout of Toundra (I)
+        let fake_audio: Vec<u8> = vec![0xFF, 0xF8, 0x59, 0x18, 0x00, 0x6B, 0x40, 0x00, 0x11, 0x22, 0x33, 0x44];
+        let fake_jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46];
+
+        // Case 1: STREAMINFO + SEEKTABLE (is_last=1) with NO PADDING (exact lofty 0.22.4 bug trigger)
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"fLaC");
+        raw.extend_from_slice(&[0x00, 0x00, 0x00, 34]); // STREAMINFO, is_last=0
+        raw.extend_from_slice(&fake_streaminfo);
+        let slen = fake_seektable.len() as u32;
+        raw.extend_from_slice(&[0x83, ((slen >> 16) & 0xFF) as u8, ((slen >> 8) & 0xFF) as u8, (slen & 0xFF) as u8]); // SEEKTABLE, is_last=1
+        raw.extend_from_slice(&fake_seektable);
+        raw.extend_from_slice(&fake_audio);
+
+        let p = dir.join("bajamar.flac");
+        std::fs::write(&p, &raw).unwrap();
+        let track = json!({
+            "title": "Bajamar", "artist": "Toundra", "album": "(I)",
+            "albumArtist": "Toundra", "trackNumber": 1, "year": "2008", "genre": "Rock"
+        });
+        embed_audio_metadata(&p, "flac", &track, Some(&fake_jpeg));
+
+        let out = std::fs::read(&p).unwrap();
+        assert_eq!(&out[..4], b"fLaC");
+        let mut pos = 4usize;
+        let mut seen_types = Vec::new();
+        loop {
+            let hdr = out[pos];
+            let is_last = (hdr & 0x80) != 0;
+            let btype = hdr & 0x7F;
+            let blen = ((out[pos + 1] as usize) << 16) | ((out[pos + 2] as usize) << 8) | (out[pos + 3] as usize);
+            seen_types.push((btype, blen, is_last));
+            pos += 4 + blen;
+            if is_last {
+                break;
+            }
+        }
+        // Only the final block (PADDING) has is_last=true; SEEKTABLE is preserved with is_last=false!
+        assert!(seen_types.iter().take(seen_types.len() - 1).all(|(_, _, last)| !last));
+        assert_eq!(seen_types.last().unwrap().0, 1);
+        assert!(seen_types.last().unwrap().2);
+        assert!(seen_types.iter().any(|(bt, bl, last)| *bt == 3 && *bl == 558 && !last));
+        // Audio frames are 100% bit-for-bit identical starting with 0xFF 0xF8!
+        assert_eq!(&out[pos..], fake_audio.as_slice());
+
+        // Case 2: STREAMINFO-only (is_last=1)
+        let mut raw2 = Vec::new();
+        raw2.extend_from_slice(b"fLaC");
+        raw2.extend_from_slice(&[0x80, 0x00, 0x00, 34]); // STREAMINFO, is_last=1
+        raw2.extend_from_slice(&fake_streaminfo);
+        raw2.extend_from_slice(&fake_audio);
+        let p2 = dir.join("si_only.flac");
+        std::fs::write(&p2, &raw2).unwrap();
+        embed_audio_metadata(&p2, "flac", &track, Some(&fake_jpeg));
+        let out2 = std::fs::read(&p2).unwrap();
+        assert_eq!(out2[4] & 0x80, 0, "STREAMINFO must clear is_last");
+        let mut pos2 = 4usize;
+        loop {
+            let is_last = (out2[pos2] & 0x80) != 0;
+            let blen = ((out2[pos2 + 1] as usize) << 16) | ((out2[pos2 + 2] as usize) << 8) | (out2[pos2 + 3] as usize);
+            pos2 += 4 + blen;
+            if is_last {
+                break;
+            }
+        }
+        assert_eq!(&out2[pos2..], fake_audio.as_slice());
+        assert!(verify_flac_container(&p).is_ok());
+        assert!(verify_flac_container(&p2).is_ok());
+
+        // Case 3: Verify lofty 0.22.4 corrupted FLAC is caught and rejected by pre-upload gate!
+        let mut bad = Vec::new();
+        bad.extend_from_slice(b"fLaC");
+        bad.extend_from_slice(&[0x00, 0x00, 0x00, 34]);
+        bad.extend_from_slice(&fake_streaminfo);
+        bad.extend_from_slice(&[0x83, 0x00, 0x00, 18]); // premature is_last=1 on SEEKTABLE
+        bad.extend_from_slice(&[0u8; 18]);
+        bad.extend_from_slice(&[0x81, 0x00, 0x04, 0x00]); // spliced PADDING
+        bad.extend_from_slice(&[0u8; 1024]);
+        bad.extend_from_slice(&[0x03, 0xF8, 0x59, 0x18]); // corrupted sync byte
+        let p_bad = dir.join("corrupt.flac");
+        std::fs::write(&p_bad, &bad).unwrap();
+        assert!(verify_flac_container(&p_bad).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

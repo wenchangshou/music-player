@@ -4,6 +4,7 @@
 //! Persists to `web_player.sqlite3`; the in-memory `LibraryMirror` serves browsing queries.
 
 use super::drivers::{basename, build_driver, dirname, normalize_rel_path, resize_cover_jpeg, DirEntry, Driver};
+use crate::cue;
 use crate::mirror::{self, album_artwork_token, to_remote_track, ArtLookup, LibraryMirror};
 use crate::probe;
 use crate::util::{self, ApiError, ApiResult};
@@ -17,10 +18,16 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod ingest;
+pub use ingest::DownloadIngest;
+mod watch;
+pub use watch::WatchState;
+
 pub const DEVICE_ID: &str = "web_local";
 const COVER_NAMES: &[&str] = &[
     "cover.jpg", "cover.jpeg", "folder.jpg", "folder.jpeg", "front.jpg", "front.jpeg", "album.jpg", "album.jpeg", "cover.png", "folder.png", "front.png",
 ];
+const COVER_SUBDIRS: &[&str] = &["artwork", "scans", "scan", "covers", "cover", "booklet", "bk"];
 const IMAGE_EXTS: &[&str] = &[".jpg", ".jpeg", ".png", ".webp"];
 
 pub fn stable_track_id(identity: &str) -> i64 {
@@ -35,18 +42,39 @@ fn mjson(m: &Map<String, Value>) -> String {
     serde_json::to_string(m).unwrap_or_else(|_| "{}".into())
 }
 
-/// Chinese display names given by the name-translation task (`crate::zh_names`), by track:
-/// (field, original, value). Empty when the task never ran.
-fn zh_overlay(conn: &Connection, track: Option<i64>) -> HashMap<i64, Vec<(String, String, String)>> {
-    let mut out: HashMap<i64, Vec<(String, String, String)>> = HashMap::new();
-    let sql = format!(
-        "SELECT track_id, field, original, value FROM zh_name_changes WHERE rolled_back_at = 0{}",
-        if track.is_some() { " AND track_id = ?" } else { "" }
-    );
-    let Ok(mut st) = conn.prepare(&sql) else { return out };
+/// Chinese display names given by the name-translation task (`crate::zh_names`), by track.
+/// Empty when the task never ran.
+#[derive(Debug, Clone)]
+struct ZhOverlayEntry {
+    field: String,
+    original: String,
+    value: String,
+    overlay_only: bool,
+}
+
+fn zh_overlay(conn: &Connection, track: Option<i64>) -> HashMap<i64, Vec<ZhOverlayEntry>> {
+    let mut out: HashMap<i64, Vec<ZhOverlayEntry>> = HashMap::new();
+    let where_track = if track.is_some() { " AND track_id = ?" } else { "" };
+    let sql_v2 = format!("SELECT track_id, field, original, value, overlay_only FROM zh_name_changes WHERE rolled_back_at = 0{where_track}");
+    let sql_v1 = format!("SELECT track_id, field, original, value, 0 FROM zh_name_changes WHERE rolled_back_at = 0{where_track}");
+    let mut st = match conn.prepare(&sql_v2).or_else(|_| conn.prepare(&sql_v1)) {
+        Ok(s) => s,
+        Err(_) => return out,
+    };
+    let map_row = |r: &Row<'_>| -> rusqlite::Result<(i64, ZhOverlayEntry)> {
+        Ok((
+            r.get::<_, i64>(0)?,
+            ZhOverlayEntry {
+                field: r.get(1)?,
+                original: r.get(2)?,
+                value: r.get(3)?,
+                overlay_only: r.get::<_, i64>(4).unwrap_or(0) != 0,
+            },
+        ))
+    };
     let rows = match track {
-        Some(t) => st.query_map([t], |r| Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).map(|it| it.flatten().collect::<Vec<_>>()),
-        None => st.query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))).map(|it| it.flatten().collect::<Vec<_>>()),
+        Some(t) => st.query_map([t], map_row).map(|it| it.flatten().collect::<Vec<_>>()),
+        None => st.query_map([], map_row).map(|it| it.flatten().collect::<Vec<_>>()),
     };
     for (t, e) in rows.unwrap_or_default() {
         out.entry(t).or_default().push(e);
@@ -56,10 +84,15 @@ fn zh_overlay(conn: &Connection, track: Option<i64>) -> HashMap<i64, Vec<(String
 
 /// Re-reading a file's tags puts back the names the translation replaced: show the Chinese
 /// name again. A field that now holds anything else (new tags, a manual edit) is left alone.
-fn apply_zh_overlay(meta: &mut Map<String, Value>, entries: &[(String, String, String)]) {
-    for (field, original, value) in entries {
-        if meta.get(field).map(util::py_str).unwrap_or_default().trim() == original.as_str() {
-            meta.insert(field.clone(), json!(value));
+/// Overlay-only entries never mutate `source_tracks.meta_json` — they are projected dynamically
+/// during `sync_mirror_from_db()` so source track names stay intact.
+fn apply_zh_overlay(meta: &mut Map<String, Value>, entries: &[ZhOverlayEntry]) {
+    for e in entries {
+        if e.overlay_only {
+            continue;
+        }
+        if meta.get(&e.field).map(util::py_str).unwrap_or_default().trim() == e.original.as_str() {
+            meta.insert(e.field.clone(), json!(e.value));
         }
     }
 }
@@ -74,42 +107,55 @@ pub fn normalize_zh_display_mode(mode: &str) -> &'static str {
 
 /// Project translated display fields according to `mode` ("zh" | "orig" | "mixed") and attach
 /// alternate names into `origNames`/`origCredit` so search always finds both Chinese and original.
-/// Only fields still holding the translated value are projected; manual admin edits stay untouched.
-fn apply_zh_display_mode(meta: &mut Map<String, Value>, entries: &[(String, String, String)], mode: &str) {
+/// Supports both legacy mutated rows (`overlay_only = false`, where `meta_json` holds `value`)
+/// and non-destructive display overrides (`overlay_only = true`, where `meta_json` keeps `original`).
+/// Manual admin edits that diverge from the expected base value stay untouched.
+fn apply_zh_display_mode(meta: &mut Map<String, Value>, entries: &[ZhOverlayEntry], mode: &str) {
     let current = |m: &Map<String, Value>, f: &str| m.get(f).map(util::py_str).unwrap_or_default().trim().to_string();
     let mode = normalize_zh_display_mode(mode);
     let mut alt_names: Vec<String> = Vec::new();
     let mut orig_by_field: HashMap<&str, &str> = HashMap::new();
     let mut updates: Vec<(String, String)> = Vec::new();
 
-    for (field, original, value) in entries {
-        let cur = current(meta, field);
-        let val = value.trim();
-        let orig = original.trim();
-        if cur != val || orig.is_empty() {
+    for e in entries {
+        let cur = current(meta, &e.field);
+        let val = e.value.trim();
+        let orig = e.original.trim();
+        if orig.is_empty() || val.is_empty() {
             continue;
         }
-        orig_by_field.insert(field.as_str(), orig);
+        let active = if e.overlay_only { cur == orig } else { cur == val };
+        if !active {
+            continue;
+        }
+        orig_by_field.insert(e.field.as_str(), orig);
         let same = val.eq_ignore_ascii_case(orig);
         match mode {
             "orig" => {
-                updates.push((field.clone(), orig.to_string()));
-                if !val.is_empty() && !alt_names.iter().any(|x| x == val) {
+                if !e.overlay_only {
+                    updates.push((e.field.clone(), orig.to_string()));
+                }
+                if !alt_names.iter().any(|x| x == val) {
                     alt_names.push(val.to_string());
                 }
             }
             "mixed" => {
                 if !same && !val.to_lowercase().contains(&orig.to_lowercase()) {
-                    updates.push((field.clone(), format!("{val} ({orig})")));
+                    updates.push((e.field.clone(), format!("{val} ({orig})")));
+                } else if e.overlay_only {
+                    updates.push((e.field.clone(), val.to_string()));
                 }
                 if !alt_names.iter().any(|x| x == orig) {
                     alt_names.push(orig.to_string());
                 }
-                if !val.is_empty() && !alt_names.iter().any(|x| x == val) {
+                if !alt_names.iter().any(|x| x == val) {
                     alt_names.push(val.to_string());
                 }
             }
             _ => {
+                if e.overlay_only {
+                    updates.push((e.field.clone(), val.to_string()));
+                }
                 if !alt_names.iter().any(|x| x == orig) {
                     alt_names.push(orig.to_string());
                 }
@@ -129,6 +175,113 @@ fn apply_zh_display_mode(meta: &mut Map<String, Value>, entries: &[(String, Stri
     if !alt_names.is_empty() {
         meta.insert("origNames".into(), json!(alt_names.join(" ")));
     }
+}
+
+/// Canonical artist identity resolved through `artist_merges` and library artist normalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalArtist {
+    /// Canonical normalized key (NFKC + T2S + collapsed lowercase), e.g. `"王力宏"`.
+    pub id: String,
+    /// Canonical display name, e.g. `"王力宏"`.
+    pub name: String,
+    /// Mirror category-3 group ID (`"<id>\0"`), matching `music_search(kind="ARTIST")`.
+    pub group_id: String,
+    /// Registered merged aliases pointing to this canonical artist, e.g. `["Leehom Wang"]`.
+    pub aliases: Vec<String>,
+}
+
+/// Extract canonical `(artist_id, display_name)` pairs explicitly present in a track's `artist`
+/// field, applying `artist_merges` and the same splitting/normalization pipeline as mirror sync.
+/// Strictly inspects only the artist credit (never title, album, or albumArtist).
+pub fn canonical_artists_for_credit(raw_artist: &str, merges: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for seg in mirror::heur::split_artists(raw_artist) {
+        let k1 = crate::text::name_key(&seg);
+        let disp1 = crate::labels::display_credit(&crate::text::to_simplified(&seg));
+        let k2 = crate::text::name_key(&disp1);
+        let eff = merges.get(&k1).or_else(|| merges.get(&k2)).cloned().unwrap_or(seg);
+        let disp = crate::labels::display_credit(&crate::text::to_simplified(&eff));
+        let key = crate::text::name_key(&disp);
+        if !key.is_empty() && disp != "未知艺人" && seen.insert(key.clone()) {
+            out.push((key, disp));
+        }
+    }
+    out
+}
+
+/// Apply user-defined `artist_merges` (`alias_key -> canonical_name`) to `artist` and `albumArtist`
+/// during mirror projection, preserving pre-merge names in `origNames`/`origCredit` for search.
+fn apply_artist_merges(meta: &mut Map<String, Value>, merges: &HashMap<String, String>) {
+    if merges.is_empty() {
+        return;
+    }
+    let mut extra_orig: Vec<String> = Vec::new();
+    let mut orig_credit_candidate = String::new();
+    for field in ["artist", "albumArtist"] {
+        let raw = meta.get(field).map(util::py_str).unwrap_or_default().trim().to_string();
+        if raw.is_empty() {
+            continue;
+        }
+        let segs = mirror::heur::split_artists(&raw);
+        if segs.is_empty() {
+            continue;
+        }
+        let mut changed = false;
+        let mut out_segs: Vec<String> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for seg in segs {
+            let k1 = crate::text::name_key(&seg);
+            let disp = crate::labels::display_credit(&seg);
+            let k2 = crate::text::name_key(&disp);
+            let mapped = merges.get(&k1).or_else(|| merges.get(&k2));
+            let eff = match mapped {
+                Some(canon) => {
+                    changed = true;
+                    if !extra_orig.iter().any(|x| x == &seg) {
+                        extra_orig.push(seg.clone());
+                    }
+                    if orig_credit_candidate.is_empty() {
+                        orig_credit_candidate = raw.clone();
+                    }
+                    canon.clone()
+                }
+                None => seg,
+            };
+            let ek = crate::text::name_key(&eff);
+            if seen_keys.insert(ek) {
+                out_segs.push(eff);
+            }
+        }
+        if changed {
+            meta.insert(field.into(), json!(out_segs.join(" / ")));
+        }
+    }
+    if !extra_orig.is_empty() {
+        let prev = meta.get("origNames").map(util::py_str).unwrap_or_default();
+        let joined = extra_orig.join(" ");
+        let next = if prev.trim().is_empty() { joined } else { format!("{prev} {joined}") };
+        meta.insert("origNames".into(), json!(next));
+        if meta.get("origCredit").map(util::py_str).unwrap_or_default().trim().is_empty() && !orig_credit_candidate.is_empty() {
+            meta.insert("origCredit".into(), json!(orig_credit_candidate));
+        }
+    }
+}
+
+/// Escape SQL LIKE wildcards (`\`, `%`, `_`) and append `/%` for directory prefix matching.
+fn like_prefix(dir: &str) -> String {
+    let mut out = String::with_capacity(dir.len() + 4);
+    for ch in dir.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("/%");
+    out
 }
 
 /// `json.dumps(list_of_ints)` (default separators).
@@ -228,6 +381,13 @@ fn set_event(ev: &Event) {
 }
 
 #[derive(Debug, Clone, Default)]
+struct ParsedGovernanceRules {
+    auto_apply: bool,
+    genre_rules: HashMap<String, String>,
+    country_rules: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct SourceHealth {
     pub status: String,
     pub consecutive_failures: u32,
@@ -249,6 +409,7 @@ pub struct Store {
     enrich_inflight: Mutex<HashSet<i64>>,
     source_health: Mutex<HashMap<String, SourceHealth>>,
     pub active_streams: AtomicI64,
+    playback_until_ms: AtomicI64,
     scan_lock: Mutex<()>,
     mirror_sync_lock: Mutex<()>,
     scan_active: AtomicBool,
@@ -268,9 +429,14 @@ CREATE TABLE IF NOT EXISTS source_tracks (
     lrc_rel_path TEXT NOT NULL DEFAULT '', guide_rel_path TEXT NOT NULL DEFAULT '', notes_rel_path TEXT NOT NULL DEFAULT '',
     tags_enriched INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0, ord INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_source_tracks_source ON source_tracks(source_id, ord);
+CREATE INDEX IF NOT EXISTS idx_source_tracks_source_rel ON source_tracks(source_id, rel_path);
+CREATE INDEX IF NOT EXISTS idx_source_tracks_favorites ON source_tracks(id) WHERE favorite != 0;
 CREATE TABLE IF NOT EXISTS tag_seed_cache (
     file_name_lower TEXT NOT NULL, file_size INTEGER NOT NULL, meta_json TEXT NOT NULL, PRIMARY KEY (file_name_lower, file_size));
 CREATE TABLE IF NOT EXISTS playlists (name TEXT PRIMARY KEY, ids_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS playlist_meta (
+    name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', cover_url TEXT NOT NULL DEFAULT '',
+    items_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS recent_plays (track_id INTEGER PRIMARY KEY, played_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS play_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, track_id INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', artist TEXT NOT NULL DEFAULT '',
@@ -278,6 +444,8 @@ CREATE TABLE IF NOT EXISTS play_events (
     played_ms INTEGER NOT NULL DEFAULT 0, sample_rate INTEGER NOT NULL DEFAULT 0, bit_depth INTEGER NOT NULL DEFAULT 0, fmt TEXT NOT NULL DEFAULT '',
     device TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', played_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_play_events_time ON play_events(played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_play_events_track_dev ON play_events(track_id, device, played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_play_events_user_time ON play_events(username, played_at DESC);
 CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS track_waveforms (
     track_id INTEGER PRIMARY KEY, peaks_json TEXT NOT NULL, bins INTEGER NOT NULL DEFAULT 160, updated_at INTEGER NOT NULL);
@@ -288,6 +456,12 @@ CREATE TABLE IF NOT EXISTS source_dirs (
     source_id TEXT NOT NULL, rel_path TEXT NOT NULL, mtime TEXT NOT NULL, PRIMARY KEY (source_id, rel_path));
 CREATE TABLE IF NOT EXISTS lyrics_index (
     track_id INTEGER PRIMARY KEY, plain_text TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS artist_merges (
+    alias_key TEXT PRIMARY KEY, alias_name TEXT NOT NULL, canonical_name TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS webdav_connections (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
+    password TEXT NOT NULL DEFAULT '', direct302 INTEGER NOT NULL DEFAULT 1, rate_limited INTEGER NOT NULL DEFAULT 1,
+    notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);
 ";
 
 /// A driver's mtime as Unix seconds: the local driver gives seconds, WebDAV an HTTP date.
@@ -342,8 +516,14 @@ impl Store {
         let mirror = Arc::new(LibraryMirror::open_with(&data_dir.join("library_mirror.sqlite3"), Some(&data_dir.join("mirror_artwork")))?);
         let db_path = data_dir.join("web_player.sqlite3");
         let conn = Connection::open(&db_path)?;
+        util::enable_sqlite_incremental_vacuum(&conn);
         util::tune_sqlite_writer(&conn, 4000);
         conn.execute_batch(SCHEMA)?;
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_zh_name_changes_track ON zh_name_changes(track_id, rolled_back_at)",
+            [],
+        );
+        util::compact_sqlite_if_bloated(&conn, &db_path);
         let readers = util::SqliteReadPool::open(&db_path, 4, 2000)?;
         let mut status = Map::new();
         for (k, v) in [
@@ -369,6 +549,7 @@ impl Store {
             enrich_inflight: Mutex::new(HashSet::new()),
             source_health: Mutex::new(HashMap::new()),
             active_streams: AtomicI64::new(0),
+            playback_until_ms: AtomicI64::new(0),
             scan_lock: Mutex::new(()),
             mirror_sync_lock: Mutex::new(()),
             scan_active: AtomicBool::new(false),
@@ -376,6 +557,7 @@ impl Store {
             scan_status: Mutex::new(status),
             files_revision: AtomicI64::new(util::now_secs()),
         });
+        store.migrate_webdav_connections();
         store.sync_mirror_from_db();
         let _ = store.db().execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS lyrics_fts USING fts5(track_id UNINDEXED, plain_text, tokenize='trigram');",
@@ -619,6 +801,20 @@ impl Store {
                 .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
+        let zh_artist_dict: Vec<Value> = db
+            .prepare("SELECT artist_id, kind, original, value, status, reason, source, updated_at FROM zh_name_artist_dict")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({
+                        "artistId": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
+                        "original": r.get::<_, String>(2)?, "value": r.get::<_, String>(3)?,
+                        "status": r.get::<_, String>(4)?, "reason": r.get::<_, String>(5)?,
+                        "source": r.get::<_, String>(6)?, "updatedAt": r.get::<_, i64>(7)?,
+                    }))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
         let recent_plays: Vec<Value> = db
             .prepare("SELECT track_id, played_at FROM recent_plays ORDER BY played_at DESC LIMIT 2000")
             .and_then(|mut s| {
@@ -636,6 +832,7 @@ impl Store {
                 "userTags": user_tags.len(),
                 "kv": kv.len(),
                 "zhDict": zh_dict.len(),
+                "zhArtistDict": zh_artist_dict.len(),
                 "recentPlays": recent_plays.len(),
             },
             "favorites": favorites,
@@ -643,6 +840,7 @@ impl Store {
             "userTags": user_tags,
             "kv": kv,
             "zhDict": zh_dict,
+            "zhArtistDict": zh_artist_dict,
             "recentPlays": recent_plays,
         })
     }
@@ -719,6 +917,24 @@ impl Store {
                 if res.is_ok() {
                     dict_n += 1;
                 }
+            }
+            for d in util::as_arr(data.get("zhArtistDict")) {
+                let (artist_id, kind, orig, val, status) = (
+                    util::st(d, "artistId"),
+                    util::st(d, "kind"),
+                    util::st(d, "original"),
+                    util::st(d, "value"),
+                    util::or(util::st(d, "status"), "ok"),
+                );
+                if artist_id.is_empty() || kind.is_empty() || orig.is_empty() {
+                    continue;
+                }
+                let _ = db.execute(
+                    "INSERT INTO zh_name_artist_dict (artist_id, kind, original, value, status, reason, source, job_id, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)
+                     ON CONFLICT(artist_id, kind, original) DO UPDATE SET value=excluded.value, status=excluded.status, updated_at=excluded.updated_at",
+                    params![artist_id, kind, orig, val, status, util::s(d, "reason"), util::or(util::s(d, "source"), "backup"), util::i(d, "updatedAt", now)],
+                );
             }
             for rp in util::as_arr(data.get("recentPlays")) {
                 let tid = util::i(rp, "trackId", 0);
@@ -856,7 +1072,7 @@ impl Store {
                         }
                     }
                 }
-            }
+            };
         }
         out
     }
@@ -965,7 +1181,7 @@ impl Store {
                         }
                     }
                 }
-            }
+            };
         });
     }
 
@@ -1268,6 +1484,358 @@ impl Store {
 
     // ------------------------------------------------------------------ sources
 
+    // ------------------------------------------------------------------ WebDAV connections pool
+
+    fn resolve_source_config_with_db(db: &Connection, kind: &str, cfg: &Value) -> Value {
+        if kind != "webdav" {
+            return cfg.clone();
+        }
+        let cid = util::st(cfg, "connectionId");
+        if cid.is_empty() {
+            return cfg.clone();
+        }
+        let row = db
+            .query_row(
+                "SELECT name, url, username, password, direct302, rate_limited FROM webdav_connections WHERE id = ?",
+                [&cid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get::<_, i64>(5)? != 0,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((cname, url, username, password, direct302, _rate_limited)) = row else {
+            return cfg.clone();
+        };
+        let mut out = cfg.as_object().cloned().unwrap_or_default();
+        out.insert("connectionId".into(), json!(cid));
+        out.insert("connectionName".into(), json!(cname));
+        out.insert("url".into(), json!(url));
+        out.insert("username".into(), json!(username));
+        out.insert("password".into(), json!(password));
+        out.insert("direct302".into(), json!(direct302));
+        Value::Object(out)
+    }
+
+    fn migrate_webdav_connections(&self) {
+        let db = self.db();
+        let rows: Vec<(String, String, i64, String)> = match db.prepare("SELECT id, name, rate_limited, config_json FROM sources WHERE kind = 'webdav' ORDER BY rowid ASC") {
+            Ok(mut st) => st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default(),
+            Err(_) => return,
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let now = util::now_secs();
+        for (sid, sname, rate_limited, cfg_str) in rows {
+            let cfg = util::parse_json_or(&cfg_str, json!({}));
+            if !util::st(&cfg, "connectionId").is_empty() {
+                continue;
+            }
+            let raw_url = util::st(&cfg, "url");
+            if raw_url.is_empty() {
+                continue;
+            }
+            let norm_url = raw_url.trim_end_matches('/').to_string();
+            let user = util::st(&cfg, "username");
+            let pass = util::s(&cfg, "password");
+            let direct302 = cfg.get("direct302").map(util::truthy).unwrap_or(true) as i64;
+            let existing_id: Option<String> = db
+                .query_row(
+                    "SELECT id FROM webdav_connections WHERE lower(rtrim(url, '/')) = lower(?) AND username = ? LIMIT 1",
+                    params![&norm_url, &user],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let cid = match existing_id {
+                Some(id) => id,
+                None => {
+                    let cid = format!("dav_{}", &util::sha256_hex(&format!("{}|{}", norm_url.to_lowercase(), user))[..10]);
+                    let host_label = url::Url::parse(&norm_url)
+                        .ok()
+                        .and_then(|u| {
+                            u.host_str().map(|h| match u.port() {
+                                Some(p) => format!("{h}:{p}"),
+                                None => h.to_string(),
+                            })
+                        })
+                        .unwrap_or_else(|| sname.clone());
+                    let cname = format!("WebDAV · {host_label}");
+                    let _ = db.execute(
+                        "INSERT OR IGNORE INTO webdav_connections (id, name, url, username, password, direct302, rate_limited, notes, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)",
+                        params![&cid, &cname, &norm_url, &user, &pass, direct302, rate_limited, now, now],
+                    );
+                    cid
+                }
+            };
+            let subpath = util::st(&cfg, "subpath");
+            let new_cfg = json!({"connectionId": cid, "subpath": subpath});
+            let _ = db.execute(
+                "UPDATE sources SET config_json = ? WHERE id = ?",
+                params![serde_json::to_string(&new_cfg).unwrap_or_default(), &sid],
+            );
+        }
+    }
+
+    pub fn list_webdav_connections(&self, redact: bool) -> Vec<Value> {
+        let db = self.read_db();
+        let all_sources: Vec<(String, String, String, bool, Value)> = match db.prepare("SELECT id, name, library_type, enabled, config_json FROM sources WHERE kind = 'webdav' ORDER BY rowid ASC") {
+            Ok(mut st) => st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)? != 0,
+                        util::parse_json_or(&r.get::<_, String>(4)?, json!({})),
+                    ))
+                })
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default(),
+            Err(_) => vec![],
+        };
+        let mut st = match db.prepare("SELECT * FROM webdav_connections ORDER BY rowid ASC") {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        st.query_map([], |r| {
+            let cid = r.get::<_, String>("id")?;
+            let pw = r.get::<_, String>("password")?;
+            let refs: Vec<Value> = all_sources
+                .iter()
+                .filter(|(_, _, _, _, cfg)| util::st(cfg, "connectionId") == cid)
+                .map(|(sid, sname, ltype, en, cfg)| {
+                    json!({
+                        "id": sid,
+                        "name": sname,
+                        "subpath": util::st(cfg, "subpath"),
+                        "libraryType": ltype,
+                        "enabled": en,
+                    })
+                })
+                .collect();
+            let mut obj = json!({
+                "id": cid,
+                "name": r.get::<_, String>("name")?,
+                "url": r.get::<_, String>("url")?,
+                "username": r.get::<_, String>("username")?,
+                "hasPassword": !pw.is_empty(),
+                "direct302": r.get::<_, i64>("direct302")? != 0,
+                "rateLimited": r.get::<_, i64>("rate_limited")? != 0,
+                "notes": r.get::<_, String>("notes")?,
+                "createdAt": r.get::<_, i64>("created_at")?,
+                "updatedAt": r.get::<_, i64>("updated_at")?,
+                "refCount": refs.len(),
+                "refSources": refs,
+            });
+            if !redact {
+                obj["password"] = json!(pw);
+            }
+            Ok(obj)
+        })
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    fn resolve_webdav_conn_payload(&self, payload: &Value) -> ApiResult<Value> {
+        let cid = util::st(payload, "id");
+        let mut url = util::st(payload, "url");
+        let mut username = util::st(payload, "username");
+        let mut password = util::s(payload, "password");
+        let mut direct302 = payload.get("direct302").map(util::truthy).unwrap_or(true);
+        if !cid.is_empty() {
+            let db = self.read_db();
+            if let Ok(Some((old_url, old_user, old_pw, old_d302))) = db
+                .query_row(
+                    "SELECT url, username, password, direct302 FROM webdav_connections WHERE id = ?",
+                    [&cid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)? != 0)),
+                )
+                .optional()
+            {
+                if url.is_empty() {
+                    url = old_url;
+                }
+                if payload.get("username").is_none() {
+                    username = old_user;
+                }
+                if password.is_empty() && util::b_or(payload, "keepPassword", true) {
+                    password = old_pw;
+                }
+                if payload.get("direct302").is_none() {
+                    direct302 = old_d302;
+                }
+            }
+        }
+        if url.is_empty() {
+            return util::fail(400, "WebDAV 服务地址 (URL) 不能为空");
+        }
+        Ok(json!({
+            "url": url.trim_end_matches('/'),
+            "username": username,
+            "password": password,
+            "direct302": direct302,
+            "subpath": util::st(payload, "path"),
+        }))
+    }
+
+    pub fn test_webdav_connection(&self, payload: &Value) -> ApiResult<Value> {
+        let cfg = self.resolve_webdav_conn_payload(payload)?;
+        let drv = build_driver("webdav", &cfg).map_err(|e| ApiError::bad(e.to_string()))?;
+        drv.test_connection().map_err(|e| ApiError::bad(e.to_string()))?;
+        let entries = drv.list_dir("").map_err(|e| ApiError::bad(e.to_string()))?;
+        Ok(json!({
+            "ok": true,
+            "directories": entries.iter().filter(|e| e.is_dir).count(),
+            "audioFiles": entries.iter().filter(|e| !e.is_dir && probe::is_audio_filename(&e.name)).count(),
+        }))
+    }
+
+    pub fn browse_webdav_connection(&self, payload: &Value) -> ApiResult<Value> {
+        let mut base_payload = payload.clone();
+        if let Some(o) = base_payload.as_object_mut() {
+            o.insert("path".into(), json!(""));
+        }
+        let cfg = self.resolve_webdav_conn_payload(&base_payload)?;
+        let drv = build_driver("webdav", &cfg).map_err(|e| ApiError::bad(e.to_string()))?;
+        let raw_path = util::st(payload, "path");
+        let clean = raw_path.trim().replace('\\', "/");
+        let clean = clean.trim_matches('/').to_string();
+        let rel = if clean.is_empty() {
+            String::new()
+        } else {
+            normalize_rel_path(&clean).map_err(|e| ApiError::bad(e.to_string()))?
+        };
+        let entries = drv.list_dir(&rel).map_err(|e| ApiError::bad(e.to_string()))?;
+        let mut dirs: Vec<Value> = entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| json!({"name": e.name, "path": format!("/{}", e.rel_path.trim_start_matches('/')), "mtime": e.mtime}))
+            .collect();
+        dirs.sort_by(|a, b| util::s(a, "name").to_lowercase().cmp(&util::s(b, "name").to_lowercase()));
+        let audio_count = entries.iter().filter(|e| !e.is_dir && probe::is_audio_filename(&e.name)).count();
+        let parent = if rel.is_empty() {
+            Value::Null
+        } else {
+            match rel.rsplit_once('/') {
+                Some((p, _)) => json!(format!("/{p}")),
+                None => json!("/"),
+            }
+        };
+        Ok(json!({
+            "ok": true,
+            "path": if rel.is_empty() { "/".to_string() } else { format!("/{rel}") },
+            "parent": parent,
+            "dirs": dirs,
+            "audioCount": audio_count,
+        }))
+    }
+
+    pub fn save_webdav_connection(&self, payload: &Value) -> ApiResult<Value> {
+        let mut cid = util::st(payload, "id");
+        if cid.is_empty() {
+            cid = format!("dav_{}", &util::token_hex(5));
+        }
+        let cfg = self.resolve_webdav_conn_payload(payload)?;
+        build_driver("webdav", &cfg).map_err(|e| ApiError::bad(e.to_string()))?;
+        let url = util::st(&cfg, "url");
+        let username = util::st(&cfg, "username");
+        let password = util::s(&cfg, "password");
+        let direct302 = cfg.get("direct302").map(util::truthy).unwrap_or(true) as i64;
+        let rate_limited = payload.get("rateLimited").map(util::truthy).unwrap_or(true) as i64;
+        let notes = util::clip(&util::st(payload, "notes"), 200);
+        let mut name = util::clip(&util::st(payload, "name"), 80);
+        if name.is_empty() {
+            name = url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| format!("WebDAV · {h}")))
+                .unwrap_or_else(|| "WebDAV 连接".into());
+        }
+        let now = util::now_secs();
+        let affected_sources: Vec<String> = {
+            let db = self.db();
+            db.execute(
+                "INSERT INTO webdav_connections (id, name, url, username, password, direct302, rate_limited, notes, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, url=excluded.url, username=excluded.username,
+                 password=excluded.password, direct302=excluded.direct302, rate_limited=excluded.rate_limited,
+                 notes=excluded.notes, updated_at=excluded.updated_at",
+                params![&cid, &name, &url, &username, &password, direct302, rate_limited, &notes, now, now],
+            )?;
+            db.prepare("SELECT id, config_json FROM sources WHERE kind = 'webdav'")
+                .ok()
+                .map(|mut st| {
+                    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map(|it| {
+                            it.flatten()
+                                .filter(|(_, cj)| util::st(&util::parse_json_or(cj, json!({})), "connectionId") == cid)
+                                .map(|(sid, _)| sid)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        };
+        for sid in affected_sources {
+            self.drop_driver(&sid);
+        }
+        Ok(json!({
+            "ok": true,
+            "id": cid,
+            "webdavConnections": self.list_webdav_connections(true),
+            "sources": self.list_sources(true),
+        }))
+    }
+
+    pub fn delete_webdav_connection(&self, id: &str) -> ApiResult<Value> {
+        let cid = id.trim();
+        if cid.is_empty() {
+            return util::fail(400, "缺少 WebDAV 连接 ID");
+        }
+        let refs: Vec<String> = {
+            let db = self.read_db();
+            db.prepare("SELECT name, config_json FROM sources WHERE kind = 'webdav'")
+                .ok()
+                .map(|mut st| {
+                    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map(|it| {
+                            it.flatten()
+                                .filter(|(_, cj)| util::st(&util::parse_json_or(cj, json!({})), "connectionId") == cid)
+                                .map(|(sname, _)| sname)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        };
+        if !refs.is_empty() {
+            return util::fail(
+                400,
+                format!("仍有 {} 个音乐目录正在引用此连接（{}），请先解除引用或删除对应目录", refs.len(), refs.join("、")),
+            );
+        }
+        self.db().execute("DELETE FROM webdav_connections WHERE id = ?", [cid])?;
+        Ok(json!({
+            "ok": true,
+            "webdavConnections": self.list_webdav_connections(true),
+            "sources": self.list_sources(true),
+        }))
+    }
+
     pub fn list_sources(&self, redact: bool) -> Vec<Value> {
         let db = self.read_db();
         let mut st = match db.prepare("SELECT * FROM sources ORDER BY rowid ASC") {
@@ -1275,7 +1843,9 @@ impl Store {
             Err(_) => return vec![],
         };
         st.query_map([], |r| {
-            let mut cfg: Value = util::parse_json_or(&r.get::<_, String>("config_json")?, json!({}));
+            let kind = r.get::<_, String>("kind")?;
+            let raw_cfg: Value = util::parse_json_or(&r.get::<_, String>("config_json")?, json!({}));
+            let mut cfg = Self::resolve_source_config_with_db(&db, &kind, &raw_cfg);
             if redact {
                 if let Some(o) = cfg.as_object_mut() {
                     if let Some(pw) = o.remove("password") {
@@ -1288,7 +1858,7 @@ impl Store {
             Ok(json!({
                 "id": sid,
                 "name": r.get::<_, String>("name")?,
-                "kind": r.get::<_, String>("kind")?,
+                "kind": kind,
                 "libraryType": r.get::<_, String>("library_type")?,
                 "rateLimited": r.get::<_, i64>("rate_limited")? != 0,
                 "enabled": r.get::<_, i64>("enabled")? != 0,
@@ -1304,7 +1874,10 @@ impl Store {
     }
 
     pub fn get_source_raw(&self, id: &str) -> Option<SourceRaw> {
-        self.read_db().query_row("SELECT * FROM sources WHERE id = ?", [id], source_from_row).optional().ok().flatten()
+        let db = self.read_db();
+        let mut src = db.query_row("SELECT * FROM sources WHERE id = ?", [id], source_from_row).optional().ok().flatten()?;
+        src.config = Self::resolve_source_config_with_db(&db, &src.kind, &src.config);
+        Some(src)
     }
 
     pub fn get_driver(&self, source_id: &str) -> ApiResult<Arc<dyn Driver>> {
@@ -1325,7 +1898,15 @@ impl Store {
 
     pub fn test_source_config(&self, kind: &str, config: &Value, existing_id: &str) -> ApiResult<Value> {
         let mut cfg = if config.is_object() { config.clone() } else { json!({}) };
-        if !existing_id.is_empty() && !util::b(&cfg, "password") {
+        if kind == "webdav" && !util::st(&cfg, "connectionId").is_empty() {
+            let cid = util::st(&cfg, "connectionId");
+            let db = self.read_db();
+            let exists: bool = db.query_row("SELECT 1 FROM webdav_connections WHERE id = ?", [&cid], |_| Ok(true)).optional()?.unwrap_or(false);
+            if !exists {
+                return util::fail(400, format!("引用的 WebDAV 连接不存在: {cid}"));
+            }
+            cfg = Self::resolve_source_config_with_db(&db, kind, &cfg);
+        } else if !existing_id.is_empty() && !util::b(&cfg, "password") {
             if let Some(old) = self.get_source_raw(existing_id) {
                 if util::b(&old.config, "password") {
                     cfg["password"] = old.config["password"].clone();
@@ -1362,32 +1943,46 @@ impl Store {
             _ => json!({}),
         };
         let old = self.get_source_raw(&sid);
-        if let Some(o) = &old {
-            if !util::b(&cfg, "password") && util::b(&o.config, "password") && util::b_or(payload, "keepPassword", true) {
-                cfg["password"] = o.config["password"].clone();
+        let effective_cfg = if kind == "webdav" && !util::st(&cfg, "connectionId").is_empty() {
+            let cid = util::st(&cfg, "connectionId");
+            let db = self.read_db();
+            let exists: bool = db.query_row("SELECT 1 FROM webdav_connections WHERE id = ?", [&cid], |_| Ok(true)).optional()?.unwrap_or(false);
+            if !exists {
+                return util::fail(400, format!("引用的 WebDAV 连接不存在: {cid}"));
             }
-        }
+            let subpath = util::st(&cfg, "subpath");
+            cfg = json!({"connectionId": cid, "subpath": subpath});
+            Self::resolve_source_config_with_db(&db, &kind, &cfg)
+        } else {
+            if let Some(o) = &old {
+                if !util::b(&cfg, "password") && util::b(&o.config, "password") && util::b_or(payload, "keepPassword", true) {
+                    cfg["password"] = o.config["password"].clone();
+                }
+            }
+            cfg.clone()
+        };
         let enabled = if payload.get("enabled").is_some() {
             util::b(payload, "enabled") as i64
         } else {
             old.as_ref().map(|o| o.enabled).unwrap_or(true) as i64
         };
-        build_driver(&kind, &cfg).map_err(|e| ApiError::bad(e.to_string()))?;
+        build_driver(&kind, &effective_cfg).map_err(|e| ApiError::bad(e.to_string()))?;
         if name.is_empty() {
             name = match kind.as_str() {
                 "webdav" => {
-                    let s = util::s(&cfg, "subpath");
-                    let u = util::s(&cfg, "url");
-                    if !s.is_empty() { s } else if !u.is_empty() { u } else { "WebDAV 音源".into() }
+                    let s = util::s(&effective_cfg, "subpath");
+                    let cn = util::s(&effective_cfg, "connectionName");
+                    let u = util::s(&effective_cfg, "url");
+                    if !s.is_empty() { s } else if !cn.is_empty() { cn } else if !u.is_empty() { u } else { "WebDAV 音源".into() }
                 }
-                "smb" => format!("SMB · {}/{}", util::py_str(cfg.get("host").unwrap_or(&Value::Null)), util::py_str(cfg.get("share").unwrap_or(&Value::Null))),
+                "smb" => format!("SMB · {}/{}", util::py_str(effective_cfg.get("host").unwrap_or(&Value::Null)), util::py_str(effective_cfg.get("share").unwrap_or(&Value::Null))),
                 _ => {
-                    let p = util::s(&cfg, "path");
+                    let p = util::s(&effective_cfg, "path");
                     let p = if p.is_empty() { "/".to_string() } else { p };
                     let n = Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     if n.is_empty() { "本地音源".into() } else { n }
                 }
-            };
+            }
         }
         self.drop_driver(&sid);
         {
@@ -1419,7 +2014,7 @@ impl Store {
         if old.is_some() {
             self.sync_mirror_from_db();
         }
-        Ok(json!({"ok": true, "id": sid, "sources": self.list_sources(true)}))
+        Ok(json!({"ok": true, "id": sid, "sources": self.list_sources(true), "webdavConnections": self.list_webdav_connections(true)}))
     }
 
     pub fn set_source_enabled(&self, source_id: &str, enabled: bool) -> ApiResult<Value> {
@@ -1443,7 +2038,7 @@ impl Store {
             db.execute("DELETE FROM sources WHERE id = ?", [source_id])?;
         }
         self.sync_mirror_from_db();
-        Ok(json!({"ok": true, "sources": self.list_sources(true)}))
+        Ok(json!({"ok": true, "sources": self.list_sources(true), "webdavConnections": self.list_webdav_connections(true)}))
     }
 
     // ------------------------------------------------------------------ scanning
@@ -1462,7 +2057,7 @@ impl Store {
     /// `full`: walk every directory. Otherwise leaf directories whose modification time is
     /// unchanged since the last scan keep their previous rows without being listed.
     pub fn start_scan(self: &Arc<Self>, source_id: &str, full: bool) -> Value {
-        if self.scan_status.lock().get("active") == Some(&json!(true)) {
+        if self.scan_active.swap(true,Ordering::SeqCst) {
             return json!({"ok": true, "alreadyRunning": true, "scan": self.scan_snapshot()});
         }
         self.status_update(&[
@@ -1491,7 +2086,10 @@ impl Store {
     }
 
     pub fn scan_all_sync(&self) -> ApiResult<Value> {
-        self.scan_all_with(true)
+        let res = self.scan_all_with(true);
+        self.status_update(&[("active", json!(false)), ("updatedAt", json!(util::now_secs()))]);
+        self.scan_active.store(false, Ordering::SeqCst);
+        res
     }
 
     fn scan_all_with(&self, full: bool) -> ApiResult<Value> {
@@ -1506,11 +2104,35 @@ impl Store {
         Ok(json!({"ok": true, "total": total}))
     }
 
+    pub fn is_scanning(&self) -> bool {
+        self.scan_active.load(Ordering::SeqCst)
+    }
+
     pub fn scan_source_sync(&self, source_id: &str) -> ApiResult<Value> {
-        self.scan_source_with(source_id, true)
+        let res = self.scan_source_with(source_id, true);
+        self.status_update(&[("active", json!(false)), ("updatedAt", json!(util::now_secs()))]);
+        self.scan_active.store(false, Ordering::SeqCst);
+        res
     }
 
     pub fn scan_source_with(&self, source_id: &str, full: bool) -> ApiResult<Value> {
+        self.scan_source_inner(source_id,full,None,None)
+    }
+
+    pub fn finish_scan(&self) {
+        self.status_update(&[("active", json!(false)), ("updatedAt", json!(util::now_secs()))]);
+        self.scan_active.store(false,Ordering::SeqCst);
+    }
+
+    pub fn scheduled_scan(&self, sid:&str) -> ApiResult<Value> {
+        let _guard=self.scan_lock.lock();
+        if self.scan_active.swap(true,Ordering::SeqCst) {return util::fail(409,"已有扫描任务")}
+        let result=self.scan_source_with(sid,false);
+        self.finish_scan();
+        result
+    }
+
+    fn scan_source_inner(&self, source_id: &str, full: bool, watched:Option<&watch::Listings>, old_covers:Option<&HashMap<String,String>>) -> ApiResult<Value> {
         let src = self.get_source_raw(source_id).ok_or_else(|| ApiError::bad(format!("音源不存在: {source_id}")))?;
         let is_classical = src.library_type == "classical";
         let drv = self.get_driver(source_id)?;
@@ -1522,7 +2144,7 @@ impl Store {
         let last_scan: i64 = self.read_db().query_row("SELECT last_scan_at FROM sources WHERE id = ?", [source_id], |r| r.get(0)).unwrap_or(0);
         let incremental = !full && last_scan > 0 && util::now_secs() - last_full < FULL_SCAN_EVERY_SECS;
         // Leaf directories (no subdirectories) seen by the last scan, with their mtimes.
-        let known_leaves: HashMap<String, String> = if incremental {
+        let known_leaves: HashMap<String, String> = if incremental && watched.is_none() {
             let db = self.read_db();
             let mut st = db.prepare("SELECT rel_path, mtime FROM source_dirs WHERE source_id = ?")?;
             let rows = st.query_map([source_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -1540,18 +2162,56 @@ impl Store {
             ("message", json!(format!("正在遍历「{}」目录树…", src.name))),
             ("updatedAt", json!(util::now_secs())),
         ]);
+        let mut affected=HashMap::new();
+        let mut sidecars=HashMap::<i64,(String,String,String,String)>::new();
+        let mut cover_ids=HashSet::new();
+        let cover_dirs:HashSet<_>=watched.into_iter().flat_map(|dirs|dirs.iter())
+            .filter(|(dir,entries)|old_covers.and_then(|m|m.get(*dir)).is_some_and(|prev|*prev!=watch::covers(entries)))
+            .map(|(dir,_)|dir.as_str()).collect();
+        let mut last_ord=0i64;
+        let mut indexed=0usize;
         let existing: HashMap<i64, (String, i64, i64, String)> = {
             let db = self.read_db();
-            let mut st = db.prepare("SELECT id, fingerprint, tags_enriched, favorite, meta_json FROM source_tracks WHERE source_id = ?")?;
-            let rows = st.query_map([source_id], |r| Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?;
-            rows.flatten().collect()
+            let mut st = db.prepare("SELECT id, fingerprint, tags_enriched, favorite, meta_json,rel_path,ord,cover_rel_path,lrc_rel_path,guide_rel_path,notes_rel_path FROM source_tracks WHERE source_id = ?")?;
+            let mut out=HashMap::new();
+            let mut rows=st.query([source_id])?;
+            while let Some(r)=rows.next()? {
+                let id:i64=r.get(0)?;
+                indexed+=1;
+                if let Some(batch)=watched {
+                    let ord:i64=r.get(6)?;
+                    last_ord=last_ord.max(ord);
+                    let rel:String=r.get(5)?;
+                    if !batch.contains_key(dirname(&rel)){continue}
+                    if cover_dirs.contains(dirname(&rel)){cover_ids.insert(id);}
+                    sidecars.insert(id,(r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?));
+                    affected.insert(id,ord);
+                }
+                out.insert(id,(r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?));
+            }
+            out
         };
 
-        // Stage 1: parallel BFS directory walk (listings only — zero file downloads).
-        type Item = (DirEntry, String, String, String, String);
-        let mut audio_items: Vec<Item> = Vec::new();
+        // Stage 1: parallel BFS directory walk (listings only — plus tiny .cue reads when present).
+        struct ScannedAudio {
+            ae: DirEntry,
+            cover: String,
+            lrc: String,
+            guide: String,
+            notes: String,
+            override_tid: Option<i64>,
+            override_fp: Option<String>,
+            cue_meta: Option<Map<String, Value>>,
+        }
+        let mut audio_items: Vec<ScannedAudio> = Vec::new();
+        let mut subdir_covers: HashMap<String, String> = HashMap::new();
         let mut visited: HashSet<String> = HashSet::new();
         let mut pending: std::collections::VecDeque<(String, String)> = std::collections::VecDeque::from([(String::new(), String::new())]);
+        if let Some(batch)=watched {
+            let mut paths:Vec<_>=batch.keys().cloned().collect();
+            paths.sort();
+            pending=paths.into_iter().map(|p|(p,String::new())).collect();
+        }
         let mut leaves_seen: Vec<(String, String)> = Vec::new();
         let mut skipped: Vec<(String, String)> = Vec::new();
         // Cloud providers can reject bursts even when only directory listings
@@ -1579,6 +2239,9 @@ impl Store {
                         .map(|chunk| {
                             let drv = drv.clone();
                             s.spawn(move || chunk.into_iter().map(|d| {
+                                if let Some(batch)=watched {
+                                    return (d.clone(),Ok(batch[&d.0].clone()));
+                                }
                                 if rate_limited {
                                     std::thread::sleep(std::time::Duration::from_millis(500));
                                 }
@@ -1603,10 +2266,18 @@ impl Store {
                     let mut files_by_lower: HashMap<String, String> = HashMap::new();
                     let mut images: Vec<String> = Vec::new();
                     let mut audio_in_dir: Vec<DirEntry> = Vec::new();
+                    let mut cue_in_dir: Vec<DirEntry> = Vec::new();
                     let mut has_subdirs = false;
+                    let mut cover_subdirs_in_dir: Vec<String> = Vec::new();
                     for e in entries {
                         if e.is_dir {
                             has_subdirs = true;
+                            if watched.is_some() {
+                                if COVER_SUBDIRS.contains(&e.name.to_lowercase().as_str()) {
+                                    cover_subdirs_in_dir.push(e.rel_path.clone());
+                                }
+                                continue;
+                            }
                             if !e.mtime.is_empty() && known_leaves.get(&e.rel_path) == Some(&e.mtime) {
                                 skipped.push((e.rel_path.clone(), e.mtime.clone()));
                             } else {
@@ -1615,12 +2286,47 @@ impl Store {
                         } else {
                             let low = e.name.to_lowercase();
                             files_by_lower.insert(low.clone(), e.rel_path.clone());
-                            if IMAGE_EXTS.contains(&probe::ext_of(&low).as_str()) {
+                            let ext = probe::ext_of(&low);
+                            if IMAGE_EXTS.contains(&ext.as_str()) {
                                 images.push(e.rel_path.clone());
                             }
-                            if probe::is_audio_filename(&e.name) {
+                            if ext == ".cue" {
+                                cue_in_dir.push(e);
+                            } else if probe::is_audio_filename(&e.name) {
                                 audio_in_dir.push(e);
                             }
+                        }
+                    }
+                    let mut cover = COVER_NAMES.iter().find_map(|c| files_by_lower.get(*c).cloned()).or_else(|| images.first().cloned()).unwrap_or_default();
+                    if cover.is_empty() && watched.is_some() && !cover_subdirs_in_dir.is_empty() {
+                        for sub in &cover_subdirs_in_dir {
+                            if let Ok(sub_entries) = drv.list_dir(sub) {
+                                let mut sub_by_low: HashMap<String, String> = HashMap::new();
+                                let mut sub_imgs: Vec<String> = Vec::new();
+                                for se in sub_entries {
+                                    if !se.is_dir {
+                                        let low = se.name.to_lowercase();
+                                        if IMAGE_EXTS.contains(&probe::ext_of(&low).as_str()) {
+                                            sub_imgs.push(se.rel_path.clone());
+                                            sub_by_low.insert(low, se.rel_path);
+                                        }
+                                    }
+                                }
+                                if let Some(found) = COVER_NAMES
+                                    .iter()
+                                    .find_map(|c| sub_by_low.get(*c).cloned())
+                                    .or_else(|| sub_imgs.first().cloned())
+                                {
+                                    cover = found;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !cover.is_empty() && !dir.is_empty() {
+                        let base_low = basename(&dir).to_lowercase();
+                        if COVER_SUBDIRS.contains(&base_low.as_str()) {
+                            subdir_covers.entry(dirname(&dir).to_string()).or_insert_with(|| cover.clone());
                         }
                     }
                     if !has_subdirs && !dir.is_empty() && !dir_mtime.is_empty() {
@@ -1629,13 +2335,77 @@ impl Store {
                     if audio_in_dir.is_empty() {
                         continue;
                     }
-                    let cover = COVER_NAMES.iter().find_map(|c| files_by_lower.get(*c).cloned()).or_else(|| images.first().cloned()).unwrap_or_default();
                     let notes = files_by_lower.get("album.notes.txt").cloned().unwrap_or_default();
+                    let mut consumed_audio: HashSet<String> = HashSet::new();
+                    if !cue_in_dir.is_empty() {
+                        cue_in_dir.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                        for ce in &cue_in_dir {
+                            let bytes = match drv.read_bytes(&ce.rel_path, 256 * 1024) {
+                                Ok(bytes)=>bytes,
+                                Err(err) if watched.is_some()=>return Err(err),
+                                Err(_)=>continue,
+                            };
+                            let sheet = cue::parse_cue_bytes(&bytes);
+                            if sheet.tracks.is_empty() {
+                                continue;
+                            }
+                            let mut distinct_files: HashSet<String> = HashSet::new();
+                            for t in &sheet.tracks {
+                                distinct_files.insert(t.file_name.to_lowercase());
+                            }
+                            let single_file = distinct_files.len() == 1;
+                            let cue_stem = probe::stem_of(&ce.name);
+                            let ce_tag = if ce.etag.is_empty() { &ce.mtime } else { &ce.etag };
+                            for tr in &sheet.tracks {
+                                let Some(ae) = cue::resolve_cue_file(&tr.file_name, &cue_stem, single_file, &audio_in_dir) else {
+                                    continue;
+                                };
+                                consumed_audio.insert(ae.rel_path.clone());
+                                let title_low = tr.title.to_lowercase();
+                                let lrc = [
+                                    format!("{title_low}.lrc"),
+                                    format!("{:02} {title_low}.lrc", tr.number),
+                                    format!("{:02}. {title_low}.lrc", tr.number),
+                                    format!("{:02}-{title_low}.lrc", tr.number),
+                                ]
+                                .into_iter()
+                                .find_map(|k| files_by_lower.get(&k).cloned())
+                                .unwrap_or_default();
+                                let guide = files_by_lower.get(&format!("{title_low}.guide.lrc")).cloned().unwrap_or_default();
+                                let tid = stable_track_id(&format!("{source_id}:{}#cue:{:02}", ae.rel_path, tr.number));
+                                let ae_tag = if ae.etag.is_empty() { &ae.mtime } else { &ae.etag };
+                                let fp = format!("{}:{ae_tag}|cue:{}:{ce_tag}:{:02}", ae.size, ce.size, tr.number);
+                                let cmeta = cue::build_cue_track_meta(&sheet, tr, &ce.rel_path, ae, is_classical, !lrc.is_empty());
+                                audio_items.push(ScannedAudio {
+                                    ae: ae.clone(),
+                                    cover: cover.clone(),
+                                    lrc,
+                                    guide,
+                                    notes: notes.clone(),
+                                    override_tid: Some(tid),
+                                    override_fp: Some(fp),
+                                    cue_meta: Some(cmeta),
+                                });
+                            }
+                        }
+                    }
                     for ae in audio_in_dir {
+                        if consumed_audio.contains(&ae.rel_path) {
+                            continue;
+                        }
                         let stem = probe::stem_of(&ae.name).to_lowercase();
                         let lrc = files_by_lower.get(&format!("{stem}.lrc")).cloned().unwrap_or_default();
                         let guide = files_by_lower.get(&format!("{stem}.guide.lrc")).cloned().unwrap_or_default();
-                        audio_items.push((ae, cover.clone(), lrc, guide, notes.clone()));
+                        audio_items.push(ScannedAudio {
+                            ae,
+                            cover: cover.clone(),
+                            lrc,
+                            guide,
+                            notes: notes.clone(),
+                            override_tid: None,
+                            override_fp: None,
+                            cue_meta: None,
+                        });
                     }
                     self.status_update(&[
                         ("discovered", json!(audio_items.len())),
@@ -1652,25 +2422,55 @@ impl Store {
             self.status_update(&[("message", json!(format!("扫描失败：{msg}")))]);
             return util::fail(502, msg);
         }
-        // Unchanged leaf directories keep their previous rows: their fingerprint is rebuilt
-        // from the stored one, so stage 2 reuses the stored metadata as for an unchanged file.
+        // Attach covers discovered inside Artwork/ / Scans/ / Covers/ child folders.
+        if !subdir_covers.is_empty() {
+            for item in &mut audio_items {
+                if item.cover.is_empty() {
+                    let parent = dirname(&item.ae.rel_path);
+                    if let Some(c) = subdir_covers.get(parent) {
+                        item.cover = c.clone();
+                    }
+                }
+            }
+        }
+        // Unchanged leaf directories keep their previous rows: their id & fingerprint are preserved,
+        // so stage 2 reuses the stored metadata as for an unchanged file (including CUE virtual tracks).
         if !skipped.is_empty() {
             let skip_set: HashSet<&str> = skipped.iter().map(|(d, _)| d.as_str()).collect();
             let db = self.read_db();
             let mut st = db.prepare(
-                "SELECT rel_path, file_name, file_size, fingerprint, cover_rel_path, lrc_rel_path, guide_rel_path, notes_rel_path
+                "SELECT id, rel_path, file_name, file_size, fingerprint, cover_rel_path, lrc_rel_path, guide_rel_path, notes_rel_path
                  FROM source_tracks WHERE source_id = ? ORDER BY ord",
             )?;
             let rows = st.query_map([source_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, String>(7)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
             })?;
-            for (rel, name, size, fp, cover, lrc, guide, notes) in rows.flatten() {
+            for (id, rel, name, size, fp, cover, lrc, guide, notes) in rows.flatten() {
                 let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
                 if !skip_set.contains(parent) {
                     continue;
                 }
                 let etag = fp.split_once(':').map(|(_, t)| t.to_string()).unwrap_or_default();
-                audio_items.push((DirEntry { name, rel_path: rel, is_dir: false, size, etag, mtime: String::new() }, cover, lrc, guide, notes));
+                audio_items.push(ScannedAudio {
+                    ae: DirEntry { name, rel_path: rel, is_dir: false, size, etag, mtime: String::new() },
+                    cover,
+                    lrc,
+                    guide,
+                    notes,
+                    override_tid: Some(id),
+                    override_fp: Some(fp),
+                    cue_meta: None,
+                });
             }
         }
         let total = audio_items.len();
@@ -1694,9 +2494,10 @@ impl Store {
         }
         let mut rows: Vec<NewRow> = Vec::with_capacity(total);
         let mut to_probe: Vec<usize> = Vec::new();
-        for (ord, (ae, cover, lrc, guide, notes)) in audio_items.into_iter().enumerate() {
-            let tid = stable_track_id(&format!("{source_id}:{}", ae.rel_path));
-            let fp = format!("{}:{}", ae.size, if ae.etag.is_empty() { &ae.mtime } else { &ae.etag });
+        for (ord, item) in audio_items.into_iter().enumerate() {
+            let ScannedAudio { ae, cover, lrc, guide, notes, override_tid, override_fp, cue_meta } = item;
+            let tid = override_tid.unwrap_or_else(|| stable_track_id(&format!("{source_id}:{}", ae.rel_path)));
+            let fp = override_fp.unwrap_or_else(|| format!("{}:{}", ae.size, if ae.etag.is_empty() { &ae.mtime } else { &ae.etag }));
             let old = existing.get(&tid);
             let fav = old.map(|o| o.2).unwrap_or(0);
             let mut row = NewRow {
@@ -1714,12 +2515,25 @@ impl Store {
                 ord: ord as i64,
                 meta: Map::new(),
             };
-            if let Some(o) = old.filter(|o| o.0 == fp && o.1 == 1) {
+            if watched.is_some(){
+                row.ord = affected.get(&tid).copied().unwrap_or_else(||{last_ord+=1;last_ord});
+            }
+            if let Some(o) = old.filter(|o| o.0 == fp && (o.1 == 1 || watched.is_some())) {
+                row.enriched=o.1;
                 let mut meta = parse_meta(&o.3);
                 meta.insert("classical".into(), json!(is_classical as i64));
                 let lyr = if !lrc.is_empty() { json!("synced") } else { meta.get("lyrics").cloned().unwrap_or(json!("none")) };
                 meta.insert("lyrics".into(), lyr);
                 row.meta = meta;
+                rows.push(row);
+                continue;
+            }
+            if let Some(cmeta) = cue_meta {
+                row.enriched = 0;
+                row.meta = cmeta;
+                if !src.rate_limited {
+                    to_probe.push(rows.len());
+                }
                 rows.push(row);
                 continue;
             }
@@ -1742,11 +2556,21 @@ impl Store {
             rows.push(row);
         }
         if !to_probe.is_empty() {
-            let n = to_probe.len();
+            // Deduplicate probes by rel_path so multi-track CUE images are only probed once.
+            let mut rel_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut unique_jobs: Vec<(String, String, i64)> = Vec::new();
+            for idx in to_probe {
+                let rel = rows[idx].rel.clone();
+                let entry = rel_to_indices.entry(rel.clone()).or_default();
+                if entry.is_empty() {
+                    unique_jobs.push((rel, rows[idx].name.clone(), rows[idx].size));
+                }
+                entry.push(idx);
+            }
+            let n = unique_jobs.len();
             let done = std::sync::atomic::AtomicUsize::new(0);
-            let jobs: Vec<(usize, String, String, i64)> = to_probe.iter().map(|i| (*i, rows[*i].rel.clone(), rows[*i].name.clone(), rows[*i].size)).collect();
-            let results: Vec<(usize, Option<Map<String, Value>>)> = std::thread::scope(|s| {
-                let chunks: Vec<Vec<(usize, String, String, i64)>> = jobs.chunks(n.div_ceil(4)).map(|c| c.to_vec()).collect();
+            let results: Vec<(String, Option<Map<String, Value>>)> = std::thread::scope(|s| {
+                let chunks: Vec<Vec<(String, String, i64)>> = unique_jobs.chunks(n.div_ceil(4)).map(|c| c.to_vec()).collect();
                 let handles: Vec<_> = chunks
                     .into_iter()
                     .map(|chunk| {
@@ -1755,11 +2579,11 @@ impl Store {
                         s.spawn(move || {
                             chunk
                                 .into_iter()
-                                .map(|(idx, rel, name, size)| {
+                                .map(|(rel, name, size)| {
                                     let r = probe_source_file(&*drv, &rel, &name, size);
                                     let c = done.fetch_add(1, Ordering::SeqCst) + 1;
                                     self.status_update(&[("processed", json!(c)), ("message", json!(format!("正在读取音频标签… {c} / {n}")))]);
-                                    (idx, r)
+                                    (rel, r)
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -1767,40 +2591,97 @@ impl Store {
                     .collect();
                 handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
             });
-            for (idx, probed) in results {
-                if let Some(p) = probed {
-                    let row = &mut rows[idx];
-                    probe::merge_probed(&mut row.meta, &p, false);
-                    row.meta.insert("classical".into(), json!(is_classical as i64));
-                    row.enriched = 1;
+            for (rel, probed) in results {
+                let Some(p) = probed else { continue };
+                if let Some(indices) = rel_to_indices.get(&rel) {
+                    for &idx in indices {
+                        let row = &mut rows[idx];
+                        if cue::cue_bounds(&row.meta).is_some() {
+                            cue::merge_image_probe_into_cue_track(&mut row.meta, &p);
+                        } else {
+                            probe::merge_probed(&mut row.meta, &p, false);
+                        }
+                        row.meta.insert("classical".into(), json!(is_classical as i64));
+                        row.enriched = 1;
+                    }
                 }
             }
         }
+        // A source may still be changing while tag probing runs. Never publish a
+        // stale local listing or one whose files were replaced during the probe.
+        if let Some(batch)=watched.filter(|_|src.kind=="local") {
+            for (dir,observed) in batch {
+                if observed.is_empty() && drv.local_path(dir).is_some_and(|p|!p.exists()) {continue}
+                let fresh=drv.list_dir(dir).map_err(|e|ApiError::bad(e.to_string()))?;
+                if &fresh!=observed {return util::fail(409,"目录仍在变化，等待下一轮")}
+            }
+        }
         let now = util::now_secs();
+        let mut changed_ids=Vec::new();
+        let mut count=rows.len();
+        if watched.is_some() {
+            let ids:HashSet<i64>=rows.iter().map(|r|r.tid).collect();
+            let gone=affected.keys().filter(|id|!ids.contains(id)).count();
+            count=indexed-affected.len()+rows.len();
+            if ids.len()!=rows.len() || (indexed>0 && count==0) || (gone>=5 && gone*5>indexed && count<indexed) {
+                return util::fail(409,"目录为空、重复或缺失过多，保留原索引，请核实后手动扫描")
+            }
+            if !self.get_source_raw(source_id).is_some_and(|s|s.enabled && s.config==src.config && s.library_type==src.library_type){
+                return util::fail(409,"音源配置已变化，请稍后重试")
+            }
+            rows.retain(|r|{
+                if existing.get(&r.tid).is_some_and(|o|o.0!=r.fp){
+                    changed_ids.push(r.tid);
+                    cover_ids.insert(r.tid);
+                    return true
+                }
+                if let Some((cover,lrc,guide,notes))=sidecars.get(&r.tid) {
+                    if *cover!=r.cover {cover_ids.insert(r.tid);}
+                    if *cover==r.cover && *lrc==r.lrc && *guide==r.guide && *notes==r.notes {
+                        affected.remove(&r.tid);
+                        return false
+                    }
+                }
+                true
+            });
+        }
         {
             let mut db = self.db();
             let tx = db.transaction()?;
-            tx.execute("DELETE FROM source_tracks WHERE source_id = ?", [source_id])?;
+            if watched.is_some(){
+                for id in affected.keys(){
+                    tx.execute("DELETE FROM source_tracks WHERE id=? AND source_id=?",params![id,source_id])?;
+                }
+            } else {
+                tx.execute("DELETE FROM source_tracks WHERE source_id = ?", [source_id])?;
+            }
             {
                 let mut ins = tx.prepare(
                     "INSERT INTO source_tracks (id, source_id, rel_path, file_name, file_size, fingerprint, cover_rel_path, lrc_rel_path,
                      guide_rel_path, notes_rel_path, tags_enriched, favorite, ord, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )?;
                 let overlay = zh_overlay(&tx, None);
+                let gov_rules = self.load_governance_rules_parsed();
                 for r in &rows {
-                    let mj = match overlay.get(&r.tid) {
-                        Some(names) => {
-                            let mut meta = r.meta.clone();
-                            apply_zh_overlay(&mut meta, names);
-                            mjson(&meta)
-                        }
-                        None => mjson(&r.meta),
-                    };
+                    let mut meta = r.meta.clone();
+                    if gov_rules.auto_apply {
+                        Self::apply_rules_with(&gov_rules, &mut meta);
+                    }
+                    if let Some(names) = overlay.get(&r.tid) {
+                        apply_zh_overlay(&mut meta, names);
+                    }
+                    let mj = mjson(&meta);
                     ins.execute(params![r.tid, source_id, r.rel, r.name, r.size, r.fp, r.cover, r.lrc, r.guide, r.notes, r.enriched, r.fav, r.ord, mj])?;
                 }
             }
-            tx.execute("UPDATE sources SET last_scan_at = ?, track_count = ?, last_error = '' WHERE id = ?", params![now, rows.len() as i64, source_id])?;
-            tx.execute("DELETE FROM source_dirs WHERE source_id = ?", [source_id])?;
+            tx.execute("UPDATE sources SET last_scan_at = ?, track_count = ?, last_error = '' WHERE id = ?", params![now, count as i64, source_id])?;
+            if let Some(batch)=watched {
+                for dir in batch.keys(){
+                    tx.execute("DELETE FROM source_dirs WHERE source_id=? AND rel_path=?",params![source_id,dir])?;
+                }
+            } else {
+                tx.execute("DELETE FROM source_dirs WHERE source_id = ?", [source_id])?;
+            }
             {
                 let mut ins = tx.prepare("INSERT OR REPLACE INTO source_dirs (source_id, rel_path, mtime) VALUES (?, ?, ?)")?;
                 for (d, m) in leaves_seen.iter().chain(skipped.iter()) {
@@ -1812,11 +2693,28 @@ impl Store {
                     }
                 }
             }
-            if !incremental {
+            if !incremental && watched.is_none() {
                 tx.execute("INSERT OR REPLACE INTO kv_store (key, value) VALUES (?, ?)", params![full_key, now.to_string()])?;
             }
             tx.commit()?;
         }
+        if let Some(batch)=watched {
+            self.evict_track_caches(&changed_ids);
+            let mut tokens=HashSet::new();
+            if let Some(entry)=self.mirror.load(DEVICE_ID) {
+                for id in cover_ids {
+                    if let Some(t)=entry.track(id) {tokens.insert(album_artwork_token(&entry.art_secret,t));}
+                }
+            }
+            for tok in tokens {
+                let _=std::fs::remove_file(self.data_dir.join("mirror_artwork").join(format!("{tok}.jpg")));
+                self.set_kv(&format!("mobile-cover:{tok}"),&util::now_ms().to_string());
+            }
+            self.sync_mirror_from_db();
+            self.status_update(&[("message",json!(format!("「{}」已更新 {} 个目录，共 {count} 首",src.name,batch.len())))]);
+            return Ok(json!({"ok":true,"changes":batch.len(),"total":count}))
+        }
+        self.prune_tag_seed_cache();
         self.sync_mirror_from_db();
         self.status_update(&[
             ("processed", json!(total)),
@@ -1830,10 +2728,539 @@ impl Store {
         Ok(json!({"ok": true, "sourceId": source_id, "total": rows.len(), "incremental": incremental, "skippedDirs": skipped.len()}))
     }
 
+    fn strip_source_prefix(raw: &str, cfg: &Value) -> Result<String, ApiError> {
+        let trimmed = raw.trim().replace('\\', "/");
+        let trimmed = trimmed.trim_matches('/');
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let mut candidate = trimmed.to_string();
+        for key in ["subpath", "path"] {
+            let pref = util::st(cfg, key).replace('\\', "/");
+            let pref = pref.trim_matches('/');
+            if !pref.is_empty() {
+                if candidate == pref {
+                    candidate.clear();
+                    break;
+                }
+                if let Some(rest) = candidate.strip_prefix(&format!("{pref}/")) {
+                    candidate = rest.to_string();
+                    break;
+                }
+            }
+        }
+        if candidate.is_empty() {
+            return Ok(String::new());
+        }
+        normalize_rel_path(&candidate).map_err(|e| ApiError::bad(e.to_string()))
+    }
+
+    fn evict_track_caches(&self, tids: &[i64]) {
+        if tids.is_empty() {
+            return;
+        }
+        let mut tokens: HashSet<String> = HashSet::new();
+        if let Some(e) = self.mirror.load(DEVICE_ID) {
+            for tid in tids {
+                if let Some(t) = e.track(*tid) {
+                    tokens.insert(album_artwork_token(&e.art_secret, t));
+                }
+            }
+        }
+        let art_dir = self.data_dir.join("mirror_artwork");
+        for tok in tokens {
+            let _ = std::fs::remove_file(art_dir.join(format!("{tok}.jpg")));
+        }
+        let patterns: Vec<String> = tids.iter().map(|t| format!("_{t}.")).collect();
+        let audio_dir = self.data_dir.join("audio_cache");
+        if let Ok(rd) = std::fs::read_dir(&audio_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if patterns.iter().any(|p| name.contains(p)) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    /// Incrementally refresh specific updated files, album/artist folders, or track IDs
+    /// without scanning the entire source tree — ideal for WebDAV / Alist / cloud drives.
+    pub fn refresh_paths(
+        &self,
+        source_id: &str,
+        paths: &[String],
+        track_ids: &[i64],
+        probe_tags: bool,
+    ) -> ApiResult<Value> {
+        use std::collections::BTreeMap;
+
+        let mut by_source: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut missing_track_ids: Vec<i64> = Vec::new();
+        if !track_ids.is_empty() {
+            let db = self.read_db();
+            let mut st = db.prepare("SELECT source_id, rel_path FROM source_tracks WHERE id = ?")?;
+            for &tid in track_ids {
+                match st.query_row([tid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? {
+                    Some((sid, rel)) => by_source.entry(sid).or_default().push(rel),
+                    None => missing_track_ids.push(tid),
+                }
+            }
+        }
+
+        if !paths.is_empty() {
+            let resolved_sid = if !source_id.trim().is_empty() {
+                source_id.trim().to_string()
+            } else if by_source.len() == 1 {
+                by_source.keys().next().cloned().unwrap_or_default()
+            } else {
+                let enabled: Vec<Value> = self.list_sources(false).into_iter().filter(|s| util::b(s, "enabled")).collect();
+                if enabled.len() == 1 {
+                    util::s(&enabled[0], "id")
+                } else {
+                    return util::fail(400, "存在多个存储源，请传入 id 指定要刷新的存储源（可先调用 action=list 查询）");
+                }
+            };
+            let entry = by_source.entry(resolved_sid).or_default();
+            for p in paths {
+                entry.push(p.clone());
+            }
+        }
+
+        if by_source.is_empty() {
+            if !missing_track_ids.is_empty() {
+                return util::fail(404, format!("未在曲库中找到指定的 track_ids: {missing_track_ids:?}"));
+            }
+            return util::fail(400, "请至少提供 paths（更新的文件或目录路径）或 track_ids");
+        }
+
+        let _scan_guard = self.scan_lock.lock();
+        let mut total_added = 0usize;
+        let mut total_updated = 0usize;
+        let mut total_removed = 0usize;
+        let mut total_probed = 0usize;
+        let mut report_tracks: Vec<Value> = Vec::new();
+        let mut removed_ids_all: Vec<i64> = Vec::new();
+        let mut touched_sources: Vec<Value> = Vec::new();
+        let mut evict_tids: Vec<i64> = Vec::new();
+
+        for (sid, raw_targets) in by_source {
+            let src = self.get_source_raw(&sid).ok_or_else(|| ApiError::bad(format!("音源不存在: {sid}")))?;
+            let is_classical = src.library_type == "classical";
+            let drv = self.get_driver(&sid)?;
+
+            let mut targets: Vec<String> = Vec::new();
+            let mut seen_t: HashSet<String> = HashSet::new();
+            for raw in raw_targets {
+                let clean = Self::strip_source_prefix(&raw, &src.config)?;
+                if seen_t.insert(clean.clone()) {
+                    targets.push(clean);
+                }
+            }
+
+            // Snapshot existing rows for this source so we can classify targets & diff cleanly.
+            #[derive(Clone)]
+            struct OldRow {
+                tid: i64,
+                rel: String,
+                fp: String,
+                enriched: i64,
+                fav: i64,
+                ord: i64,
+                meta_json: String,
+            }
+            let existing_by_rel: HashMap<String, Vec<OldRow>> = {
+                let db = self.read_db();
+                let mut st = db.prepare(
+                    "SELECT id, rel_path, fingerprint, tags_enriched, favorite, ord, meta_json FROM source_tracks WHERE source_id = ?",
+                )?;
+                let rows = st.query_map([&sid], |r| {
+                    Ok(OldRow {
+                        tid: r.get(0)?,
+                        rel: r.get(1)?,
+                        fp: r.get(2)?,
+                        enriched: r.get(3)?,
+                        fav: r.get(4)?,
+                        ord: r.get(5)?,
+                        meta_json: r.get(6)?,
+                    })
+                })?;
+                let mut map: HashMap<String, Vec<OldRow>> = HashMap::new();
+                for o in rows.flatten() {
+                    map.entry(o.rel.clone()).or_default().push(o);
+                }
+                map
+            };
+
+            let mut dir_cache: HashMap<String, Result<Vec<DirEntry>, String>> = HashMap::new();
+            let mut listed_count = 0usize;
+            let mut list_cached = |dir: &str| -> Result<Vec<DirEntry>, String> {
+                if let Some(prev) = dir_cache.get(dir) {
+                    return prev.clone();
+                }
+                if src.rate_limited && listed_count > 0 {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                listed_count += 1;
+                let res = drv.list_dir(dir).map_err(|e| e.to_string());
+                dir_cache.insert(dir.to_string(), res.clone());
+                res
+            };
+
+            let build_sidecars = |entries: &[DirEntry]| -> (String, String, HashMap<String, String>) {
+                let mut files_by_lower: HashMap<String, String> = HashMap::new();
+                let mut images: Vec<String> = Vec::new();
+                for e in entries {
+                    if !e.is_dir {
+                        let low = e.name.to_lowercase();
+                        files_by_lower.insert(low.clone(), e.rel_path.clone());
+                        if IMAGE_EXTS.contains(&probe::ext_of(&low).as_str()) {
+                            images.push(e.rel_path.clone());
+                        }
+                    }
+                }
+                let cover = COVER_NAMES
+                    .iter()
+                    .find_map(|c| files_by_lower.get(*c).cloned())
+                    .or_else(|| images.first().cloned())
+                    .unwrap_or_default();
+                let notes = files_by_lower.get("album.notes.txt").cloned().unwrap_or_default();
+                (cover, notes, files_by_lower)
+            };
+
+            type FoundItem = (DirEntry, String, String, String, String);
+            let mut found_by_rel: HashMap<String, FoundItem> = HashMap::new();
+            let mut deleted_rels: HashSet<String> = HashSet::new();
+            let mut refreshed_subtrees: Vec<String> = Vec::new();
+            let mut cleared_dirs: HashSet<String> = HashSet::new();
+
+            for target in &targets {
+                let ext = probe::ext_of(target);
+                let low = target.to_lowercase();
+                let is_sidecar = IMAGE_EXTS.contains(&ext.as_str()) || ext == ".lrc" || low.ends_with("album.notes.txt");
+                let is_file_target = !target.is_empty()
+                    && (probe::is_audio_filename(target) || is_sidecar || existing_by_rel.contains_key(target));
+
+                if is_file_target {
+                    drv.invalidate_redirect_cache(target);
+                    let parent = target.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    cleared_dirs.insert(parent.to_string());
+                    match list_cached(parent) {
+                        Ok(entries) => {
+                            let (cover, notes, files_by_lower) = build_sidecars(&entries);
+                            if is_sidecar {
+                                for e in entries {
+                                    if !e.is_dir && probe::is_audio_filename(&e.name) {
+                                        let stem = probe::stem_of(&e.name).to_lowercase();
+                                        let lrc = files_by_lower.get(&format!("{stem}.lrc")).cloned().unwrap_or_default();
+                                        let guide = files_by_lower.get(&format!("{stem}.guide.lrc")).cloned().unwrap_or_default();
+                                        found_by_rel.insert(e.rel_path.clone(), (e, cover.clone(), lrc, guide, notes.clone()));
+                                    }
+                                }
+                            } else if let Some(ae) = entries.into_iter().find(|e| !e.is_dir && e.rel_path == *target) {
+                                let stem = probe::stem_of(&ae.name).to_lowercase();
+                                let lrc = files_by_lower.get(&format!("{stem}.lrc")).cloned().unwrap_or_default();
+                                let guide = files_by_lower.get(&format!("{stem}.guide.lrc")).cloned().unwrap_or_default();
+                                found_by_rel.insert(ae.rel_path.clone(), (ae, cover, lrc, guide, notes));
+                            } else if existing_by_rel.contains_key(target) {
+                                deleted_rels.insert(target.clone());
+                            }
+                        }
+                        Err(msg) if msg.contains("404") || msg.contains("不存在") => {
+                            if existing_by_rel.contains_key(target) {
+                                deleted_rels.insert(target.clone());
+                            }
+                        }
+                        Err(msg) => return util::fail(502, format!("读取目录失败 ({parent}): {msg}")),
+                    }
+                } else {
+                    // Directory subtree refresh (e.g., an album folder or artist folder).
+                    let probe_marker = if target.is_empty() { "_".to_string() } else { format!("{target}/_") };
+                    drv.invalidate_redirect_cache(&probe_marker);
+                    if !target.is_empty() {
+                        drv.invalidate_redirect_cache(target);
+                    }
+                    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::from([target.clone()]);
+                    let mut visited: HashSet<String> = HashSet::new();
+                    let mut subtree_missing = false;
+                    while let Some(dir) = queue.pop_front() {
+                        if !visited.insert(dir.clone()) {
+                            continue;
+                        }
+                        cleared_dirs.insert(dir.clone());
+                        if dir != *target {
+                            drv.invalidate_redirect_cache(&format!("{dir}/_"));
+                        }
+                        match list_cached(&dir) {
+                            Ok(entries) => {
+                                let (cover, notes, files_by_lower) = build_sidecars(&entries);
+                                for e in entries {
+                                    if e.is_dir {
+                                        queue.push_back(e.rel_path);
+                                    } else if probe::is_audio_filename(&e.name) {
+                                        let stem = probe::stem_of(&e.name).to_lowercase();
+                                        let lrc = files_by_lower.get(&format!("{stem}.lrc")).cloned().unwrap_or_default();
+                                        let guide = files_by_lower.get(&format!("{stem}.guide.lrc")).cloned().unwrap_or_default();
+                                        found_by_rel.insert(e.rel_path.clone(), (e, cover.clone(), lrc, guide, notes.clone()));
+                                    }
+                                }
+                            }
+                            Err(msg) if dir == *target && (msg.contains("404") || msg.contains("不存在")) => {
+                                subtree_missing = true;
+                                break;
+                            }
+                            Err(msg) => return util::fail(502, format!("读取目录失败 ({dir}): {msg}")),
+                        }
+                    }
+                    refreshed_subtrees.push(target.clone());
+                    if subtree_missing {
+                        // All tracks under the removed directory will be pruned below.
+                    }
+                }
+            }
+
+            // Compute tracks to delete: explicit deleted_rels + DB tracks under refreshed_subtrees no longer on disk.
+            let mut to_delete_tids: Vec<i64> = Vec::new();
+            for rel in &deleted_rels {
+                if let Some(olds) = existing_by_rel.get(rel) {
+                    for old in olds {
+                        if !to_delete_tids.contains(&old.tid) {
+                            to_delete_tids.push(old.tid);
+                        }
+                    }
+                }
+            }
+            for sub in &refreshed_subtrees {
+                let prefix = if sub.is_empty() { String::new() } else { format!("{sub}/") };
+                for (rel, olds) in &existing_by_rel {
+                    let under = prefix.is_empty() || rel == sub || rel.starts_with(&prefix);
+                    if under && !found_by_rel.contains_key(rel) {
+                        for old in olds {
+                            if !to_delete_tids.contains(&old.tid) {
+                                to_delete_tids.push(old.tid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Build refreshed rows & probe tags for updated/new items.
+            struct UpsertRow {
+                tid: i64,
+                rel: String,
+                name: String,
+                size: i64,
+                fp: String,
+                cover: String,
+                lrc: String,
+                guide: String,
+                notes: String,
+                enriched: i64,
+                fav: i64,
+                ord: Option<i64>,
+                meta: Map<String, Value>,
+                seed_json: Option<String>,
+                is_new: bool,
+                probed: bool,
+            }
+            let mut upserts: Vec<UpsertRow> = Vec::new();
+            let mut found_list: Vec<FoundItem> = found_by_rel.into_values().collect();
+            found_list.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+            let mut probed_in_source = 0usize;
+            for (ae, cover, lrc, guide, notes) in found_list {
+                let existing_list = existing_by_rel.get(&ae.rel_path);
+                // Preserve multi-track CUE virtual tracks instead of collapsing them into one whole-disc track.
+                if existing_list.is_some_and(|list| list.iter().any(|o| o.fp.contains("|cue:"))) {
+                    continue;
+                }
+                let tid = stable_track_id(&format!("{sid}:{}", ae.rel_path));
+                let fp = format!("{}:{}", ae.size, if ae.etag.is_empty() { &ae.mtime } else { &ae.etag });
+                let old = existing_list.and_then(|list| list.first());
+                let is_new = old.is_none();
+                let fp_changed = old.map(|o| o.fp != fp).unwrap_or(true);
+                let need_probe = probe_tags || is_new || fp_changed || old.map(|o| o.enriched == 0).unwrap_or(true);
+
+                let mut base = probe::parse_path_heuristics(&ae.rel_path, &ae.name, is_classical);
+                base.insert("lyrics".into(), json!(if lrc.is_empty() { "none" } else { "synced" }));
+                let mut enriched = 0i64;
+                let mut probed = false;
+                let mut seed_json: Option<String> = None;
+
+                if need_probe {
+                    drv.invalidate_redirect_cache(&ae.rel_path);
+                    if src.rate_limited && probed_in_source > 0 {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    if let Some(p) = probe_source_file(&*drv, &ae.rel_path, &ae.name, ae.size) {
+                        probe::merge_probed(&mut base, &p, false);
+                        base.insert("classical".into(), json!(is_classical as i64));
+                        base.insert("lyrics".into(), json!(if lrc.is_empty() { "none" } else { "synced" }));
+                        enriched = 1;
+                        probed = true;
+                        probed_in_source += 1;
+                        seed_json = Some(mjson(&base));
+                    } else if let Some(seeded) = self.lookup_seed(&ae.name, ae.size) {
+                        probe::merge_probed(&mut base, &seeded, true);
+                        base.insert("classical".into(), json!(is_classical as i64));
+                        base.insert("lyrics".into(), json!(if lrc.is_empty() { "none" } else { "synced" }));
+                        enriched = 1;
+                    }
+                } else if let Some(o) = old {
+                    base = parse_meta(&o.meta_json);
+                    base.insert("classical".into(), json!(is_classical as i64));
+                    let lyr = if !lrc.is_empty() { json!("synced") } else { base.get("lyrics").cloned().unwrap_or(json!("none")) };
+                    base.insert("lyrics".into(), lyr);
+                    enriched = o.enriched;
+                }
+
+                upserts.push(UpsertRow {
+                    tid,
+                    rel: ae.rel_path,
+                    name: ae.name,
+                    size: ae.size,
+                    fp,
+                    cover,
+                    lrc,
+                    guide,
+                    notes,
+                    enriched,
+                    fav: old.map(|o| o.fav).unwrap_or(0),
+                    ord: old.map(|o| o.ord),
+                    meta: base,
+                    seed_json,
+                    is_new,
+                    probed,
+                });
+            }
+
+            let mut added_s = 0usize;
+            let mut updated_s = 0usize;
+            {
+                let mut db = self.db();
+                let tx = db.transaction()?;
+                let overlay = zh_overlay(&tx, None);
+                for &tid in &to_delete_tids {
+                    tx.execute("DELETE FROM source_tracks WHERE id = ?", [tid])?;
+                    removed_ids_all.push(tid);
+                    evict_tids.push(tid);
+                }
+                let mut next_ord: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(ord), -1) FROM source_tracks WHERE source_id = ?",
+                    [&sid],
+                    |r| r.get::<_, i64>(0),
+                )? + 1;
+
+                for r in &upserts {
+                    let mut final_meta = r.meta.clone();
+                    if let Some(names) = overlay.get(&r.tid) {
+                        apply_zh_overlay(&mut final_meta, names);
+                    }
+                    let mj = mjson(&final_meta);
+                    let ord = r.ord.unwrap_or_else(|| {
+                        let o = next_ord;
+                        next_ord += 1;
+                        o
+                    });
+                    tx.execute(
+                        "INSERT INTO source_tracks (id, source_id, rel_path, file_name, file_size, fingerprint, cover_rel_path, lrc_rel_path,
+                         guide_rel_path, notes_rel_path, tags_enriched, favorite, ord, meta_json)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(id) DO UPDATE SET
+                           rel_path=excluded.rel_path, file_name=excluded.file_name, file_size=excluded.file_size,
+                           fingerprint=excluded.fingerprint, cover_rel_path=excluded.cover_rel_path,
+                           lrc_rel_path=excluded.lrc_rel_path, guide_rel_path=excluded.guide_rel_path,
+                           notes_rel_path=excluded.notes_rel_path, tags_enriched=excluded.tags_enriched,
+                           meta_json=excluded.meta_json",
+                        params![r.tid, &sid, r.rel, r.name, r.size, r.fp, r.cover, r.lrc, r.guide, r.notes, r.enriched, r.fav, ord, mj],
+                    )?;
+                    if let Some(ref sj) = r.seed_json {
+                        if r.size > 0 {
+                            tx.execute(UPSERT_SEED, params![r.name.to_lowercase(), r.size, sj])?;
+                        }
+                    }
+                    evict_tids.push(r.tid);
+                    if r.is_new {
+                        added_s += 1;
+                    } else {
+                        updated_s += 1;
+                    }
+                    if report_tracks.len() < 80 {
+                        report_tracks.push(json!({
+                            "id": r.tid,
+                            "relPath": r.rel,
+                            "title": util::s(&Value::Object(final_meta.clone()), "title"),
+                            "artist": util::s(&Value::Object(final_meta.clone()), "artist"),
+                            "album": util::s(&Value::Object(final_meta.clone()), "album"),
+                            "audioBadge": util::s(&Value::Object(final_meta.clone()), "audioBadge"),
+                            "action": if r.is_new { "added" } else { "updated" },
+                            "probed": r.probed,
+                        }));
+                    }
+                }
+                for dir in &cleared_dirs {
+                    tx.execute("DELETE FROM source_dirs WHERE source_id = ? AND rel_path = ?", params![&sid, dir])?;
+                }
+                tx.execute(
+                    "UPDATE sources SET track_count = (SELECT COUNT(*) FROM source_tracks WHERE source_id = ?), last_error = '' WHERE id = ?",
+                    params![&sid, &sid],
+                )?;
+                tx.commit()?;
+            }
+
+            total_added += added_s;
+            total_updated += updated_s;
+            total_removed += to_delete_tids.len();
+            total_probed += probed_in_source;
+            touched_sources.push(json!({
+                "sourceId": sid,
+                "sourceName": src.name,
+                "added": added_s,
+                "updated": updated_s,
+                "removed": to_delete_tids.len(),
+                "probed": probed_in_source,
+            }));
+        }
+
+        self.evict_track_caches(&evict_tids);
+        self.sync_mirror_from_db();
+
+        Ok(json!({
+            "ok": true,
+            "added": total_added,
+            "updated": total_updated,
+            "removed": total_removed,
+            "probed": total_probed,
+            "sources": touched_sources,
+            "tracks": report_tracks,
+            "removedIds": removed_ids_all,
+            "missingTrackIds": missing_track_ids,
+        }))
+    }
+
     /// Each translated track's pre-translation names (rolled-back changes excluded), for search.
     pub fn zh_original_names(&self) -> HashMap<i64, String> {
         let overlay = zh_overlay(&self.read_db(), None);
-        overlay.into_iter().map(|(t, e)| (t, e.into_iter().map(|(_, original, _)| original).collect::<Vec<_>>().join(" "))).collect()
+        overlay.into_iter().map(|(t, e)| (t, e.into_iter().map(|x| x.original).collect::<Vec<_>>().join(" "))).collect()
+    }
+
+    /// Both original and active Chinese display names per track, so admin search hits either script
+    /// even when display overrides are `overlay_only` and do not mutate `source_tracks.meta_json`.
+    pub fn zh_search_alt_names(&self) -> HashMap<i64, String> {
+        let overlay = zh_overlay(&self.read_db(), None);
+        overlay
+            .into_iter()
+            .map(|(t, entries)| {
+                let mut parts: Vec<String> = Vec::new();
+                for x in entries {
+                    if !x.original.trim().is_empty() && !parts.iter().any(|p| p == x.original.trim()) {
+                        parts.push(x.original.trim().to_string());
+                    }
+                    if !x.value.trim().is_empty() && !parts.iter().any(|p| p == x.value.trim()) {
+                        parts.push(x.value.trim().to_string());
+                    }
+                }
+                (t, parts.join(" "))
+            })
+            .collect()
     }
 
     /// Deduplicated `(original, translated)` pairs from both `zh_name_dict` and active
@@ -1862,7 +3289,620 @@ impl Store {
                 }
             }
         }
+        if let Ok(mut st) = db.prepare("SELECT alias_name, canonical_name FROM artist_merges WHERE alias_name != '' AND canonical_name != ''") {
+            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (a, c) in rows.flatten() {
+                    let key = (a.to_lowercase(), c.to_lowercase());
+                    if key.0 != key.1 && seen.insert(key) {
+                        out.push((a, c));
+                    }
+                }
+            }
+        }
         out
+    }
+
+    // ------------------------------------------------------------------ artist merge rules
+
+    pub fn artist_merge_map(&self) -> HashMap<String, String> {
+        let db = self.read_db();
+        db.prepare("SELECT alias_key, canonical_name FROM artist_merges")
+            .and_then(|mut st| st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+    }
+
+    /// Resolve an input `artist_id` (canonical artist key, mirror group ID with trailing `\0`,
+    /// canonical name, or registered `artist_merges` alias) to its canonical artist identity.
+    /// Matches strictly on normalized artist identity — never substring, title, or album matching.
+    pub fn resolve_canonical_artist(&self, raw_artist_id: &str) -> ApiResult<CanonicalArtist> {
+        let cleaned = raw_artist_id.trim_end_matches('\0').trim();
+        if cleaned.is_empty() {
+            return util::fail(400, "artist_id 不能为空");
+        }
+        let merges = self.artist_merge_map();
+        let raw_merges = self.list_artist_merges();
+
+        let k1 = crate::text::name_key(cleaned);
+        let disp1 = crate::labels::display_credit(&crate::text::to_simplified(cleaned));
+        let k2 = crate::text::name_key(&disp1);
+        let (target_key, preferred_name) = match merges.get(&k1).or_else(|| merges.get(&k2)) {
+            Some(canon) => {
+                let cdisp = crate::labels::display_credit(&crate::text::to_simplified(canon));
+                let ckey = crate::text::name_key(&cdisp);
+                (ckey, Some(canon.trim().to_string()))
+            }
+            None => {
+                let key = if !k2.is_empty() { k2 } else { k1 };
+                // Also check if `key` matches any canonical_name registered in `artist_merges`.
+                let merged_canon = raw_merges.iter().find_map(|(_, _, cname, _)| {
+                    let cd = crate::labels::display_credit(&crate::text::to_simplified(cname));
+                    (crate::text::name_key(&cd) == key).then(|| cname.trim().to_string())
+                });
+                (key, merged_canon)
+            }
+        };
+        if target_key.is_empty() {
+            return util::fail(400, format!("无效的 artist_id：{cleaned}"));
+        }
+
+        let mut matched_tracks = 0usize;
+        let mut observed_name: Option<String> = None;
+        {
+            let db = self.read_db();
+            if let Ok(mut st) = db.prepare(
+                "SELECT st.meta_json FROM source_tracks st JOIN sources s ON s.id = st.source_id WHERE s.enabled = 1",
+            ) {
+                if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                    for mj in rows.flatten() {
+                        let meta = parse_meta(&mj);
+                        let raw_artist = meta.get("artist").map(util::py_str).unwrap_or_default();
+                        for (ak, adisp) in canonical_artists_for_credit(&raw_artist, &merges) {
+                            if ak == target_key {
+                                matched_tracks += 1;
+                                if observed_name.is_none() {
+                                    observed_name = Some(adisp);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+        }
+        if matched_tracks == 0 {
+            return util::fail(404, format!("曲库中未找到规范艺人 ID 对应的曲目：{cleaned}"));
+        }
+
+        let mut aliases: Vec<String> = Vec::new();
+        for (_, aname, cname, _) in raw_merges {
+            let cd = crate::labels::display_credit(&crate::text::to_simplified(&cname));
+            if crate::text::name_key(&cd) == target_key {
+                let a = aname.trim().to_string();
+                if !a.is_empty() && !aliases.iter().any(|x| x == &a) {
+                    aliases.push(a);
+                }
+            }
+        }
+        aliases.sort();
+        let name = preferred_name.or(observed_name).unwrap_or_else(|| target_key.clone());
+        Ok(CanonicalArtist {
+            group_id: format!("{target_key}\0"),
+            id: target_key,
+            name,
+            aliases,
+        })
+    }
+
+    pub fn list_artist_merges(&self) -> Vec<(String, String, String, i64)> {
+        let db = self.read_db();
+        db.prepare("SELECT alias_key, alias_name, canonical_name, created_at FROM artist_merges ORDER BY canonical_name ASC, created_at DESC")
+            .and_then(|mut st| {
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Merge one or more artist names (`aliases`) into `canonical_name`.
+    /// Flattens transitive chains, prevents cycles, persists to SQLite, and rebuilds the mirror.
+    pub fn merge_artists(&self, aliases: &[String], canonical_name: &str) -> ApiResult<usize> {
+        let canon = canonical_name.trim();
+        if canon.is_empty() {
+            return util::fail(400, "请指定合并后的目标主歌手名");
+        }
+        let canon_key = crate::text::name_key(canon);
+        let canon_disp_key = crate::text::name_key(&crate::labels::display_credit(canon));
+        if canon_key.is_empty() {
+            return util::fail(400, "目标主歌手名无效");
+        }
+        let mut clean_aliases: Vec<(String, String)> = Vec::new();
+        let mut seen_ak: HashSet<String> = HashSet::new();
+        for a in aliases {
+            let trimmed = a.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ak = crate::text::name_key(trimmed);
+            let dk = crate::text::name_key(&crate::labels::display_credit(trimmed));
+            if ak.is_empty() || ak == canon_key || ak == canon_disp_key || dk == canon_key {
+                continue;
+            }
+            if seen_ak.insert(ak.clone()) {
+                clean_aliases.push((ak, trimmed.to_string()));
+            }
+        }
+        if clean_aliases.is_empty() {
+            return util::fail(400, "请至少选择 1 个与主歌手不同的待合并歌手");
+        }
+        let now = util::now_secs();
+        let mut count = 0usize;
+        {
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            // If `canonical_name` itself was previously an alias pointing elsewhere, clear that conflict.
+            tx.execute("DELETE FROM artist_merges WHERE alias_key = ? OR alias_key = ?", params![canon_key, canon_disp_key])?;
+            // Flatten any existing rules whose canonical_name is being merged into the new canonical_name.
+            let existing: Vec<(String, String)> = tx
+                .prepare("SELECT alias_key, canonical_name FROM artist_merges")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .flatten()
+                .collect();
+            let merging_keys: HashSet<&str> = clean_aliases.iter().map(|(k, _)| k.as_str()).collect();
+            for (ex_ak, ex_canon) in existing {
+                let ex_ck = crate::text::name_key(&ex_canon);
+                if merging_keys.contains(ex_ck.as_str()) {
+                    tx.execute(
+                        "UPDATE artist_merges SET canonical_name = ?, created_at = ? WHERE alias_key = ?",
+                        params![canon, now, ex_ak],
+                    )?;
+                }
+            }
+            for (ak, aname) in &clean_aliases {
+                tx.execute(
+                    "INSERT INTO artist_merges (alias_key, alias_name, canonical_name, created_at) VALUES (?, ?, ?, ?)
+                     ON CONFLICT(alias_key) DO UPDATE SET alias_name=excluded.alias_name, canonical_name=excluded.canonical_name, created_at=excluded.created_at",
+                    params![ak, aname, canon, now],
+                )?;
+                count += 1;
+            }
+            tx.commit()?;
+        }
+        self.sync_mirror_from_db();
+        Ok(count)
+    }
+
+    /// Merge multiple artist groups atomically and sync the mirror once at the end.
+    /// Returns `(merged_groups, merged_aliases)`.
+    pub fn merge_artists_batch(&self, groups: &[(String, Vec<String>)]) -> ApiResult<(usize, usize)> {
+        if groups.is_empty() {
+            return util::fail(400, "请选择至少一组待合并歌手");
+        }
+        let now = util::now_secs();
+        let mut merged_groups = 0usize;
+        let mut merged_aliases = 0usize;
+        {
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            for (canon_raw, aliases) in groups {
+                let canon = canon_raw.trim();
+                if canon.is_empty() {
+                    continue;
+                }
+                let canon_key = crate::text::name_key(canon);
+                let canon_disp_key = crate::text::name_key(&crate::labels::display_credit(canon));
+                if canon_key.is_empty() {
+                    continue;
+                }
+                let mut clean_aliases: Vec<(String, String)> = Vec::new();
+                let mut seen_ak: HashSet<String> = HashSet::new();
+                for a in aliases {
+                    let trimmed = a.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let ak = crate::text::name_key(trimmed);
+                    let dk = crate::text::name_key(&crate::labels::display_credit(trimmed));
+                    if ak.is_empty() || ak == canon_key || ak == canon_disp_key || dk == canon_key {
+                        continue;
+                    }
+                    if seen_ak.insert(ak.clone()) {
+                        clean_aliases.push((ak, trimmed.to_string()));
+                    }
+                }
+                if clean_aliases.is_empty() {
+                    continue;
+                }
+                tx.execute("DELETE FROM artist_merges WHERE alias_key = ? OR alias_key = ?", params![canon_key, canon_disp_key])?;
+                let existing: Vec<(String, String)> = tx
+                    .prepare("SELECT alias_key, canonical_name FROM artist_merges")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .flatten()
+                    .collect();
+                let merging_keys: HashSet<&str> = clean_aliases.iter().map(|(k, _)| k.as_str()).collect();
+                for (ex_ak, ex_canon) in existing {
+                    let ex_ck = crate::text::name_key(&ex_canon);
+                    if merging_keys.contains(ex_ck.as_str()) {
+                        tx.execute(
+                            "UPDATE artist_merges SET canonical_name = ?, created_at = ? WHERE alias_key = ?",
+                            params![canon, now, ex_ak],
+                        )?;
+                    }
+                }
+                for (ak, aname) in &clean_aliases {
+                    tx.execute(
+                        "INSERT INTO artist_merges (alias_key, alias_name, canonical_name, created_at) VALUES (?, ?, ?, ?)
+                         ON CONFLICT(alias_key) DO UPDATE SET alias_name=excluded.alias_name, canonical_name=excluded.canonical_name, created_at=excluded.created_at",
+                        params![ak, aname, canon, now],
+                    )?;
+                    merged_aliases += 1;
+                }
+                merged_groups += 1;
+            }
+            tx.commit()?;
+        }
+        if merged_aliases > 0 {
+            self.sync_mirror_from_db();
+        }
+        Ok((merged_groups, merged_aliases))
+    }
+
+    pub fn artist_merge_ignored_sigs(&self) -> HashSet<String> {
+        let raw = self.get_kv("artist_merge_ignored_v1", "[]");
+        util::parse_json_or(&raw, json!([]))
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::trim)).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn update_artist_merge_ignored(&self, sigs: &[String], restore_all: bool) -> usize {
+        if restore_all {
+            self.set_kv("artist_merge_ignored_v1", "[]");
+            return 0;
+        }
+        let mut set = self.artist_merge_ignored_sigs();
+        for s in sigs {
+            let t = s.trim();
+            if !t.is_empty() {
+                set.insert(t.to_string());
+            }
+        }
+        let mut sorted: Vec<String> = set.into_iter().collect();
+        sorted.sort();
+        self.set_kv("artist_merge_ignored_v1", &util::to_json(&json!(sorted)));
+        sorted.len()
+    }
+
+    pub fn unmerge_artist_alias(&self, alias_key: &str) -> ApiResult<bool> {
+        let ak = alias_key.trim();
+        if ak.is_empty() {
+            return util::fail(400, "缺少待拆分的歌手别名标识");
+        }
+        let n = {
+            let db = self.db();
+            let k_norm = crate::text::name_key(ak);
+            db.execute("DELETE FROM artist_merges WHERE alias_key = ? OR alias_key = ?", params![ak, k_norm])?
+        };
+        if n > 0 {
+            self.sync_mirror_from_db();
+        }
+        Ok(n > 0)
+    }
+
+    pub fn unmerge_artist_canonical(&self, canonical_name: &str) -> ApiResult<usize> {
+        let target = canonical_name.trim();
+        if target.is_empty() {
+            return util::fail(400, "缺少主歌手名");
+        }
+        let target_key = crate::text::name_key(target);
+        let removed = {
+            let db = self.db();
+            let rows: Vec<(String, String)> = db
+                .prepare("SELECT alias_key, canonical_name FROM artist_merges")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .flatten()
+                .collect();
+            let mut cnt = 0usize;
+            for (ak, cname) in rows {
+                if cname == target || crate::text::name_key(&cname) == target_key {
+                    cnt += db.execute("DELETE FROM artist_merges WHERE alias_key = ?", [&ak])?;
+                }
+            }
+            cnt
+        };
+        if removed > 0 {
+            self.sync_mirror_from_db();
+        }
+        Ok(removed)
+    }
+
+    /// Return current distinct artists, active merge rules (grouped by canonical name),
+    /// and smart auto-detected duplicate artist suggestions.
+    pub fn artist_merge_overview(&self) -> Value {
+        struct ArtStat {
+            key: String,
+            name: String,
+            tracks: usize,
+            albums: HashSet<String>,
+            cover: String,
+        }
+        let mut by_key: HashMap<String, ArtStat> = HashMap::new();
+        if let Some(entry) = self.mirror.load(DEVICE_ID) {
+            for t in &entry.tracks {
+                let alb_key = mirror::heur::group_for(t, 1).0;
+                let cover = format!("/artwork/m/{}.jpg", album_artwork_token(&entry.art_secret, t));
+                for (_, raw_label, _) in mirror::heur::groups_for(t, 3) {
+                    let disp = crate::labels::display_credit(&crate::text::to_simplified(&raw_label));
+                    let k = crate::text::name_key(&disp);
+                    if k.is_empty() || disp == "未知艺人" {
+                        continue;
+                    }
+                    let st = by_key.entry(k.clone()).or_insert_with(|| ArtStat {
+                        key: k,
+                        name: disp,
+                        tracks: 0,
+                        albums: HashSet::new(),
+                        cover: cover.clone(),
+                    });
+                    st.tracks += 1;
+                    st.albums.insert(alb_key.clone());
+                }
+            }
+        }
+        let mut artists: Vec<ArtStat> = by_key.into_values().collect();
+        artists.sort_by(|a, b| b.tracks.cmp(&a.tracks).then_with(|| crate::text::sort_key_pinyin(&a.name).cmp(&crate::text::sort_key_pinyin(&b.name))));
+
+        // Union-Find to cluster likely duplicate artists (normalized punctuation, parenthetical bilingual,
+        // Han-prefix + Latin suffix like "浅水ShallowEnd" vs "浅水", zh_name_dict / built-in bilingual aliases, exact pinyin).
+        let n = artists.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(p: &mut [usize], mut x: usize) -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        }
+        fn unite(p: &mut [usize], a: usize, b: usize) {
+            let ra = find(p, a);
+            let rb = find(p, b);
+            if ra != rb {
+                p[rb] = ra;
+            }
+        }
+
+        let mut reasons: HashMap<(usize, usize), &'static str> = HashMap::new();
+        let mut link = |p: &mut [usize], a: usize, b: usize, reason: &'static str| {
+            if a != b {
+                let pair = if a < b { (a, b) } else { (b, a) };
+                reasons.entry(pair).or_insert(reason);
+                unite(p, a, b);
+            }
+        };
+
+        // 1. Compact / diacritic / punctuation fold bucket (e.g. "Re-TROS" vs "re-TROS", "AC/DC" vs "ACDC")
+        let mut by_compact: HashMap<String, usize> = HashMap::new();
+        // 2. Parenthetical stripped / Han-prefix bucket (e.g. "陈绮贞 (Cheer Chen)" vs "陈绮贞", "浅水ShallowEnd" vs "浅水")
+        let mut by_base: HashMap<String, usize> = HashMap::new();
+        // 3. Pinyin compact bucket (Chinese >=2 chars vs Latin spaceless e.g. "周杰伦" vs "Zhou Jielun")
+        let mut by_pinyin: HashMap<String, Vec<usize>> = HashMap::new();
+
+        let strip_parens = |s: &str| -> String {
+            let mut out = String::new();
+            let mut depth = 0i32;
+            for ch in s.chars() {
+                match ch {
+                    '(' | '（' | '[' | '【' => depth += 1,
+                    ')' | '）' | ']' | '】' => depth = (depth - 1).max(0),
+                    _ if depth == 0 => out.push(ch),
+                    _ => {}
+                }
+            }
+            out.trim().to_string()
+        };
+
+        let mut compact_names: Vec<String> = Vec::with_capacity(n);
+        for (i, a) in artists.iter().enumerate() {
+            let cmp = crate::text::search_compact(&a.name);
+            compact_names.push(cmp.clone());
+            if cmp.chars().count() >= 2 {
+                if let Some(&prev) = by_compact.get(&cmp) {
+                    link(&mut parent, prev, i, "大小写/标点/繁简差异");
+                } else {
+                    by_compact.insert(cmp.clone(), i);
+                }
+            }
+
+            let stripped = strip_parens(&a.name);
+            let stripped_cmp = crate::text::search_compact(&stripped);
+            if stripped_cmp.chars().count() >= 2 {
+                if let Some(&prev) = by_base.get(&stripped_cmp) {
+                    link(&mut parent, prev, i, "括注/中英混排变体");
+                } else {
+                    by_base.insert(stripped_cmp.clone(), i);
+                }
+            }
+
+            // Mixed Han + Latin without parens (e.g. "浅水ShallowEnd" -> Han part "浅水" >= 2 Han chars)
+            let han_only: String = stripped.chars().filter(|c| crate::text::is_han(*c)).collect();
+            let has_latin = stripped.chars().any(|c| c.is_ascii_alphabetic());
+            if has_latin && han_only.chars().count() >= 2 {
+                let h_cmp = crate::text::search_compact(&han_only);
+                if let Some(&prev) = by_base.get(&h_cmp) {
+                    link(&mut parent, prev, i, "中英拼接变体");
+                } else if let Some(&prev) = by_compact.get(&h_cmp) {
+                    link(&mut parent, prev, i, "中英拼接变体");
+                }
+            }
+
+            // Exact full pinyin match between pure-Han artist (>= 2 chars) and Latin artist
+            if !has_latin && han_only.chars().count() >= 2 && han_only.chars().count() == stripped.chars().filter(|c| !c.is_whitespace()).count() {
+                let py_raw = crate::text::pinyin_terms(&han_only);
+                if let Some(full_py) = py_raw.split_whitespace().next() {
+                    if full_py.len() >= 4 {
+                        by_pinyin.entry(full_py.to_string()).or_default().push(i);
+                    }
+                }
+            } else if !crate::text::has_han(&a.name) && cmp.len() >= 4 && cmp.chars().all(|c| c.is_ascii_alphabetic()) {
+                by_pinyin.entry(cmp.clone()).or_default().push(i);
+            }
+        }
+
+        // Second pass for Han-prefix matching when the shorter Chinese artist appeared AFTER the mixed one
+        for (i, a) in artists.iter().enumerate() {
+            let stripped = strip_parens(&a.name);
+            let han_only: String = stripped.chars().filter(|c| crate::text::is_han(*c)).collect();
+            let has_latin = stripped.chars().any(|c| c.is_ascii_alphabetic());
+            if has_latin && han_only.chars().count() >= 2 {
+                let h_cmp = crate::text::search_compact(&han_only);
+                if let Some(&prev) = by_compact.get(&h_cmp) {
+                    link(&mut parent, prev, i, "中英拼接变体");
+                }
+            }
+        }
+
+        // Connect exact pinyin matches (only when group mixes Han + Latin, avoiding false Latin-Latin merges)
+        for idxs in by_pinyin.values() {
+            if idxs.len() >= 2 {
+                let has_h = idxs.iter().any(|&i| crate::text::has_han(&artists[i].name));
+                let has_l = idxs.iter().any(|&i| !crate::text::has_han(&artists[i].name));
+                if has_h && has_l {
+                    let first = idxs[0];
+                    for &other in &idxs[1..] {
+                        link(&mut parent, first, other, "拼音/中英对应");
+                    }
+                }
+            }
+        }
+
+        // 4. Built-in bilingual synonyms + zh_name_dict exact pairs
+        let dict_pairs = self.zh_dict_pairs();
+        for (a, b) in &dict_pairs {
+            let ca = crate::text::search_compact(a);
+            let cb = crate::text::search_compact(b);
+            if ca.chars().count() >= 2 && cb.chars().count() >= 2 && ca != cb {
+                if let (Some(&ia), Some(&ib)) = (by_compact.get(&ca), by_compact.get(&cb)) {
+                    link(&mut parent, ia, ib, "中英译名对照");
+                }
+            }
+        }
+        // Also check built-in bilingual groups via BroadQuery single-phrase aliases
+        for (i, a) in artists.iter().enumerate() {
+            if let Some(alt) = crate::text::alternate_script_query(&a.name, !crate::text::has_han(&a.name), &[]) {
+                let alt_cmp = crate::text::search_compact(&alt);
+                if alt_cmp.chars().count() >= 2 && alt_cmp != compact_names[i] {
+                    if let Some(&j) = by_compact.get(&alt_cmp) {
+                        link(&mut parent, i, j, "内置中英同义");
+                    }
+                }
+            }
+        }
+
+        let mut clusters: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in 0..n {
+            let r = find(&mut parent, i);
+            clusters.entry(r).or_default().push(i);
+        }
+        let ignored_sigs = self.artist_merge_ignored_sigs();
+        let mut suggestions: Vec<(usize, Value)> = Vec::new();
+        for mut idxs in clusters.into_values() {
+            if idxs.len() < 2 {
+                continue;
+            }
+            idxs.sort_by(|&a, &b| artists[b].tracks.cmp(&artists[a].tracks).then_with(|| artists[a].name.len().cmp(&artists[b].name.len())));
+            let mut sig_keys: Vec<&str> = idxs.iter().map(|&i| artists[i].key.as_str()).collect();
+            sig_keys.sort();
+            let sig = sig_keys.join("|");
+            if ignored_sigs.contains(&sig) {
+                continue;
+            }
+            let total_tracks: usize = idxs.iter().map(|&i| artists[i].tracks).sum();
+            // Prefer the member with most tracks (and without noisy parentheticals when tied)
+            let rec_name = artists[idxs[0]].name.clone();
+            let mut reason = "相似歌手名";
+            'rsearch: for &a in &idxs {
+                for &b in &idxs {
+                    let pair = if a < b { (a, b) } else { (b, a) };
+                    if let Some(&r) = reasons.get(&pair) {
+                        reason = r;
+                        break 'rsearch;
+                    }
+                }
+            }
+            let members: Vec<Value> = idxs
+                .iter()
+                .map(|&i| {
+                    let st = &artists[i];
+                    json!({
+                        "key": st.key,
+                        "name": st.name,
+                        "trackCount": st.tracks,
+                        "albumCount": st.albums.len(),
+                        "cover": st.cover,
+                    })
+                })
+                .collect();
+            suggestions.push((
+                total_tracks,
+                json!({
+                    "sig": sig,
+                    "source": "rule",
+                    "confidence": "high",
+                    "reason": reason,
+                    "recommendedCanonical": rec_name,
+                    "totalTracks": total_tracks,
+                    "members": members,
+                }),
+            ));
+        }
+        suggestions.sort_by(|a, b| b.0.cmp(&a.0));
+
+        // Active merges grouped by canonical_name
+        let raw_merges = self.list_artist_merges();
+        let mut merge_order: Vec<String> = Vec::new();
+        let mut merge_groups: HashMap<String, Vec<Value>> = HashMap::new();
+        for (ak, aname, cname, ts) in raw_merges {
+            if !merge_groups.contains_key(&cname) {
+                merge_order.push(cname.clone());
+            }
+            merge_groups.entry(cname).or_default().push(json!({
+                "aliasKey": ak,
+                "aliasName": aname,
+                "createdAt": ts,
+            }));
+        }
+        let merges_json: Vec<Value> = merge_order
+            .into_iter()
+            .map(|cname| {
+                let aliases = merge_groups.remove(&cname).unwrap_or_default();
+                let ck = crate::text::name_key(&cname);
+                let track_cnt = artists.iter().find(|a| a.key == ck).map(|a| a.tracks).unwrap_or(0);
+                json!({
+                    "canonicalName": cname,
+                    "trackCount": track_cnt,
+                    "aliases": aliases,
+                })
+            })
+            .collect();
+
+        let artists_json: Vec<Value> = artists
+            .into_iter()
+            .map(|a| {
+                json!({
+                    "key": a.key,
+                    "name": a.name,
+                    "trackCount": a.tracks,
+                    "albumCount": a.albums.len(),
+                    "cover": a.cover,
+                })
+            })
+            .collect();
+
+        json!({
+            "artists": artists_json,
+            "merges": merges_json,
+            "suggestions": suggestions.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+            "ignoredCount": ignored_sigs.len(),
+        })
     }
 
     /// Pre-translation `(title, artist, album)` for one track so external lyrics matching
@@ -1870,25 +3910,137 @@ impl Store {
     pub fn original_track_names(&self, track_id: i64, meta: &Value) -> (String, String, String) {
         let mut title = util::st(meta, "title");
         let mut artist = util::st(meta, "artist");
+        let mut album_artist = util::st(meta, "albumArtist");
         let mut album = util::st(meta, "album");
         if track_id < 0 {
             let db = self.read_db();
             if let Some(entries) = zh_overlay(&db, Some(track_id)).get(&track_id) {
-                for (field, original, _) in entries {
-                    let orig = original.trim();
+                for e in entries {
+                    let orig = e.original.trim();
                     if orig.is_empty() {
                         continue;
                     }
-                    match field.as_str() {
+                    match e.field.as_str() {
                         "title" => title = orig.to_string(),
                         "artist" => artist = orig.to_string(),
+                        "albumArtist" => album_artist = orig.to_string(),
                         "album" => album = orig.to_string(),
                         _ => {}
                     }
                 }
             }
         }
+        if artist.is_empty() && !album_artist.is_empty() {
+            artist = album_artist;
+        }
         (title, artist, album)
+    }
+
+    /// Bulk map of `track_id -> (orig_title, orig_artist, orig_album_artist, orig_album)` for all
+    /// tracks that have active Chinese name translations (`zh_name_changes`), used by batch jobs
+    /// (health scan, metadata enrichment, release radar) so external lookups always use original names.
+    pub fn zh_original_fields_map(&self) -> HashMap<i64, (String, String, String, String)> {
+        let overlay = zh_overlay(&self.read_db(), None);
+        let mut out: HashMap<i64, (String, String, String, String)> = HashMap::new();
+        for (tid, entries) in overlay {
+            let (mut ot, mut oa, mut oaa, mut oalb) = (String::new(), String::new(), String::new(), String::new());
+            for e in entries {
+                let orig = e.original.trim();
+                if orig.is_empty() {
+                    continue;
+                }
+                match e.field.as_str() {
+                    "title" => ot = orig.to_string(),
+                    "artist" => oa = orig.to_string(),
+                    "albumArtist" => oaa = orig.to_string(),
+                    "album" => oalb = orig.to_string(),
+                    _ => {}
+                }
+            }
+            if !ot.is_empty() || !oa.is_empty() || !oaa.is_empty() || !oalb.is_empty() {
+                out.insert(tid, (ot, oa, oaa, oalb));
+            }
+        }
+        out
+    }
+
+    pub fn mobile_cover_versions(&self) -> HashMap<String,String> {
+        let db=self.read_db();
+        let Ok(mut q)=db.prepare("SELECT substr(key,14),value FROM kv_store WHERE key GLOB 'mobile-cover:*'") else {return HashMap::new()};
+        let Ok(rows)=q.query_map([],|r|Ok((r.get(0)?,r.get(1)?))) else {return HashMap::new()};
+        rows.flatten().collect()
+    }
+
+    /// Bulk map of `track_id -> (orig_title, orig_artist, orig_album)` for mobile library export:
+    /// combines active `zh_name_changes` translations with pre-merge original artist names from
+    /// `artist_merges` so mobile lyrics/comments/AI lookups always have the untranslated originals.
+    pub fn mobile_folder_map(&self) -> HashMap<i64, String> {
+        let mut out: HashMap<i64, String> = HashMap::new();
+        let db = self.read_db();
+        if let Ok(mut st) = db.prepare(
+            "SELECT st.id, s.name, st.rel_path FROM source_tracks st JOIN sources s ON s.id = st.source_id",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            }) {
+                for (tid, sname, rel) in rows.flatten() {
+                    let root = sname.trim().replace('/', "-");
+                    let root = if root.is_empty() { "云端曲库".to_string() } else { root };
+                    let rel_clean = rel.trim().replace('\\', "/");
+                    let rel_clean = rel_clean.trim_matches('/');
+                    let parent = rel_clean.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                    let folder = if parent.is_empty() {
+                        format!("cloud:{root}")
+                    } else {
+                        format!("cloud:{root}/{parent}")
+                    };
+                    out.insert(tid, folder);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn mobile_original_fields_map(&self) -> HashMap<i64, (String, String, String)> {
+        let mut out: HashMap<i64, (String, String, String)> = HashMap::new();
+        for (tid, (ot, oa, _oaa, oalb)) in self.zh_original_fields_map() {
+            if !ot.is_empty() || !oa.is_empty() || !oalb.is_empty() {
+                out.insert(tid, (ot, oa, oalb));
+            }
+        }
+        let merges = self.artist_merge_map();
+        if !merges.is_empty() {
+            let db = self.read_db();
+            if let Ok(mut st) = db.prepare("SELECT id, meta_json FROM source_tracks") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                    for (tid, mj) in rows.flatten() {
+                        let mv = util::parse_json_or(&mj, json!({}));
+                        let raw_artist = util::s(&mv, "artist");
+                        let raw_artist_t = raw_artist.trim();
+                        if raw_artist_t.is_empty() {
+                            continue;
+                        }
+                        let mut changed = false;
+                        for seg in mirror::heur::split_artists(raw_artist_t) {
+                            let k1 = crate::text::name_key(&seg);
+                            let disp = crate::labels::display_credit(&seg);
+                            let k2 = crate::text::name_key(&disp);
+                            if merges.contains_key(&k1) || merges.contains_key(&k2) {
+                                changed = true;
+                                break;
+                            }
+                        }
+                        if changed {
+                            let entry = out.entry(tid).or_insert_with(|| (String::new(), String::new(), String::new()));
+                            if entry.1.is_empty() {
+                                entry.1 = raw_artist_t.to_string();
+                            }
+                        }
+                    }
+                }
+            };
+        }
+        out
     }
 
     /// Map of `track_id -> (orig_title, orig_artist)` for translated tracks, used by mobile library export.
@@ -1898,12 +4050,12 @@ impl Store {
         for (tid, entries) in overlay {
             let mut ot = String::new();
             let mut oa = String::new();
-            for (field, original, _) in entries {
-                let orig = original.trim();
+            for e in entries {
+                let orig = e.original.trim();
                 if orig.is_empty() {
                     continue;
                 }
-                match field.as_str() {
+                match e.field.as_str() {
                     "title" => ot = orig.to_string(),
                     "artist" => oa = orig.to_string(),
                     _ => {}
@@ -1933,51 +4085,45 @@ impl Store {
             .unwrap_or(0)
     }
 
+    // Local files and direct redirects may finish serving before the audio starts.
+    // Keep a short, self-expiring priority window for starts, seeks and playback heartbeats.
+    pub(crate) fn note_playback(&self) {
+        self.playback_until_ms.fetch_max(util::now_ms() + 15_000, Ordering::Relaxed);
+    }
+
+    pub fn prefer_playback(&self) -> bool {
+        self.active_streams.load(Ordering::Relaxed) > 0 || self.playback_until_ms.load(Ordering::Relaxed) > util::now_ms()
+    }
+
     pub fn sync_mirror_from_db(&self) {
         let _g = self.mirror_sync_lock.lock();
+        if let Err(e) = self.sync_mirror_locked() {
+            tracing::error!("曲库索引更新失败: {e}");
+        }
+    }
+
+    fn next_mirror_revision(&self) -> i64 {
+        util::now_ms().max(self.files_revision.load(Ordering::SeqCst).saturating_add(1))
+    }
+
+    fn sync_mirror_locked(&self) -> ApiResult<()> {
         let display_mode = self.zh_display_mode();
-        let (rows, pl_rows, zh): (Vec<(i64, i64, String, String, String)>, Vec<(String, String)>, _) = {
-            let db = self.read_db();
-            let rows = db
-                .prepare(
-                    "SELECT st.id, st.favorite, st.lrc_rel_path, st.meta_json, s.library_type FROM source_tracks st
-                     JOIN sources s ON s.id = st.source_id WHERE s.enabled = 1 ORDER BY s.rowid ASC, st.ord ASC",
-                )
-                .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()))
-                .unwrap_or_default();
-            let pl = db
-                .prepare("SELECT name, ids_json FROM playlists ORDER BY updated_at DESC")
-                .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
-                .unwrap_or_default();
-            (rows, pl, zh_overlay(&db, None))
+        let (rows, playlists, zh, artist_merges) = {
+            let mut reader = self.read_db();
+            let db = reader.transaction()?;
+            let mut stmt = db.prepare(
+                "SELECT st.id, st.favorite, st.lrc_rel_path, st.meta_json, s.library_type FROM source_tracks st
+                 JOIN sources s ON s.id = st.source_id WHERE s.enabled = 1 ORDER BY s.rowid ASC, st.ord ASC",
+            )?;
+            let rows = stmt.query_map([], ingest::read_mirror_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let favorites = rows.iter().filter(|row| row.1 != 0).map(|row| row.0).collect();
+            (rows, ingest::read_playlists(&db, favorites)?, zh_overlay(&db, None), ingest::read_merges(&db)?)
         };
-        let mut raw_tracks = Vec::with_capacity(rows.len());
-        let mut fav_ids = Vec::new();
-        for (tid, fav, lrc, mj, lt) in rows {
-            let mut meta = parse_meta(&mj);
-            meta.insert("id".into(), json!(tid));
-            meta.insert("classical".into(), json!((lt == "classical") as i64));
-            if let Some(entries) = zh.get(&tid) {
-                apply_zh_display_mode(&mut meta, entries, &display_mode);
-            }
-            if !lrc.is_empty() {
-                meta.insert("lyrics".into(), json!("synced"));
-            }
-            raw_tracks.push(Value::Object(meta));
-            if fav != 0 {
-                fav_ids.push(tid);
-            }
-        }
-        let mut playlists = Map::new();
-        if !fav_ids.is_empty() {
-            playlists.insert("♥ 我喜欢的音乐".into(), json!(fav_ids));
-        }
-        for (name, ids) in pl_rows {
-            playlists.insert(name, json!(parse_ids(&ids)));
-        }
-        let rev_ms = util::now_ms();
+        let raw_tracks = rows.into_iter().map(|row| ingest::project_track(row, &zh, &artist_merges, &display_mode)).collect();
+        let rev_ms = self.next_mirror_revision();
+        self.mirror.sync(DEVICE_ID, &json!(format!("v3:{rev_ms}")), &Value::Array(raw_tracks), Some(&playlists), false)?;
         self.files_revision.store(rev_ms, Ordering::SeqCst);
-        let _ = self.mirror.sync(DEVICE_ID, &json!(format!("v3:{rev_ms}")), &Value::Array(raw_tracks), Some(&Value::Object(playlists)), false);
+        Ok(())
     }
 
     // ------------------------------------------------------------------ track lookup
@@ -2031,8 +4177,8 @@ impl Store {
         let eff = if played_ms > 0 { played_ms } else if dur_ms > 0 { dur_ms } else { 180_000 };
         let prev: Option<(i64, i64)> = db
             .query_row(
-                "SELECT id, played_ms FROM play_events WHERE track_id = ? AND device = ? AND ABS(played_at - ?) <= 90 ORDER BY played_at DESC LIMIT 1",
-                params![track_id, dev, now],
+                "SELECT id, played_ms FROM play_events WHERE track_id = ? AND device = ? AND played_at BETWEEN ? AND ? ORDER BY played_at DESC LIMIT 1",
+                params![track_id, dev, now.saturating_sub(90), now.saturating_add(90)],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
@@ -2403,52 +4549,472 @@ impl Store {
         Ok(json!({"ok": true, "id": track_id, "sourceId": new_source_id, "relPath": clean}))
     }
 
-    /// Register a newly downloaded track without a full rescan.
-    pub fn ingest_downloaded_track(&self, source_id: &str, rel_path: &str, file_size: i64, cover_rel: &str, lrc_rel: &str, meta: &Map<String, Value>) -> ApiResult<i64> {
-        let src = self.get_source_raw(source_id).ok_or_else(|| ApiError::bad(format!("目标音源不存在: {source_id}")))?;
-        let clean = normalize_rel_path(rel_path).map_err(|e| ApiError::bad(e.to_string()))?;
-        let fname = clean.rsplit('/').next().unwrap_or("").to_string();
-        let tid = stable_track_id(&format!("{source_id}:{clean}"));
-        let mut m = meta.clone();
-        m.insert("id".into(), json!(tid));
-        m.insert("classical".into(), json!((src.library_type == "classical") as i64));
-        let lyr = if !lrc_rel.is_empty() { json!("synced") } else { m.get("lyrics").cloned().unwrap_or(json!("none")) };
-        m.insert("lyrics".into(), lyr);
-        let mj = mjson(&m);
-        let fp = format!("{file_size}:{}", util::now_secs());
-        {
+    pub fn last_played_map(&self) -> HashMap<i64, i64> {
+        let db = self.read_db();
+        db.prepare("SELECT track_id, played_at FROM recent_plays")
+            .and_then(|mut s| s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).map(|it| it.flatten().collect()))
+            .unwrap_or_default()
+    }
+
+    // -------------------------------------------------------------------------
+    // Governance rules persistence & auto-application on ingest
+    // -------------------------------------------------------------------------
+
+    fn load_governance_rules_parsed(&self) -> ParsedGovernanceRules {
+        let raw = self.get_kv_json("governance_rules_v1");
+        let auto_apply = util::b_or(&raw, "autoApplyOnIngest", true);
+        let mut genre_rules = HashMap::new();
+        for (k, v) in util::as_map(raw.get("genreRules").unwrap_or(&Value::Null)) {
+            let kf = k.trim().to_lowercase();
+            let tv = util::clip(util::py_str(v).trim(), 48);
+            if !kf.is_empty() && !tv.is_empty() {
+                genre_rules.insert(kf, tv);
+            }
+        }
+        let mut country_rules = HashMap::new();
+        for (k, v) in util::as_map(raw.get("countryRules").unwrap_or(&Value::Null)) {
+            let kf = k.trim().to_lowercase();
+            let tv = util::clip(util::py_str(v).trim(), 48);
+            if !kf.is_empty() && !tv.is_empty() {
+                country_rules.insert(kf, tv);
+            }
+        }
+        ParsedGovernanceRules { auto_apply, genre_rules, country_rules }
+    }
+
+    fn apply_rules_with(rules: &ParsedGovernanceRules, meta: &mut Map<String, Value>) -> bool {
+        let mut changed = false;
+        if !rules.genre_rules.is_empty() {
+            let cur = meta.get("genre").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if !cur.is_empty() {
+                if let Some(target) = rules.genre_rules.get(&cur.to_lowercase()) {
+                    if target != &cur {
+                        meta.insert("genre".into(), json!(target));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !rules.country_rules.is_empty() {
+            let cur = meta.get("country").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if !cur.is_empty() {
+                if let Some(target) = rules.country_rules.get(&cur.to_lowercase()) {
+                    if target != &cur {
+                        meta.insert("country".into(), json!(target));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn apply_governance_rules_to_meta(&self, meta: &mut Map<String, Value>) -> bool {
+        let rules = self.load_governance_rules_parsed();
+        if !rules.auto_apply {
+            return false;
+        }
+        Self::apply_rules_with(&rules, meta)
+    }
+
+    pub fn get_governance_rules(&self) -> Value {
+        let raw = self.get_kv_json("governance_rules_v1");
+        let auto_apply = util::b_or(&raw, "autoApplyOnIngest", true);
+        let genre_rules = raw.get("genreRules").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+        let country_rules = raw.get("countryRules").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+        let artist_merge_count: i64 = self
+            .read_db()
+            .query_row("SELECT COUNT(*) FROM artist_merges", [], |r| r.get(0))
+            .unwrap_or(0);
+        json!({
+            "ok": true,
+            "autoApplyOnIngest": auto_apply,
+            "genreRules": genre_rules,
+            "countryRules": country_rules,
+            "artistMergeCount": artist_merge_count,
+        })
+    }
+
+    pub fn save_governance_rules(
+        &self,
+        auto_apply: Option<bool>,
+        genre_rules: Option<&Map<String, Value>>,
+        country_rules: Option<&Map<String, Value>>,
+        merge_mode: bool,
+    ) -> Value {
+        let cur = self.get_kv_json("governance_rules_v1");
+        let next_auto = auto_apply.unwrap_or_else(|| util::b_or(&cur, "autoApplyOnIngest", true));
+        let mut next_genres: Map<String, Value> = if merge_mode {
+            cur.get("genreRules").and_then(Value::as_object).cloned().unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        if let Some(m) = genre_rules {
+            for (k, v) in m {
+                let fk = util::clip(k.trim(), 64);
+                let tv = util::clip(util::py_str(v).trim(), 48);
+                if !fk.is_empty() && !tv.is_empty() && fk != tv {
+                    next_genres.insert(fk, json!(tv));
+                }
+            }
+        } else if !merge_mode {
+            next_genres = cur.get("genreRules").and_then(Value::as_object).cloned().unwrap_or_default();
+        }
+
+        let mut next_countries: Map<String, Value> = if merge_mode {
+            cur.get("countryRules").and_then(Value::as_object).cloned().unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        if let Some(m) = country_rules {
+            for (k, v) in m {
+                let fk = util::clip(k.trim(), 64);
+                let tv = util::clip(util::py_str(v).trim(), 48);
+                if !fk.is_empty() && !tv.is_empty() && fk != tv {
+                    next_countries.insert(fk, json!(tv));
+                }
+            }
+        } else if !merge_mode {
+            next_countries = cur.get("countryRules").and_then(Value::as_object).cloned().unwrap_or_default();
+        }
+
+        let payload = json!({
+            "autoApplyOnIngest": next_auto,
+            "genreRules": next_genres,
+            "countryRules": next_countries,
+            "updatedAt": util::now_secs(),
+        });
+        self.set_kv("governance_rules_v1", &util::to_json(&payload));
+        self.get_governance_rules()
+    }
+
+    pub fn apply_persisted_governance_rules_all(&self) -> ApiResult<Value> {
+        let rules = self.load_governance_rules_parsed();
+        if rules.genre_rules.is_empty() && rules.country_rules.is_empty() {
+            return Ok(json!({"ok": true, "updatedTracks": 0}));
+        }
+        let rows: Vec<(i64, String)> = {
+            let db = self.read_db();
+            db.prepare("SELECT id, meta_json FROM source_tracks")
+                .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
+                .unwrap_or_default()
+        };
+        let mut updates: Vec<(i64, String)> = Vec::new();
+        for (tid, mj) in rows {
+            let mut meta = parse_meta(&mj);
+            if Self::apply_rules_with(&rules, &mut meta) {
+                updates.push((tid, mjson(&meta)));
+            }
+        }
+        let count = updates.len();
+        if count > 0 {
             let mut db = self.db();
             let tx = db.transaction()?;
-            let next_ord: i64 = tx.query_row("SELECT COALESCE(MAX(ord), -1) FROM source_tracks WHERE source_id = ?", [source_id], |r| r.get::<_, i64>(0))? + 1;
-            tx.execute(
-                "INSERT INTO source_tracks (id, source_id, rel_path, file_name, file_size, fingerprint, cover_rel_path, lrc_rel_path,
-                 guide_rel_path, notes_rel_path, tags_enriched, favorite, ord, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', 1, 0, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET file_size=excluded.file_size, fingerprint=excluded.fingerprint,
-                 cover_rel_path=excluded.cover_rel_path, lrc_rel_path=excluded.lrc_rel_path, tags_enriched=1, meta_json=excluded.meta_json",
-                params![
-                    tid, source_id, clean, fname, file_size, fp,
-                    if cover_rel.is_empty() { String::new() } else { normalize_rel_path(cover_rel).unwrap_or_default() },
-                    if lrc_rel.is_empty() { String::new() } else { normalize_rel_path(lrc_rel).unwrap_or_default() },
-                    next_ord, mj
-                ],
-            )?;
-            if file_size > 0 {
-                tx.execute(UPSERT_SEED, params![fname.to_lowercase(), file_size, mj])?;
+            for (tid, mj) in &updates {
+                tx.execute("UPDATE source_tracks SET meta_json = ? WHERE id = ?", params![mj, tid])?;
             }
-            tx.execute("UPDATE sources SET track_count = (SELECT COUNT(*) FROM source_tracks WHERE source_id = ?) WHERE id = ?", params![source_id, source_id])?;
+            tx.commit()?;
+            self.sync_mirror_from_db();
+        }
+        Ok(json!({"ok": true, "updatedTracks": count}))
+    }
+
+    // -------------------------------------------------------------------------
+    // Album-level governance & missing/low-res cover audit + apply
+    // -------------------------------------------------------------------------
+
+    pub fn audit_albums_for_governance(&self, filter: &str, source_id: &str, query: &str, limit: usize, offset: usize) -> Value {
+        let rows: Vec<(i64, String, String, String, String, String)> = {
+            let db = self.read_db();
+            db.prepare(
+                "SELECT st.id, st.source_id, s.name, st.rel_path, st.cover_rel_path, st.meta_json
+                 FROM source_tracks st
+                 LEFT JOIN sources s ON s.id = st.source_id
+                 ORDER BY st.source_id ASC, st.ord ASC",
+            )
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default()
+        };
+
+        let mirror_entry = self.mirror_entry();
+        let art_dir = self.data_dir.join("mirror_artwork");
+
+        struct AlbAcc {
+            key: String,
+            source_id: String,
+            source_name: String,
+            rel_dir: String,
+            title: String,
+            artist: String,
+            year: String,
+            genre: String,
+            country: String,
+            cover_rel: String,
+            track_ids: Vec<i64>,
+            has_cue: bool,
+        }
+
+        let mut order: Vec<String> = Vec::new();
+        let mut map: HashMap<String, AlbAcc> = HashMap::new();
+        for (tid, sid, sname, rel_path, cover_rel, mj) in rows {
+            if !source_id.is_empty() && sid != source_id {
+                continue;
+            }
+            let meta = parse_meta(&mj);
+            let mv = Value::Object(meta);
+            let rel_dir = dirname(&rel_path).to_string();
+            let title = util::or(util::st(&mv, "album"), basename(&rel_dir));
+            let artist = util::or(util::st(&mv, "albumArtist"), &util::st(&mv, "artist"));
+            let year = util::st(&mv, "year");
+            let genre = util::st(&mv, "genre");
+            let country = util::st(&mv, "country");
+            let is_cue = cue::cue_bounds(mv.as_object().unwrap()).is_some();
+            let key = format!("{sid}::{rel_dir}::{}", title.to_lowercase());
+            match map.get_mut(&key) {
+                Some(acc) => {
+                    acc.track_ids.push(tid);
+                    if acc.cover_rel.is_empty() && !cover_rel.is_empty() {
+                        acc.cover_rel = cover_rel;
+                    }
+                    if acc.year.is_empty() && !year.is_empty() {
+                        acc.year = year;
+                    }
+                    if acc.genre.is_empty() && !genre.is_empty() {
+                        acc.genre = genre;
+                    }
+                    if acc.country.is_empty() && !country.is_empty() {
+                        acc.country = country;
+                    }
+                    if acc.artist.is_empty() && !artist.is_empty() {
+                        acc.artist = artist;
+                    }
+                    acc.has_cue |= is_cue;
+                }
+                None => {
+                    order.push(key.clone());
+                    map.insert(
+                        key.clone(),
+                        AlbAcc {
+                            key,
+                            source_id: sid,
+                            source_name: sname,
+                            rel_dir,
+                            title: if title.is_empty() { "未知专辑".into() } else { title },
+                            artist: if artist.is_empty() { "未知艺人".into() } else { artist },
+                            year,
+                            genre,
+                            country,
+                            cover_rel,
+                            track_ids: vec![tid],
+                            has_cue: is_cue,
+                        },
+                    );
+                }
+            }
+        }
+
+        let q_low = crate::text::to_simplified(query).to_lowercase();
+        let mut total_albums = 0usize;
+        let mut missing_cover_total = 0usize;
+        let mut low_res_total = 0usize;
+        let mut missing_meta_total = 0usize;
+        let mut filtered: Vec<Value> = Vec::new();
+
+        for k in order {
+            let acc = &map[&k];
+            total_albums += 1;
+            let sample_id = acc.track_ids[0];
+            // Inspect cached mirror artwork if present to detect missing or low-res (< 360px) covers
+            let mut cached_bytes = 0u64;
+            let mut cover_w = 0u32;
+            let mut cover_h = 0u32;
+            let mut has_cached_art = false;
+            if let Some(ref e) = mirror_entry {
+                if let Some(mt) = e.track(sample_id) {
+                    let tok = album_artwork_token(&e.art_secret, mt);
+                    let p = art_dir.join(format!("{tok}.jpg"));
+                    if let Ok(md) = std::fs::metadata(&p) {
+                        if md.len() > 256 {
+                            has_cached_art = true;
+                            cached_bytes = md.len();
+                            if let Ok((w, h)) = image::image_dimensions(&p) {
+                                cover_w = w;
+                                cover_h = h;
+                            }
+                        }
+                    }
+                }
+            }
+            let has_cover = !acc.cover_rel.is_empty() || has_cached_art;
+            let low_res = has_cached_art && ((cover_w > 0 && cover_w < 360) || (cover_h > 0 && cover_h < 360) || cached_bytes < 10_000);
+            let missing_meta = acc.year.is_empty() || acc.genre.is_empty() || acc.country.is_empty();
+            if !has_cover {
+                missing_cover_total += 1;
+            }
+            if low_res {
+                low_res_total += 1;
+            }
+            if missing_meta {
+                missing_meta_total += 1;
+            }
+
+            let pass_filter = match filter {
+                "missing-cover" => !has_cover,
+                "low-res" => low_res,
+                "missing-meta" => missing_meta,
+                _ => true,
+            };
+            if !pass_filter {
+                continue;
+            }
+            if !q_low.is_empty() {
+                let hay = crate::text::to_simplified(&format!("{} {} {} {}", acc.title, acc.artist, acc.genre, acc.rel_dir)).to_lowercase();
+                if !hay.contains(&q_low) {
+                    continue;
+                }
+            }
+            filtered.push(json!({
+                "albumKey": acc.key,
+                "title": acc.title,
+                "artist": acc.artist,
+                "year": acc.year,
+                "genre": acc.genre,
+                "country": acc.country,
+                "sourceId": acc.source_id,
+                "sourceName": acc.source_name,
+                "relDir": acc.rel_dir,
+                "trackCount": acc.track_ids.len(),
+                "trackIds": acc.track_ids,
+                "sampleTrackId": sample_id,
+                "coverUrl": format!("/api/artwork/{sample_id}"),
+                "coverRelPath": acc.cover_rel,
+                "hasCover": has_cover,
+                "lowResCover": low_res,
+                "coverWidth": cover_w,
+                "coverHeight": cover_h,
+                "coverBytes": cached_bytes,
+                "missingMeta": missing_meta,
+                "hasCue": acc.has_cue,
+            }));
+        }
+
+        let matched = filtered.len();
+        let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit.clamp(1, 200)).collect();
+        json!({
+            "ok": true,
+            "total": matched,
+            "summary": {
+                "totalAlbums": total_albums,
+                "missingCover": missing_cover_total,
+                "lowResCover": low_res_total,
+                "missingMeta": missing_meta_total,
+            },
+            "albums": page,
+        })
+    }
+
+    /// Write a verified high-resolution album cover image (`cover.jpg`) into the album folder
+    /// on storage, update `cover_rel_path` for all sibling tracks, and refresh mirror artwork cache.
+    pub fn apply_album_cover_bytes(&self, track_ids: &[i64], raw_bytes: &[u8]) -> ApiResult<Value> {
+        if track_ids.is_empty() {
+            return util::fail(400, "缺少目标曲目 ID");
+        }
+        if raw_bytes.len() < 512 || raw_bytes.len() > 15 * 1024 * 1024 {
+            return util::fail(400, "封面图片体积无效");
+        }
+        // Validate & normalize to clean high-res JPEG (max 1200px) so every client & player reads cleanly
+        let high_res_jpeg = resize_cover_jpeg(raw_bytes, 1200)
+            .ok_or_else(|| ApiError::bad("无法解码该封面图片（仅支持 JPEG / PNG / WebP）"))?;
+        let mirror_jpeg = resize_cover_jpeg(&high_res_jpeg, 540).unwrap_or_else(|| high_res_jpeg.clone());
+
+        let first = self
+            .get_track_record(track_ids[0])
+            .ok_or_else(|| ApiError::not_found("找不到目标专辑曲目"))?;
+        let drv = self.get_driver(&first.source_id)?;
+        let dir = dirname(&first.rel_path);
+        let cover_rel = if dir.is_empty() {
+            "cover.jpg".to_string()
+        } else {
+            format!("{dir}/cover.jpg")
+        };
+
+        let tmp = std::env::temp_dir().join(format!("lr-cover-{}-{}.jpg", std::process::id(), util::now_ms()));
+        std::fs::write(&tmp, &high_res_jpeg).map_err(|e| ApiError::bad(format!("写入临时封面失败: {e}")))?;
+        let up_res = drv.upload_file(&cover_rel, &tmp, "image/jpeg", None, 0);
+        let _ = std::fs::remove_file(&tmp);
+        let wrote_storage = up_res.is_ok();
+
+        if wrote_storage {
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            for &tid in track_ids {
+                tx.execute("UPDATE source_tracks SET cover_rel_path = ? WHERE id = ?", params![cover_rel, tid])?;
+            }
             tx.commit()?;
         }
+
+        // Evict old artwork cache & populate fresh mirror_artwork immediately
+        self.evict_track_caches(track_ids);
+        if let Some(e) = self.mirror.load(DEVICE_ID) {
+            let mut toks = HashSet::new();
+            for &tid in track_ids {
+                if let Some(mt) = e.track(tid) {
+                    toks.insert(album_artwork_token(&e.art_secret, mt));
+                }
+            }
+            for tok in toks {
+                self.mirror.store_artwork(&tok, Some(&mirror_jpeg));
+                self.set_kv(&format!("mobile-cover:{tok}"), &util::sha256_hex(&mirror_jpeg)[..16]);
+            }
+        }
         self.sync_mirror_from_db();
-        Ok(tid)
+        Ok(json!({
+            "ok": true,
+            "updatedTracks": track_ids.len(),
+            "coverRelPath": if wrote_storage { cover_rel } else { String::new() },
+            "wroteStorage": wrote_storage,
+            "bytes": high_res_jpeg.len(),
+        }))
     }
 
     fn apply_probe(&self, rec: &TrackRecord, probed: &Map<String, Value>) {
+        let is_cue = cue::cue_bounds(&rec.meta).is_some();
+        let db = self.db();
+        if is_cue {
+            // Propagate probed audio technical specs & total image duration across all CUE tracks sharing this image.
+            let siblings: Vec<(i64, String)> = db
+                .prepare("SELECT id, meta_json FROM source_tracks WHERE source_id = ? AND rel_path = ?")
+                .and_then(|mut s| s.query_map(params![rec.source_id, rec.rel_path], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.flatten().collect()))
+                .unwrap_or_default();
+            for (sid_tid, raw_meta) in siblings {
+                let mut meta = parse_meta(&raw_meta);
+                cue::merge_image_probe_into_cue_track(&mut meta, probed);
+                meta.insert("classical".into(), json!((rec.library_type == "classical") as i64));
+                if let Some(names) = zh_overlay(&db, Some(sid_tid)).get(&sid_tid) {
+                    apply_zh_overlay(&mut meta, names);
+                }
+                let _ = db.execute("UPDATE source_tracks SET tags_enriched = 1, meta_json = ? WHERE id = ?", params![mjson(&meta), sid_tid]);
+            }
+            return;
+        }
         let mut meta = rec.meta.clone();
         probe::merge_probed(&mut meta, probed, false);
+        self.apply_governance_rules_to_meta(&mut meta);
         meta.insert("classical".into(), json!((rec.library_type == "classical") as i64));
         // The seed cache keeps the names as tagged; the track keeps its Chinese display names.
         let seed = mjson(&meta);
-        let db = self.db();
         if let Some(names) = zh_overlay(&db, Some(rec.id)).get(&rec.id) {
             apply_zh_overlay(&mut meta, names);
         }
@@ -2663,30 +5229,59 @@ impl Store {
         self.load_cover_for_track(track_id)
     }
 
-    fn load_cover_for_track(&self, track_id: i64) -> Option<Vec<u8>> {
+    fn detect_image_mime(bytes: &[u8]) -> &'static str {
+        if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+            "image/png"
+        } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp"
+        } else {
+            "image/jpeg"
+        }
+    }
+
+    pub fn fetch_raw_artwork_by_track(&self, track_id: i64) -> Option<(Vec<u8>, &'static str)> {
+        if let Some(raw) = self.load_raw_cover_for_track(track_id) {
+            let mime = Self::detect_image_mime(&raw);
+            return Some((raw, mime));
+        }
+        self.fetch_artwork_by_track(track_id).map(|b| (b, "image/jpeg"))
+    }
+
+    pub fn fetch_raw_artwork_by_token(&self, token: &str) -> Option<(Vec<u8>, &'static str)> {
+        if let Some(e) = self.mirror.load(DEVICE_ID) {
+            if let Some(t) = e.tracks.iter().find(|t| album_artwork_token(&e.art_secret, t) == token) {
+                if let Some(raw) = self.fetch_raw_artwork_by_track(t.id) {
+                    return Some(raw);
+                }
+            }
+        }
+        self.fetch_artwork_by_token(token).map(|b| (b, "image/jpeg"))
+    }
+
+    fn load_raw_cover_for_track(&self, track_id: i64) -> Option<Vec<u8>> {
         let rec = self.get_track_record(track_id)?;
         let drv = self.get_driver(&rec.source_id).ok()?;
         let sem = self.art_sems.lock().get(&rec.source_id).cloned().unwrap_or_else(|| Arc::new(Semaphore::new(4)));
         let _g = sem.acquire();
         if !rec.cover_rel_path.is_empty() {
-            if let Ok(raw) = drv.read_bytes(&rec.cover_rel_path, 10 * 1024 * 1024) {
-                if let Some(j) = resize_cover_jpeg(&raw, 540) {
-                    return Some(j);
+            if let Ok(raw) = drv.read_bytes(&rec.cover_rel_path, 16 * 1024 * 1024) {
+                if raw.len() >= 128 {
+                    return Some(raw);
                 }
             }
         }
         match probe::ext_of(&rec.file_name).as_str() {
             ".flac" => {
-                if let Ok(head) = drv.read_range(&rec.rel_path, 0, 524_288) {
+                if let Ok(head) = drv.read_range(&rec.rel_path, 0, 2 * 1024 * 1024) {
                     if let Some(pic) = probe::extract_flac_picture(&head) {
-                        return resize_cover_jpeg(&pic, 540);
+                        return Some(pic);
                     }
                 }
             }
             ".mp3" => {
-                if let Ok(head) = drv.read_range(&rec.rel_path, 0, 2 * 1024 * 1024) {
+                if let Ok(head) = drv.read_range(&rec.rel_path, 0, 3 * 1024 * 1024) {
                     if let Some(pic) = probe::extract_id3_picture(&head) {
-                        return resize_cover_jpeg(&pic, 540);
+                        return Some(pic);
                     }
                 }
             }
@@ -2698,13 +5293,17 @@ impl Store {
                 if len > 10 {
                     let tail = drv.read_range(&rec.rel_path, at, len).ok()?;
                     if let Some(pic) = probe::extract_id3_picture(&tail) {
-                        return resize_cover_jpeg(&pic, 540);
+                        return Some(pic);
                     }
                 }
             }
             _ => {}
         }
         None
+    }
+
+    fn load_cover_for_track(&self, track_id: i64) -> Option<Vec<u8>> {
+        self.load_raw_cover_for_track(track_id).and_then(|raw| resize_cover_jpeg(&raw, 540))
     }
 
     // ------------------------------------------------------------------ lyrics, playlists, explorer
@@ -2766,46 +5365,371 @@ impl Store {
         if clean.is_empty() {
             return util::fail(400, "歌单名称不能为空");
         }
-        self.db().execute("INSERT OR IGNORE INTO playlists (name, ids_json, updated_at) VALUES (?, '[]', ?)", params![clean, util::now_secs()])?;
+        let now = util::now_secs();
+        {
+            let db = self.db();
+            db.execute("INSERT OR IGNORE INTO playlists (name, ids_json, updated_at) VALUES (?, '[]', ?)", params![clean, now])?;
+            db.execute(
+                "INSERT OR IGNORE INTO playlist_meta (name, description, cover_url, items_json, updated_at) VALUES (?, '', '', '[]', ?)",
+                params![clean, now],
+            )?;
+        }
         self.sync_mirror_from_db();
         Ok(json!({"ok": true, "name": clean}))
     }
 
     pub fn delete_playlist(&self, name: &str) -> ApiResult<Value> {
-        self.db().execute("DELETE FROM playlists WHERE name = ?", [name])?;
+        {
+            let db = self.db();
+            db.execute("DELETE FROM playlists WHERE name = ?", [name])?;
+            db.execute("DELETE FROM playlist_meta WHERE name = ?", [name])?;
+        }
         self.sync_mirror_from_db();
         Ok(json!({"ok": true}))
     }
 
+    fn normalize_hybrid_item(raw: &Value) -> Option<Value> {
+        let id = util::py_int(raw.get("id").unwrap_or(&Value::Null), 0);
+        if id == 0 {
+            return None;
+        }
+        if id < 0 {
+            return Some(json!({"id": id, "kind": "local"}));
+        }
+        let plat = {
+            let k = util::st(raw, "kind").to_lowercase();
+            let s = util::st(raw, "source").to_lowercase();
+            if k == "netease" || s.contains("网易") || s == "netease" {
+                "netease"
+            } else if k == "qobuz" || s.contains("qobuz") {
+                "qobuz"
+            } else if k == "tidal" || s.contains("tidal") {
+                "tidal"
+            } else {
+                crate::streaming::classify_online_track_id(id).0
+            }
+        };
+        let source_label = match plat {
+            "netease" => "网易云",
+            "qobuz" => "Qobuz",
+            _ => "TIDAL",
+        };
+        Some(json!({
+            "id": id,
+            "kind": plat,
+            "source": util::or(util::st(raw, "source"), source_label),
+            "title": util::clip(&util::st(raw, "title"), 160),
+            "artist": util::clip(&util::st(raw, "artist"), 160),
+            "album": util::clip(&util::st(raw, "album"), 160),
+            "duration": util::i(raw, "duration", 0).max(0),
+            "cover": util::clip(&util::st(raw, "cover"), 500),
+            "audioBadge": util::clip(&util::st(raw, "audioBadge"), 40),
+            "isLocal": false,
+        }))
+    }
+
+    fn load_hybrid_items_locked(db: &Connection, name: &str) -> (String, String, Vec<Value>) {
+        let legacy_ids: Vec<i64> = db
+            .query_row("SELECT ids_json FROM playlists WHERE name = ?", [name], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .map(|s| parse_ids(&s))
+            .unwrap_or_default();
+        let meta_row: Option<(String, String, String)> = db
+            .query_row("SELECT description, cover_url, items_json FROM playlist_meta WHERE name = ?", [name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .ok()
+            .flatten();
+        let (desc, cover_url, raw_items) = meta_row.unwrap_or_else(|| (String::new(), String::new(), "[]".into()));
+        let mut items: Vec<Value> = match serde_json::from_str::<Value>(&raw_items).ok() {
+            Some(Value::Array(a)) => a.into_iter().filter_map(|v| Self::normalize_hybrid_item(&v)).collect(),
+            _ => Vec::new(),
+        };
+        // Reconcile any local IDs added via legacy playlist APIs / Android profile-sync
+        let mut seen: HashSet<i64> = items.iter().map(|v| util::i(v, "id", 0)).filter(|&i| i != 0).collect();
+        for lid in legacy_ids {
+            if lid < 0 && seen.insert(lid) {
+                items.push(json!({"id": lid, "kind": "local"}));
+            }
+        }
+        (desc, cover_url, items)
+    }
+
+    fn save_hybrid_playlist_locked(db: &Connection, name: &str, desc: &str, cover_url: &str, items: &[Value]) -> ApiResult<()> {
+        let now = util::now_secs();
+        let local_ids: Vec<i64> = items
+            .iter()
+            .map(|v| util::i(v, "id", 0))
+            .filter(|&i| i < 0)
+            .collect();
+        db.execute(
+            "INSERT INTO playlists (name, ids_json, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET ids_json=excluded.ids_json, updated_at=excluded.updated_at",
+            params![name, ids_json(&local_ids), now],
+        )?;
+        db.execute(
+            "INSERT INTO playlist_meta (name, description, cover_url, items_json, updated_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(name) DO UPDATE SET description=excluded.description, cover_url=excluded.cover_url,
+             items_json=excluded.items_json, updated_at=excluded.updated_at",
+            params![name, desc, cover_url, util::to_json(&Value::Array(items.to_vec())), now],
+        )?;
+        Ok(())
+    }
+
     pub fn playlist_modify(&self, name: &str, track_ids: &[i64], add: bool) -> ApiResult<Value> {
-        let count;
+        let items: Vec<Value> = track_ids.iter().filter(|&&id| id != 0).map(|&id| json!({"id": id})).collect();
+        self.playlist_modify_hybrid(name, &items, add, None, None)
+    }
+
+    pub fn playlist_modify_hybrid(
+        &self,
+        name: &str,
+        raw_items: &[Value],
+        add: bool,
+        description: Option<&str>,
+        cover_url: Option<&str>,
+    ) -> ApiResult<Value> {
+        let clean = util::clip(name.trim(), 64);
+        if clean.is_empty() {
+            return util::fail(400, "歌单名称不能为空");
+        }
+        let (total, local_count, online_count);
         {
             let db = self.db();
-            let mut cur: Vec<i64> = db
-                .query_row("SELECT ids_json FROM playlists WHERE name = ?", [name], |r| r.get::<_, String>(0))
-                .optional()?
-                .map(|s| parse_ids(&s))
-                .unwrap_or_default();
+            let (mut desc, mut cov, mut cur) = Self::load_hybrid_items_locked(&db, &clean);
+            if let Some(d) = description {
+                desc = util::clip(d.trim(), 300);
+            }
+            if let Some(c) = cover_url {
+                cov = util::clip(c.trim(), 500);
+            }
             if add {
-                let mut seen: HashSet<i64> = cur.iter().cloned().collect();
-                for t in track_ids {
-                    if seen.insert(*t) {
-                        cur.push(*t);
+                let mut seen: HashSet<i64> = cur.iter().map(|v| util::i(v, "id", 0)).collect();
+                for raw in raw_items {
+                    if let Some(item) = Self::normalize_hybrid_item(raw) {
+                        let id = util::i(&item, "id", 0);
+                        if id != 0 && seen.insert(id) {
+                            cur.push(item);
+                        }
                     }
                 }
             } else {
-                let drop: HashSet<i64> = track_ids.iter().cloned().collect();
-                cur.retain(|x| !drop.contains(x));
+                let drop: HashSet<i64> = raw_items
+                    .iter()
+                    .map(|v| util::py_int(v.get("id").unwrap_or(v), 0))
+                    .filter(|&i| i != 0)
+                    .collect();
+                cur.retain(|x| !drop.contains(&util::i(x, "id", 0)));
             }
-            count = cur.len();
-            db.execute(
-                "INSERT INTO playlists (name, ids_json, updated_at) VALUES (?, ?, ?)
-                 ON CONFLICT(name) DO UPDATE SET ids_json=excluded.ids_json, updated_at=excluded.updated_at",
-                params![name, ids_json(&cur), util::now_secs()],
-            )?;
+            total = cur.len();
+            local_count = cur.iter().filter(|v| util::i(v, "id", 0) < 0).count();
+            online_count = total.saturating_sub(local_count);
+            Self::save_hybrid_playlist_locked(&db, &clean, &desc, &cov, &cur)?;
         }
         self.sync_mirror_from_db();
-        Ok(json!({"ok": true, "count": count}))
+        Ok(json!({
+            "ok": true,
+            "name": clean,
+            "count": total,
+            "localCount": local_count,
+            "onlineCount": online_count,
+        }))
+    }
+
+    pub fn playlist_reorder(&self, name: &str, ordered_ids: &[i64]) -> ApiResult<Value> {
+        let clean = util::clip(name.trim(), 64);
+        if clean.is_empty() {
+            return util::fail(400, "歌单名称不能为空");
+        }
+        let total;
+        {
+            let db = self.db();
+            let (desc, cov, cur) = Self::load_hybrid_items_locked(&db, &clean);
+            let mut by_id: HashMap<i64, Value> = cur.into_iter().map(|v| (util::i(&v, "id", 0), v)).collect();
+            let mut next = Vec::with_capacity(by_id.len());
+            for &id in ordered_ids {
+                if let Some(v) = by_id.remove(&id) {
+                    next.push(v);
+                }
+            }
+            // Append any remaining items not mentioned in ordered_ids
+            let mut rest: Vec<(i64, Value)> = by_id.into_iter().collect();
+            rest.sort_by_key(|(k, _)| *k);
+            for (_, v) in rest {
+                next.push(v);
+            }
+            total = next.len();
+            Self::save_hybrid_playlist_locked(&db, &clean, &desc, &cov, &next)?;
+        }
+        self.sync_mirror_from_db();
+        Ok(json!({"ok": true, "name": clean, "count": total}))
+    }
+
+    pub fn playlist_update_meta(&self, name: &str, new_name: Option<&str>, description: Option<&str>, cover_url: Option<&str>) -> ApiResult<Value> {
+        let clean = util::clip(name.trim(), 64);
+        if clean.is_empty() {
+            return util::fail(400, "歌单名称不能为空");
+        }
+        let target_name = new_name
+            .map(|s| util::clip(s.trim(), 64))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| clean.clone());
+        {
+            let db = self.db();
+            let (mut desc, mut cov, items) = Self::load_hybrid_items_locked(&db, &clean);
+            if let Some(d) = description {
+                desc = util::clip(d.trim(), 300);
+            }
+            if let Some(c) = cover_url {
+                cov = util::clip(c.trim(), 500);
+            }
+            if target_name != clean {
+                let exists: i64 = db
+                    .query_row("SELECT COUNT(*) FROM playlists WHERE name = ?", [&target_name], |r| r.get(0))
+                    .unwrap_or(0);
+                if exists > 0 {
+                    return util::fail(400, format!("歌单「{target_name}」已存在"));
+                }
+                db.execute("DELETE FROM playlists WHERE name = ?", [&clean])?;
+                db.execute("DELETE FROM playlist_meta WHERE name = ?", [&clean])?;
+            }
+            Self::save_hybrid_playlist_locked(&db, &target_name, &desc, &cov, &items)?;
+        }
+        self.sync_mirror_from_db();
+        Ok(json!({"ok": true, "name": target_name}))
+    }
+
+    pub fn playlist_detail(&self, name: &str) -> ApiResult<Value> {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return util::fail(400, "歌单名称不能为空");
+        }
+        if clean == "♥ 我喜欢的音乐" {
+            let favs = self.favorite_track_ids();
+            let tracks: Vec<Value> = favs.iter().filter_map(|id| self.get_remote_track(*id)).collect();
+            return Ok(json!({
+                "ok": true,
+                "name": clean,
+                "description": "你标星喜爱的云端曲库曲目",
+                "coverUrl": "",
+                "total": tracks.len(),
+                "localCount": tracks.len(),
+                "onlineCount": 0,
+                "tracks": tracks,
+            }));
+        }
+        let (desc, cover_url, items) = {
+            let db = self.read_db();
+            Self::load_hybrid_items_locked(&db, clean)
+        };
+        // Build fast normalized (title, artist) index of local tracks to detect already-archived online songs
+        let local_index: HashMap<(String, String), i64> = self
+            .mirror_entry()
+            .map(|e| {
+                let mut map = HashMap::with_capacity(e.tracks.len());
+                for t in &e.tracks {
+                    let tk = crate::text::to_simplified(&t.title).to_lowercase().trim().to_string();
+                    let ak = crate::text::to_simplified(&t.artist).to_lowercase().trim().to_string();
+                    if !tk.is_empty() {
+                        map.entry((tk, ak)).or_insert(t.id);
+                    }
+                }
+                map
+            })
+            .unwrap_or_default();
+
+        let mut tracks = Vec::with_capacity(items.len());
+        let mut local_count = 0usize;
+        let mut online_count = 0usize;
+        for item in items {
+            let id = util::i(&item, "id", 0);
+            if id < 0 {
+                if let Some(tr) = self.get_remote_track(id) {
+                    tracks.push(tr);
+                    local_count += 1;
+                }
+            } else if id > 0 {
+                let mut tr = item.clone();
+                let tk = crate::text::to_simplified(&util::st(&tr, "title")).to_lowercase().trim().to_string();
+                let ak = crate::text::to_simplified(&util::st(&tr, "artist")).to_lowercase().trim().to_string();
+                if let Some(&archived_id) = local_index.get(&(tk, ak)) {
+                    if let Some(local_tr) = self.get_remote_track(archived_id) {
+                        tracks.push(local_tr);
+                        local_count += 1;
+                        continue;
+                    }
+                }
+                if let Some(obj) = tr.as_object_mut() {
+                    obj.insert("isLocal".into(), json!(false));
+                    obj.insert("hybridOnline".into(), json!(true));
+                }
+                tracks.push(tr);
+                online_count += 1;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "name": clean,
+            "description": desc,
+            "coverUrl": cover_url,
+            "total": tracks.len(),
+            "localCount": local_count,
+            "onlineCount": online_count,
+            "tracks": tracks,
+        }))
+    }
+
+    pub fn list_playlists_summary(&self) -> Vec<Value> {
+        let db = self.read_db();
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM playlists ORDER BY updated_at DESC, name ASC")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        let favs = self.favorite_track_ids();
+        if !favs.is_empty() {
+            out.push(json!({
+                "name": "♥ 我喜欢的音乐",
+                "description": "红心收藏曲目",
+                "coverUrl": favs.first().map(|id| format!("/api/artwork/{id}")).unwrap_or_default(),
+                "count": favs.len(),
+                "localCount": favs.len(),
+                "onlineCount": 0,
+            }));
+        }
+        for name in names {
+            let (desc, cov, items) = Self::load_hybrid_items_locked(&db, &name);
+            let local_n = items.iter().filter(|v| util::i(v, "id", 0) < 0).count();
+            let online_n = items.len().saturating_sub(local_n);
+            let resolved_cover = if !cov.is_empty() {
+                cov
+            } else {
+                items
+                    .iter()
+                    .find_map(|v| {
+                        let id = util::i(v, "id", 0);
+                        if id < 0 {
+                            Some(format!("/api/artwork/{id}"))
+                        } else {
+                            let c = util::st(v, "cover");
+                            (!c.is_empty()).then_some(c)
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            out.push(json!({
+                "name": name,
+                "description": desc,
+                "coverUrl": resolved_cover,
+                "count": items.len(),
+                "localCount": local_n,
+                "onlineCount": online_n,
+            }));
+        }
+        out
     }
 
     pub fn update_genres(&self, album_genres: Option<&Value>, track_genres: Option<&Value>) -> Value {
@@ -2910,20 +5834,38 @@ impl Store {
             return Ok(json!({"text": String::from_utf8_lossy(&raw[..raw.len().min(262_144)])}));
         }
         let entries = drv.list_dir(&rel).map_err(|e| ApiError::new(502, e.to_string()))?;
-        let track_map: HashMap<String, (i64, Map<String, Value>)> = {
+        let mut track_map: HashMap<String, Vec<(i64, Map<String, Value>, String, String)>> = HashMap::new();
+        {
             let db = self.read_db();
             let pat = if rel.is_empty() { "%".to_string() } else { format!("{rel}/%") };
-            db.prepare("SELECT id, rel_path, meta_json FROM source_tracks WHERE source_id = ? AND rel_path LIKE ?")
-                .and_then(|mut s| {
-                    s.query_map(params![source_id, pat], |r| {
-                        Ok((r.get::<_, String>(1)?, (r.get::<_, i64>(0)?, parse_meta(&r.get::<_, String>(2)?))))
-                    })
-                    .map(|it| it.flatten().collect())
-                })
-                .unwrap_or_default()
-        };
+            if let Ok(mut s) = db.prepare("SELECT id, rel_path, meta_json, cover_rel_path, lrc_rel_path FROM source_tracks WHERE source_id = ? AND rel_path LIKE ?") {
+                if let Ok(rows) = s.query_map(params![source_id, pat], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(0)?,
+                        parse_meta(&r.get::<_, String>(2)?),
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                }) {
+                    for (rp, tid, meta, cover_rp, lrc_rp) in rows.flatten() {
+                        track_map.entry(rp).or_default().push((tid, meta, cover_rp, lrc_rp));
+                    }
+                }
+            };
+        }
+        for list in track_map.values_mut() {
+            list.sort_by(|a, b| {
+                let da = a.1.get("discNumber").and_then(Value::as_i64).unwrap_or(1);
+                let db = b.1.get("discNumber").and_then(Value::as_i64).unwrap_or(1);
+                let ta = a.1.get("trackNumber").and_then(Value::as_i64).unwrap_or(0);
+                let tb = b.1.get("trackNumber").and_then(Value::as_i64).unwrap_or(0);
+                da.cmp(&db).then_with(|| ta.cmp(&tb)).then_with(|| a.0.cmp(&b.0))
+            });
+        }
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let mut tracks = Vec::new();
         let mut audio_count = 0usize;
         let mut image_count = 0usize;
         let mut attachment_count = 0usize;
@@ -2952,10 +5894,16 @@ impl Store {
 
             if is_audio {
                 audio_count += 1;
-                if let Some((tid, meta)) = track_map.get(&e.rel_path) {
-                    indexed_count += 1;
+                if let Some(list) = track_map.get(&e.rel_path) {
+                    indexed_count += list.len();
+                    let (first_tid, first_meta, _, _) = &list[0];
+                    let cue_count = if list.len() > 1 || first_meta.get("cueSheet").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false) {
+                        list.len()
+                    } else {
+                        0
+                    };
                     files.push(json!({
-                        "id": tid,
+                        "id": first_tid,
                         "name": e.name,
                         "relPath": e.rel_path,
                         "size": e.size,
@@ -2964,13 +5912,59 @@ impl Store {
                         "kind": "audio",
                         "attachment": false,
                         "indexed": true,
-                        "title": meta.get("title").and_then(Value::as_str).unwrap_or(""),
-                        "artist": meta.get("artist").and_then(Value::as_str).unwrap_or(""),
-                        "album": meta.get("album").and_then(Value::as_str).unwrap_or(""),
-                        "audioBadge": meta.get("audioBadge").and_then(Value::as_str).unwrap_or(""),
-                        "audioSummary": meta.get("audioSummary").and_then(Value::as_str).unwrap_or(""),
-                        "duration": meta.get("duration").and_then(Value::as_i64).unwrap_or(0),
+                        "cueCount": cue_count,
+                        "title": first_meta.get("title").and_then(Value::as_str).unwrap_or(""),
+                        "artist": first_meta.get("artist").and_then(Value::as_str).unwrap_or(""),
+                        "album": first_meta.get("album").and_then(Value::as_str).unwrap_or(""),
+                        "audioBadge": first_meta.get("audioBadge").and_then(Value::as_str).unwrap_or(""),
+                        "audioSummary": first_meta.get("audioSummary").and_then(Value::as_str).unwrap_or(""),
+                        "duration": first_meta.get("duration").and_then(Value::as_i64).unwrap_or(0),
                     }));
+                    for (tid, meta, cover_rp, lrc_rp) in list {
+                        let cue_sheet = meta.get("cueSheet").and_then(Value::as_str).unwrap_or("");
+                        let is_cue_track = !cue_sheet.is_empty() || cue::cue_bounds(meta).is_some();
+                        let title = meta.get("title").and_then(Value::as_str).unwrap_or("");
+                        let tr_num = meta.get("trackNumber").and_then(Value::as_i64).unwrap_or(0);
+                        let disc_num = meta.get("discNumber").and_then(Value::as_i64).unwrap_or(1);
+                        let display_name = if is_cue_track && !title.is_empty() {
+                            if tr_num > 0 { format!("{tr_num:02} · {title}") } else { title.to_string() }
+                        } else {
+                            e.name.clone()
+                        };
+                        tracks.push(json!({
+                            "id": tid,
+                            "artworkId": tid,
+                            "kind": "local",
+                            "isLocal": true,
+                            "indexed": true,
+                            "sourceId": source_id,
+                            "name": display_name,
+                            "fileName": e.name,
+                            "relPath": e.rel_path,
+                            "size": e.size,
+                            "ext": ext,
+                            "title": if !title.is_empty() { title } else { e.name.as_str() },
+                            "artist": meta.get("artist").and_then(Value::as_str).unwrap_or(""),
+                            "album": meta.get("album").and_then(Value::as_str).unwrap_or(""),
+                            "trackNumber": tr_num,
+                            "discNumber": disc_num,
+                            "duration": meta.get("duration").and_then(Value::as_i64).unwrap_or(0),
+                            "audioBadge": meta.get("audioBadge").and_then(Value::as_str).unwrap_or(""),
+                            "audioSummary": meta.get("audioSummary").and_then(Value::as_str).unwrap_or(""),
+                            "audioFormat": meta.get("format").and_then(Value::as_str).unwrap_or(""),
+                            "bitDepth": meta.get("bitDepth").and_then(Value::as_i64).unwrap_or(0),
+                            "sampleRate": meta.get("sampleRate").and_then(Value::as_i64).unwrap_or(0),
+                            "bitrate": meta.get("bitrate").and_then(Value::as_i64).unwrap_or(0),
+                            "lossless": meta.get("lossless").and_then(Value::as_bool).unwrap_or(false),
+                            "genre": meta.get("genre").and_then(Value::as_str).unwrap_or(""),
+                            "year": meta.get("year").and_then(Value::as_str).unwrap_or(""),
+                            "isCue": is_cue_track,
+                            "cueSheet": cue_sheet,
+                            "cueTrack": meta.get("cueTrack").and_then(Value::as_i64).unwrap_or(0),
+                            "hasLrc": !lrc_rp.is_empty(),
+                            "hasCover": !cover_rp.is_empty(),
+                        }));
+                    }
                 } else {
                     let tid = stable_track_id(&format!("{source_id}:{}", e.rel_path));
                     files.push(json!({
@@ -3029,11 +6023,15 @@ impl Store {
             }
         }
         Ok(json!({
+            "sourceId": source_id,
+            "path": rel,
             "directories": dirs,
             "files": files,
+            "tracks": tracks,
             "summary": {
                 "dirCount": dirs.len(),
                 "audioCount": audio_count,
+                "trackCount": tracks.len(),
                 "imageCount": image_count,
                 "attachmentCount": attachment_count,
                 "otherCount": other_count,
@@ -3052,16 +6050,221 @@ impl Store {
         }))
     }
 
+    /// Delete one or more library tracks from SQLite & mirror, optionally also deleting the
+    /// underlying audio files (and associated `.cue` / `.lrc` files when no remaining tracks
+    /// still reference them). Safely preserves shared CUE audio images if sibling tracks remain.
+    pub fn delete_library_tracks(&self, ids: &[i64], delete_files: bool) -> ApiResult<Value> {
+        let mut clean: Vec<i64> = Vec::new();
+        let mut id_set: HashSet<i64> = HashSet::new();
+        for &id in ids {
+            if id < 0 && id_set.insert(id) {
+                clean.push(id);
+            }
+        }
+        if clean.is_empty() {
+            return util::fail(400, "未指定要删除的曲库曲目");
+        }
+
+        // Gather track records before removal.
+        let mut records: Vec<TrackRecord> = Vec::new();
+        for &tid in &clean {
+            if let Some(rec) = self.get_track_record(tid) {
+                records.push(rec);
+            }
+        }
+
+        let mut deleted_files = 0usize;
+        let mut deleted_aux_files = 0usize;
+        let mut skipped_shared_cue_files = 0usize;
+        let mut file_errors: Vec<String> = Vec::new();
+        let mut candidate_cue_sheets: HashSet<(String, String)> = HashSet::new();
+        let mut candidate_lrcs: HashSet<(String, String)> = HashSet::new();
+        let mut candidate_dirs: HashSet<(String, String)> = HashSet::new();
+
+        if delete_files {
+            // Group records by (source_id, rel_path) so shared CUE images are evaluated once.
+            let mut by_file: HashMap<(String, String), Vec<&TrackRecord>> = HashMap::new();
+            for rec in &records {
+                if !rec.rel_path.is_empty() {
+                    by_file.entry((rec.source_id.clone(), rec.rel_path.clone())).or_default().push(rec);
+                }
+                if !rec.lrc_rel_path.is_empty() {
+                    candidate_lrcs.insert((rec.source_id.clone(), rec.lrc_rel_path.clone()));
+                }
+                let parent = dirname(&rec.rel_path);
+                if !parent.is_empty() {
+                    candidate_dirs.insert((rec.source_id.clone(), parent.to_string()));
+                }
+            }
+
+            // Determine which physical files have NO remaining sibling tracks in DB.
+            let mut safe_to_delete_audio: Vec<(String, String, Vec<String>)> = Vec::new();
+            {
+                let db = self.read_db();
+                for ((sid, rp), recs) in &by_file {
+                    let total_in_db: i64 = db
+                        .query_row(
+                            "SELECT COUNT(*) FROM source_tracks WHERE source_id = ? AND rel_path = ?",
+                            params![sid, rp],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if total_in_db > recs.len() as i64 {
+                        skipped_shared_cue_files += 1;
+                    } else {
+                        let cues: Vec<String> = recs
+                            .iter()
+                            .filter_map(|r| r.meta.get("cueSheet").and_then(Value::as_str).map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        safe_to_delete_audio.push((sid.clone(), rp.clone(), cues));
+                    }
+                }
+            }
+
+            // Delete safe audio files from storage drivers.
+            for (sid, rp, cues) in safe_to_delete_audio {
+                match self.get_driver(&sid) {
+                    Ok(drv) => match drv.delete_entry(&rp, false) {
+                        Ok(()) => {
+                            deleted_files += 1;
+                            for c in cues {
+                                candidate_cue_sheets.insert((sid.clone(), c));
+                            }
+                        }
+                        Err(e) => {
+                            file_errors.push(format!("{}: {e}", basename(&rp)));
+                        }
+                    },
+                    Err(e) => {
+                        file_errors.push(format!("{}: {}", basename(&rp), e.message));
+                    }
+                }
+            }
+        }
+
+        // Remove track rows from SQLite.
+        let removed = {
+            let db = self.db();
+            let ph = vec!["?"; clean.len()].join(",");
+            let sql = format!("DELETE FROM source_tracks WHERE id IN ({ph})");
+            db.execute(&sql, rusqlite::params_from_iter(clean.iter())).unwrap_or(0)
+        };
+
+        // Clean up unreferenced .cue, .lrc, and now-empty parent directories when delete_files is true.
+        if delete_files {
+            for (sid, cue_rp) in candidate_cue_sheets {
+                let refs: i64 = self
+                    .read_db()
+                    .query_row(
+                        "SELECT COUNT(*) FROM source_tracks WHERE source_id = ? AND json_extract(meta_json, '$.cueSheet') = ?",
+                        params![sid, cue_rp],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if refs == 0 {
+                    if let Ok(drv) = self.get_driver(&sid) {
+                        if drv.delete_entry(&cue_rp, false).is_ok() {
+                            deleted_aux_files += 1;
+                        }
+                    }
+                }
+            }
+            for (sid, lrc_rp) in candidate_lrcs {
+                let refs: i64 = self
+                    .read_db()
+                    .query_row(
+                        "SELECT COUNT(*) FROM source_tracks WHERE source_id = ? AND lrc_rel_path = ?",
+                        params![sid, lrc_rp],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if refs == 0 {
+                    if let Ok(drv) = self.get_driver(&sid) {
+                        if drv.delete_entry(&lrc_rp, false).is_ok() {
+                            deleted_aux_files += 1;
+                        }
+                    }
+                }
+            }
+            for (sid, parent_dir) in candidate_dirs {
+                let prefix = like_prefix(&parent_dir);
+                let refs: i64 = self
+                    .read_db()
+                    .query_row(
+                        "SELECT COUNT(*) FROM source_tracks WHERE source_id = ? AND rel_path LIKE ? ESCAPE '\\'",
+                        params![sid, prefix],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if refs == 0 {
+                    if let Ok(drv) = self.get_driver(&sid) {
+                        if let Ok(rem) = drv.list_dir(&parent_dir) {
+                            if rem.is_empty() {
+                                let _ = drv.delete_entry(&parent_dir, true);
+                            }
+                        }
+                    }
+                }
+            };
+        }
+
+        if removed > 0 {
+            self.sync_mirror_from_db();
+        }
+
+        Ok(json!({
+            "ok": true,
+            "removed": removed,
+            "deletedFiles": deleted_files,
+            "deletedAuxFiles": deleted_aux_files,
+            "skippedSharedCueFiles": skipped_shared_cue_files,
+            "fileErrors": file_errors,
+        }))
+    }
+
+    /// Keep `tag_seed_cache` bounded so deleted/renamed tracks don't bloat `web_player.sqlite3` indefinitely.
+    pub fn prune_tag_seed_cache(&self) {
+        let db = self.db();
+        let cnt: i64 = db
+            .query_row("SELECT COUNT(*) FROM tag_seed_cache", [], |r| r.get(0))
+            .unwrap_or(0);
+        if cnt <= 45_000 {
+            return;
+        }
+        let _ = db.execute(
+            "DELETE FROM tag_seed_cache
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM source_tracks st
+                 WHERE lower(st.file_name) = tag_seed_cache.file_name_lower
+                   AND st.file_size = tag_seed_cache.file_size
+             )",
+            [],
+        );
+        let after: i64 = db
+            .query_row("SELECT COUNT(*) FROM tag_seed_cache", [], |r| r.get(0))
+            .unwrap_or(0);
+        if after > 50_000 {
+            let drop_n = after - 40_000;
+            let _ = db.execute(
+                "DELETE FROM tag_seed_cache WHERE rowid IN (SELECT rowid FROM tag_seed_cache ORDER BY rowid ASC LIMIT ?)",
+                [drop_n],
+            );
+        }
+    }
+
     fn rewrite_indexed_paths(&self, source_id: &str, from_rel: &str, to_rel: &str, is_dir: bool) -> usize {
         let mut changed = 0usize;
         let db = self.db();
         if is_dir {
             let prefix = format!("{from_rel}/");
+            let like = like_prefix(from_rel);
             let new_prefix = format!("{to_rel}/");
             let rows: Vec<(i64, String, String, String)> = db
-                .prepare("SELECT id, rel_path, cover_rel_path, lrc_rel_path FROM source_tracks WHERE source_id = ? AND rel_path LIKE ?")
+                .prepare("SELECT id, rel_path, cover_rel_path, lrc_rel_path FROM source_tracks WHERE source_id = ? AND rel_path LIKE ? ESCAPE '\\'")
                 .and_then(|mut s| {
-                    s.query_map(params![source_id, format!("{prefix}%")], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    s.query_map(params![source_id, like], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                         .map(|it| it.flatten().collect())
                 })
                 .unwrap_or_default();
@@ -3099,9 +6302,12 @@ impl Store {
     fn delete_indexed_paths(&self, source_id: &str, rel: &str, is_dir: bool) -> usize {
         let db = self.db();
         if is_dir {
-            let prefix = format!("{rel}/%");
-            db.execute("DELETE FROM source_tracks WHERE source_id = ? AND (rel_path = ? OR rel_path LIKE ?)", params![source_id, rel, prefix])
-                .unwrap_or(0)
+            let prefix = like_prefix(rel);
+            db.execute(
+                "DELETE FROM source_tracks WHERE source_id = ? AND (rel_path = ? OR rel_path LIKE ? ESCAPE '\\')",
+                params![source_id, rel, prefix],
+            )
+            .unwrap_or(0)
         } else {
             let n = db.execute("DELETE FROM source_tracks WHERE source_id = ? AND rel_path = ?", params![source_id, rel]).unwrap_or(0);
             let _ = db.execute("UPDATE source_tracks SET cover_rel_path = '' WHERE source_id = ? AND cover_rel_path = ?", params![source_id, rel]);
@@ -3300,7 +6506,7 @@ impl Store {
         let now = util::now_secs();
         let db = self.read_db();
         let mut out = Vec::new();
-        if let Ok(mut st) = db.prepare("SELECT key, value FROM kv WHERE key LIKE 'share_link:%'") {
+        if let Ok(mut st) = db.prepare("SELECT key, value FROM kv_store WHERE key LIKE 'share_link:%'") {
             if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
                 for (_, raw) in rows.flatten() {
                     let v: Value = util::parse_json_or(&raw, json!(null));
@@ -3334,7 +6540,7 @@ impl Store {
         if !is_admin && !owner.is_empty() && util::s(&v, "owner") != owner {
             return false;
         }
-        let _ = self.db().execute("DELETE FROM kv WHERE key = ?", [key]);
+        let _ = self.db().execute("DELETE FROM kv_store WHERE key = ?", [key]);
         true
     }
 }
@@ -3596,6 +6802,364 @@ mod tests {
         assert!(store.get_entity_tags(&format!("track:{tid}")).contains(&"试音碟".to_string()));
         store.set_cache_pin(tid, false);
         assert!(!store.pinned_cache_ids().contains(&tid));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn artist_merge_unify_search_suggest_and_unmerge() {
+        let base = std::env::temp_dir().join(format!("lr-art-merge-{}", util::token_hex(4)));
+        let music = base.join("music");
+        std::fs::create_dir_all(music.join("JJ Lin/Album1")).unwrap();
+        std::fs::create_dir_all(music.join("林俊杰/Album2")).unwrap();
+        std::fs::create_dir_all(music.join("陳綺貞 (Cheer Chen)/Album3")).unwrap();
+        std::fs::create_dir_all(music.join("陈绮贞/Album4")).unwrap();
+        std::fs::write(music.join("JJ Lin/Album1/01 Song A.flac"), b"dummy").unwrap();
+        std::fs::write(music.join("林俊杰/Album2/01 Song B.flac"), b"dummy").unwrap();
+        std::fs::write(music.join("陳綺貞 (Cheer Chen)/Album3/01 Song C.flac"), b"dummy").unwrap();
+        std::fs::write(music.join("陈绮贞/Album4/01 Song D.flac"), b"dummy").unwrap();
+
+        let store = Store::open(&base.join("data")).unwrap();
+        store
+            .db()
+            .execute(
+                "INSERT INTO sources (id, name, kind, config_json) VALUES ('s1', 'local', 'local', ?)",
+                [json!({"path": music.to_string_lossy()}).to_string()],
+            )
+            .unwrap();
+        store.scan_source_sync("s1").unwrap();
+
+        // Before merge: smart suggestion detects "陈绮贞 (Cheer Chen)" + "陈绮贞"
+        let ov0 = store.artist_merge_overview();
+        let suggs = util::as_arr(ov0.get("suggestions"));
+        assert!(
+            suggs.iter().any(|g| util::as_arr(g.get("members")).iter().any(|m| util::s(m, "name").contains("Cheer Chen"))),
+            "expected parenthetical duplicate suggestion, got: {suggs:?}"
+        );
+
+        // Merge "JJ Lin" into "林俊杰"
+        let n = store.merge_artists(&["JJ Lin".into()], "林俊杰").unwrap();
+        assert_eq!(n, 1);
+
+        // Now Artists shelf (category 3) unifies both under "林俊杰" with 2 tracks!
+        let arts = store.mirror.query_local(DEVICE_ID, &json!({"category": 3})).unwrap();
+        let groups = util::as_arr(arts.get("groups"));
+        let jj = groups.iter().find(|g| util::s(g, "title") == "林俊杰").expect("merged artist 林俊杰");
+        assert_eq!(util::i(jj, "count", 0), 2);
+        assert!(groups.iter().all(|g| util::s(g, "title") != "JJ Lin"));
+
+        // Searching by old alias "JJ Lin" STILL finds the merged tracks!
+        let extra = mirror::LocalFocusExtra {
+            zh_dict_pairs: store.zh_dict_pairs(),
+            ..Default::default()
+        };
+        let q = store.mirror.query_local_with_extra(DEVICE_ID, &json!({"query": "JJ Lin"}), &extra).unwrap();
+        assert_eq!(util::i(&q, "total", 0), 2);
+
+        // Unmerge restores original split cleanly
+        let removed = store.unmerge_artist_canonical("林俊杰").unwrap();
+        assert_eq!(removed, 1);
+        let arts2 = store.mirror.query_local(DEVICE_ID, &json!({"category": 3})).unwrap();
+        assert!(util::as_arr(arts2.get("groups")).iter().any(|g| util::s(g, "title") == "JJ Lin"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refresh_paths_updates_adds_and_removes_targeted_files() {
+        let base = std::env::temp_dir().join(format!("lr_refresh_paths_{}", util::token_hex(4)));
+        let a1 = base.join("music/ArtistA/Album1");
+        let a2 = base.join("music/ArtistB/Album2");
+        std::fs::create_dir_all(&a1).unwrap();
+        std::fs::create_dir_all(&a2).unwrap();
+        std::fs::write(a1.join("01. Old Song.flac"), b"fLaC00001111").unwrap();
+        std::fs::write(a2.join("01. Untouched.flac"), b"fLaC00002222").unwrap();
+
+        let store = Store::open(&base.join("data")).unwrap();
+        store
+            .save_source(&json!({"id": "s1", "name": "Local", "kind": "local", "config": {"path": base.join("music")}}))
+            .unwrap();
+        store.scan_source_sync("s1").unwrap();
+
+        // Add a new file and delete the old file in Album1, plus add a lyrics file.
+        std::fs::remove_file(a1.join("01. Old Song.flac")).unwrap();
+        std::fs::write(a1.join("02. New Track.flac"), b"fLaC999988887777").unwrap();
+        std::fs::write(a1.join("02. New Track.lrc"), "[00:01.00]Hello\n").unwrap();
+
+        // Targeted folder refresh updates Album1 only without touching Album2.
+        let r = store.refresh_paths("s1", &["ArtistA/Album1".into()], &[], true).unwrap();
+        assert_eq!(util::i(&r, "added", 0), 1);
+        assert_eq!(util::i(&r, "removed", 0), 1);
+
+        let all = store.mirror.query_local(DEVICE_ID, &json!({})).unwrap();
+        assert_eq!(util::i(&all, "total", 0), 2);
+        let titles: Vec<String> = util::as_arr(all.get("tracks")).iter().map(|t| util::s(t, "title")).collect();
+        assert!(titles.iter().any(|t| t.contains("New Track")), "titles={titles:?}");
+        assert!(titles.iter().any(|t| t.contains("Untouched")), "titles={titles:?}");
+        assert!(!titles.iter().any(|t| t.contains("Old Song")), "titles={titles:?}");
+
+        // Refreshing a single track by track_id works too.
+        let new_tid = util::as_arr(r.get("tracks")).first().map(|t| util::i(t, "id", 0)).unwrap_or(0);
+        assert!(new_tid < 0);
+        let r2 = store.refresh_paths("", &[], &[new_tid], true).unwrap();
+        assert_eq!(util::i(&r2, "updated", 0), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn webdav_connection_pool_reference_and_migration() {
+        let base = std::env::temp_dir().join(format!("lr_dav_pool_{}", util::token_hex(4)));
+        let data = base.join("data");
+        {
+            let store = Store::open(&data).unwrap();
+            // Simulate 2 legacy WebDAV sources sharing the same server URL + username.
+            store
+                .save_source(&json!({
+                    "id": "s_pop", "name": "115 流行", "kind": "webdav", "libraryType": "standard", "rateLimited": true,
+                    "config": {"url": "http://127.0.0.1:5244/dav", "subpath": "/115/流行", "username": "u1", "password": "pw1", "direct302": true}
+                }))
+                .unwrap();
+            store
+                .save_source(&json!({
+                    "id": "s_cls", "name": "115 古典", "kind": "webdav", "libraryType": "classical", "rateLimited": true,
+                    "config": {"url": "http://127.0.0.1:5244/dav/", "subpath": "/115/古典", "username": "u1", "password": "pw1", "direct302": true}
+                }))
+                .unwrap();
+        }
+        // Re-opening automatically deduplicates both into 1 shared WebDAV connection.
+        let store = Store::open(&data).unwrap();
+        let conns = store.list_webdav_connections(true);
+        assert_eq!(conns.len(), 1);
+        let cid = util::s(&conns[0], "id");
+        assert_eq!(util::i(&conns[0], "refCount", 0), 2);
+
+        // Cannot delete a connection while folders still reference it.
+        assert!(store.delete_webdav_connection(&cid).is_err());
+
+        // Updating the shared connection updates resolved URL/password for BOTH linked sources immediately.
+        store
+            .save_webdav_connection(&json!({
+                "id": cid, "name": "115 · OpenList", "url": "http://127.0.0.1:5245/dav",
+                "username": "u2", "password": "pw2", "direct302": false, "rateLimited": true
+            }))
+            .unwrap();
+        let pop = store.get_source_raw("s_pop").unwrap();
+        assert_eq!(util::s(&pop.config, "url"), "http://127.0.0.1:5245/dav");
+        assert_eq!(util::s(&pop.config, "username"), "u2");
+        assert_eq!(util::s(&pop.config, "password"), "pw2");
+        assert_eq!(util::s(&pop.config, "subpath"), "/115/流行");
+        assert!(!util::b(&pop.config, "direct302"));
+
+        // Creating a new folder referencing the connection only needs connectionId + subpath.
+        store
+            .save_source(&json!({
+                "id": "s_jazz", "name": "115 爵士", "kind": "webdav", "libraryType": "standard", "rateLimited": true,
+                "config": {"connectionId": cid, "subpath": "/115/爵士"}
+            }))
+            .unwrap();
+        let jazz = store.get_source_raw("s_jazz").unwrap();
+        assert_eq!(util::s(&jazz.config, "url"), "http://127.0.0.1:5245/dav");
+        assert_eq!(util::s(&jazz.config, "connectionName"), "115 · OpenList");
+
+        // After removing all referencing sources, the connection can be deleted cleanly.
+        store.delete_source("s_pop").unwrap();
+        store.delete_source("s_cls").unwrap();
+        store.delete_source("s_jazz").unwrap();
+        store.delete_webdav_connection(&cid).unwrap();
+        assert!(store.list_webdav_connections(true).is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn browse_directory_expands_cue_and_delete_library_tracks_handles_files_safely() {
+        let base = std::env::temp_dir().join(format!("lr_del_cue_{}", util::token_hex(6)));
+        let data = base.join("data");
+        let lib = base.join("lib");
+        let cue_dir = lib.join("CueAlbum");
+        let reg_dir = lib.join("RegAlbum");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&cue_dir).unwrap();
+        std::fs::create_dir_all(&reg_dir).unwrap();
+
+        // Write a tiny valid RIFF/WAVE header (44 bytes + 1 second of silence) for the CUE image
+        let mut wav = Vec::new();
+        let data_len: u32 = 44100 * 4 * 2; // 2 sec stereo 16-bit
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&(44100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.resize(44 + data_len as usize, 0);
+
+        let cue_wav_path = cue_dir.join("Album.wav");
+        let cue_sheet_path = cue_dir.join("Album.cue");
+        std::fs::write(&cue_wav_path, &wav).unwrap();
+        std::fs::write(
+            &cue_sheet_path,
+            "PERFORMER \"Test Band\"\nTITLE \"Test Cue\"\nFILE \"Album.wav\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"First\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Second\"\n    INDEX 01 00:01:00\n",
+        )
+        .unwrap();
+
+        let reg_a = reg_dir.join("01 A.wav");
+        let reg_b = reg_dir.join("02 B.wav");
+        std::fs::write(&reg_a, &wav).unwrap();
+        std::fs::write(&reg_b, &wav).unwrap();
+
+        let store = Store::open(&data).unwrap();
+        store
+            .save_source(&json!({
+                "id": "s_test", "name": "Test Lib", "kind": "local", "libraryType": "standard",
+                "config": {"path": lib.to_string_lossy()}
+            }))
+            .unwrap();
+        let scan = store.scan_source_with("s_test", true).unwrap();
+        assert_eq!(util::i(&scan, "total", 0), 4);
+
+        // browse_directory on CueAlbum keeps 1 audio entry in `files` (for FileManager)
+        // AND expands all 2 CUE tracks in `tracks` (for Web Folder Player).
+        let dir_res = store.browse_directory("s_test", "CueAlbum", "", "", 0).unwrap();
+        let files = util::as_arr(dir_res.get("files"));
+        let audio_files: Vec<&Value> = files.iter().filter(|f| util::s(f, "kind") == "audio").collect();
+        assert_eq!(audio_files.len(), 1);
+        assert_eq!(util::i(audio_files[0], "cueCount", 0), 2);
+        let tracks = util::as_arr(dir_res.get("tracks"));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(util::s(&tracks[0], "title"), "First");
+        assert_eq!(util::s(&tracks[1], "title"), "Second");
+        assert!(util::b(&tracks[0], "isCue"));
+
+        // Deleting 1 CUE track with delete_files=true MUST preserve shared Album.wav & Album.cue.
+        let t1_id = util::i(&tracks[0], "id", 0);
+        let t2_id = util::i(&tracks[1], "id", 0);
+        let r1 = store.delete_library_tracks(&[t1_id], true).unwrap();
+        assert_eq!(util::i(&r1, "removed", 0), 1);
+        assert_eq!(util::i(&r1, "deletedFiles", 0), 0);
+        assert_eq!(util::i(&r1, "skippedSharedCueFiles", 0), 1);
+        assert!(cue_wav_path.exists());
+        assert!(cue_sheet_path.exists());
+
+        // Deleting the last remaining CUE track with delete_files=true deletes Album.wav, Album.cue, and empty CueAlbum dir.
+        let r2 = store.delete_library_tracks(&[t2_id], true).unwrap();
+        assert_eq!(util::i(&r2, "removed", 0), 1);
+        assert_eq!(util::i(&r2, "deletedFiles", 0), 1);
+        assert_eq!(util::i(&r2, "deletedAuxFiles", 0), 1);
+        assert!(!cue_wav_path.exists());
+        assert!(!cue_sheet_path.exists());
+        assert!(!cue_dir.exists());
+
+        // Regular tracks: delete_files=false removes only index; delete_files=true removes file too.
+        let reg_res = store.browse_directory("s_test", "RegAlbum", "", "", 0).unwrap();
+        let reg_tracks = util::as_arr(reg_res.get("tracks"));
+        assert_eq!(reg_tracks.len(), 2);
+        let ra_id = util::i(&reg_tracks[0], "id", 0);
+        let rb_id = util::i(&reg_tracks[1], "id", 0);
+        let r3 = store.delete_library_tracks(&[ra_id], false).unwrap();
+        assert_eq!(util::i(&r3, "removed", 0), 1);
+        assert_eq!(util::i(&r3, "deletedFiles", 0), 0);
+        assert!(reg_a.exists());
+        let r4 = store.delete_library_tracks(&[rb_id], true).unwrap();
+        assert_eq!(util::i(&r4, "removed", 0), 1);
+        assert_eq!(util::i(&r4, "deletedFiles", 0), 1);
+        assert!(!reg_b.exists());
+        assert!(reg_dir.exists()); // reg_a still on disk, so dir is NOT empty and preserved
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hybrid_playlists_governance_rules_and_album_audit() {
+        let base = std::env::temp_dir().join(format!("lr-bc-test-{}", util::now_ms()));
+        let data = base.join("data");
+        let lib = base.join("lib");
+        let alb_dir = lib.join("NightJazz");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&alb_dir).unwrap();
+
+        let store = Store::open(&data).unwrap();
+        store
+            .save_source(&json!({
+                "id": "s_bc", "name": "BC Lib", "kind": "local", "libraryType": "standard",
+                "config": {"path": lib.to_string_lossy()}
+            }))
+            .unwrap();
+
+        // 1. Persisted governance rules auto-apply on ingest
+        let mut gr = Map::new();
+        gr.insert("Mandopop".into(), json!("华语流行"));
+        let mut cr = Map::new();
+        cr.insert("CN".into(), json!("中国大陆"));
+        store.save_governance_rules(Some(true), Some(&gr), Some(&cr), false);
+
+        let mut meta1 = Map::new();
+        meta1.insert("title".into(), json!("Blue in Green"));
+        meta1.insert("artist".into(), json!("Miles Davis"));
+        meta1.insert("album".into(), json!("Kind of Blue"));
+        meta1.insert("genre".into(), json!("mandopop"));
+        meta1.insert("country".into(), json!("cn"));
+        let tid1 = store
+            .ingest_downloaded_track("s_bc", "NightJazz/01.flac", 1024, "", "", &meta1)
+            .unwrap();
+        let rec1 = store.get_track_record(tid1).unwrap();
+        assert_eq!(rec1.meta.get("genre").and_then(Value::as_str), Some("华语流行"));
+        assert_eq!(rec1.meta.get("country").and_then(Value::as_str), Some("中国大陆"));
+
+        // 2. Hybrid playlist CRUD, reorder, metadata update, and auto-upgrade on download ingest
+        let items = vec![
+            json!({"id": tid1, "kind": "local"}),
+            json!({
+                "id": 9000123456i64,
+                "kind": "netease",
+                "source": "网易云",
+                "title": "晴天",
+                "artist": "周杰伦",
+                "album": "叶惠美",
+                "duration": 269
+            }),
+        ];
+        let add_res = store
+            .playlist_modify_hybrid("深夜听音", &items, true, Some("放松夜晚"), Some("https://example.com/c.jpg"))
+            .unwrap();
+        assert_eq!(util::i(&add_res, "localCount", 0), 1);
+        assert_eq!(util::i(&add_res, "onlineCount", 0), 1);
+
+        // Reorder: put online track first
+        store.playlist_reorder("深夜听音", &[9000123456i64, tid1]).unwrap();
+        let detail = store.playlist_detail("深夜听音").unwrap();
+        assert_eq!(util::st(&detail, "description"), "放松夜晚");
+        assert_eq!(util::st(&detail, "coverUrl"), "https://example.com/c.jpg");
+        let tracks = util::as_arr(detail.get("tracks"));
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(util::i(&tracks[0], "id", 0), 9000123456i64);
+        assert_eq!(util::i(&tracks[1], "id", 0), tid1);
+
+        // Downloading the online track automatically replaces it in-place inside the hybrid playlist
+        let mut meta2 = Map::new();
+        meta2.insert("id".into(), json!(9000123456i64));
+        meta2.insert("title".into(), json!("晴天"));
+        meta2.insert("artist".into(), json!("周杰伦"));
+        meta2.insert("album".into(), json!("叶惠美"));
+        let tid2 = store
+            .ingest_downloaded_track("s_bc", "NightJazz/02.flac", 2048, "", "", &meta2)
+            .unwrap();
+        assert!(tid2 < 0);
+        let detail_after = store.playlist_detail("深夜听音").unwrap();
+        assert_eq!(util::i(&detail_after, "localCount", 0), 2);
+        assert_eq!(util::i(&detail_after, "onlineCount", 0), 0);
+        let tracks_after = util::as_arr(detail_after.get("tracks"));
+        assert_eq!(util::i(&tracks_after[0], "id", 0), tid2);
+
+        // 3. Album governance audit detects missing cover
+        let audit = store.audit_albums_for_governance("missing-cover", "s_bc", "", 20, 0);
+        assert_eq!(util::i(&audit, "total", 0), 2);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

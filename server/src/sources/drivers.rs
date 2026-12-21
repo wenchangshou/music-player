@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirEntry {
     pub name: String,
     pub rel_path: String,
@@ -60,6 +60,12 @@ pub trait Driver: Send + Sync {
     /// A browser-reachable cloud CDN URL for this file, when the source can hand one out.
     fn resolve_direct_redirect(&self, _rel_path: &str, _client_ua: &str, _require_https: bool) -> Option<String> {
         None
+    }
+    /// Drop any cached direct-CDN URL and refresh upstream directory cache after overwriting a file.
+    fn invalidate_redirect_cache(&self, _rel_path: &str) {}
+    /// Proactively ask upstream storage (e.g. OpenList / AList) to refresh its directory cache.
+    fn refresh_upstream_cache(&self, _rel_path: &str) -> Result<bool> {
+        Ok(false)
     }
     /// Absolute local filesystem path, for drivers backed by local storage.
     fn local_path(&self, _rel_path: &str) -> Option<PathBuf> {
@@ -122,16 +128,16 @@ pub fn basename(p: &str) -> &str {
 }
 
 /// Read in chunks, throttle to `max_bps` and report progress.
-struct ProgressReader<'a, R: Read> {
+struct ProgressReader<R: Read> {
     inner: R,
     total: u64,
     sent: u64,
-    progress: Progress<'a>,
+    progress: Option<std::sync::mpsc::SyncSender<u64>>,
     max_bps: u64,
     start: Instant,
 }
 
-impl<R: Read> Read for ProgressReader<'_, R> {
+impl<R: Read> Read for ProgressReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut cap = buf.len().min(262_144);
         if self.max_bps > 0 {
@@ -147,8 +153,10 @@ impl<R: Read> Read for ProgressReader<'_, R> {
                     std::thread::sleep(Duration::from_secs_f64((expected - elapsed).min(1.0)));
                 }
             }
-            if let Some(p) = self.progress {
-                p(self.sent, self.total);
+            if let Some(p) = &self.progress {
+                if self.sent >= self.total || self.sent % 262_144 < n as u64 {
+                    let _ = p.send(self.sent);
+                }
             }
         }
         Ok(n)
@@ -158,9 +166,57 @@ impl<R: Read> Read for ProgressReader<'_, R> {
 fn copy_with_progress(src: &Path, dst: &mut dyn std::io::Write, progress: Progress, max_bps: u64) -> Result<()> {
     let f = std::fs::File::open(src)?;
     let total = f.metadata()?.len();
-    let mut r = ProgressReader { inner: f, total, sent: 0, progress, max_bps, start: Instant::now() };
-    std::io::copy(&mut r, dst)?;
+    let mut r = ProgressReader { inner: f, total, sent: 0, progress: None, max_bps, start: Instant::now() };
+    // Larger sequential writes are particularly helpful on SMB and FUSE. Report
+    // a chunk only once the destination has accepted it, never on source read.
+    let mut buf = vec![0; 262_144];
+    loop {
+        let n = match r.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            n => n?,
+        };
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        if let Some(p) = progress {
+            p(r.sent, total);
+        }
+    }
+    if r.sent != total {
+        bail!("写入文件大小不符: {}/{} B", r.sent, total);
+    }
     Ok(())
+}
+
+// reqwest owns its body reader ('static), while the caller lends us a callback.
+// A bounded counter channel bridges their lifetimes without buffering the music
+// in memory or reporting a completed upload before the PUT even starts.
+fn send_file(
+    request: reqwest::blocking::RequestBuilder,
+    path: &Path,
+    total: u64,
+    progress: Progress,
+    max_bps: u64,
+) -> Result<Response> {
+    use reqwest::blocking::Body;
+    let file = std::fs::File::open(path)?;
+    if progress.is_none() && max_bps == 0 {
+        return Ok(request.body(Body::sized(file, total)).send()?);
+    }
+    std::thread::scope(|scope| {
+        let progress = progress.map(|report| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            scope.spawn(move || {
+                for sent in rx {
+                    report(sent, total);
+                }
+            });
+            tx
+        });
+        let reader = ProgressReader { inner: file, total, sent: 0, progress, max_bps, start: Instant::now() };
+        Ok(request.body(Body::sized(reader, total)).send()?)
+    })
 }
 
 // ==========================================================================================
@@ -437,15 +493,7 @@ impl WebDavDriver {
                 .header("Content-Type", content_type)
                 .header("Content-Length", size.to_string());
             let resp = match &payload {
-                AlistPayload::File(p) => {
-                    let f = std::fs::File::open(p)?;
-                    let reader = ProgressReader { inner: f, total: size, sent: 0, progress, max_bps, start: Instant::now() };
-                    // Body borrows `progress`; stream it synchronously through a pipe-free sized body.
-                    let mut buf = Vec::with_capacity(size as usize);
-                    let mut r = reader;
-                    r.read_to_end(&mut buf)?;
-                    rb.body(buf).timeout(Duration::from_secs(600)).send()?
-                }
+                AlistPayload::File(p) => send_file(rb.timeout(Duration::from_secs(600)), p, size, progress, max_bps)?,
                 AlistPayload::Bytes(b) => rb.body(b.clone()).timeout(Duration::from_secs(60)).send()?,
             };
             let status = resp.status().as_u16();
@@ -583,7 +631,11 @@ impl Driver for WebDavDriver {
             let resp = self.req(&self.client, Method::from_bytes(b"MKCOL").unwrap(), &self.build_url(&cur, true)?).timeout(Duration::from_secs(35)).send()?;
             match resp.status().as_u16() {
                 200 | 201 | 204 | 301 | 405 => {
-                    self.known_dirs.lock().insert(cur.clone());
+                    let mut kd = self.known_dirs.lock();
+                    if kd.len() >= 4096 {
+                        kd.clear();
+                    }
+                    kd.insert(cur.clone());
                 }
                 403 if self.can_use_alist() => {
                     *self.use_alist_api.lock() = true;
@@ -609,20 +661,17 @@ impl Driver for WebDavDriver {
             return self.alist_put(&clean, AlistPayload::File(local.to_path_buf()), content_type, progress, max_bps);
         }
         let size = std::fs::metadata(local)?.len();
-        let mut body = Vec::with_capacity(size as usize);
-        ProgressReader { inner: std::fs::File::open(local)?, total: size, sent: 0, progress, max_bps, start: Instant::now() }.read_to_end(&mut body)?;
-        let resp = self
+        let req_builder = self
             .req(&self.client, Method::PUT, &self.build_url(&clean, false)?)
             .header("Content-Type", content_type)
             .header("Content-Length", size.to_string())
-            .body(body)
-            .timeout(Duration::from_secs(615))
-            .send()?;
+            .timeout(Duration::from_secs(615));
+        let resp = send_file(req_builder, local, size, progress, max_bps)?;
         match resp.status().as_u16() {
             200 | 201 | 204 => Ok(()),
             403 if self.can_use_alist() => {
                 *self.use_alist_api.lock() = true;
-                self.alist_put(&clean, AlistPayload::File(local.to_path_buf()), content_type, None, max_bps)
+                self.alist_put(&clean, AlistPayload::File(local.to_path_buf()), content_type, progress, max_bps)
             }
             s => bail!("WebDAV 上传文件失败 (HTTP {s})"),
         }
@@ -775,6 +824,58 @@ impl Driver for WebDavDriver {
         }
     }
 
+    fn invalidate_redirect_cache(&self, rel: &str) {
+        let Ok(clean) = normalize_rel_path(rel) else { return };
+        self.redirect_cache.lock().retain(|(k_rel, _), _| k_rel != &clean);
+        if self.can_use_alist() {
+            if let Ok(tok) = self.alist_token(false) {
+                let fs_path = self.alist_fs_path(&clean);
+                let parent = dirname(&fs_path);
+                let _ = self
+                    .alist
+                    .post(self.origin_url("/api/fs/list"))
+                    .header("Authorization", &tok)
+                    .json(&json!({"path": if parent.is_empty() { "/" } else { parent }, "refresh": true, "page": 1, "per_page": 1}))
+                    .timeout(Duration::from_secs(12))
+                    .send();
+            }
+        }
+    }
+
+    fn refresh_upstream_cache(&self, rel: &str) -> Result<bool> {
+        self.redirect_cache.lock().clear();
+        if !self.can_use_alist() {
+            return Ok(false);
+        }
+        let clean = if rel.trim().is_empty() { String::new() } else { normalize_rel_path(rel)? };
+        let fs_path = self.alist_fs_path(&clean);
+        let path_arg = if fs_path.is_empty() { "/".to_string() } else { fs_path };
+        for attempt in 0..2 {
+            let tok = self.alist_token(attempt > 0)?;
+            let resp = self
+                .alist
+                .post(self.origin_url("/api/fs/list"))
+                .header("Authorization", &tok)
+                .json(&json!({"path": path_arg, "refresh": true, "page": 1, "per_page": 1}))
+                .timeout(Duration::from_secs(20))
+                .send()?;
+            let status = resp.status().as_u16();
+            if (status == 401 || status == 403) && attempt == 0 {
+                continue;
+            }
+            if status == 200 {
+                let body: Value = resp.json().unwrap_or_else(|_| json!({}));
+                let code = body.get("code").and_then(Value::as_i64).unwrap_or(200);
+                if code == 401 && attempt == 0 {
+                    continue;
+                }
+                return Ok(code == 200);
+            }
+            return Ok(false);
+        }
+        Ok(false)
+    }
+
     fn open_stream(&self, rel: &str, range: Option<&str>, known_size: i64) -> Result<StreamResp> {
         let mut r = self.req(&self.client, Method::GET, &self.build_url(rel, false)?);
         if let Some(rg) = range.filter(|r| !r.is_empty()) {
@@ -873,14 +974,15 @@ impl Driver for LocalDriver {
             if name.is_empty() || name.starts_with('.') {
                 continue;
             }
-            let ft = item.file_type().ok();
-            let is_dir = ft.map(|t| t.is_dir()).unwrap_or(false);
+            let ft = item.file_type()?;
+            if ft.is_symlink() {continue}
+            let is_dir = ft.is_dir();
             let (size, mtime) = match item.metadata() {
                 Ok(m) => {
                     let mt = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs().to_string()).unwrap_or_default();
                     (if is_dir { 0 } else { m.len() as i64 }, mt)
                 }
-                Err(_) => (0, String::new()),
+                Err(e) => return Err(e.into()),
             };
             let rel_path = format!("{parent}/{name}").trim_matches('/').to_string();
             out.push(DirEntry { name, rel_path, is_dir, size, etag: String::new(), mtime });
@@ -1518,6 +1620,68 @@ pub fn resize_cover_jpeg(raw: &[u8], max_dim: u32) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sequential_copy_reports_only_committed_bytes_and_honors_rate_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("track.flac");
+        let body = vec![7u8; 65_536];
+        std::fs::write(&file, &body).unwrap();
+        let counter = Mutex::new(0);
+        let report = |sent, total| {
+            assert_eq!(total, body.len() as u64);
+            *counter.lock() = sent;
+        };
+        let mut too_small = [0u8; 64];
+        assert!(copy_with_progress(&file, &mut too_small.as_mut_slice(), Some(&report), 0).is_err());
+        assert_eq!(*counter.lock(), 0);
+        let mut out = vec![];
+        let start = Instant::now();
+        copy_with_progress(&file, &mut out, Some(&report), 524_288).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(110));
+        assert_eq!(out, body);
+        assert_eq!(*counter.lock(), body.len() as u64);
+    }
+
+    #[test]
+    fn put_streams_sized_body_with_monotonic_progress() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("track.flac");
+        let body = vec![0x25u8; 1_048_577];
+        std::fs::write(&file, &body).unwrap();
+        let total = body.len() as u64;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/track.flac", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = BufReader::new(&socket);
+            let mut header = String::new();
+            while !header.ends_with("\r\n\r\n") {
+                assert!(request.read_line(&mut header).unwrap() > 0);
+            }
+            assert!(header.starts_with("PUT /track.flac "));
+            assert!(header.to_ascii_lowercase().contains(&format!("content-length: {total}")));
+            let mut received = vec![0; total as usize];
+            request.read_exact(&mut received).unwrap();
+            assert_eq!(received, body);
+            socket.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let seen = Mutex::new(Vec::new());
+        let report = |sent, size| {
+            assert_eq!(size, total);
+            seen.lock().push(sent);
+        };
+        let request = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap().put(url);
+        let response = send_file(request, &file, total, Some(&report), 0).unwrap();
+        assert_eq!(response.status(), 201);
+        server.join().unwrap();
+        let seen = seen.lock();
+        assert!(seen.len() >= 4);
+        assert!(seen.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(seen.last(), Some(&total));
+    }
 
     #[test]
     fn ranges_and_paths() {

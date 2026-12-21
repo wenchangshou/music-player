@@ -47,6 +47,10 @@ pub fn collapse_spaces(text: &str) -> String {
     SPACES.replace_all(text, " ").into_owned()
 }
 
+pub fn is_han(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c) || ('\u{3400}'..='\u{4dbf}').contains(&c)
+}
+
 pub fn has_han(text: &str) -> bool {
     HAN.is_match(text)
 }

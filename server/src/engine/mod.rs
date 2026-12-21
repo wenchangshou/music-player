@@ -3,6 +3,9 @@
 //! handoff, library/lyrics/streaming actions, and wiring of every domain service.
 
 pub mod admin;
+pub mod mood;
+mod mobile_delta;
+mod watcher;
 
 use crate::ai::Ai;
 use crate::archive::Archive;
@@ -26,8 +29,8 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 pub const DEFAULT_SESSION_KEY: &str = "__default__";
 static CLIENT_ID_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z0-9_.:-]{4,80}$"));
-const ADMIN_ONLY_OPS: &[&str] = &["web-users", "sources", "library-scan", "central-relay", "mcp-config", "files", "file-directory", "file-ops"];
-const ADMIN_ONLY_LIBRARY: &[&str] = &["genre-update", "lyrics-fill", "lyrics-stop", "lyrics-save"];
+const ADMIN_ONLY_OPS: &[&str] = &["web-users", "sources", "library-scan", "central-relay", "mcp-config", "file-ops"];
+const ADMIN_ONLY_LIBRARY: &[&str] = &["genre-update", "lyrics-fill", "lyrics-stop", "lyrics-save", "delete-tracks", "delete-album"];
 
 #[derive(Debug, Clone)]
 pub struct PlayerSession {
@@ -134,7 +137,8 @@ pub struct Engine {
     sessions: Mutex<HashMap<String, PlayerSession>>,
     default_quality: i64,
     lrc_cache: Mutex<HashMap<String, Value>>,
-    mobile_cache: Mutex<Option<(String, Arc<MobileBody>)>>,
+    watch_status: Mutex<Value>,
+    mobile_cache: Mutex<Option<(String, Arc<mobile_delta::Snapshot>)>>,
     waveform_inflight: Mutex<HashSet<i64>>,
     pub(crate) radar: Mutex<(bool, String)>,
 }
@@ -193,6 +197,7 @@ impl Engine {
             sessions: Mutex::new(HashMap::new()),
             default_quality,
             lrc_cache: Mutex::new(HashMap::new()),
+            watch_status: Mutex::new(json!({})),
             mobile_cache: Mutex::new(None),
             waveform_inflight: Mutex::new(HashSet::new()),
             radar: Mutex::new((false, String::new())),
@@ -201,6 +206,8 @@ impl Engine {
         let central = crate::central::Central::new(Arc::downgrade(&eng));
         let _ = eng.central.set(central);
         eng.spawn_radar_scheduler();
+        eng.spawn_auto_scan_scheduler();
+        eng.spawn_directory_watcher();
         eng.archive.spawn_scheduler();
         // Build the mirrored classical catalogues before the first visitor opens the hall.
         let relay = eng.relay.clone();
@@ -325,7 +332,7 @@ impl Engine {
     pub fn runtime_stats(&self) -> Value {
         let sessions = self.sessions.lock().len();
         let lrc_cache = self.lrc_cache.lock().len();
-        let mobile_cache_bytes = self.mobile_cache.lock().as_ref().map(|(_, b)| b.raw.len() + b.gz.len()).unwrap_or(0);
+        let mobile_cache_bytes = self.mobile_cache.lock().as_ref().map(|(_, b)| b.body.raw.len() + b.body.gz.len()).unwrap_or(0);
         let active_streams = self.store.active_streams.load(std::sync::atomic::Ordering::Relaxed);
         let (relay_devices, relay_online, relay_artworks) = self.relay.stats_summary();
         let mirror = self.store.mirror.summary(crate::sources::DEVICE_ID);
@@ -494,7 +501,7 @@ impl Engine {
             _ => return None,
         };
         if tid < 0 {
-            if let Some(mut rt) = self.store.get_remote_track(tid) {
+            if let Some(mut rt) = self.store.mirror.playback_track(DEVICE_ID, tid) {
                 rt["isLocal"] = json!(true);
                 rt["streamUrl"] = json!(format!("/api/stream/{tid}"));
                 return Some(rt);
@@ -540,62 +547,37 @@ impl Engine {
         None
     }
 
-    /// The Android app's full library export. The serialized and gzipped body is built once per
-    /// library revision and shared by concurrent requests: building it allocates ~75 MB of JSON
-    /// values for a 10k-track library, which the allocator does not hand back to the system.
-    pub fn mobile_library(&self, known_rev: &str) -> MobileLibrary {
+    pub fn mobile_library(&self, known_rev: &str, delta: bool) -> MobileLibrary {
         let sources = self.store.list_sources(true);
         let std_n = sources.iter().filter(|s| util::b(s, "enabled") && util::s(s, "libraryType") != "classical").count();
         let cls_n = sources.iter().filter(|s| util::b(s, "enabled") && util::s(s, "libraryType") == "classical").count();
         let Some(entry) = self.store.mirror_entry() else {
             return MobileLibrary::Small(json!({"revision": "empty", "standardSources": std_n, "classicalSources": cls_n, "tracks": [], "playlists": {}}));
         };
-        if !known_rev.is_empty() && known_rev == entry.rev {
-            return MobileLibrary::Small(json!({"upToDate": true, "revision": entry.rev, "standardSources": std_n, "classicalSources": cls_n}));
-        }
+        let dir = self.store.data_dir.join("mobile-history");
         let key = format!("{}|{std_n}|{cls_n}", entry.rev);
-        let mut cache = self.mobile_cache.lock();
-        if let Some((k, body)) = cache.as_ref() {
-            if *k == key {
-                return MobileLibrary::Body(body.clone());
+        let snapshot = {
+            let mut cache = self.mobile_cache.lock();
+            if cache.as_ref().is_none_or(|(k,_)| k != &key) {
+                *cache = None;
+                let built = mobile_delta::Snapshot::build(self,&entry,std_n,cls_n,&dir);
+                *cache = Some((key, Arc::new(built)));
+                util::trim_heap();
             }
-        }
-        *cache = None; // release the previous revision before building the next one
-        let orig_ta = self.store.zh_original_title_artist_map();
-        let mut raw: Vec<u8> = Vec::with_capacity(entry.tracks.len() * 400);
-        raw.extend_from_slice(format!("{{\"revision\":{},\"standardSources\":{std_n},\"classicalSources\":{cls_n},\"tracks\":[", serde_json::to_string(&entry.rev).unwrap_or_default()).as_bytes());
-        for (i, t) in entry.tracks.iter().enumerate() {
-            if i > 0 {
-                raw.push(b',');
-            }
-            let _ = serde_json::to_writer(&mut raw, &Self::mobile_track(&entry, t, orig_ta.get(&t.id)));
-        }
-        raw.extend_from_slice(b"],\"playlists\":{");
-        for (i, (k, v)) in entry.playlists.iter().enumerate() {
-            if i > 0 {
-                raw.push(b',');
-            }
-            let _ = serde_json::to_writer(&mut raw, k);
-            raw.push(b':');
-            let _ = serde_json::to_writer(&mut raw, v);
-        }
-        raw.extend_from_slice(b"}}");
-        raw.shrink_to_fit();
-        let gz = util::gzip_bytes(&raw);
-        let body = Arc::new(MobileBody { raw, gz });
-        *cache = Some((key, body.clone()));
-        drop(cache);
-        util::trim_heap();
-        MobileLibrary::Body(body)
+            cache.as_ref().unwrap().1.clone()
+        };
+        snapshot.reply(&dir,known_rev,delta,std_n,cls_n)
     }
 
-    fn mobile_track(entry: &crate::mirror::Entry, t: &crate::mirror::MTrack, orig_ta: Option<&(String, String)>) -> Value {
+    fn mobile_track(entry: &crate::mirror::Entry, t: &crate::mirror::MTrack, orig_fields: Option<&(String, String, String)>, folder: Option<&String>, covers: &HashMap<String,String>) -> Value {
         let mut m = Map::new();
         m.insert("id".into(), json!(t.id));
         m.insert("title".into(), json!(t.title));
         m.insert("artist".into(), json!(t.artist));
         m.insert("album".into(), json!(t.album));
-        m.insert("cover".into(), json!(format!("/artwork/m/{}.jpg", crate::mirror::album_artwork_token(&entry.art_secret, t))));
+        let token = crate::mirror::album_artwork_token(&entry.art_secret,t);
+        let version = covers.get(&token).map(|v|format!("?v={v}")).unwrap_or_default();
+        m.insert("cover".into(), json!(format!("/artwork/m/{token}.jpg{version}")));
         m.insert("duration".into(), json!(t.duration));
         m.insert("lossless".into(), json!(t.lossless));
         m.insert("classical".into(), json!(t.classical == 1));
@@ -633,13 +615,22 @@ impl Engine {
         if !t.orig_names.is_empty() {
             m.insert("origNames".into(), json!(t.orig_names));
         }
-        if let Some((ot, oa)) = orig_ta {
+        if let Some((ot, oa, oalb)) = orig_fields {
             if !ot.is_empty() {
                 m.insert("origTitle".into(), json!(ot));
             }
             if !oa.is_empty() {
                 m.insert("origArtist".into(), json!(oa));
             }
+            if !oalb.is_empty() {
+                m.insert("origAlbum".into(), json!(oalb));
+            }
+        }
+        if let Some(f) = folder.filter(|s| !s.is_empty()) {
+            m.insert("folder".into(), json!(f));
+        }
+        if t.is_cue {
+            m.insert("isCue".into(), json!(true));
         }
         let mut py_parts: Vec<String> = Vec::new();
         for f in [&t.title, &t.artist, &t.album, &t.album_artist] {
@@ -690,6 +681,9 @@ impl Engine {
             if op == "ai" && !perm("allowAi") {
                 return util::fail(403, "当前账号未获云端 AI 授权，请联系管理员开启或在本地自定义配置");
             }
+            if (op == "files" || op == "file-directory") && !perm("allowCloudLibrary") {
+                return util::fail(403, "当前账号未获授权浏览存储目录");
+            }
             if op == "download" {
                 if !perm("allowDownload") {
                     return util::fail(403, "当前账号未获授权执行下载操作");
@@ -735,6 +729,16 @@ impl Engine {
             "library-scan" => return Ok(self.store.start_scan(&util::s(body, "sourceId"), util::b(body, "full"))),
             "library" => {
                 let act = util::s(body, "action");
+                if act == "mood-playlist" {
+                    return self.generate_mood_playlist(
+                        body,
+                        is_admin || perm("allowAi"),
+                        is_admin || perm("allowCloudLibrary"),
+                        is_admin || perm("allowNetease"),
+                        is_admin || perm("allowTidal"),
+                        is_admin || perm("allowQobuz"),
+                    );
+                }
                 if act == "listening-guide" && !util::b(body, "generate") && !util::b(body, "job") {
                     // Tell the page whether it may offer "generate" (players report the same field).
                     let mut res = self.handle_library(body, skey, username)?;
@@ -810,13 +814,22 @@ impl Engine {
                 }
                 return Ok(c);
             }
-            "ai" => return self.ai.call(body),
+            "ai" => {
+                if !is_admin && body.get("testConfig").is_some() {
+                    let mut safe = body.clone();
+                    if let Some(m) = safe.as_object_mut() {
+                        m.remove("testConfig");
+                    }
+                    return self.ai.call(&safe);
+                }
+                return self.ai.call(body);
+            }
             "client-sync" => return Ok(self.client_sync(body, skey, username)),
             "handoff" => return self.handoff(body, skey, username),
-            "dlna" => return self.handle_dlna(body, username),
-            "share-link" => return self.handle_share_link(body, username, is_admin),
-            "zones" => return self.handle_zones(body, skey, username),
-            "peq" => return services::peq_handle(&self.store, body, username),
+            "dlna" => return self.handle_dlna(body, username, is_admin, permissions),
+            "share-link" => return self.handle_share_link(body, username, is_admin, permissions),
+            "zones" => return self.handle_zones(body, skey, username, is_admin, permissions),
+            "peq" => return services::peq_handle(&self.store, Some(&self.ai), body, username),
             "listening-stats" => {
                 if util::or(util::st(body, "action"), "get").to_lowercase() == "record" {
                     let tid = { let t = util::i(body, "trackId", 0); if t != 0 { t } else { util::i(body, "id", 0) } };
@@ -825,7 +838,8 @@ impl Engine {
                     }
                     return Ok(json!({"ok": true}));
                 }
-                return Ok(self.store.get_listening_stats(util::i(body, "days", 30), &util::s(body, "username")));
+                let target_user = if is_admin { util::s(body, "username") } else { username.to_string() };
+                return Ok(self.store.get_listening_stats(util::i(body, "days", 30), &target_user));
             }
             "profile-sync" => {
                 return Ok(self.store.sync_profile(
@@ -1007,6 +1021,56 @@ impl Engine {
                         }
                     }
                 }
+                "tracks" => {
+                    let raw: Vec<Value> = match body.get("tracks").filter(|v| util::truthy(v)) {
+                        Some(Value::Array(a)) => a.clone(),
+                        _ => util::as_arr(body.get("ids")).to_vec(),
+                    };
+                    let hydrated: Vec<Value> = raw.iter().filter(|x| !x.is_null()).filter_map(|x| self.hydrate_track(x)).collect();
+                    if hydrated.is_empty() {
+                        return util::fail(400, "没有可播放的曲目");
+                    }
+                    let mode = util::or(util::s(body, "mode"), "play").to_lowercase();
+                    if mode == "play" {
+                        let start = util::py_int(body.get("index").unwrap_or(&json!(0)), 0).clamp(0, hydrated.len() as i64 - 1);
+                        let shuffle = util::b(body, "shuffle");
+                        ps.unshuffled = hydrated.clone();
+                        if shuffle {
+                            ps.shuffle = true;
+                            let picked = hydrated[start as usize].clone();
+                            let mut rest: Vec<Value> = hydrated.iter().filter(|t| t["id"] != picked["id"]).cloned().collect();
+                            rest.shuffle(&mut rand::thread_rng());
+                            ps.queue = std::iter::once(picked).chain(rest).collect();
+                            ps.queue_revision += 1;
+                            self.select_index(ps, 0, true);
+                        } else {
+                            ps.queue = hydrated;
+                            ps.queue_revision += 1;
+                            self.select_index(ps, start, true);
+                        }
+                        let pos = util::py_int(body.get("position").unwrap_or(&json!(0)), 0);
+                        if pos > 0 {
+                            ps.position_ms = pos;
+                            ps.state_time = util::now_f64();
+                        }
+                    } else {
+                        let play_next = mode == "next";
+                        let was_empty = ps.queue.is_empty();
+                        if play_next && ps.index >= 0 && (ps.index as usize) < ps.queue.len() {
+                            for (o, tr) in hydrated.into_iter().enumerate() {
+                                ps.queue.insert(ps.index as usize + 1 + o, tr);
+                            }
+                        } else {
+                            ps.queue.extend(hydrated);
+                        }
+                        ps.queue_revision += 1;
+                        if was_empty {
+                            self.select_index(ps, 0, true);
+                        } else {
+                            self.persist_queue(ps);
+                        }
+                    }
+                }
                 "quality" => {
                     if let Some(q) = body.get("value").map(|v| util::py_int(v, -1)).or(Some(ps.quality)) {
                         if (0..=3).contains(&q) {
@@ -1091,7 +1155,19 @@ impl Engine {
     fn handle_sources(&self, body: &Value) -> ApiResult<Value> {
         let bad = |e: ApiError| ApiError::bad(e.message);
         match util::or(util::s(body, "action"), "list").as_str() {
-            "list" => Ok(json!({"sources": self.store.list_sources(true), "scan": self.store.scan_snapshot()})),
+            "list" => Ok(json!({
+                "sources": self.store.list_sources(true),
+                "webdavConnections": self.store.list_webdav_connections(true),
+                "scan": self.store.scan_snapshot(),
+            })),
+            "webdav-list" | "webdav_list" => Ok(json!({
+                "ok": true,
+                "webdavConnections": self.store.list_webdav_connections(true),
+            })),
+            "webdav-test" | "webdav_test" => self.store.test_webdav_connection(body).map_err(bad),
+            "webdav-browse" | "webdav_browse" => self.store.browse_webdav_connection(body).map_err(bad),
+            "webdav-save" | "webdav_save" => self.store.save_webdav_connection(body).map_err(bad),
+            "webdav-delete" | "webdav_delete" => self.store.delete_webdav_connection(&util::s(body, "id")).map_err(bad),
             "test" => self.store.test_source_config(&util::or(util::s(body, "kind"), "webdav"), body.get("config").unwrap_or(&json!({})), &util::s(body, "id")).map_err(bad),
             "save" => {
                 let mut res = self.store.save_source(body).map_err(bad)?;
@@ -1125,6 +1201,20 @@ impl Engine {
                 self.store.delete_source(&sid)
             }
             "scan" => Ok(self.store.start_scan(&util::s(body, "id"), util::b(body, "full"))),
+            "refresh-paths" | "refresh_paths" => {
+                let paths: Vec<String> = util::as_arr(body.get("paths"))
+                    .iter()
+                    .map(util::py_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                let track_ids: Vec<i64> = util::as_arr(body.get("trackIds").or_else(|| body.get("track_ids")))
+                    .iter()
+                    .map(|v| util::py_int(v, 0))
+                    .filter(|&id| id != 0)
+                    .collect();
+                let probe_tags = body.get("probeTags").or_else(|| body.get("probe_tags")).map(util::truthy).unwrap_or(true);
+                self.store.refresh_paths(&util::s(body, "id"), &paths, &track_ids, probe_tags)
+            }
             a => util::fail(400, format!("未知 sources 操作: {a}")),
         }
     }
@@ -1215,6 +1305,9 @@ impl Engine {
             }
             if let Some(Value::Bool(p)) = body.get("playing") {
                 ps.playing = *p;
+                if *p && cur_id.is_some() {
+                    self.store.note_playback();
+                }
                 ps.state_time = util::now_f64();
             }
             if util::b(body, "ended") && !ps.queue.is_empty() && ps.index >= 0 {
@@ -1318,11 +1411,25 @@ impl Engine {
                     "positionMs": util::i(body, "positionMs", 0).max(0), "playing": util::b_or(body, "playing", true),
                     "deviceName": util::clip(&util::or(util::s(body, "deviceName"), "移动端 APK"), 64), "updatedAt": util::now_secs(),
                 });
+                if tid < 0 && util::b(body, "playing") {
+                    self.store.note_playback();
+                }
                 self.store.set_kv(&kv, &util::to_json(&snap));
                 return Ok(json!({"ok": true, "handoff": snap}));
             }
             let dev = util::or(util::s(body, "deviceName"), "Web 无损播放端");
-            let snap = self.with_session(skey, |ps| self.save_handoff(&uname, ps, &dev));
+            let pos_override = body.get("positionMs").and_then(|v| v.as_i64()).filter(|&v| v >= 0);
+            let playing_override = body.get("playing").and_then(Value::as_bool);
+            let snap = self.with_session(skey, |ps| {
+                if let Some(p) = pos_override {
+                    ps.position_ms = p;
+                    ps.state_time = util::now_f64();
+                }
+                if let Some(pl) = playing_override {
+                    ps.playing = pl;
+                }
+                self.save_handoff(&uname, ps, &dev)
+            });
             if !util::truthy(&snap) {
                 return util::fail(400, "当前没有正在播放的曲目可推送");
             }
@@ -1377,7 +1484,40 @@ impl Engine {
         }
     }
 
-    fn handle_dlna(&self, body: &Value, username: &str) -> ApiResult<Value> {
+    fn check_track_rbac(tid: i64, is_admin: bool, permissions: Option<&Map<String, Value>>) -> ApiResult<()> {
+        if is_admin {
+            return Ok(());
+        }
+        let has = |k: &str| permissions.and_then(|p| p.get(k)).map(util::truthy).unwrap_or(false);
+        if tid < 0 {
+            if !has("allowCloudLibrary") {
+                return util::fail(403, "当前账号未获云曲库访问授权");
+            }
+            return Ok(());
+        }
+        let key = match crate::streaming::classify_online_track_id(tid).0 {
+            "qobuz" => "allowQobuz",
+            "netease" => "allowNetease",
+            _ => "allowTidal",
+        };
+        if !has(key) {
+            return util::fail(403, "当前账号未获对应在线音源访问授权");
+        }
+        Ok(())
+    }
+
+    fn validate_dlna_lan_url(raw: &str) -> ApiResult<()> {
+        let parsed = url::Url::parse(raw.trim()).map_err(|_| ApiError::bad("无效的 DLNA 控制地址"))?;
+        if parsed.scheme() != "http" {
+            return util::fail(400, "DLNA 控制地址仅支持局域网 HTTP");
+        }
+        match parsed.host() {
+            Some(url::Host::Ipv4(ip)) if ip.is_private() => Ok(()),
+            _ => util::fail(403, "DLNA 控制地址仅允许局域网私有 IPv4 设备"),
+        }
+    }
+
+    fn handle_dlna(&self, body: &Value, username: &str, is_admin: bool, permissions: Option<&Map<String, Value>>) -> ApiResult<Value> {
         let action = util::or(util::st(body, "action"), "discover").to_lowercase();
         match action.as_str() {
             "discover" => {
@@ -1393,10 +1533,12 @@ impl Engine {
                 if av_url.is_empty() {
                     return util::fail(400, "缺少 DLNA 设备控制地址");
                 }
+                Self::validate_dlna_lan_url(&av_url)?;
                 let tid = util::py_int(body.get("trackId").or(body.get("id")).unwrap_or(&json!(0)), 0);
                 if tid == 0 {
                     return util::fail(400, "缺少要投射的曲目 ID");
                 }
+                Self::check_track_rbac(tid, is_admin, permissions)?;
                 let tr = self.store.get_remote_track(tid).unwrap_or_else(|| json!({
                     "id": tid,
                     "title": util::or(util::st(body, "title"), &format!("曲目 {tid}")),
@@ -1440,21 +1582,25 @@ impl Engine {
             }
             "pause" => {
                 let av_url = util::st(body, "avTransportUrl");
+                Self::validate_dlna_lan_url(&av_url)?;
                 crate::dlna::transport_action(&av_url, "Pause").map_err(|e| ApiError::new(502, e))?;
                 Ok(json!({ "ok": true }))
             }
             "resume" | "play" => {
                 let av_url = util::st(body, "avTransportUrl");
+                Self::validate_dlna_lan_url(&av_url)?;
                 crate::dlna::transport_action(&av_url, "Play").map_err(|e| ApiError::new(502, e))?;
                 Ok(json!({ "ok": true }))
             }
             "stop" => {
                 let av_url = util::st(body, "avTransportUrl");
+                Self::validate_dlna_lan_url(&av_url)?;
                 crate::dlna::transport_action(&av_url, "Stop").map_err(|e| ApiError::new(502, e))?;
                 Ok(json!({ "ok": true }))
             }
             "seek" => {
                 let av_url = util::st(body, "avTransportUrl");
+                Self::validate_dlna_lan_url(&av_url)?;
                 let sec = util::i(body, "sec", 0).max(0) as u64;
                 crate::dlna::seek(&av_url, sec).map_err(|e| ApiError::new(502, e))?;
                 Ok(json!({ "ok": true }))
@@ -1464,12 +1610,14 @@ impl Engine {
                 if rc_url.is_empty() {
                     return util::fail(400, "该设备不支持远程音量调节");
                 }
+                Self::validate_dlna_lan_url(&rc_url)?;
                 let vol = util::i(body, "volume", 50).clamp(0, 100) as u8;
                 crate::dlna::set_volume(&rc_url, vol).map_err(|e| ApiError::new(502, e))?;
                 Ok(json!({ "ok": true, "volume": vol }))
             }
             "status" => {
                 let av_url = util::st(body, "avTransportUrl");
+                Self::validate_dlna_lan_url(&av_url)?;
                 let st = crate::dlna::get_status(&av_url).map_err(|e| ApiError::new(502, e))?;
                 Ok(json!({ "ok": true, "status": st }))
             }
@@ -1477,7 +1625,7 @@ impl Engine {
         }
     }
 
-    fn handle_share_link(&self, body: &Value, username: &str, is_admin: bool) -> ApiResult<Value> {
+    fn handle_share_link(&self, body: &Value, username: &str, is_admin: bool, permissions: Option<&Map<String, Value>>) -> ApiResult<Value> {
         let action = util::or(util::st(body, "action"), "list").to_lowercase();
         match action.as_str() {
             "create" => {
@@ -1490,6 +1638,9 @@ impl Engine {
                     .collect();
                 if ids.is_empty() {
                     return util::fail(400, "缺少要分享的曲目 ID");
+                }
+                for &tid in &ids {
+                    Self::check_track_rbac(tid, is_admin, permissions)?;
                 }
                 let first = self.store.get_remote_track(ids[0]);
                 let title = util::or(
@@ -1584,7 +1735,14 @@ impl Engine {
         }
     }
 
-    fn handle_zones(self: &Arc<Self>, body: &Value, skey: &str, username: &str) -> ApiResult<Value> {
+    fn handle_zones(
+        self: &Arc<Self>,
+        body: &Value,
+        skey: &str,
+        username: &str,
+        is_admin: bool,
+        permissions: Option<&Map<String, Value>>,
+    ) -> ApiResult<Value> {
         let action = util::or(util::st(body, "action"), "list").to_lowercase();
         match action.as_str() {
             "list" => {
@@ -1626,12 +1784,18 @@ impl Engine {
                 if cmd.is_empty() {
                     return util::fail(400, "缺少 cmd 参数");
                 }
+                const ALLOWED_ZONE_CMDS: &[&str] = &[
+                    "play", "pause", "toggle", "stop", "next", "prev", "seek", "volume", "shuffle", "repeat", "quality", "jump",
+                ];
+                if !ALLOWED_ZONE_CMDS.contains(&cmd.as_str()) {
+                    return util::fail(403, format!("不允许通过播放区控制执行操作: {cmd}"));
+                }
                 let mut payload = json!({ "op": cmd });
                 if let Some(v) = body.get("value") {
                     payload["value"] = v.clone();
                 }
                 if target == "browser" {
-                    let st = self.handle_control(&payload, skey, username, true, None)?;
+                    let st = self.handle_control(&payload, skey, username, is_admin, permissions)?;
                     return Ok(json!({ "ok": true, "target": "browser", "state": st }));
                 }
                 let dref = self.relay.target_device_for_user(username, &target)?;
@@ -1770,10 +1934,18 @@ impl Engine {
                 return Ok(res);
             }
             "local-tags" => {
-                let op = util::or(util::st(body, "op"), "all").to_lowercase();
+                let raw_sub = util::st(body, "subOp");
+                let raw_op = util::st(body, "op");
+                let sub = if !raw_sub.is_empty() {
+                    raw_sub.to_lowercase()
+                } else if !raw_op.is_empty() && raw_op != "library" {
+                    raw_op.to_lowercase()
+                } else {
+                    "all".to_string()
+                };
                 let entity_key = util::st(body, "entityKey");
                 let tag = util::st(body, "tag");
-                let tags = match op.as_str() {
+                let tags = match sub.as_str() {
                     "add" => store.add_entity_tag(&entity_key, &tag),
                     "remove" => store.remove_entity_tag(&entity_key, &tag),
                     "get" => store.get_entity_tags(&entity_key),
@@ -1787,7 +1959,15 @@ impl Engine {
                 return Ok(json!({ "ok": true, "entityKey": entity_key, "tags": tags, "userTags": all_tags }));
             }
             "album-versions" => {
-                let op = util::or(util::st(body, "op"), "list").to_lowercase();
+                let raw_sub = util::st(body, "subOp");
+                let raw_op = util::st(body, "op");
+                let op = if !raw_sub.is_empty() {
+                    raw_sub.to_lowercase()
+                } else if !raw_op.is_empty() && raw_op != "library" {
+                    raw_op.to_lowercase()
+                } else {
+                    "list".to_string()
+                };
                 let uname = util::or(username.trim().to_lowercase(), "default");
                 let pref_kv = format!("album_primary_v1:{uname}");
                 if op == "set-primary" {
@@ -1848,6 +2028,7 @@ impl Engine {
                     let src_name = rec.as_ref().map(|r| r.source_name.clone()).unwrap_or_default();
                     let label = util::s(&meta, "label");
                     let score = (if fmt.contains("DSD") { 400_000 } else { sr }) + bd * 1000 + members.len() as i64;
+                    let has_classical = members.iter().any(|m| crate::mirror::heur::is_classical(m));
                     versions.push(json!({
                         "groupId": gk,
                         "title": first.album,
@@ -1864,6 +2045,7 @@ impl Engine {
                         "trackCount": members.len(),
                         "artworkId": first.id,
                         "cover": format!("/api/artwork/{}", first.id),
+                        "includeClassical": has_classical,
                         "isCurrent": gk == current_group,
                         "isPrimary": !primary_gid.is_empty() && gk == primary_gid,
                         "_score": score,
@@ -2021,6 +2203,7 @@ impl Engine {
                     let first = members[0];
                     let yr = members.iter().map(|m| m.year.as_str()).find(|y| !y.is_empty()).unwrap_or("");
                     let badge = members.iter().map(|m| m.audio_badge.as_str()).find(|b| !b.is_empty()).unwrap_or("");
+                    let has_classical = members.iter().any(|m| crate::mirror::heur::is_classical(m));
                     json!({
                         "id": gk,
                         "title": crate::labels::display_album(l, d),
@@ -2032,6 +2215,7 @@ impl Engine {
                         "cover": format!("/artwork/m/{}.jpg", crate::mirror::album_artwork_token(&entry.art_secret, first)),
                         "isLocal": true,
                         "source": "local",
+                        "includeClassical": has_classical,
                     })
                 };
                 // 1. Unplayed blind-box albums (deterministic shuffle by seed)
@@ -2089,12 +2273,128 @@ impl Engine {
                 // 4. Top artists from 30-day listening stats
                 let stats30 = store.get_listening_stats(30, username);
                 let top_artists = stats30.get("topArtists").cloned().unwrap_or_else(|| json!([]));
+                // 5. Dusty Gems (尘封好碟: played > 14 days ago OR complete Hi-Res/CUE albums waiting to be revisited)
+                let last_played = store.last_played_map();
+                let now_ts = util::now_secs();
+                let mut dusty_candidates: Vec<(String, i64, bool, bool)> = Vec::new();
+                for k in &album_order {
+                    let members = &albums_map[k].2;
+                    if members.len() < 3 {
+                        continue;
+                    }
+                    let latest_play = members.iter().filter_map(|m| last_played.get(&m.id).copied()).max();
+                    let is_hires = members.iter().any(|m| crate::mirror::is_hi_res(m));
+                    let is_cue = members.iter().any(|m| m.is_cue);
+                    if let Some(ts) = latest_play {
+                        let age_days = (now_ts - ts) / 86400;
+                        if age_days >= 14 {
+                            dusty_candidates.push((k.clone(), age_days, is_hires, is_cue));
+                        }
+                    } else if is_hires || is_cue {
+                        dusty_candidates.push((k.clone(), -1, is_hires, is_cue));
+                    }
+                }
+                // Deterministic shuffle biased toward played-long-ago gems first, then Hi-Res/CUE full discs
+                let mut dusty_played: Vec<(String, i64, bool, bool)> = dusty_candidates.iter().filter(|x| x.1 >= 14).cloned().collect();
+                let mut dusty_fresh: Vec<(String, i64, bool, bool)> = dusty_candidates.into_iter().filter(|x| x.1 < 0).collect();
+                let shuffle_vec = |v: &mut Vec<(String, i64, bool, bool)>, mut s: u64| {
+                    for i in (1..v.len()).rev() {
+                        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let j = ((s >> 33) as usize) % (i + 1);
+                        v.swap(i, j);
+                    }
+                };
+                shuffle_vec(&mut dusty_played, seed ^ 0xA5A5_1337);
+                shuffle_vec(&mut dusty_fresh, seed ^ 0x5A5A_7331);
+                dusty_played.extend(dusty_fresh);
+                let dusty_gems: Vec<Value> = dusty_played
+                    .into_iter()
+                    .take(8)
+                    .map(|(k, age_days, is_hires, is_cue)| {
+                        let (l, d, m) = &albums_map[&k];
+                        let mut card = make_album(&k, l, d, m);
+                        if let Some(obj) = card.as_object_mut() {
+                            if age_days >= 14 {
+                                obj.insert("gemTag".into(), json!(format!("{age_days} 天未重温")));
+                            } else if is_cue {
+                                obj.insert("gemTag".into(), json!("整轨 CUE 好碟"));
+                            } else if is_hires {
+                                obj.insert("gemTag".into(), json!("高解析母带"));
+                            }
+                        }
+                        card
+                    })
+                    .collect();
+                // 6. Era & Label Spotlights (同厂牌 / 同年代漫游)
+                let mut decade_albums: HashMap<i64, Vec<String>> = HashMap::new();
+                let mut label_albums: HashMap<String, Vec<String>> = HashMap::new();
+                for k in &album_order {
+                    let members = &albums_map[k].2;
+                    if let Some(yr_num) = members
+                        .iter()
+                        .filter_map(|m| m.year.get(..4).and_then(|s| s.parse::<i64>().ok()))
+                        .find(|&y| (1950..=2029).contains(&y))
+                    {
+                        let dec = (yr_num / 10) * 10;
+                        decade_albums.entry(dec).or_default().push(k.clone());
+                    }
+                    if let Some(lbl) = members.iter().map(|m| m.label.trim()).find(|s| !s.is_empty() && s.len() >= 2) {
+                        label_albums.entry(lbl.to_string()).or_default().push(k.clone());
+                    }
+                }
+                let mut spotlights: Vec<Value> = Vec::new();
+                let mut rich_labels: Vec<(String, Vec<String>)> = label_albums.into_iter().filter(|(_, v)| v.len() >= 3).collect();
+                rich_labels.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+                if !rich_labels.is_empty() {
+                    let idx = (seed as usize) % rich_labels.len().min(12);
+                    let (lbl, mut keys) = rich_labels.swap_remove(idx);
+                    for i in (1..keys.len()).rev() {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let j = ((rng >> 33) as usize) % (i + 1);
+                        keys.swap(i, j);
+                    }
+                    let albs: Vec<Value> = keys.into_iter().take(6).map(|k| {
+                        let (l, d, m) = &albums_map[&k];
+                        make_album(&k, l, d, m)
+                    }).collect();
+                    spotlights.push(json!({
+                        "kind": "label",
+                        "title": format!("厂牌巡礼 · {lbl}"),
+                        "subtitle": format!("馆藏同厂牌代表唱片"),
+                        "query": lbl,
+                        "albums": albs,
+                    }));
+                }
+                let mut rich_decades: Vec<(i64, Vec<String>)> = decade_albums.into_iter().filter(|(_, v)| v.len() >= 3).collect();
+                rich_decades.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| b.0.cmp(&a.0)));
+                if !rich_decades.is_empty() {
+                    let idx = ((seed.wrapping_add(3)) as usize) % rich_decades.len().min(8);
+                    let (dec, mut keys) = rich_decades.swap_remove(idx);
+                    for i in (1..keys.len()).rev() {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let j = ((rng >> 33) as usize) % (i + 1);
+                        keys.swap(i, j);
+                    }
+                    let albs: Vec<Value> = keys.into_iter().take(6).map(|k| {
+                        let (l, d, m) = &albums_map[&k];
+                        make_album(&k, l, d, m)
+                    }).collect();
+                    spotlights.push(json!({
+                        "kind": "decade",
+                        "title": format!("{dec}s 年代唱片"),
+                        "subtitle": format!("{dec}–{} 年间的珍藏录音", dec + 9),
+                        "decade": dec,
+                        "albums": albs,
+                    }));
+                }
                 return Ok(json!({
                     "ok": true,
                     "seed": seed,
                     "continueListening": continue_listening,
                     "unplayedAlbums": unplayed_albums,
                     "recentAlbums": recent_albums,
+                    "dustyGems": dusty_gems,
+                    "spotlights": spotlights,
                     "topArtists": top_artists,
                     "libraryStats": {
                         "albums": album_order.len(),
@@ -2226,8 +2526,8 @@ impl Engine {
                 let bq = crate::text::BroadQuery::parse(&raw_q, &dict_pairs);
                 // Match artists & albums directly (covering translated + original + bilingual aliases + pinyin)
                 let mut track_hits: Vec<Value> = Vec::new();
-                let mut artist_map: HashMap<String, (String, i64, usize, u32)> = HashMap::new();
-                let mut album_map: HashMap<String, (String, String, String, i64, String, usize, u32)> = HashMap::new();
+                let mut artist_map: HashMap<String, (String, i64, usize, u32, bool)> = HashMap::new();
+                let mut album_map: HashMap<String, (String, String, String, i64, String, usize, u32, bool)> = HashMap::new();
 
                 let mut matched_pairs: Vec<(u32, &Arc<crate::mirror::MTrack>)> = entry
                     .tracks
@@ -2267,10 +2567,12 @@ impl Engine {
                     } else {
                         bq.broad_score(&artist_norm, &artist_cmp)
                     };
+                    let t_is_cls = crate::mirror::heur::is_classical(t);
                     if a_boost >= 20 {
-                        let e = artist_map.entry(ak).or_insert_with(|| (crate::labels::display_credit(&al), t.id, 0, a_boost));
+                        let e = artist_map.entry(ak).or_insert_with(|| (crate::labels::display_credit(&al), t.id, 0, a_boost, t_is_cls));
                         e.2 += 1;
                         if a_boost > e.3 { e.3 = a_boost; }
+                        if t_is_cls { e.4 = true; }
                     }
                     // Aggregate matching albums (boosting albums whose title or original album title matches directly!)
                     let (gk, gl, gd) = crate::mirror::heur::group_for(t, 1);
@@ -2287,23 +2589,25 @@ impl Engine {
                             t.audio_badge.clone(),
                             0,
                             alb_boost,
+                            t_is_cls,
                         )
                     });
                     e.5 += 1;
                     if alb_boost > e.6 { e.6 = alb_boost; }
+                    if t_is_cls { e.7 = true; }
                 }
 
                 let mut artists: Vec<(u32, usize, Value)> = artist_map
                     .into_iter()
-                    .map(|(k, (name, aid, cnt, sc))| (sc, cnt, json!({"id": k, "title": name, "artworkId": aid, "cover": format!("/api/artwork/{aid}"), "count": cnt})))
+                    .map(|(k, (name, aid, cnt, sc, has_cls))| (sc, cnt, json!({"id": k, "title": name, "artworkId": aid, "cover": format!("/api/artwork/{aid}"), "count": cnt, "includeClassical": has_cls})))
                     .collect();
                 artists.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
                 let artists: Vec<Value> = artists.into_iter().take(6).map(|(_, _, v)| v).collect();
 
                 let mut albums: Vec<(u32, usize, Value)> = album_map
                     .into_iter()
-                    .map(|(k, (title, artist, year, aid, badge, cnt, sc))| {
-                        (sc, cnt, json!({"id": k, "title": title, "artist": artist, "year": year, "artworkId": aid, "cover": format!("/api/artwork/{aid}"), "audioBadge": badge, "count": cnt}))
+                    .map(|(k, (title, artist, year, aid, badge, cnt, sc, has_cls))| {
+                        (sc, cnt, json!({"id": k, "title": title, "artist": artist, "year": year, "artworkId": aid, "cover": format!("/api/artwork/{aid}"), "audioBadge": badge, "count": cnt, "includeClassical": has_cls}))
                     })
                     .collect();
                 albums.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -2354,7 +2658,7 @@ impl Engine {
                     Value::Array(a) => a,
                     _ => vec![],
                 };
-                match util::or(util::st(body, "op"), "list").as_str() {
+                match util::or(util::st(body, "bookmarkOp"), &util::st(body, "op")).as_str() {
                     "save" => {
                         let name = util::clip(&util::st(body, "name"), 64);
                         if name.is_empty() {
@@ -2515,7 +2819,7 @@ impl Engine {
                     Value::Array(a) => a,
                     _ => vec![],
                 };
-                match util::or(util::st(body, "op"), "list").as_str() {
+                match util::or(util::st(body, "bookmarkOp"), &util::st(body, "op")).as_str() {
                     "save" => {
                         let name = util::clip(&util::st(body, "name"), 64);
                         if name.is_empty() {
@@ -2559,7 +2863,7 @@ impl Engine {
             }
             "classical-prefer" => {
                 let wk = util::st(body, "workKey");
-                let ak = util::st(body, "albumKey");
+                let ak = util::or(util::st(body, "recordingKey"), &util::st(body, "albumKey"));
                 if wk.is_empty() {
                     return util::fail(400, "缺少 workKey");
                 }
@@ -2583,6 +2887,10 @@ impl Engine {
                 if let Value::Object(ref mut m) = cmd {
                     m.insert("_preferred".into(), pref_val);
                 }
+                let catalogue = util::s(body, "albumKey").is_empty() && util::s(body, "workKey").is_empty();
+                if catalogue && body.get("workKeys").is_some() {
+                    return Ok(store.mirror.query_classical(DEVICE_ID, &cmd).unwrap_or_else(|| json!({"workDetails": []})));
+                }
                 let zh_pairs = if util::st(body, "query").is_empty() {
                     Vec::new()
                 } else {
@@ -2592,7 +2900,7 @@ impl Engine {
                     "stats": {"works": 0, "composers": 0, "performers": 0, "albums": 0, "tracks": 0},
                     "composers": [], "performers": [], "albums": [], "works": [], "shuffledTracks": [],
                 }));
-                if util::s(body, "albumKey").is_empty() && util::s(body, "workKey").is_empty() {
+                if catalogue {
                     let uname = util::or(username.trim().to_lowercase(), "default");
                     let bm_raw = store.get_kv(&format!("classical_bookmarks_v1:{uname}"), "[]");
                     res["bookmarks"] = util::parse_json_or(&bm_raw, json!([]));
@@ -2610,14 +2918,39 @@ impl Engine {
                 return Ok(json!({"tracks": tracks, "total": tracks.len(), "next": -1}));
             }
             "play-list" => {
-                let hydrated: Vec<Value> = util::as_arr(body.get("tracks")).iter().filter_map(|t| self.hydrate_track(t)).collect();
+                let raw_list: Vec<Value> = match body.get("tracks").filter(|v| util::truthy(v)) {
+                    Some(Value::Array(a)) => a.clone(),
+                    _ => util::as_arr(body.get("ids")).to_vec(),
+                };
+                let cycle = util::b(body, "orderedCycle");
+                let hydrated: Vec<Value> = raw_list.iter().filter_map(|t| {
+                    // A stale title from the client cannot replace a missing local movement.
+                    let item = if cycle && util::i(t, "id", 0) < 0 { &t["id"] } else { t };
+                    self.hydrate_track(item)
+                }).collect();
+                if cycle {
+                    if hydrated.len() != raw_list.len() {
+                        return util::fail(400, "部分乐章已不在曲库中，请刷新后重试");
+                    }
+                    let mut seen = HashSet::new();
+                    let mismatch = body.get("ids").and_then(Value::as_array).is_some_and(|ids| {
+                        !ids.iter().map(|v| util::py_int(v, 0)).eq(hydrated.iter().map(tid_of))
+                    });
+                    if mismatch || hydrated.iter().any(|t| !seen.insert(tid_of(t))) {
+                        return util::fail(400, "整套曲目重复或顺序不一致");
+                    }
+                }
                 if hydrated.is_empty() {
                     return util::fail(400, "没有可播放的曲目");
                 }
-                let start = util::py_int(body.get("index").unwrap_or(&json!(0)), 0).clamp(0, hydrated.len() as i64 - 1);
-                let shuffle = util::b(body, "shuffle");
+                let start = if cycle { 0 } else { util::i(body, "index", 0).clamp(0, hydrated.len() as i64 - 1) };
+                let shuffle = !cycle && util::b(body, "shuffle");
                 let has_index = body.get("index").is_some();
+                let pos = if cycle { 0 } else { util::i(body, "position", 0) };
                 self.with_session(skey, |ps| {
+                    if cycle && ps.repeat == 2 {
+                        ps.repeat = 0;
+                    }
                     ps.unshuffled = hydrated.clone();
                     if shuffle {
                         ps.shuffle = true;
@@ -2628,9 +2961,14 @@ impl Engine {
                         ps.queue_revision += 1;
                         self.select_index(ps, 0, true);
                     } else {
+                        ps.shuffle = false;
                         ps.queue = hydrated;
                         ps.queue_revision += 1;
                         self.select_index(ps, start, true);
+                    }
+                    if pos > 0 {
+                        ps.position_ms = pos;
+                        ps.state_time = util::now_f64();
                     }
                 });
                 return Ok(self.build_state(false, skey, username));
@@ -2778,20 +3116,96 @@ impl Engine {
                 }
                 return Ok(json!({"notes": serde_json::from_str::<Value>(&saved).unwrap_or(json!(saved))}));
             }
-            "create" => return store.create_playlist(&util::s(body, "name")),
+            "create" => return store.create_playlist(&util::or(util::s(body, "name"), &util::s(body, "playlist"))),
             "delete" => return store.delete_playlist(&util::or(util::s(body, "name"), &util::s(body, "playlist"))),
             "playlist-add" | "playlist-remove" => {
+                let pname = util::or(util::s(body, "playlist"), &util::s(body, "name"));
+                let desc = body.get("description").and_then(Value::as_str);
+                let cover = body.get("coverUrl").and_then(Value::as_str);
+                if let Some(Value::Array(items)) = body.get("items") {
+                    return store.playlist_modify_hybrid(&pname, items, action == "playlist-add", desc, cover);
+                }
+                if let Some(tr @ Value::Object(_)) = body.get("track") {
+                    return store.playlist_modify_hybrid(&pname, std::slice::from_ref(tr), action == "playlist-add", desc, cover);
+                }
                 let ids: Vec<i64> = match body.get("ids") {
                     Some(Value::Array(a)) => a.iter().filter(|x| !x.is_null()).map(|x| util::py_int(x, 0)).collect(),
                     _ => body.get("id").filter(|v| !v.is_null()).map(|v| vec![util::py_int(v, 0)]).unwrap_or_default(),
                 };
-                return store.playlist_modify(&util::s(body, "playlist"), &ids, action == "playlist-add");
+                let items: Vec<Value> = ids.into_iter().filter(|&i| i != 0).map(|i| json!({"id": i})).collect();
+                return store.playlist_modify_hybrid(&pname, &items, action == "playlist-add", desc, cover);
+            }
+            "playlist-detail" => {
+                let pname = util::or(util::s(body, "playlist"), &util::s(body, "name"));
+                return store.playlist_detail(&pname);
+            }
+            "playlist-summaries" => {
+                return Ok(json!({"ok": true, "playlists": store.list_playlists_summary()}));
+            }
+            "playlist-reorder" => {
+                let pname = util::or(util::s(body, "playlist"), &util::s(body, "name"));
+                let ids: Vec<i64> = util::as_arr(body.get("ids"))
+                    .iter()
+                    .map(|x| util::py_int(x, 0))
+                    .filter(|&i| i != 0)
+                    .collect();
+                return store.playlist_reorder(&pname, &ids);
+            }
+            "playlist-update-meta" => {
+                let pname = util::or(util::s(body, "playlist"), &util::s(body, "name"));
+                let new_name = body.get("newName").and_then(Value::as_str);
+                let desc = body.get("description").and_then(Value::as_str);
+                let cover = body.get("coverUrl").and_then(Value::as_str);
+                return store.playlist_update_meta(&pname, new_name, desc, cover);
             }
             "local-favorite" => {
                 let fav = body.get("favorite").filter(|v| !v.is_null()).map(util::truthy);
                 return store.toggle_favorite(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), fav);
             }
             "genre-update" => return Ok(store.update_genres(body.get("albumGenres"), body.get("trackGenres"))),
+            "delete-tracks" | "delete-album" => {
+                let delete_files = util::b(body, "deleteFiles");
+                let mut ids: Vec<i64> = match body.get("ids") {
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                        .collect(),
+                    _ => body
+                        .get("id")
+                        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+                        .map(|i| vec![i])
+                        .unwrap_or_default(),
+                };
+                if ids.is_empty() && action == "delete-album" {
+                    let group = util::st(body, "group");
+                    if !group.is_empty() {
+                        let extra = crate::mirror::LocalFocusExtra {
+                            include_classical: true,
+                            ..Default::default()
+                        };
+                        let q = json!({"category": 1, "group": group, "limit": 5000, "includeClassical": true});
+                        if let Some(res) = store.mirror.query_local_with_extra(DEVICE_ID, &q, &extra) {
+                            ids = util::as_arr(res.get("tracks")).iter().map(tid_of).filter(|&i| i < 0).collect();
+                        }
+                    }
+                }
+                if ids.is_empty() {
+                    return util::fail(400, "未找到可删除的曲库曲目");
+                }
+                let res = store.delete_library_tracks(&ids, delete_files)?;
+                let removed = util::i(&res, "removed", 0);
+                let del_files = util::i(&res, "deletedFiles", 0);
+                let label = if action == "delete-album" { "专辑" } else { "歌曲" };
+                let title = util::st(body, "title");
+                let suffix = if title.is_empty() { String::new() } else { format!("「{title}」") };
+                self.logs.add(
+                    "WARN",
+                    "library",
+                    &format!("删除{label}{suffix}: 移除 {removed} 首索引记录{}", if delete_files { format!("，删除 {del_files} 个源文件") } else { "（保留源文件）".into() }),
+                    username,
+                );
+                return Ok(res);
+            }
             _ => {}
         }
         let q = util::st(body, "query");
@@ -2826,15 +3240,26 @@ impl Engine {
     fn start_listening_guide(self: &Arc<Self>, tid: i64) -> ApiResult<Value> {
         let rec = self.store.get_track_record(tid).ok_or_else(|| ApiError::not_found("找不到该曲目"))?;
         let m = Value::Object(rec.meta);
-        let py = |k: &str| match m.get(k) {
-            None | Some(Value::Null) => "None".to_string(),
-            Some(v) => util::py_str(v),
+        let (orig_t, orig_a, orig_alb) = self.store.original_track_names(tid, &m);
+        let disp_t = util::st(&m, "title");
+        let disp_a = util::st(&m, "artist");
+        let disp_alb = util::st(&m, "album");
+        let fmt_pair = |orig: &str, disp: &str| -> String {
+            if !orig.is_empty() && !disp.is_empty() && !orig.eq_ignore_ascii_case(disp) {
+                format!("{orig}（中文译名：{disp}）")
+            } else if !orig.is_empty() {
+                orig.to_string()
+            } else if !disp.is_empty() {
+                disp.to_string()
+            } else {
+                "None".to_string()
+            }
         };
         let prompt = format!(
             "请为无损曲目《{}》（艺人：{}，专辑：{}，作曲：{}，时长：{}秒）撰写带 LRC 时间轴（[mm:ss.00] 导聆文字）的中文分段聆听指南，8到14行，只输出 LRC 行。",
-            py("title"),
-            py("artist"),
-            py("album"),
+            fmt_pair(&orig_t, &disp_t),
+            fmt_pair(&orig_a, &disp_a),
+            fmt_pair(&orig_alb, &disp_alb),
             util::or(util::s(&m, "composer"), "未知"),
             if util::b(&m, "duration") { util::py_str(&m["duration"]) } else { "180".into() }
         );
@@ -2885,7 +3310,11 @@ impl Engine {
         let synced = if is_synced_lrc(&raw) { raw.clone() } else { String::new() };
         let plain = if synced.is_empty() { raw.clone() } else { String::new() };
         if !raw.is_empty() && !cand.is_empty() {
-            self.lrc_cache.lock().insert(cand.to_string(), json!({"synced": synced, "plain": plain, "lyrics": raw}));
+            let mut cache = self.lrc_cache.lock();
+            if cache.len() >= 500 {
+                cache.clear();
+            }
+            cache.insert(cand.to_string(), json!({"synced": synced, "plain": plain, "lyrics": raw}));
         }
         json!({"synced": synced, "plain": plain, "lyrics": raw, "subtitles": synced})
     }
@@ -2900,14 +3329,19 @@ impl Engine {
             if orig_a.is_empty() { disp_a.clone() } else { orig_a.clone() },
         );
         let dur = util::i(&meta, "duration", 0);
-        // If caller passed the translated display name unchanged (older clients), still prefer original names!
+        // If caller passed the translated or merged display name unchanged, still prefer original names!
         let mixed_t = if !orig_t.is_empty() && !disp_t.is_empty() { format!("{disp_t} ({orig_t})") } else { String::new() };
         let mixed_a = if !orig_a.is_empty() && !disp_a.is_empty() { format!("{disp_a} ({orig_a})") } else { String::new() };
+        let merged_a = self.store.get_remote_track(tid).map(|rt| util::st(&rt, "artist")).unwrap_or_default();
         let custom_title = custom_title.map(|v| {
             if !orig_t.is_empty() && (v == disp_t || (!mixed_t.is_empty() && v == mixed_t)) { orig_t.clone() } else { v }
         });
         let custom_artist = custom_artist.map(|v| {
-            if !orig_a.is_empty() && (v == disp_a || (!mixed_a.is_empty() && v == mixed_a)) { orig_a.clone() } else { v }
+            if !orig_a.is_empty() && (v == disp_a || (!mixed_a.is_empty() && v == mixed_a) || (!merged_a.is_empty() && v == merged_a)) {
+                orig_a.clone()
+            } else {
+                v
+            }
         });
         let custom = custom_title.is_some() || custom_artist.is_some();
         let st = custom_title.unwrap_or(dt.clone());
