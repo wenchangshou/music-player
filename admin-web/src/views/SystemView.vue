@@ -125,7 +125,12 @@
             <div class="cache-row">
               <div>
                 <strong>音频磁盘缓存 (audio_cache)</strong>
-                <div class="sub">{{ storage.audioCache.files }} 文件 · {{ fmtBytes(storage.audioCache.bytes) }} / 上限 {{ fmtBytes(storage.audioCache.maxBytes) }}</div>
+                <div class="sub">
+                  {{ storage.audioCache.files }} 文件 · {{ fmtBytes(storage.audioCache.bytes) }} / 上限 {{ fmtBytes(storage.audioCache.maxBytes) }}
+                  <span v-if="pinnedCacheStats.pinnedFiles > 0" style="color: #d4a359">
+                    · 已锁定 {{ pinnedCacheStats.pinnedFiles }} 文件 ({{ fmtBytes(pinnedCacheStats.pinnedBytes) }}) 免淘汰
+                  </span>
+                </div>
               </div>
               <n-button size="tiny" secondary @click="clearCache('audio')">清理</n-button>
             </div>
@@ -151,6 +156,78 @@
             </div>
           </n-list-item>
         </n-list>
+      </n-card>
+    </div>
+
+    <FullBackup />
+    <FullRestore />
+    <!-- Asset Backup & Restore, Alert Webhook, Pinned Cache Protection -->
+    <div class="two-col-grid" style="margin-bottom: 16px">
+      <n-card title="🛡️ 用户资产备份恢复 · 异常告警 Webhook" size="small">
+        <div class="safety-sec">
+          <div class="safety-title">一键资产备份与恢复（收藏 / 歌单 / 自定义标签 / 书签 / 中文词典 / 听音历史）</div>
+          <n-space align="center" wrap style="margin-top: 8px">
+            <n-button size="small" type="primary" :loading="exportingBackup" @click="handleExportBackup">
+              导出备份 (.json)
+            </n-button>
+            <n-button size="small" secondary :loading="restoringBackup" @click="triggerRestoreFile">
+              从备份文件恢复（合并安全）
+            </n-button>
+            <input
+              ref="backupFileInput"
+              type="file"
+              accept="application/json,.json"
+              style="display: none"
+              @change="handleRestoreFileChange"
+            />
+          </n-space>
+        </div>
+
+        <div class="safety-sec" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid rgba(255, 255, 255, 0.08)">
+          <div class="safety-title">存储源异常自动告警 Webhook（飞书 / 钉钉 / 自定义，连续失败 3 次触发，15 分钟冷却）</div>
+          <div style="display: flex; gap: 8px; margin-top: 8px">
+            <n-input
+              v-model:value="webhookUrl"
+              size="small"
+              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/... 或钉钉/自定义 Webhook URL"
+            />
+            <n-button size="small" type="primary" :loading="savingWebhook" @click="saveWebhook">保存</n-button>
+            <n-button size="small" secondary :loading="testingWebhook" :disabled="!webhookUrl.trim()" @click="testWebhook">
+              发送测试
+            </n-button>
+          </div>
+        </div>
+      </n-card>
+
+      <n-card title="📌 已锁定缓存曲目（免 LRU 淘汰与清空保护）" size="small">
+        <template #header-extra>
+          <n-tag size="small" round :bordered="false">
+            {{ cachePins.length }} 首锁定
+          </n-tag>
+        </template>
+        <div style="display: flex; gap: 8px; margin-bottom: 10px">
+          <n-input
+            v-model:value="pinTrackIdInput"
+            size="small"
+            placeholder="输入曲目 Track ID 锁定缓存保护（如 1024）"
+            @keyup.enter="pinTrackById"
+          />
+          <n-button size="small" secondary :loading="loadingPins" @click="pinTrackById">锁定保护</n-button>
+        </div>
+        <div v-if="cachePins.length" style="max-height: 170px; overflow-y: auto">
+          <n-list :show-divider="true">
+            <n-list-item v-for="p in cachePins" :key="p.id">
+              <div class="cache-row">
+                <div style="min-width: 0">
+                  <strong style="font-size: 13px">{{ p.title }}</strong>
+                  <div class="sub">#{{ p.id }} · {{ [p.artist, p.album, p.audioBadge].filter(Boolean).join(" · ") || "音频缓存曲目" }}</div>
+                </div>
+                <n-button size="tiny" type="warning" secondary @click="unpinTrack(p.id)">取消锁定</n-button>
+              </div>
+            </n-list-item>
+          </n-list>
+        </div>
+        <n-empty v-else description="暂无锁定曲目（锁定后的缓存文件不会被 LRU 自动清理）" style="padding: 16px 0" />
       </n-card>
     </div>
 
@@ -184,6 +261,8 @@
 </template>
 
 <script setup lang="ts">
+import FullBackup from "../components/FullBackup.vue";
+import FullRestore from "../components/FullRestore.vue";
 import { computed, h, onMounted, reactive, ref, watch } from "vue";
 import {
   NAlert,
@@ -242,6 +321,24 @@ const logTab = ref<"events" | "service">("events");
 const loadingLogs = ref(false);
 const logEvents = ref<LogEvent[]>([]);
 const serviceLogs = ref<string[]>([]);
+
+interface CachePinItem {
+  id: number;
+  title: string;
+  artist: string;
+  album: string;
+  audioBadge: string;
+}
+const exportingBackup = ref(false);
+const restoringBackup = ref(false);
+const backupFileInput = ref<HTMLInputElement | null>(null);
+const webhookUrl = ref("");
+const savingWebhook = ref(false);
+const testingWebhook = ref(false);
+const cachePins = ref<CachePinItem[]>([]);
+const pinnedCacheStats = reactive({ pinnedFiles: 0, pinnedBytes: 0 });
+const pinTrackIdInput = ref("");
+const loadingPins = ref(false);
 
 const central = computed(() => store.overview?.centralRelay ?? null);
 const mcp = computed(() => store.overview?.mcp ?? null);
@@ -449,8 +546,139 @@ async function loadLogs() {
   }
 }
 
+async function loadSafetyState() {
+  try {
+    const [wh, pinsRes] = await Promise.all([
+      callAdmin<{ url?: string }>("alert-webhook", { op: "get" }),
+      callAdmin<{ pins?: CachePinItem[]; cacheStats?: { pinnedFiles?: number; pinnedBytes?: number } }>("cache-pins", { op: "list" }),
+    ]);
+    webhookUrl.value = wh.url || "";
+    cachePins.value = pinsRes.pins || [];
+    pinnedCacheStats.pinnedFiles = pinsRes.cacheStats?.pinnedFiles ?? 0;
+    pinnedCacheStats.pinnedBytes = pinsRes.cacheStats?.pinnedBytes ?? 0;
+  } catch (_) {}
+}
+
+async function handleExportBackup() {
+  exportingBackup.value = true;
+  try {
+    const data = await callAdmin<Record<string, unknown>>("backup-export");
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    a.href = url;
+    a.download = `listening-room-backup-${stamp}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    message.success("已导出全库用户资产备份 JSON");
+    await loadLogs();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "导出备份失败");
+  } finally {
+    exportingBackup.value = false;
+  }
+}
+
+function triggerRestoreFile() {
+  backupFileInput.value?.click();
+}
+
+async function handleRestoreFileChange(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  restoringBackup.value = true;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const res = await callAdmin<{ ok: boolean; restored?: Record<string, number> }>("backup-restore", { data: parsed });
+    const r = res.restored || {};
+    message.success(
+      `已安全合并恢复：收藏 ${r.favorites ?? 0} · 歌单 ${r.playlists ?? 0} · 标签 ${r.userTags ?? 0} · 书签/偏好 ${r.kv ?? 0} · 词典 ${r.zhDict ?? 0}`
+    );
+    await Promise.all([store.refreshOverview(), loadLogs()]);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "备份文件解析或恢复失败");
+  } finally {
+    restoringBackup.value = false;
+  }
+}
+
+async function saveWebhook() {
+  savingWebhook.value = true;
+  try {
+    await callAdmin("alert-webhook", { op: "save", url: webhookUrl.value.trim() });
+    message.success(webhookUrl.value.trim() ? "告警 Webhook 已保存" : "已清除告警 Webhook");
+    await loadLogs();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "保存 Webhook 失败");
+  } finally {
+    savingWebhook.value = false;
+  }
+}
+
+async function testWebhook() {
+  testingWebhook.value = true;
+  try {
+    const res = await callAdmin<{ ok: boolean; detail?: string }>("alert-webhook", {
+      op: "test",
+      url: webhookUrl.value.trim(),
+    });
+    if (res.ok) message.success(`测试告警已送达 (${res.detail || "OK"})`);
+    else message.error(`测试发送失败：${res.detail || "未知错误"}`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "测试 Webhook 失败");
+  } finally {
+    testingWebhook.value = false;
+  }
+}
+
+async function pinTrackById() {
+  const tid = Number(pinTrackIdInput.value.trim());
+  if (!Number.isInteger(tid) || tid === 0) {
+    message.warning("请输入有效的非零整数曲目 Track ID（本地/云端曲库为负数 ID）");
+    return;
+  }
+  loadingPins.value = true;
+  try {
+    const res = await callAdmin<{ pins?: CachePinItem[]; cacheStats?: { pinnedFiles?: number; pinnedBytes?: number } }>("cache-pins", {
+      op: "pin",
+      trackId: tid,
+    });
+    cachePins.value = res.pins || [];
+    pinnedCacheStats.pinnedFiles = res.cacheStats?.pinnedFiles ?? 0;
+    pinnedCacheStats.pinnedBytes = res.cacheStats?.pinnedBytes ?? 0;
+    pinTrackIdInput.value = "";
+    message.success(`已锁定曲目 #${tid} 免 LRU 淘汰`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "锁定失败");
+  } finally {
+    loadingPins.value = false;
+  }
+}
+
+async function unpinTrack(tid: number) {
+  loadingPins.value = true;
+  try {
+    const res = await callAdmin<{ pins?: CachePinItem[]; cacheStats?: { pinnedFiles?: number; pinnedBytes?: number } }>("cache-pins", {
+      op: "unpin",
+      trackId: tid,
+    });
+    cachePins.value = res.pins || [];
+    pinnedCacheStats.pinnedFiles = res.cacheStats?.pinnedFiles ?? 0;
+    pinnedCacheStats.pinnedBytes = res.cacheStats?.pinnedBytes ?? 0;
+    message.info(`已取消曲目 #${tid} 缓存锁定`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "取消锁定失败");
+  } finally {
+    loadingPins.value = false;
+  }
+}
+
 async function refreshAll() {
-  await Promise.all([store.refreshOverview(), loadLogs()]);
+  await Promise.all([store.refreshOverview(), loadLogs(), loadSafetyState()]);
 }
 
 onMounted(() => {
@@ -469,6 +697,11 @@ onMounted(() => {
   font-size: 12px;
   opacity: 0.65;
   margin-top: 2px;
+}
+.safety-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  opacity: 0.85;
 }
 .log-terminal {
   margin: 0;

@@ -21,6 +21,26 @@
       只修改线上曲库的展示名称并同步曲库镜像，不改音频文件、文件名和内嵌标签。已是中文的字段跳过；疑似乱码与 AI 拿不准的名称进入待复核清单，不会被覆盖。每次改动都保存原值，可按任务回滚。
     </p>
 
+    <div class="zh-mode-bar">
+      <div class="zh-mode-left">
+        <span class="zh-mode-label">曲库展示语言</span>
+        <n-radio-group
+          :value="displayMode"
+          size="small"
+          :disabled="modeSaving"
+          @update:value="onChangeDisplayMode"
+        >
+          <n-radio-button value="zh">中文</n-radio-button>
+          <n-radio-button value="orig">原始</n-radio-button>
+          <n-radio-button value="mixed">混合</n-radio-button>
+        </n-radio-group>
+        <n-tag v-if="translatedTracks > 0" size="small" :bordered="false" type="warning">
+          已翻译 {{ translatedTracks }} 首
+        </n-tag>
+      </div>
+      <span class="zh-mode-hint">{{ displayModeHint }}</span>
+    </div>
+
     <div v-if="open">
       <!-- Job status -->
       <div v-if="job" class="zh-block">
@@ -143,6 +163,8 @@ import {
   NDivider,
   NInput,
   NProgress,
+  NRadioButton,
+  NRadioGroup,
   NSpace,
   NTabPane,
   NTabs,
@@ -229,7 +251,36 @@ const issueTab = ref("review");
 const issuesLoading = ref(false);
 const issues = ref<{ total: number; items: Issue[]; garbled: Issue[] }>({ total: 0, items: [], garbled: [] });
 const drafts = ref<Record<string, string>>({});
+const displayMode = ref<"zh" | "orig" | "mixed">("zh");
+const translatedTracks = ref(0);
+const modeSaving = ref(false);
 let timer: number | undefined;
+
+const displayModeHint = computed(() => {
+  if (displayMode.value === "orig") return "示例：The Dark Side of the Moon（还原原始外文展示，仍支持中文搜索）";
+  if (displayMode.value === "mixed") return "示例：月之暗面 (The Dark Side of the Moon)（中外双语并排，全端即时生效）";
+  return "示例：月之暗面（优先中文译名，仍支持原始外文搜索）";
+});
+
+async function onChangeDisplayMode(next: string) {
+  const mode = (next === "orig" || next === "mixed" ? next : "zh") as "zh" | "orig" | "mixed";
+  if (mode === displayMode.value || modeSaving.value) return;
+  const prev = displayMode.value;
+  displayMode.value = mode;
+  modeSaving.value = true;
+  try {
+    const res = await callAdmin<{ mode: string; translatedTracks?: number }>("zh-names-display-mode", { mode });
+    displayMode.value = (res.mode === "orig" || res.mode === "mixed" ? res.mode : "zh") as "zh" | "orig" | "mixed";
+    if (typeof res.translatedTracks === "number") translatedTracks.value = res.translatedTracks;
+    const labelMap: Record<string, string> = { zh: "中文", orig: "原始", mixed: "混合（中文 + 原文）" };
+    message.success(`曲库展示模式已切换为「${labelMap[displayMode.value]}」，全端即时生效`);
+  } catch (e) {
+    displayMode.value = prev;
+    message.error((e as Error).message || "切换展示模式失败");
+  } finally {
+    modeSaving.value = false;
+  }
+}
 
 const fieldsOrder = ["title", "artist", "albumArtist", "album"];
 const fieldLabel = (f: string) => ({ title: "曲名", artist: "艺人", albumArtist: "专辑艺人", album: "专辑" })[f] || f;
@@ -444,19 +495,30 @@ async function loadJobs() {
 }
 
 async function refreshStatus() {
-  const st = await callAdmin<{ running: boolean; job: Job | null }>("zh-names-status");
+  const st = await callAdmin<{ running: boolean; job: Job | null; displayMode?: string; translatedTracks?: number }>("zh-names-status");
   running.value = st.running;
   job.value = st.job;
+  if (st.displayMode === "zh" || st.displayMode === "orig" || st.displayMode === "mixed") {
+    displayMode.value = st.displayMode;
+  }
+  if (typeof st.translatedTracks === "number") {
+    translatedTracks.value = st.translatedTracks;
+  }
 }
+
+let unmounted = false;
 
 function poll() {
   window.clearTimeout(timer);
+  if (unmounted) return;
   timer = window.setTimeout(async () => {
+    if (unmounted) return;
     try {
       await refreshStatus();
     } catch {
       /* retry on the next tick */
     }
+    if (unmounted) return;
     if (running.value) poll();
     else {
       loadJobs();
@@ -476,7 +538,7 @@ function toggleOpen() {
 onMounted(async () => {
   try {
     await refreshStatus();
-    if (running.value) {
+    if (!unmounted && running.value) {
       open.value = true;
       poll();
     }
@@ -484,7 +546,10 @@ onMounted(async () => {
     /* older server without this task */
   }
 });
-onUnmounted(() => window.clearTimeout(timer));
+onUnmounted(() => {
+  unmounted = true;
+  window.clearTimeout(timer);
+});
 </script>
 
 <style scoped>
@@ -492,6 +557,32 @@ onUnmounted(() => window.clearTimeout(timer));
   margin: 0 0 8px;
   font-size: 12.5px;
   opacity: 0.75;
+}
+.zh-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: rgba(212, 163, 89, 0.08);
+  border: 1px solid rgba(212, 163, 89, 0.22);
+}
+.zh-mode-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.zh-mode-label {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.zh-mode-hint {
+  font-size: 12px;
+  opacity: 0.72;
 }
 .zh-block {
   margin-bottom: 12px;

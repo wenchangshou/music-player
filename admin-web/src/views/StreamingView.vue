@@ -187,6 +187,7 @@
 
       <n-data-table
         v-if="qobuzAccounts.length"
+        :row-key="(r: QobuzAccountItem) => r.id"
         :columns="qobuzColumns"
         :data="qobuzAccounts"
         size="small"
@@ -449,19 +450,26 @@ async function startTidalDevice() {
     tidalDevice.value = res;
     tidalQrTs.value = Date.now();
     tidalPollText.value = "请扫码或打开上方链接确认授权，自动检测中…";
+    let tidalPolling = false;
     tidalTimer = setInterval(async () => {
+      if (tidalPolling) return;
+      tidalPolling = true;
       try {
         const p = await callControl<{ pending?: boolean; status?: StreamingStatus }>("streaming-auth", {
           action: "tidal-device-poll",
         });
+        if (!tidalTimer) return;
         if (!p.pending && p.status) {
           stopPolls();
           applyStatus(p.status);
           message.success("TIDAL 账号授权成功！");
         }
       } catch (err) {
+        if (!tidalTimer) return;
         stopPolls();
         tidalPollText.value = err instanceof Error ? err.message : "授权终止";
+      } finally {
+        tidalPolling = false;
       }
     }, 3500);
   } catch (err) {
@@ -500,11 +508,15 @@ async function startNeteaseQr() {
     const res = await callControl<{ qrImg?: string; qrUrl?: string }>("streaming-auth", { action: "netease-qr-start" });
     neQr.value = { img: res.qrImg || `/api/qr?data=${encodeURIComponent(res.qrUrl || "")}&t=${Date.now()}` };
     nePollText.value = "等待网易云音乐 App 扫码确认…";
+    let nePolling = false;
     neTimer = setInterval(async () => {
+      if (nePolling) return;
+      nePolling = true;
       try {
         const p = await callControl<{ pending?: boolean; code?: number; status?: StreamingStatus }>("streaming-auth", {
           action: "netease-qr-poll",
         });
+        if (!neTimer) return;
         if (!p.pending && p.status) {
           stopPolls();
           applyStatus(p.status);
@@ -513,8 +525,11 @@ async function startNeteaseQr() {
           nePollText.value = "已扫码！请在手机点击确认登录…";
         }
       } catch (err) {
+        if (!neTimer) return;
         stopPolls();
         nePollText.value = err instanceof Error ? err.message : "扫码失效";
+      } finally {
+        nePolling = false;
       }
     }, 2500);
   } catch (err) {
@@ -563,13 +578,37 @@ async function addQobuzAccounts() {
   }
   addingQobuz.value = true;
   try {
-    const res = await callControl<{ status: StreamingStatus; addedCount?: number; resumedDownloads?: number }>(
+    const res = await callControl<{
+      status?: StreamingStatus;
+      addedCount?: number;
+      updatedCount?: number;
+      importedNames?: string[];
+      partialErrors?: string[];
+      resumedDownloads?: number;
+    }>(
       "streaming-auth",
       { action: "qobuz-login", token: qobuzTokenInput.value.trim() }
     );
     qobuzTokenInput.value = "";
-    applyStatus(res.status);
-    message.success(`成功导入 ${res.addedCount || 1} 个 Qobuz 账号至轮询池！`);
+    if (res.status) {
+      applyStatus(res.status);
+    } else {
+      await loadStatus();
+    }
+    const added = Number(res.addedCount ?? 0);
+    const updated = Number(res.updatedCount ?? 0);
+    const names = (res.importedNames || []).filter(Boolean).join("、");
+    const suffix = names ? `（${names}）` : "";
+    if (added > 0 && updated > 0) {
+      message.success(`成功新增 ${added} 个、更新 ${updated} 个已有 Qobuz 账号${suffix}`);
+    } else if (added === 0 && updated > 0) {
+      message.info(`该 Qobuz 账号已在轮询池中${suffix}，已自动刷新最新凭证（未重复新增）`);
+    } else {
+      message.success(`成功导入 ${added || 1} 个 Qobuz 账号至轮询池${suffix}！`);
+    }
+    if (res.partialErrors?.length) {
+      message.warning(`部分凭证导入失败：${res.partialErrors.join("；")}`);
+    }
   } catch (err) {
     message.error(err instanceof Error ? err.message : "导入失败");
   } finally {

@@ -40,7 +40,7 @@
             ⏸ 队列已暂停（剩余 {{ counts.active }} 项）
           </template>
           <template v-else-if="runningJobs.length > 0">
-            正在下载 {{ runningJobs.length }} 首{{ totalSpeedBps > 0 ? ` · ${fmtSpeed(totalSpeedBps)}` : "" }}（待完成 {{ counts.active }}）
+            正在处理 {{ runningJobs.length }} 首{{ totalRates ? ` · ${totalRates}` : "" }}（待完成 {{ counts.active }}）
           </template>
           <template v-else-if="counts.active > 0">
             排队中 {{ counts.active }} 项{{ qobuzCooldownSec > 0 ? ` · ${qobuzCooldownSec}s 后拉取` : "" }}
@@ -411,7 +411,7 @@
           color="#e5b869"
         >
           {{ counts.complete }} / {{ counts.all }} 完成 ({{ overallPercent }}%)
-          {{ totalSpeedBps > 0 ? ` · ${fmtSpeed(totalSpeedBps)}` : "" }}
+          {{ totalRates ? ` · ${totalRates}` : "" }}
         </n-progress>
       </div>
 
@@ -431,15 +431,15 @@
           <n-space align="center" :size="8">
             <span class="pulse-dot" :class="{ cooldown: runningJobs.length === 0 }" />
             <strong v-if="runningJobs.length > 0">
-              正在下载 {{ runningJobs.length }} 首
+              正在处理 {{ runningJobs.length }} 首
             </strong>
             <strong v-else>
               🛡️ {{ qobuzCooldownReason || "Qobuz 防封间隔" }} · {{ qobuzCooldownSec }} 秒后自动拉取下一首
             </strong>
           </n-space>
           <n-space align="center" :size="8">
-            <n-tag v-if="totalSpeedBps > 0" size="small" type="info" round :bordered="false">
-              总速率 {{ fmtSpeed(totalSpeedBps) }}
+            <n-tag v-if="totalRates" size="small" type="info" round :bordered="false">
+              {{ totalRates }}
             </n-tag>
             <span v-if="queuedCount > 0" style="font-size: 12px; opacity: 0.68">
               另有 {{ queuedCount }} 首排队中
@@ -457,15 +457,17 @@
                 <n-tag size="tiny" :bordered="false">{{ job.source }}</n-tag>
               </div>
               <div class="active-job-metrics">
-                <span class="metric-pct">{{ jobPercent(job) }}%</span>
+                <span v-if="jobPercent(job) != null" class="metric-pct">{{ jobPercent(job) }}%</span>
+                <n-spin v-else :size="14" />
                 <span v-if="jobSpeedBps(job) > 0" class="metric-speed">{{ fmtSpeed(jobSpeedBps(job)) }}</span>
-                <span class="metric-bytes">{{ jobBytesText(job) }}</span>
+                <span v-if="jobBytesText(job)" class="metric-bytes">{{ jobBytesText(job) }}</span>
                 <span v-if="jobEtaText(job)" class="metric-eta">剩余 {{ jobEtaText(job) }}</span>
               </div>
             </div>
             <n-progress
               type="line"
-              :percentage="jobBarPercent(job)"
+              v-if="jobPercent(job) != null"
+              :percentage="jobPercent(job) ?? 0"
               :show-indicator="false"
               :processing="true"
               :height="6"
@@ -507,7 +509,7 @@
               <span style="opacity: 0.65; font-size: 12.5px">{{ grp.artist }}</span>
               <n-tag size="tiny" :bordered="false">{{ grp.source }}</n-tag>
               <n-tag v-if="grp.runningJob" size="tiny" type="info" :bordered="false">
-                ⬇ {{ groupLiveSummary(grp.runningJob, grp.speedBps) }}
+                {{ groupLiveSummary(grp.runningJob, grp.jobs) }}
               </n-tag>
               <n-tag
                 size="tiny"
@@ -627,6 +629,7 @@ import {
 import { callAdmin, callControl } from "../api/client";
 import { useAdminStore } from "../stores/admin";
 import type { DownloadJob, DownloadListResponse } from "../types/api";
+import { jobPercent, rateSummary, stageLabel, transferKind } from "../utils/downloadProgress";
 import { fmtBytes, fmtEta, fmtSpeed, fmtTimeAgo, fmtTrackTime } from "../utils/format";
 
 const store = useAdminStore();
@@ -651,7 +654,7 @@ const dlSettings = reactive({
 });
 
 // Client-side EMA speed tracker (fallback when server speedBps is 0 or older backend)
-const clientSpeedMap = reactive<Record<string, { bytes: number; at: number; bps: number }>>({});
+const clientSpeedMap = reactive<Record<string, { kind: "download" | "write"; bytes: number; at: number; bps: number }>>({});
 
 // Cloud Search
 interface CloudResultItem {
@@ -724,45 +727,8 @@ function jobRank(j: DownloadJob): number {
   return 4;
 }
 
-function stageLabel(job: DownloadJob): string {
-  if (job.state === "preparing") return "准备解析中";
-  if (job.state === "transferring") {
-    if (job.stage === "uploading") return "上传入库中";
-    if (job.stage === "tagging") return "写入标签中";
-    if (job.stage === "remuxing") return "封装无损中";
-    return "下载中";
-  }
-  const map: Record<string, string> = {
-    complete: "已完成",
-    queued: "排队中",
-    waiting: "等待中",
-    failed: "失败",
-    cancelled: "已取消",
-  };
-  return map[job.state] || job.state;
-}
-
-function jobPercent(job: DownloadJob): number {
-  if (job.state === "complete") return 100;
-  if (job.state === "preparing") return 0;
-  const total = Number(job.total || 0);
-  const bytes = Number(job.bytes || 0);
-  if (total > 0) {
-    return Math.min(100, Math.max(0, Math.round((bytes * 100) / total)));
-  }
-  return 0;
-}
-
-function jobBarPercent(job: DownloadJob): number {
-  const pct = jobPercent(job);
-  if (job.state === "preparing") return 6;
-  if (job.state === "transferring" && pct < 2) return 2;
-  return pct;
-}
-
 function jobSpeedBps(job: DownloadJob): number {
-  if (job.state !== "transferring") return 0;
-  if (job.stage && job.stage !== "downloading" && job.stage !== "uploading") return 0;
+  if (!transferKind(job)) return 0;
   const srv = Number(job.speedBps || 0);
   if (srv > 0) return srv;
   return clientSpeedMap[job.id]?.bps || 0;
@@ -771,14 +737,11 @@ function jobSpeedBps(job: DownloadJob): number {
 function jobBytesText(job: DownloadJob): string {
   const bytes = Number(job.bytes || 0);
   const total = Number(job.total || 0);
-  if (job.stage === "uploading") {
-    if (total > 0 && bytes >= total) return `${fmtBytes(bytes)} / ${fmtBytes(total)} · 等待网盘确认`;
-    if (total > 0) return `已上传 ${fmtBytes(bytes)} / ${fmtBytes(total)}`;
-    return "准备上传…";
-  }
+  const kind = transferKind(job);
+  if (!kind) return "";
   if (total > 0) return `${fmtBytes(bytes)} / ${fmtBytes(total)}`;
-  if (bytes > 0) return `已下载 ${fmtBytes(bytes)}`;
-  return job.state === "preparing" ? "正在解析流…" : "连接中…";
+  if (bytes > 0) return `${kind === "write" ? "已写入" : "已下载"} ${fmtBytes(bytes)}`;
+  return kind === "write" ? "准备写入…" : "连接中…";
 }
 
 function jobEtaText(job: DownloadJob): string {
@@ -797,16 +760,12 @@ const runningJobs = computed(() =>
 
 const queuedCount = computed(() => Math.max(0, counts.value.active - runningJobs.value.length));
 
-const totalSpeedBps = computed(() => {
-  const sum = runningJobs.value.reduce((acc, j) => acc + jobSpeedBps(j), 0);
-  return sum > 0 ? sum : Number(dlData.value?.speedBps || 0);
-});
+const totalRates = computed(() => rateSummary(runningJobs.value, dlData.value, jobSpeedBps));
 
+// Only completed songs count. A completed byte transfer can still be awaiting indexing.
 const overallPercent = computed(() => {
-  const t = counts.value.all;
-  if (t <= 0) return 0;
-  const inFlightFraction = runningJobs.value.reduce((acc, j) => acc + jobPercent(j) / 100, 0);
-  return Math.min(100, Math.round(((counts.value.complete + inFlightFraction) / t) * 100));
+  const { all, complete } = counts.value;
+  return all > 0 ? Math.floor(complete * 100 / all) : 0;
 });
 
 const targetSourceOptions = computed(() =>
@@ -842,7 +801,6 @@ interface DownloadGroup {
   running: number;
   active: number;
   failed: number;
-  speedBps: number;
   runningJob: DownloadJob | null;
   queuedIds: string[];
   failedIds: string[];
@@ -865,7 +823,6 @@ const groupedJobs = computed(() => {
         running: 0,
         active: 0,
         failed: 0,
-        speedBps: 0,
         runningJob: null,
         queuedIds: [],
         failedIds: [],
@@ -884,7 +841,6 @@ const groupedJobs = computed(() => {
       g.activeIds.push(j.id);
       if (isRunningState(j.state)) {
         g.running++;
-        g.speedBps += jobSpeedBps(j);
         if (!g.runningJob || jobRank(j) < jobRank(g.runningJob)) {
           g.runningJob = j;
         }
@@ -919,21 +875,10 @@ watch(
   { immediate: true }
 );
 
-function groupLiveSummary(job: DownloadJob, groupSpeed: number): string {
-  const lbl = stageLabel(job);
-  if (job.state === "preparing") return lbl;
-  const parts: string[] = [lbl];
-  if (Number(job.total || 0) > 0) {
-    parts.push(`${jobPercent(job)}%`);
-  }
-  const spd = groupSpeed > 0 ? groupSpeed : jobSpeedBps(job);
-  if (spd > 0) parts.push(fmtSpeed(spd));
-  if (Number(job.total || 0) > 0) {
-    parts.push(`${fmtBytes(job.bytes)} / ${fmtBytes(job.total)}`);
-  } else if (Number(job.bytes || 0) > 0) {
-    parts.push(`已下 ${fmtBytes(job.bytes)}`);
-  }
-  return parts.join(" · ");
+function groupLiveSummary(job: DownloadJob, members: DownloadJob[]): string {
+  const pct = jobPercent(job);
+  return [stageLabel(job), pct != null ? `${pct}%` : "", jobBytesText(job), rateSummary(members, null, jobSpeedBps)]
+    .filter(Boolean).join(" · ");
 }
 
 function stateTag(row: DownloadJob) {
@@ -945,21 +890,21 @@ function stateTag(row: DownloadJob) {
     return h("div", { class: "dl-cell-progress" }, [
       h("div", { class: "dl-cell-top" }, [
         h(NTag, { size: "tiny", type: "info", bordered: false }, { default: () => stageLabel(row) }),
-        h("span", { class: "dl-cell-pct" }, `${pct}%`),
+        pct != null ? h("span", { class: "dl-cell-pct" }, `${pct}%`) : h(NSpin, { size: 12 }),
         spd > 0 ? h("span", { class: "dl-cell-speed" }, fmtSpeed(spd)) : null,
       ]),
-      h(NProgress, {
+      pct != null ? h(NProgress, {
         type: "line",
-        percentage: jobBarPercent(row),
+        percentage: pct,
         showIndicator: false,
         processing: true,
         height: 5,
         color: "#3b82f6",
-      }),
+      }) : null,
       h("div", { class: "dl-cell-sub" }, [
         h("span", { class: "mono" }, bytesTxt),
         eta ? h("span", { style: "opacity:0.75;" }, ` · 剩余 ${eta}`) : null,
-        row.resolution ? h("span", { style: "opacity:0.55;" }, ` · ${row.resolution}`) : null,
+        row.resolution ? h("span", { style: "opacity:0.55;" }, `${bytesTxt ? " · " : ""}${row.resolution}`) : null,
       ]),
     ]);
   }
@@ -1061,16 +1006,17 @@ function updateClientSpeedSamples(jobs: DownloadJob[]) {
   const now = performance.now();
   const activeIds = new Set<string>();
   for (const j of jobs) {
-    if (j.state !== "transferring" || (j.stage && j.stage !== "downloading" && j.stage !== "uploading")) continue;
+    const kind = transferKind(j);
+    if (!kind) continue;
     activeIds.add(j.id);
     const bytes = Number(j.bytes || 0);
     const prev = clientSpeedMap[j.id];
-    if (prev && bytes >= prev.bytes && now - prev.at >= 250) {
+    if (!prev || prev.kind !== kind || bytes < prev.bytes) {
+      clientSpeedMap[j.id] = { kind, bytes, at: now, bps: Number(j.speedBps || 0) };
+    } else if (now - prev.at >= 250) {
       const inst = ((bytes - prev.bytes) * 1000) / (now - prev.at);
       const bps = prev.bps > 0 ? prev.bps * 0.5 + inst * 0.5 : inst;
-      clientSpeedMap[j.id] = { bytes, at: now, bps };
-    } else if (!prev) {
-      clientSpeedMap[j.id] = { bytes, at: now, bps: Number(j.speedBps || 0) };
+      clientSpeedMap[j.id] = { kind, bytes, at: now, bps };
     }
   }
   for (const id of Object.keys(clientSpeedMap)) {

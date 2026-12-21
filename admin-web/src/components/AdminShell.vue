@@ -183,14 +183,15 @@
       </n-layout>
     </div>
 
-    <!-- Persistent Lossless Player Bar fixed at bottom (never scrolls, never covers scrollbar) -->
-    <PlayerBar />
-    <PeqModal />
+    <!-- Mount PlayerBar only in the listen workspace so /admin never fetches queue/PEQ/lyrics -->
+    <PlayerBar v-if="activeWorkspace === 'listen'" />
+    <PeqModal v-if="activeWorkspace === 'listen'" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref, watch, type Component } from "vue";
+import { PulseOutline } from "@vicons/ionicons5";
+import { computed, defineAsyncComponent, h, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   NAlert,
@@ -228,8 +229,9 @@ import {
 } from "@vicons/ionicons5";
 import { useAdminStore } from "../stores/admin";
 import { usePlayerStore } from "../stores/player";
-import PlayerBar from "./PlayerBar.vue";
-import PeqModal from "./PeqModal.vue";
+
+const PlayerBar = defineAsyncComponent(() => import("./PlayerBar.vue"));
+const PeqModal = defineAsyncComponent(() => import("./PeqModal.vue"));
 
 const store = useAdminStore();
 const player = usePlayerStore();
@@ -241,14 +243,26 @@ const collapsed = ref(false);
 const mobileDrawer = ref(false);
 const isMobile = ref(window.innerWidth < 880);
 const scrollPaneRef = ref<HTMLElement | null>(null);
+let playerHydrated = false;
 
 function onResize() {
   isMobile.value = window.innerWidth < 880;
 }
 
+function ensurePlayerHydrated() {
+  if (!playerHydrated && activeWorkspace.value === "listen") {
+    playerHydrated = true;
+    void player.hydrateFromServer();
+  }
+}
+
 onMounted(() => {
   window.addEventListener("resize", onResize);
-  void player.hydrateFromServer();
+  if (!store.isAdmin && window.location.pathname.startsWith("/admin")) {
+    window.location.replace("/");
+    return;
+  }
+  ensurePlayerHydrated();
   // Guard non-admin users away from admin routes
   if (!store.isAdmin && route.meta?.adminOnly) {
     void router.replace({ name: "listen-library" });
@@ -262,6 +276,7 @@ watch(
     if (!store.isAdmin && route.meta?.adminOnly) {
       void router.replace({ name: "listen-library" });
     }
+    ensurePlayerHydrated();
     if (scrollPaneRef.value) {
       scrollPaneRef.value.scrollTop = 0;
     }
@@ -305,6 +320,7 @@ const menuOptions = computed<MenuOption[]>(() => {
     { label: renderLabelWithBadge("下载与归档", store.activeDownloads), key: "downloads", icon: renderIcon(CloudDownloadOutline) },
     { label: "流媒体与代理", key: "streaming", icon: renderIcon(GlobeOutline) },
     { label: "用户与会话", key: "users", icon: renderIcon(PeopleOutline) },
+    { label: "系统性能", key: "performance", icon: renderIcon(PulseOutline) },
     { label: "AI · 集成 · 日志", key: "system", icon: renderIcon(SettingsOutline) },
   ];
 });

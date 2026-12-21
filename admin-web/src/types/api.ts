@@ -14,6 +14,10 @@ export interface BootstrapResponse {
   role: string;
   isAdmin: boolean;
   permissions?: UserPermissions;
+  registration?: {
+    allowInviteRegister: boolean;
+    allowApplyRegister: boolean;
+  };
 }
 
 export interface LoginResponse {
@@ -45,7 +49,32 @@ export interface ClassicalStats {
   tracks: number;
 }
 
+export interface WebDavRefSource {
+  id: string;
+  name: string;
+  subpath: string;
+  libraryType: "standard" | "classical";
+  enabled: boolean;
+}
+
+export interface WebDavConnectionItem {
+  id: string;
+  name: string;
+  url: string;
+  username: string;
+  hasPassword: boolean;
+  direct302: boolean;
+  rateLimited: boolean;
+  notes: string;
+  createdAt: number;
+  updatedAt: number;
+  refCount: number;
+  refSources: WebDavRefSource[];
+}
+
 export interface SourceConfig {
+  connectionId?: string;
+  connectionName?: string;
   url?: string;
   subpath?: string;
   username?: string;
@@ -56,6 +85,15 @@ export interface SourceConfig {
   port?: number;
   share?: string;
   path?: string;
+}
+
+export interface SourceHealthItem {
+  status: "ok" | "rate_limited" | "error" | string;
+  consecutiveFailures: number;
+  lastError: string;
+  lastErrorAt: number;
+  lastOkAt: number;
+  cooldownRemaining: number;
 }
 
 export interface SourceItem {
@@ -69,6 +107,7 @@ export interface SourceItem {
   lastScanAt: number;
   trackCount: number;
   lastError: string;
+  health?: SourceHealthItem;
 }
 
 export interface QobuzAccountItem {
@@ -133,7 +172,7 @@ export interface DownloadJob {
   source: string;
   batch?: string;
   state: "queued" | "waiting" | "preparing" | "transferring" | "complete" | "failed" | "cancelled";
-  stage?: "resolving" | "downloading" | "remuxing" | "tagging" | "uploading" | "";
+  stage?: "resolving" | "downloading" | "remuxing" | "tagging" | "uploading" | "sidecars" | "database" | "indexing" | "";
   bytes?: number;
   total?: number;
   speedBps?: number;
@@ -173,6 +212,8 @@ export interface DownloadListResponse {
   };
   transferring?: number;
   speedBps?: number;
+  downloadBps?: number;
+  writeBps?: number;
   paused?: boolean;
   qobuzCooldownSec?: number;
   qobuzCooldownReason?: string;
@@ -187,7 +228,33 @@ export interface UserDetailed {
   role: "admin" | "user";
   isAdmin: boolean;
   disabled: boolean;
+  pending?: boolean;
+  createdAt?: number;
+  invitedBy?: string;
+  note?: string;
   sessions: number;
+  permissions: UserPermissions;
+}
+
+export interface RegistrationConfig {
+  allowInviteRegister: boolean;
+  allowApplyRegister: boolean;
+  defaultPermissions: UserPermissions;
+}
+
+export interface InviteCodeItem {
+  code: string;
+  note: string;
+  createdBy: string;
+  createdAt: number;
+  expiresAt: number;
+  maxUses: number;
+  usedCount: number;
+  autoApprove: boolean;
+  revoked: boolean;
+  expired: boolean;
+  exhausted: boolean;
+  usable: boolean;
   permissions: UserPermissions;
 }
 
@@ -273,9 +340,13 @@ export interface AdminOverview {
     scan: ScanStatus;
   };
   sources: SourceItem[];
+  webdavConnections?: WebDavConnectionItem[];
   streaming: StreamingStatus;
   downloads: DownloadListResponse;
   users: UserDetailed[];
+  pendingUsersCount?: number;
+  invites?: InviteCodeItem[];
+  registration?: RegistrationConfig;
   sessions: SessionItem[];
   activePlayers: ActivePlayerItem[];
   cache: DirStat;

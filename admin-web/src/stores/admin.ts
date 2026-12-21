@@ -6,6 +6,7 @@ import {
   fetchOverview,
   loginAdmin,
   logoutAdmin,
+  registerAccount,
   saveStoredToken,
   setUnauthorizedHandler,
 } from "../api/client";
@@ -26,6 +27,8 @@ export const useAdminStore = defineStore("admin", () => {
   const authenticated = ref(false);
   const isAdmin = ref(false);
   const needsSetup = ref(false);
+  const allowInviteRegister = ref(true);
+  const allowApplyRegister = ref(true);
   const username = ref("");
   const permissions = ref<UserPermissions>({ ...DEFAULT_PERMS });
   const authMessage = ref("");
@@ -96,6 +99,8 @@ export const useAdminStore = defineStore("admin", () => {
     try {
       const boot = await bootstrapAuth();
       needsSetup.value = boot.needsSetup;
+      allowInviteRegister.value = boot.registration?.allowInviteRegister ?? true;
+      allowApplyRegister.value = boot.registration?.allowApplyRegister ?? true;
       authenticated.value = boot.authenticated;
       username.value = boot.username || "";
       isAdmin.value = Boolean(boot.isAdmin);
@@ -133,6 +138,20 @@ export const useAdminStore = defineStore("admin", () => {
     return res;
   }
 
+  async function register(user: string, pass: string, inviteCode: string, note: string) {
+    authMessage.value = "";
+    const res = await registerAccount(user, pass, inviteCode, note);
+    if (!res.pending && res.key) {
+      saveStoredToken(res.key);
+      username.value = res.username || user;
+      authenticated.value = true;
+      isAdmin.value = Boolean(res.isAdmin);
+      permissions.value = res.permissions ? { ...DEFAULT_PERMS, ...res.permissions } : { ...DEFAULT_PERMS };
+      needsSetup.value = false;
+    }
+    return res;
+  }
+
   async function logout() {
     stopScanPoller();
     await logoutAdmin();
@@ -165,6 +184,8 @@ export const useAdminStore = defineStore("admin", () => {
     authenticated,
     isAdmin,
     needsSetup,
+    allowInviteRegister,
+    allowApplyRegister,
     username,
     permissions,
     authMessage,
@@ -177,6 +198,7 @@ export const useAdminStore = defineStore("admin", () => {
     toggleTheme,
     init,
     login,
+    register,
     logout,
     refreshOverview,
     watchScan,

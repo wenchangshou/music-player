@@ -93,7 +93,10 @@
               <n-tag v-if="formatRegionBadge(item)" size="tiny" type="info" :bordered="false">
                 {{ formatRegionBadge(item) }}
               </n-tag>
-              <n-tag v-if="item.qualityLabel" size="tiny" type="success" :bordered="false">
+              <n-tag v-if="item.specSummary && (item.editionCount || 0) > 1" size="tiny" type="success" :bordered="false">
+                {{ item.specSummary }}（{{ item.editionCount }} 规格）
+              </n-tag>
+              <n-tag v-else-if="item.qualityLabel" size="tiny" type="success" :bordered="false">
                 {{ item.qualityLabel }}
               </n-tag>
               <n-tag v-if="item.genre" size="tiny" type="warning" :bordered="false">{{ item.genre }}</n-tag>
@@ -145,16 +148,42 @@
         </div>
       </div>
     </n-spin>
+
+    <n-modal v-model:show="editionModalOpen" preset="card" style="max-width: 460px" :title="`选择下载规格 · ${editionTarget?.title || editionTarget?.name || ''}`">
+      <p style="margin: 0 0 12px; opacity: 0.72; font-size: 13px">该专辑有多个不同音质规格，请选择要下载的版本：</p>
+      <n-radio-group v-model:value="selectedEditionId" style="width: 100%">
+        <n-space vertical :size="8">
+          <n-radio v-for="ed in (editionTarget?.editions || [])" :key="ed.id" :value="ed.id">
+            {{ formatEditionLabel(ed) }}
+          </n-radio>
+        </n-space>
+      </n-radio-group>
+      <template #footer>
+        <n-space justify="end">
+          <n-button size="small" @click="editionModalOpen = false">取消</n-button>
+          <n-button size="small" type="primary" @click="confirmEditionDownload">确认下载</n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { NButton, NCard, NInput, NRadioButton, NRadioGroup, NSelect, NSpace, NSpin, NTag, useMessage } from "naive-ui";
+import { NButton, NCard, NInput, NModal, NRadio, NRadioButton, NRadioGroup, NSelect, NSpace, NSpin, NTag, useMessage } from "naive-ui";
 import { callControl, readStoredToken } from "../../api/client";
 import { useAdminStore } from "../../stores/admin";
 import { usePlayerStore, type PlayerTrack } from "../../stores/player";
 import { fmtTrackTime } from "../../utils/format";
+
+interface AlbumEdition {
+  id: string;
+  qualityLabel?: string;
+  qualityTier?: string;
+  audioMode?: string;
+  trackCount?: number;
+  regions?: string[];
+}
 
 interface SearchHit {
   id: number | string;
@@ -168,6 +197,10 @@ interface SearchHit {
   region?: string;
   regions?: string[];
   qualityLabel?: string;
+  qualityTier?: string;
+  specSummary?: string;
+  editionCount?: number;
+  editions?: AlbumEdition[];
   year?: string;
   count?: number;
   tracks?: number;
@@ -261,17 +294,13 @@ async function runSearch() {
         results.value = res.tracks || [];
       }
     } else {
-      const actionMap = {
-        qobuz: "qobuz-search",
-        tidal: "tidal-search",
-        netease: "netease-search",
-      };
-      const res = await callControl<{ items?: SearchHit[]; tracks?: SearchHit[]; albums?: SearchHit[] }>("library", {
-        action: actionMap[platform.value],
+      const action = kind.value === "ALBUM" ? `${platform.value}-collections` : `${platform.value}-search`;
+      const res = await callControl<{ items?: SearchHit[]; tracks?: SearchHit[]; albums?: SearchHit[]; collections?: SearchHit[] }>("library", {
+        action,
         query: q,
         kind: kind.value,
       });
-      results.value = res.items || (kind.value === "ALBUM" ? res.albums : res.tracks) || [];
+      results.value = res.collections || res.items || (kind.value === "ALBUM" ? res.albums : res.tracks) || [];
     }
   } catch (err) {
     message.error(err instanceof Error ? err.message : "检索失败");
@@ -370,12 +399,29 @@ async function downloadLocalTrack(item: { id: number | string; title?: string; n
   }
 }
 
-async function downloadItem(item: SearchHit) {
+const editionModalOpen = ref(false);
+const editionTarget = ref<SearchHit | null>(null);
+const selectedEditionId = ref("");
+
+function formatEditionLabel(ed: AlbumEdition): string {
+  const lbl = ed.qualityLabel || "默认规格";
+  const main = lbl === "Max" ? "Max（Hi-Res 无损 FLAC）"
+    : lbl === "High" ? "High（CD 16-bit 无损 FLAC）"
+    : lbl === "Low" ? "Low（高品 AAC）"
+    : lbl;
+  const parts = [main];
+  if (ed.trackCount && ed.trackCount > 0) parts.push(`${ed.trackCount} 首`);
+  if (ed.regions && ed.regions.length) parts.push(ed.regions.join("/"));
+  return parts.join(" · ");
+}
+
+async function enqueueDownload(item: SearchHit, collectionId?: string, quality?: string) {
   try {
     await callControl("download", {
       source: platform.value,
       kind: kind.value,
-      collection: kind.value === "ALBUM" ? String(item.id) : undefined,
+      collection: kind.value === "ALBUM" ? String(collectionId || item.id) : undefined,
+      quality: quality || undefined,
       track: kind.value === "TRACK" ? item.id : undefined,
       title: item.title || item.name,
       artist: item.artist,
@@ -384,6 +430,25 @@ async function downloadItem(item: SearchHit) {
   } catch (err) {
     message.error(err instanceof Error ? err.message : "加入下载失败");
   }
+}
+
+async function confirmEditionDownload() {
+  const item = editionTarget.value;
+  if (!item) return;
+  const ed = (item.editions || []).find((e) => e.id === selectedEditionId.value) || item.editions?.[0];
+  editionModalOpen.value = false;
+  await enqueueDownload(item, ed?.id || String(item.id), ed?.qualityTier || ed?.qualityLabel);
+}
+
+async function downloadItem(item: SearchHit) {
+  if (kind.value === "ALBUM" && Array.isArray(item.editions) && item.editions.length > 1) {
+    editionTarget.value = item;
+    selectedEditionId.value = item.editions[0].id;
+    editionModalOpen.value = true;
+    return;
+  }
+  const ed = item.editions?.[0];
+  await enqueueDownload(item, ed?.id || String(item.id), ed?.qualityTier || item.qualityTier);
 }
 </script>
 

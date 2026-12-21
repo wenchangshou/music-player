@@ -19,6 +19,27 @@
       </n-space>
     </div>
 
+    <n-alert
+      v-if="unhealthySources.length"
+      type="warning"
+      :bordered="false"
+      title="检测到存储源访问异常或限流"
+      style="margin-bottom: 16px"
+    >
+      <div style="display: flex; flex-direction: column; gap: 4px; font-size: 12.5px">
+        <div v-for="s in unhealthySources" :key="s.id">
+          <strong>{{ s.name }}</strong>
+          · {{ s.health?.status === "rate_limited" ? "已触发防封熔断限流" : "连续流读取异常" }}
+          <span v-if="s.health?.cooldownRemaining">（冷却剩余 {{ s.health.cooldownRemaining }}s）</span>
+          <span v-if="s.health?.lastError || s.lastError" style="opacity: 0.78"> — {{ s.health?.lastError || s.lastError }}</span>
+        </div>
+        <div style="margin-top: 4px">
+          <n-button text type="primary" size="tiny" @click="router.push({ name: 'sources' })">前往存储源管理查看 →</n-button>
+          <n-button text type="primary" size="tiny" style="margin-left: 12px" @click="router.push({ name: 'system' })">配置异常告警 Webhook →</n-button>
+        </div>
+      </div>
+    </n-alert>
+
     <div class="kpi-grid">
       <n-card size="small">
         <n-statistic label="曲库总曲目" :value="ov?.library.tracks ?? 0" />
@@ -38,7 +59,7 @@
         <n-statistic label="进行中下载" :value="ov?.downloads.counts.active ?? 0" />
         <div class="kpi-sub">
           <template v-if="(ov?.downloads.transferring ?? 0) > 0">
-            下载中 {{ ov?.downloads.transferring }} 首{{ (ov?.downloads.speedBps ?? 0) > 0 ? ` · ${fmtSpeed(ov?.downloads.speedBps)}` : "" }}
+            处理中 {{ ov?.downloads.transferring }} 首{{ downloadRates ? ` · ${downloadRates}` : "" }}
           </template>
           <template v-else>
             已完成 {{ ov?.downloads.counts.complete ?? 0 }} · 失败 {{ ov?.downloads.counts.failed ?? 0 }}
@@ -211,6 +232,7 @@
 import { computed, h, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import {
+  NAlert,
   NButton,
   NCard,
   NDataTable,
@@ -229,7 +251,8 @@ import { RefreshOutline } from "@vicons/ionicons5";
 import { callAdmin, callControl } from "../api/client";
 import { useAdminStore } from "../stores/admin";
 import type { ActivePlayerItem, ScanStatus } from "../types/api";
-import { fmtBytes, fmtDuration, fmtSpeed, fmtTimeAgo, qualityLabel } from "../utils/format";
+import { fmtBytes, fmtDuration, fmtTimeAgo, qualityLabel } from "../utils/format";
+import { rateSummary } from "../utils/downloadProgress";
 
 const store = useAdminStore();
 const router = useRouter();
@@ -238,6 +261,7 @@ const dialog = useDialog();
 
 const scanning = ref(false);
 const ov = computed(() => store.overview);
+const downloadRates = computed(() => rateSummary(ov.value?.downloads.jobs ?? [], ov.value?.downloads));
 
 interface ListeningStatsResp {
   rangeDays: number;
@@ -281,6 +305,11 @@ async function loadListeningStats(days: number = statsDays.value) {
 
 const stdSources = computed(() => (ov.value?.sources ?? []).filter((s) => s.libraryType !== "classical").length);
 const clsSources = computed(() => (ov.value?.sources ?? []).filter((s) => s.libraryType === "classical").length);
+const unhealthySources = computed(() =>
+  (ov.value?.sources ?? []).filter(
+    (s) => s.enabled && (s.health?.status === "rate_limited" || s.health?.status === "error")
+  )
+);
 const playingNow = computed(() => (ov.value?.activePlayers ?? []).filter((p) => p.playing).length);
 
 const serviceItems = computed(() => {

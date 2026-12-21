@@ -120,6 +120,7 @@ export const usePlayerStore = defineStore("player", () => {
   const currentTime = ref(0);
   const duration = ref(0);
   const volume = ref<number>(Number(localStorage.getItem("lr_vue_vol") || "88"));
+  const savedVolume = ref<number>(volume.value > 0 ? volume.value : 80);
   const quality = ref<number>(Number(localStorage.getItem("lr_vue_quality") || "3"));
   const gapless = ref<boolean>(localStorage.getItem("lr_gapless") !== "0");
   const replayGainMode = ref<"off" | "album" | "track">(
@@ -127,6 +128,7 @@ export const usePlayerStore = defineStore("player", () => {
   );
   const shuffle = ref(false);
   const repeat = ref(0); // 0 off, 1 all, 2 one
+  const drawerTab = ref<"queue" | "lyrics">("queue");
 
   // Lyrics & AI Translation state
   const lyricsLines = ref<LyricLine[]>([]);
@@ -174,6 +176,7 @@ export const usePlayerStore = defineStore("player", () => {
 
   const nextTrack = computed<PlayerTrack | null>(() => {
     if (!queue.value.length || index.value < 0) return null;
+    if (shuffle.value && queue.value.length > 1) return null;
     if (index.value + 1 < queue.value.length) return queue.value[index.value + 1];
     if (repeat.value === 1) return queue.value[0];
     return null;
@@ -191,9 +194,7 @@ export const usePlayerStore = defineStore("player", () => {
   });
 
   function buildStreamUrl(trackId: number): string {
-    const tok = readStoredToken();
     const params = new URLSearchParams({ q: String(quality.value) });
-    if (tok) params.set("token", tok);
     return `/api/stream/${trackId}?${params.toString()}`;
   }
 
@@ -342,6 +343,14 @@ export const usePlayerStore = defineStore("player", () => {
       await activeDeck.play().catch(() => {});
       return;
     }
+    if (shuffle.value && queue.value.length > 1) {
+      let randIdx = index.value;
+      for (let tries = 0; tries < 6 && randIdx === index.value; tries++) {
+        randIdx = Math.floor(Math.random() * queue.value.length);
+      }
+      await playIndex(randIdx, 0);
+      return;
+    }
     const nxt = nextTrack.value;
     if (!nxt) {
       playing.value = false;
@@ -374,6 +383,8 @@ export const usePlayerStore = defineStore("player", () => {
   async function hydrateFromServer() {
     try {
       const st = await fetchPlayerState<Record<string, unknown>>(false);
+      if (typeof st.shuffle === "boolean") shuffle.value = st.shuffle;
+      if (typeof st.repeat === "number") repeat.value = st.repeat;
       const q = Array.isArray(st.queue) ? (st.queue as PlayerTrack[]) : [];
       if (q.length) {
         queue.value = q;
@@ -466,6 +477,14 @@ export const usePlayerStore = defineStore("player", () => {
 
   async function next() {
     if (!queue.value.length) return;
+    if (shuffle.value && queue.value.length > 1) {
+      let randIdx = index.value;
+      for (let tries = 0; tries < 6 && randIdx === index.value; tries++) {
+        randIdx = Math.floor(Math.random() * queue.value.length);
+      }
+      await playIndex(randIdx, 0);
+      return;
+    }
     const nxtIdx = index.value + 1 < queue.value.length ? index.value + 1 : 0;
     await playIndex(nxtIdx, 0);
   }
@@ -489,9 +508,46 @@ export const usePlayerStore = defineStore("player", () => {
   }
 
   function setVolume(v: number) {
-    volume.value = Math.max(0, Math.min(100, Math.round(v)));
+    const nextVol = Math.max(0, Math.min(100, Math.round(v)));
+    if (nextVol > 0) savedVolume.value = nextVol;
+    volume.value = nextVol;
     try { localStorage.setItem("lr_vue_vol", String(volume.value)); } catch {}
     applyDeckVolume();
+  }
+
+  function toggleMute() {
+    if (volume.value > 0) {
+      savedVolume.value = volume.value;
+      setVolume(0);
+    } else {
+      setVolume(savedVolume.value > 0 ? savedVolume.value : 80);
+    }
+  }
+
+  function toggleShuffle() {
+    shuffle.value = !shuffle.value;
+    void callControl("shuffle").catch(() => {});
+  }
+
+  function cycleRepeat() {
+    repeat.value = (repeat.value + 1) % 3;
+    void callControl("repeat").catch(() => {});
+  }
+
+  function openDrawer(tab: "queue" | "lyrics" = "queue") {
+    drawerTab.value = tab;
+    queueDrawerOpen.value = true;
+    if (tab === "lyrics" && currentTrack.value) {
+      void loadLyricsForTrack(currentTrack.value, false);
+    }
+  }
+
+  async function clearUpcomingQueue() {
+    const cur = currentTrack.value;
+    if (!cur) return;
+    queue.value = [cur];
+    index.value = 0;
+    void callControl("clear").catch(() => {});
   }
 
   function setQuality(q: number) {
@@ -703,6 +759,7 @@ export const usePlayerStore = defineStore("player", () => {
     activeLyricIndex,
     peqModalOpen,
     queueDrawerOpen,
+    drawerTab,
     peqPresets,
     peqProfile,
     hydrateFromServer,
@@ -713,6 +770,11 @@ export const usePlayerStore = defineStore("player", () => {
     prev,
     seekTo,
     setVolume,
+    toggleMute,
+    toggleShuffle,
+    cycleRepeat,
+    openDrawer,
+    clearUpcomingQueue,
     setQuality,
     toggleGapless,
     cycleReplayGain,

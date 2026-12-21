@@ -6,6 +6,15 @@
         <p>按音源、音质格式与歌词完整度筛查曲目，支持在线修订元数据、批量归类流派、匹配 LRCLIB 歌词与清理无效索引。</p>
       </div>
       <n-space>
+        <n-button type="info" secondary :loading="aiDiagLoading" @click="runAiDiagnose">
+          ✨ AI 曲库治理与标准化
+        </n-button>
+        <n-button type="primary" secondary @click="openAlbumGovernance('albums')">
+          🖼️ 专辑封面 &amp; 自动规则
+        </n-button>
+        <n-button type="primary" secondary @click="openArtistMerge">
+          👥 歌手合并
+        </n-button>
         <n-button type="primary" secondary :loading="healthLoading" @click="runHealthScan">
           🩺 曲库体检（去重 / 缺轨 / 补全）
         </n-button>
@@ -53,6 +62,154 @@
         </n-tag>
         <n-button v-if="filters.format" text size="tiny" @click="toggleFormatFilter('')">清除格式筛选</n-button>
       </n-space>
+    </n-card>
+
+    <!-- AI Library Governance & Tag Normalization Center -->
+    <n-card
+      v-if="aiDiagData"
+      size="small"
+      style="margin-bottom: 14px"
+      id="aiGovernanceCard"
+    >
+      <template #header>
+        <n-space align="center" :size="8" wrap>
+          <span>✨ AI 曲库治理与元数据标准化</span>
+          <n-tag
+            size="small"
+            round
+            :type="aiDiagData.score >= 85 ? 'success' : aiDiagData.score >= 65 ? 'warning' : 'error'"
+            :bordered="false"
+          >
+            健康评分 {{ aiDiagData.score }} / 100
+          </n-tag>
+          <n-tag v-if="aiDiagData.genreMappings.length" size="tiny" type="info" round :bordered="false">
+            流派可规范 {{ aiDiagData.genreMappings.length }} 项
+          </n-tag>
+          <n-tag v-if="aiDiagData.countryMappings.length" size="tiny" type="info" round :bordered="false">
+            地区可规范 {{ aiDiagData.countryMappings.length }} 项
+          </n-tag>
+        </n-space>
+      </template>
+      <template #header-extra>
+        <n-space :size="6" align="center">
+          <n-button size="tiny" secondary :loading="aiDiagLoading" @click="runAiDiagnose">重新 AI 诊断</n-button>
+          <n-button size="tiny" quaternary @click="aiDiagData = null">收起</n-button>
+        </n-space>
+      </template>
+
+      <div style="font-size: 13px; line-height: 1.65; margin-bottom: 12px">
+        {{ aiDiagData.summary }}
+      </div>
+
+      <n-space :size="6" wrap style="margin-bottom: 12px" v-if="aiDiagData.snapshot">
+        <n-tag size="tiny" round>缺流派 {{ aiDiagData.snapshot.missingGenre }} 首</n-tag>
+        <n-tag size="tiny" round>缺地区 {{ aiDiagData.snapshot.missingCountry }} 首</n-tag>
+        <n-tag size="tiny" round>缺年份 {{ aiDiagData.snapshot.missingYear }} 首</n-tag>
+        <n-tag size="tiny" round>缺歌词 {{ aiDiagData.snapshot.missingLyrics }} 首</n-tag>
+        <n-tag size="tiny" round>缺古典标签 {{ aiDiagData.snapshot.missingClassical }} 首</n-tag>
+        <n-tag size="tiny" round>现有流派 {{ aiDiagData.snapshot.distinctGenres }} 种</n-tag>
+        <n-tag size="tiny" round>现有地区 {{ aiDiagData.snapshot.distinctCountries }} 种</n-tag>
+      </n-space>
+
+      <n-tabs type="line" size="small" animated>
+        <n-tab-pane name="priorities" :tab="`治理建议 (${aiDiagData.priorities.length})`">
+          <div class="ai-prio-list">
+            <div v-for="(p, idx) in aiDiagData.priorities" :key="idx" class="ai-prio-row">
+              <div style="min-width: 0; flex: 1">
+                <div style="font-weight: 600; font-size: 13px">{{ p.title }}</div>
+                <div style="font-size: 12px; opacity: 0.72; margin-top: 2px">{{ p.detail }}</div>
+              </div>
+              <n-button
+                v-if="p.actionKey"
+                size="tiny"
+                type="primary"
+                secondary
+                @click="triggerAiPriorityAction(p.actionKey)"
+              >
+                一键执行 →
+              </n-button>
+            </div>
+          </div>
+        </n-tab-pane>
+
+        <n-tab-pane name="genres" :tab="`AI 流派标准化 (${aiDiagData.genreMappings.length})`">
+          <div v-if="!aiDiagData.genreMappings.length" style="font-size: 13px; opacity: 0.65; padding: 8px 0">
+            现有流派命名已很规范，无需归并。
+          </div>
+          <div v-else>
+            <n-space justify="space-between" align="center" style="margin-bottom: 8px">
+              <n-checkbox
+                :checked="selectedGenreMapFroms.length === aiDiagData.genreMappings.length"
+                :indeterminate="selectedGenreMapFroms.length > 0 && selectedGenreMapFroms.length < aiDiagData.genreMappings.length"
+                @update:checked="(v: boolean) => selectedGenreMapFroms = v ? aiDiagData!.genreMappings.map(m => m.from) : []"
+              >
+                全选 ({{ selectedGenreMapFroms.length }}/{{ aiDiagData.genreMappings.length }})
+              </n-checkbox>
+              <n-button
+                size="tiny"
+                type="primary"
+                :disabled="!selectedGenreMapFroms.length"
+                :loading="applyingTagMaps"
+                @click="applySelectedTagMappings('genre')"
+              >
+                批量规范已选流派 ({{ selectedGenreMapFroms.length }} 项)
+              </n-button>
+            </n-space>
+            <div class="health-scroll">
+              <div v-for="m in aiDiagData.genreMappings" :key="m.from" class="tag-map-row">
+                <n-checkbox
+                  :checked="selectedGenreMapFroms.includes(m.from)"
+                  @update:checked="(v: boolean) => toggleTagMapKey('genre', m.from, v)"
+                />
+                <n-tag size="small" :bordered="false">{{ m.from }}</n-tag>
+                <span style="opacity: 0.55">→</span>
+                <n-input v-model:value="m.to" size="tiny" style="width: 150px" />
+                <n-tag size="tiny" round type="info" :bordered="false">{{ m.count }} 首</n-tag>
+                <span style="font-size: 12px; opacity: 0.68; flex: 1; min-width: 120px">{{ m.reason }}</span>
+              </div>
+            </div>
+          </div>
+        </n-tab-pane>
+
+        <n-tab-pane name="countries" :tab="`AI 地区标准化 (${aiDiagData.countryMappings.length})`">
+          <div v-if="!aiDiagData.countryMappings.length" style="font-size: 13px; opacity: 0.65; padding: 8px 0">
+            现有国家/地区标签已很规范，无需归并。
+          </div>
+          <div v-else>
+            <n-space justify="space-between" align="center" style="margin-bottom: 8px">
+              <n-checkbox
+                :checked="selectedCountryMapFroms.length === aiDiagData.countryMappings.length"
+                :indeterminate="selectedCountryMapFroms.length > 0 && selectedCountryMapFroms.length < aiDiagData.countryMappings.length"
+                @update:checked="(v: boolean) => selectedCountryMapFroms = v ? aiDiagData!.countryMappings.map(m => m.from) : []"
+              >
+                全选 ({{ selectedCountryMapFroms.length }}/{{ aiDiagData.countryMappings.length }})
+              </n-checkbox>
+              <n-button
+                size="tiny"
+                type="primary"
+                :disabled="!selectedCountryMapFroms.length"
+                :loading="applyingTagMaps"
+                @click="applySelectedTagMappings('country')"
+              >
+                批量规范已选地区 ({{ selectedCountryMapFroms.length }} 项)
+              </n-button>
+            </n-space>
+            <div class="health-scroll">
+              <div v-for="m in aiDiagData.countryMappings" :key="m.from" class="tag-map-row">
+                <n-checkbox
+                  :checked="selectedCountryMapFroms.includes(m.from)"
+                  @update:checked="(v: boolean) => toggleTagMapKey('country', m.from, v)"
+                />
+                <n-tag size="small" :bordered="false">{{ m.from }}</n-tag>
+                <span style="opacity: 0.55">→</span>
+                <n-input v-model:value="m.to" size="tiny" style="width: 150px" />
+                <n-tag size="tiny" round type="info" :bordered="false">{{ m.count }} 首</n-tag>
+                <span style="font-size: 12px; opacity: 0.68; flex: 1; min-width: 120px">{{ m.reason }}</span>
+              </div>
+            </div>
+          </div>
+        </n-tab-pane>
+      </n-tabs>
     </n-card>
 
     <!-- Library Health Center (#2) -->
@@ -184,6 +341,9 @@
       </n-tabs>
     </n-card>
 
+    <AlbumGovernancePanel ref="albumGovRef" :sources="store.overview?.sources ?? []" @changed="reloadAll" />
+    <ArtistMergePanel ref="artistMergeRef" @changed="reloadAll" />
+
     <ZhNamesPanel />
 
     <!-- Filter & Batch Toolbar -->
@@ -248,6 +408,9 @@
             <n-button size="small" type="primary" secondary @click="applyBatchGenre">批量设流派</n-button>
             <n-input v-model:value="batchCountry" size="small" placeholder="国家/地区 (如 日本 / 北欧)" style="width: 165px" />
             <n-button size="small" type="primary" secondary @click="applyBatchCountry">批量设地区</n-button>
+            <n-button size="small" type="info" secondary :loading="aiEnrichLoading" @click="runAiEnrichSelected">
+              ✨ AI 补全所选元数据 (≤40首)
+            </n-button>
             <n-button size="small" type="info" secondary :loading="verifyingBatch" @click="verifySelectedLossless">
               批量无损验真 (≤10首)
             </n-button>
@@ -330,13 +493,78 @@
           </n-alert>
         </n-form>
         <template #footer>
-          <n-space justify="end">
-            <n-button @click="editDrawerOpen = false">取消</n-button>
-            <n-button type="primary" :loading="savingEdit" @click="saveTrackEdit">保存并同步曲库</n-button>
+          <n-space justify="space-between" style="width: 100%">
+            <n-button type="info" secondary :loading="aiFillingSingle" @click="aiFillEditDrawer">
+              ✨ AI 自动填充字段
+            </n-button>
+            <n-space>
+              <n-button @click="editDrawerOpen = false">取消</n-button>
+              <n-button type="primary" :loading="savingEdit" @click="saveTrackEdit">保存并同步曲库</n-button>
+            </n-space>
           </n-space>
         </template>
       </n-drawer-content>
     </n-drawer>
+
+    <!-- AI Batch Metadata Enrich Preview Modal -->
+    <n-modal
+      v-model:show="aiEnrichModalOpen"
+      preset="card"
+      title="✨ AI 元数据补全预览"
+      style="width: 780px; max-width: 95vw"
+    >
+      <div v-if="aiEnrichLoading" style="text-align: center; padding: 36px">
+        <n-spin description="正在调用 AI 识别所选曲目的流派、地区、年份与古典标签…" />
+      </div>
+      <div v-else>
+        <div v-if="aiEnrichChangedProposals.length === 0" style="padding: 16px 0; opacity: 0.72">
+          所选曲目元数据已较完整，AI 未提出新的修订建议。
+        </div>
+        <div v-else>
+          <n-space justify="space-between" align="center" style="margin-bottom: 10px">
+            <n-checkbox
+              :checked="selectedAiProposalIds.length === aiEnrichChangedProposals.length"
+              :indeterminate="selectedAiProposalIds.length > 0 && selectedAiProposalIds.length < aiEnrichChangedProposals.length"
+              @update:checked="(v: boolean) => selectedAiProposalIds = v ? aiEnrichChangedProposals.map(p => p.id) : []"
+            >
+              全选有修订建议的曲目 ({{ selectedAiProposalIds.length }}/{{ aiEnrichChangedProposals.length }})
+            </n-checkbox>
+            <span style="font-size: 12px; opacity: 0.68">
+              仅写入勾选曲目的新增/变更字段，不会覆盖未变动信息
+            </span>
+          </n-space>
+          <div class="health-scroll" style="max-height: 400px">
+            <div v-for="p in aiEnrichChangedProposals" :key="p.id" class="ai-prop-card">
+              <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 6px">
+                <n-checkbox
+                  :checked="selectedAiProposalIds.includes(p.id)"
+                  @update:checked="(v: boolean) => toggleAiProposal(p.id, v)"
+                />
+                <strong style="font-size: 13px">{{ p.title }}</strong>
+                <span style="font-size: 12px; opacity: 0.7">— {{ p.artist }}</span>
+                <span v-if="p.reason" style="font-size: 11.5px; opacity: 0.65; margin-left: auto">{{ p.reason }}</span>
+              </div>
+              <n-space wrap :size="6" style="padding-left: 24px">
+                <n-tag v-for="f in p.changedFields" :key="f" size="small" type="info" :bordered="false">
+                  {{ aiFieldLabel(f) }}：{{ p.current[f] || "空" }} → {{ p.suggested[f] }}
+                </n-tag>
+              </n-space>
+            </div>
+          </div>
+        </div>
+        <n-space justify="end" style="margin-top: 14px">
+          <n-button @click="aiEnrichModalOpen = false">取消</n-button>
+          <n-button
+            type="primary"
+            :disabled="selectedAiProposalIds.length === 0"
+            :loading="applyingAiEnrich"
+            @click="applySelectedAiEnrich"
+          >
+            应用已选 {{ selectedAiProposalIds.length }} 首修订
+          </n-button>
+        </n-space>
+      </div>
+    </n-modal>
 
     <!-- Lyrics Match Modal -->
     <n-modal v-model:show="lyricsModalOpen" preset="card" :title="`歌词匹配：${lyricsTrack?.title || ''}`" style="width: 680px; max-width: 94vw">
@@ -414,6 +642,8 @@ import {
   type DataTableRowKey,
 } from "naive-ui";
 import { callAdmin, callControl } from "../api/client";
+import AlbumGovernancePanel from "../components/AlbumGovernancePanel.vue";
+import ArtistMergePanel from "../components/ArtistMergePanel.vue";
 import ZhNamesPanel from "../components/ZhNamesPanel.vue";
 import { useAdminStore } from "../stores/admin";
 import type { AdminTrack, LibraryStats, LyricsCandidate } from "../types/api";
@@ -585,6 +815,244 @@ async function stopBatchEnrich() {
 }
 
 const loading = ref(false);
+const albumGovRef = ref<InstanceType<typeof AlbumGovernancePanel> | null>(null);
+function openAlbumGovernance(tab: "albums" | "rules" = "albums") {
+  albumGovRef.value?.openPanel(tab);
+}
+const artistMergeRef = ref<InstanceType<typeof ArtistMergePanel> | null>(null);
+function openArtistMerge() {
+  artistMergeRef.value?.openPanel();
+  document.getElementById("artistMergeCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+interface AiTagMapping {
+  from: string;
+  to: string;
+  count: number;
+  reason: string;
+}
+interface AiDiagnoseResp {
+  ok: boolean;
+  score: number;
+  summary: string;
+  priorities: Array<{ title: string; detail: string; actionKey: string }>;
+  genreMappings: AiTagMapping[];
+  countryMappings: AiTagMapping[];
+  snapshot?: {
+    totalTracks: number;
+    missingGenre: number;
+    missingCountry: number;
+    missingYear: number;
+    missingLyrics: number;
+    missingClassical: number;
+    dupArtistGroups: number;
+    distinctGenres: number;
+    distinctCountries: number;
+  };
+}
+interface AiEnrichProposal {
+  id: number;
+  title: string;
+  artist: string;
+  album: string;
+  isClassical: boolean;
+  current: Record<string, string>;
+  suggested: Record<string, string>;
+  changedFields: string[];
+  reason: string;
+}
+
+const aiDiagLoading = ref(false);
+const aiDiagData = ref<AiDiagnoseResp | null>(null);
+const selectedGenreMapFroms = ref<string[]>([]);
+const selectedCountryMapFroms = ref<string[]>([]);
+const applyingTagMaps = ref(false);
+
+const aiEnrichModalOpen = ref(false);
+const aiEnrichLoading = ref(false);
+const aiEnrichProposals = ref<AiEnrichProposal[]>([]);
+const selectedAiProposalIds = ref<number[]>([]);
+const applyingAiEnrich = ref(false);
+const aiFillingSingle = ref(false);
+
+const aiEnrichChangedProposals = computed(() =>
+  aiEnrichProposals.value.filter((p) => p.changedFields && p.changedFields.length > 0),
+);
+
+function aiFieldLabel(f: string): string {
+  const m: Record<string, string> = {
+    genre: "流派",
+    country: "地区",
+    year: "年份",
+    composer: "作曲家",
+    work: "作品",
+    part: "乐章",
+    conductor: "指挥",
+    ensemble: "乐团",
+  };
+  return m[f] || f;
+}
+
+async function runAiDiagnose() {
+  aiDiagLoading.value = true;
+  try {
+    const res = await callAdmin<AiDiagnoseResp>("library-ai-diagnose");
+    aiDiagData.value = res;
+    selectedGenreMapFroms.value = (res.genreMappings || []).map((m) => m.from);
+    selectedCountryMapFroms.value = (res.countryMappings || []).map((m) => m.from);
+    message.success(`AI 诊断完成：健康分 ${res.score}/100`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "AI 曲库诊断失败，请检查 AI 配置");
+  } finally {
+    aiDiagLoading.value = false;
+  }
+}
+
+function toggleTagMapKey(kind: "genre" | "country", fromKey: string, checked: boolean) {
+  const target = kind === "genre" ? selectedGenreMapFroms : selectedCountryMapFroms;
+  if (checked) {
+    if (!target.value.includes(fromKey)) target.value = [...target.value, fromKey];
+  } else {
+    target.value = target.value.filter((k) => k !== fromKey);
+  }
+}
+
+async function applySelectedTagMappings(kind: "genre" | "country") {
+  if (!aiDiagData.value) return;
+  const payload =
+    kind === "genre"
+      ? {
+          genreMappings: aiDiagData.value.genreMappings
+            .filter((m) => selectedGenreMapFroms.value.includes(m.from))
+            .map((m) => ({ from: m.from, to: m.to })),
+        }
+      : {
+          countryMappings: aiDiagData.value.countryMappings
+            .filter((m) => selectedCountryMapFroms.value.includes(m.from))
+            .map((m) => ({ from: m.from, to: m.to })),
+        };
+  applyingTagMaps.value = true;
+  try {
+    const res = await callAdmin<{ updatedTracks: number; persistedRules?: number }>("library-apply-tag-mappings", payload);
+    const ruleTip = res.persistedRules ? `，并已记住 ${res.persistedRules} 条自动入库规则` : "";
+    message.success(`已批量规范化 ${res.updatedTracks} 首曲目的${kind === "genre" ? "流派" : "地区"}标签${ruleTip}`);
+    albumGovRef.value?.loadRules();
+    if (kind === "genre") {
+      aiDiagData.value.genreMappings = aiDiagData.value.genreMappings.filter(
+        (m) => !selectedGenreMapFroms.value.includes(m.from),
+      );
+      selectedGenreMapFroms.value = [];
+    } else {
+      aiDiagData.value.countryMappings = aiDiagData.value.countryMappings.filter(
+        (m) => !selectedCountryMapFroms.value.includes(m.from),
+      );
+      selectedCountryMapFroms.value = [];
+    }
+    await reloadAll();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "应用规范化失败");
+  } finally {
+    applyingTagMaps.value = false;
+  }
+}
+
+function triggerAiPriorityAction(key: string) {
+  if (key === "artist-merge") {
+    openArtistMerge();
+    artistMergeRef.value?.runAiSuggest();
+  } else if (key === "batch-metadata") {
+    startBatchEnrich("metadata");
+  } else if (key === "batch-lyrics") {
+    startBatchEnrich("lyrics");
+  } else if (key === "batch-classical") {
+    startBatchEnrich("classical");
+  } else if (key === "health-scan") {
+    runHealthScan();
+  } else if (key === "zh-names") {
+    document.querySelector("#zhNamesCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function toggleAiProposal(id: number, checked: boolean) {
+  if (checked) {
+    if (!selectedAiProposalIds.value.includes(id)) selectedAiProposalIds.value = [...selectedAiProposalIds.value, id];
+  } else {
+    selectedAiProposalIds.value = selectedAiProposalIds.value.filter((x) => x !== id);
+  }
+}
+
+async function runAiEnrichSelected() {
+  if (!checkedKeys.value.length) return;
+  const ids = checkedKeys.value.slice(0, 40);
+  aiEnrichProposals.value = [];
+  selectedAiProposalIds.value = [];
+  aiEnrichModalOpen.value = true;
+  aiEnrichLoading.value = true;
+  try {
+    const res = await callAdmin<{ proposals: AiEnrichProposal[] }>("library-ai-enrich-selected", { ids });
+    aiEnrichProposals.value = res.proposals || [];
+    selectedAiProposalIds.value = aiEnrichChangedProposals.value.map((p) => p.id);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "AI 识别所选曲目失败");
+    aiEnrichModalOpen.value = false;
+  } finally {
+    aiEnrichLoading.value = false;
+  }
+}
+
+async function applySelectedAiEnrich() {
+  const picked = aiEnrichChangedProposals.value.filter((p) => selectedAiProposalIds.value.includes(p.id));
+  if (!picked.length) return;
+  applyingAiEnrich.value = true;
+  try {
+    const items = picked.map((p) => ({ id: p.id, fields: p.suggested }));
+    const res = await callAdmin<{ updated: number }>("library-apply-ai-enrich", { items });
+    message.success(`已应用 AI 补全，更新 ${res.updated} 首曲目元数据`);
+    aiEnrichModalOpen.value = false;
+    checkedKeys.value = [];
+    await reloadAll();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "应用补全失败");
+  } finally {
+    applyingAiEnrich.value = false;
+  }
+}
+
+async function aiFillEditDrawer() {
+  if (!editForm.id) return;
+  aiFillingSingle.value = true;
+  try {
+    const res = await callAdmin<{ proposals: AiEnrichProposal[] }>("library-ai-enrich-selected", {
+      ids: [editForm.id],
+    });
+    const p = res.proposals?.[0];
+    if (!p || !p.changedFields.length) {
+      message.info("当前曲目元数据已较完整，AI 未给出新增字段");
+      return;
+    }
+    const keys: Array<"genre" | "country" | "year" | "composer" | "work" | "conductor" | "ensemble"> = [
+      "genre",
+      "country",
+      "year",
+      "composer",
+      "work",
+      "conductor",
+      "ensemble",
+    ];
+    let filled = 0;
+    for (const k of keys) {
+      if (p.suggested[k]) {
+        editForm[k] = p.suggested[k];
+        filled++;
+      }
+    }
+    message.success(`AI 已填充 ${filled} 项字段，请核对后点击「保存并同步曲库」`);
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "AI 自动填充失败");
+  } finally {
+    aiFillingSingle.value = false;
+  }
+}
 const stats = ref<LibraryStats | null>(null);
 const tracks = ref<AdminTrack[]>([]);
 const total = ref(0);
@@ -1125,5 +1593,36 @@ onUnmounted(() => {
   border-radius: 8px;
   background: rgba(128, 128, 128, 0.05);
   border: 1px solid rgba(128, 128, 128, 0.12);
+}
+.ai-prio-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ai-prio-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.05);
+  border: 1px solid rgba(128, 128, 128, 0.14);
+}
+.tag-map-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.05);
+  border: 1px solid rgba(128, 128, 128, 0.14);
+}
+.ai-prop-card {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.05);
+  border: 1px solid rgba(112, 192, 232, 0.28);
 }
 </style>

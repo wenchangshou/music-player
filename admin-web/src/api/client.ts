@@ -78,6 +78,41 @@ export async function loginAdmin(username: string, password: string, isSetup: bo
   );
 }
 
+export interface RegisterResponse {
+  ok?: boolean;
+  pending?: boolean;
+  message?: string;
+  username?: string;
+  id?: string;
+  key?: string;
+  role?: string;
+  isAdmin?: boolean;
+  permissions?: BootstrapResponse["permissions"];
+}
+
+export async function registerAccount(
+  username: string,
+  password: string,
+  inviteCode: string,
+  note: string
+): Promise<RegisterResponse> {
+  return requestJson<RegisterResponse>(
+    "/account/register",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username,
+        password,
+        inviteCode: inviteCode.trim().toUpperCase(),
+        note: note.trim(),
+        name: "Listening Room Web (Vue)",
+      }),
+    },
+    true
+  );
+}
+
 export async function logoutAdmin(): Promise<void> {
   try {
     await requestJson("/account/logout", {
@@ -149,3 +184,7 @@ export async function callAdmin<T = Record<string, unknown>>(
   });
 }
 
+
+export function getPerformance<T>() {
+  return requestJson<T>("/admin/api/metrics", { cache: "no-store" });
+}
