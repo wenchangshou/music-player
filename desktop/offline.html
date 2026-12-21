@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>连接服务器 · 听音室桌面端</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh;
+    background: radial-gradient(circle at 50% 0%, rgba(212, 163, 89, 0.16), transparent 56%), #090c10;
+    color: #f0f4f8;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  .bar {
+    height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    background: #0d1117;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    -webkit-app-region: drag;
+  }
+  .bar span { font-size: 12px; font-weight: 650; color: #d4a359; }
+  .bar .btns { display: flex; gap: 6px; -webkit-app-region: no-drag; }
+  .bar button {
+    border: 0; background: transparent; color: #8b949e; width: 28px; height: 24px; border-radius: 6px; cursor: pointer;
+  }
+  .bar button:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+  .wrap { flex: 1; display: grid; place-items: center; padding: 24px; }
+  .card {
+    width: 100%; max-width: 460px; background: #12171f;
+    border: 1px solid rgba(212, 163, 89, 0.28); border-radius: 18px; padding: 26px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }
+  h2 { font-size: 19px; margin-bottom: 8px; }
+  p { font-size: 13px; color: #8b949e; line-height: 1.55; margin-bottom: 16px; }
+  .err { font-size: 12px; color: #ff8c8c; background: rgba(255, 123, 123, 0.1); padding: 8px 10px; border-radius: 8px; margin-bottom: 14px; }
+  .row { display: flex; gap: 8px; margin-bottom: 12px; }
+  input {
+    flex: 1; padding: 9px 12px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, 0.14);
+    background: #0d1117; color: #f0f4f8; font-size: 13px;
+  }
+  .btn {
+    border: 1px solid rgba(255, 255, 255, 0.14); background: #181f2a; color: #f0f4f8;
+    border-radius: 9px; padding: 8px 14px; font-size: 13px; cursor: pointer;
+  }
+  .btn.primary { background: #d4a359; color: #1a1206; border-color: #d4a359; font-weight: 700; }
+  .presets { display: flex; gap: 8px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <span>听音室 · Listening Room Desktop</span>
+    <div class="btns">
+      <button onclick="window.listeningRoomDesktop?.windowControl('minimize')">—</button>
+      <button onclick="window.listeningRoomDesktop?.windowControl('close')">✕</button>
+    </div>
+  </div>
+  <div class="wrap">
+    <div class="card">
+      <h2>无法连接到听音室服务器</h2>
+      <p>请检查网络连接，或切换至线上云端 / 本机局域网服务地址。</p>
+      <div id="errBox" class="err"></div>
+      <div class="row">
+        <input id="urlInp" type="url" placeholder="https://stream.5ifly.art">
+        <button class="btn primary" id="bGo">连接</button>
+      </div>
+      <div class="presets">
+        <button class="btn" id="bProd">☁️ 线上 https://stream.5ifly.art</button>
+        <button class="btn" id="bLocal">🖥 本机 http://127.0.0.1:8880</button>
+      </div>
+    </div>
+  </div>
+  <script>
+    const p = new URLSearchParams(location.search);
+    const inp = document.getElementById("urlInp");
+    inp.value = p.get("origin") || "https://stream.5ifly.art";
+    document.getElementById("errBox").textContent = "错误详情：" + (p.get("error") || "连接超时");
+    const go = (u) => window.listeningRoomDesktop?.setServerOrigin(u);
+    document.getElementById("bGo").onclick = () => go(inp.value);
+    document.getElementById("bProd").onclick = () => go("https://stream.5ifly.art");
+    document.getElementById("bLocal").onclick = () => go("http://127.0.0.1:8880");
+    inp.addEventListener("keydown", (e) => { if (e.key === "Enter") go(inp.value); });
+  </script>
+</body>
+</html>

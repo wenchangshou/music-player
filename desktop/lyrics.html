@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>听音室 · 桌面歌词</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  }
+  .shell {
+    width: 100%;
+    height: 100%;
+    border-radius: 16px;
+    padding: 8px 18px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    -webkit-app-region: drag;
+    background: rgba(9, 12, 16, 0.14);
+    border: 1px solid transparent;
+    transition: background 0.22s ease, border-color 0.22s ease;
+  }
+  .shell:hover {
+    background: rgba(11, 15, 22, 0.84);
+    border-color: rgba(212, 163, 89, 0.34);
+  }
+  .shell.locked {
+    background: transparent !important;
+    border-color: transparent !important;
+  }
+  .hud {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    margin-bottom: 6px;
+    opacity: 0;
+    transition: opacity 0.2s ease;
+    -webkit-app-region: no-drag;
+  }
+  .shell:not(.locked):hover .hud { opacity: 1; }
+  .track-tag {
+    font-size: 11px;
+    color: rgba(232, 192, 122, 0.9);
+    max-width: 210px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 0 6px;
+  }
+  button {
+    border: 0;
+    background: transparent;
+    color: rgba(240, 244, 248, 0.82);
+    border-radius: 999px;
+    height: 24px;
+    min-width: 24px;
+    padding: 0 7px;
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  button:hover {
+    background: rgba(212, 163, 89, 0.22);
+    color: #f8e4b6;
+  }
+  .sep { width: 1px; height: 12px; background: rgba(255, 255, 255, 0.14); margin: 0 2px; }
+  .line-main {
+    font-size: 22px;
+    font-weight: 760;
+    line-height: 1.28;
+    color: #faf0d8;
+    text-shadow:
+      0 2px 10px rgba(0, 0, 0, 0.92),
+      0 0 2px rgba(0, 0, 0, 0.96),
+      0 0 18px rgba(212, 163, 89, 0.30);
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .line-trans {
+    margin-top: 3px;
+    font-size: 14px;
+    font-weight: 560;
+    color: rgba(240, 244, 248, 0.86);
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.92), 0 0 2px rgba(0, 0, 0, 0.95);
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+</style>
+</head>
+<body>
+  <div id="shell" class="shell">
+    <div class="hud">
+      <span id="trackTag" class="track-tag">听音室</span>
+      <span class="sep"></span>
+      <button id="bPrev" title="上一首"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="3" height="16" rx="1"/></svg></button>
+      <button id="bPlay" title="播放 / 暂停"><svg id="playSvg" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"/></svg></button>
+      <button id="bNext" title="下一首"><svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16" y="4" width="3" height="16" rx="1"/></svg></button>
+      <span class="sep"></span>
+      <button id="bDown" title="缩小字号">A-</button>
+      <button id="bUp" title="放大字号">A+</button>
+      <button id="bLock" title="锁定穿透（可在托盘解锁）"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>穿透</button>
+      <button id="bClose" title="关闭桌面歌词"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div id="lineMain" class="line-main">听音室 · Hi-Res Lossless</div>
+    <div id="lineTrans" class="line-trans" hidden></div>
+  </div>
+  <script>
+    const api = window.lyricsOverlay;
+    const shell = document.getElementById("shell");
+    const trackTag = document.getElementById("trackTag");
+    const lineMain = document.getElementById("lineMain");
+    const lineTrans = document.getElementById("lineTrans");
+    const playSvg = document.getElementById("playSvg");
+
+    document.getElementById("bPrev").onclick = () => api.sendAction("previous");
+    document.getElementById("bPlay").onclick = () => api.sendAction("toggle");
+    document.getElementById("bNext").onclick = () => api.sendAction("next");
+    document.getElementById("bDown").onclick = () => api.sendAction("font-down");
+    document.getElementById("bUp").onclick = () => api.sendAction("font-up");
+    document.getElementById("bLock").onclick = () => api.sendAction("lock");
+    document.getElementById("bClose").onclick = () => api.sendAction("close");
+
+    api.onUpdate((d) => {
+      shell.classList.toggle("locked", !!d.locked);
+      playSvg.innerHTML = d.playing
+        ? '<rect x="6" y="4" width="4" height="16" rx="1.5"/><rect x="14" y="4" width="4" height="16" rx="1.5"/>'
+        : '<polygon points="6 3 20 12 6 21 6 3"/>';
+      trackTag.textContent = [d.title, d.artist].filter(Boolean).join(" · ") || "听音室";
+      const mainTxt = d.lyric || (d.title ? `${d.title}${d.artist ? " — " + d.artist : ""}` : "听音室 · Hi-Res Lossless");
+      lineMain.textContent = mainTxt;
+      const fs = Number(d.fontSize || 22);
+      lineMain.style.fontSize = fs + "px";
+      lineTrans.style.fontSize = Math.max(12, Math.round(fs * 0.66)) + "px";
+      if (d.translation) {
+        lineTrans.textContent = d.translation;
+        lineTrans.hidden = false;
+      } else {
+        lineTrans.textContent = "";
+        lineTrans.hidden = true;
+      }
+    });
+  </script>
+</body>
+</html>
