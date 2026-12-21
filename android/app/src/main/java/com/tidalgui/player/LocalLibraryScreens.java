@@ -382,18 +382,19 @@ final class LocalLibraryScreens {
                     summaries.put(name, CloudPlaylists.summary(library.search("", name)));
                 return ignored -> {
                     List<String> names = new ArrayList<>(playlists.keySet());
-                    ui.catalogueScreens.showGrowing(names.size(), (from, to) -> {
-                        for (int i = from; i < to; i++) {
-                            String name = names.get(i);
-                            ui.content.addView(ui.entry(name, cloudMode ? summaries.get(name) : playlists.get(name) + " 首歌曲", "", () -> {
-                                ui.pushCurrentForBack();
-                                ui.localGroup = null;
-                                ui.localSmart = null;
-                                ui.localPlaylist = name;
-                                ui.render();
-                            }));
-                        }
-                    });
+                    if (names.isEmpty()) return;
+                    ui.mountRecycler(new RecyclerListKit.EntryAdapter(ui, names.size(), (idx, out) -> {
+                        String name = names.get(idx);
+                        out.title = name;
+                        out.detail = cloudMode ? summaries.get(name) : playlists.get(name) + " 首歌曲";
+                        out.onClick = () -> {
+                            ui.pushCurrentForBack();
+                            ui.localGroup = null;
+                            ui.localSmart = null;
+                            ui.localPlaylist = name;
+                            ui.render();
+                        };
+                    }));
                 };
             });
         } else if (ui.localTab == LibraryScreens.FOLDER_TAB) {
@@ -741,8 +742,8 @@ final class LocalLibraryScreens {
     }
 
     /** Albums, artists and the other groupings, with an index along the side. */
-    private LibraryRows indexedRows;
-    private int indexedColumns;
+    private boolean recyclerIndexed;
+    private RecyclerListKit.SectionMath.SectionPlan activeSectionPlan;
 
     private void showGroups(LinearLayout meta, IndexedGroups data, int category) {
         List<LocalGroup> groups = data.groups;
@@ -764,76 +765,34 @@ final class LocalLibraryScreens {
         }
         int columns = albums ? (albumView == AlbumViews.LIST ? 1 : 3) : category == 3 ? 3 : 1;
         // Albums and artist grids flow on without letter headings, so rows stay full; the index
-        // rail on the side still jumps to each letter.
-        boolean headings = !albums && columns == 1;
-        if (!headings && groups.size() >= LibraryRows.THRESHOLD) {
-            indexedColumns = columns;
-            LibraryRows.Style style = !albums ? LibraryRows.Style.ARTIST
-                    : columns == 1 ? LibraryRows.Style.ALBUM : LibraryRows.Style.GRID;
-            indexedRows = new LibraryRows(ui, (groups.size() + columns - 1) / columns, style, row -> {
-                int start = row * columns;
-                if (columns == 1) return ui.albumViews.row(albumItem(groups.get(start)));
-                LinearLayout grid = ui.row();
-                grid.setWeightSum(columns);
-                for (int i = start; i < Math.min(groups.size(), start + columns); i++) {
-                    LocalGroup group = groups.get(i);
-                    LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -1, 1);
-                    if (i > start) cell.leftMargin = ui.dp(albums ? 6 : 8);
-                    grid.addView(albums ? ui.albumViews.card(albumItem(group), true) : artistCard(group), cell);
-                }
-                return grid;
-            });
-            ui.content.addView(indexedRows, new LinearLayout.LayoutParams(-1, -2));
-            if (data.index.size() > 1) attachIndex(data.index);
-            return;
-        }
-        LinearLayout[] openRow = new LinearLayout[1];
-        ui.catalogueScreens.showGrowing(groups.size(), (from, to) -> {
-            int cursor = from;
-            while (cursor < to) {
-                boolean sectionStart = cursor == 0 || !keys[cursor].equals(keys[cursor - 1]);
-                if (sectionStart && headings) {
-                    TextView head = ui.text(keys[cursor], 12, GOLD, true);
-                    head.setPadding(ui.dp(4), ui.dp(12), ui.dp(36), ui.dp(2));
-                    ui.indexAnchors.put(cursor, head);
-                    ui.content.addView(head);
-                }
-                if (albums && albumView == AlbumViews.LIST) {
-                    View row = ui.albumViews.row(albumItem(groups.get(cursor)));
-                    if (sectionStart) ui.indexAnchors.put(cursor, row);
-                    ui.content.addView(row);
-                    cursor++;
-                    continue;
-                }
-                if (columns == 1) {
-                    LocalGroup group = groups.get(cursor);
-                    String detail = group.members.size() + " 首歌曲";
-                    if (!group.detail.isEmpty()) detail = group.detail + " · " + detail;
-                    ui.content.addView(ui.entry(group.label, detail, "", () -> openGroup(group)));
-                    cursor++;
-                    continue;
-                }
-                // Keep filling the last row when the next page of the list is drawn.
-                LinearLayout gridRow = openRow[0];
-                if (gridRow == null || gridRow.getChildCount() >= columns
-                        || ui.content.getChildAt(ui.content.getChildCount() - 1) != gridRow) {
-                    gridRow = ui.row();
-                    gridRow.setWeightSum(columns);
-                    gridRow.setPadding(0, 0, 0, ui.dp(albums ? 6 : 8));
-                    ui.content.addView(gridRow);
-                    openRow[0] = gridRow;
-                }
-                while (gridRow.getChildCount() < columns && cursor < to) {
-                    // The index rail jumps to the row holding each letter's first entry.
-                    if (cursor == 0 || !keys[cursor].equals(keys[cursor - 1])) ui.indexAnchors.put(cursor, gridRow);
-                    LocalGroup group = groups.get(cursor);
-                    LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, 1);
-                    if (gridRow.getChildCount() > 0) cell.leftMargin = ui.dp(albums ? 6 : 8);
-                    gridRow.addView(albums ? albumCard(group) : artistCard(group), cell);
-                    cursor++;
-                }
+        // rail on the side still jumps to each letter in O(1).
+        if (albums) {
+            if (columns == 1) {
+                ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, groups.size(), false, false,
+                        i -> albumItem(groups.get(i)), null));
+            } else {
+                ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, groups.size(), true, true,
+                        i -> albumItem(groups.get(i)), null), 3, 6, 6);
             }
-        });
+            recyclerIndexed = true;
+            activeSectionPlan = null;
+        } else if (columns == 3) {
+            ui.mountRecycler(new RecyclerListKit.ArtistGridAdapter(ui, groups, i -> openGroup(groups.get(i))), 3, 8, 8);
+            recyclerIndexed = true;
+            activeSectionPlan = null;
+        } else {
+            RecyclerListKit.SectionMath.SectionPlan plan = RecyclerListKit.SectionMath.buildSectionPlan(keys);
+            ui.mountRecycler(new RecyclerListKit.EntryAdapter(ui, plan, (idx, out) -> {
+                LocalGroup group = groups.get(idx);
+                String detail = group.members.size() + " 首歌曲";
+                if (!group.detail.isEmpty()) detail = group.detail + " · " + detail;
+                out.title = group.label;
+                out.detail = detail;
+                out.onClick = () -> openGroup(group);
+            }));
+            recyclerIndexed = true;
+            activeSectionPlan = plan;
+        }
         if (data.index.size() > 1) attachIndex(data.index);
     }
 
@@ -841,8 +800,9 @@ final class LocalLibraryScreens {
         if (ui.listStage == null) return;
         boolean wide = false;
         for (String key : index.keySet()) if (key.length() > 1) wide = true;
-        ui.content.setPadding(ui.content.getPaddingLeft(), ui.content.getPaddingTop(), ui.dp(wide ? 44 : 28), ui.content.getPaddingBottom());
+        ui.setListRightInset(wide ? 44 : 28);
         LinearLayout rail = ui.column();
+        rail.setTag("index-rail");
         rail.setGravity(Gravity.CENTER_HORIZONTAL);
         rail.setPadding(0, ui.dp(4), ui.dp(2), ui.dp(4));
         for (java.util.Map.Entry<String, Integer> entry : index.entrySet()) {
@@ -858,8 +818,9 @@ final class LocalLibraryScreens {
     }
 
     void scrollToSection(int index) {
-        if (indexedRows != null) {
-            indexedRows.jumpTo(index / indexedColumns);
+        if (recyclerIndexed && ui.listRecycler != null) {
+            int bodyPos = activeSectionPlan != null ? activeSectionPlan.jumpPosition(index) : index;
+            ui.scrollRecyclerToBodyIndex(bodyPos, 0);
             return;
         }
         ui.catalogueScreens.fillTo(index);
@@ -1233,41 +1194,18 @@ final class LocalLibraryScreens {
 
         if (ui.classicalScreens.renderAlbumWithWorks(tracks)) return;
 
-        if (tracks.size() >= LibraryRows.THRESHOLD) {
-            // Long multi-disc collections use the same bounded viewport as the songs tab.
-            LibraryRows rows = new LibraryRows(ui, tracks.size(), LibraryRows.Style.ALBUM, index -> {
-                TidalClient.Track song = tracks.get(index);
-                LinearLayout row = ui.catalogueScreens.albumTrackEntry(song, index + 1,
-                        () -> ui.catalogueScreens.playTrackInList(tracks, index));
-                int disc = song.payload.optInt("disc_number", 0);
-                if (disc <= 0 || index > 0 && tracks.get(index - 1).payload.optInt("disc_number", 0) == disc) return row;
-                LinearLayout block = ui.column();
-                block.addView(ui.text("Disc " + disc, 12, GOLD, true));
-                block.addView(row);
-                return block;
-            });
-            ui.content.addView(rows, new LinearLayout.LayoutParams(-1, -2));
+        if (!tracks.isEmpty()) {
+            ui.mountRecycler(new RecyclerListKit.AlbumTrackAdapter(ui, tracks,
+                    index -> ui.catalogueScreens.playTrackInList(tracks, index)));
             if (ui.revealTrackId != Long.MIN_VALUE) {
-                for (int i = 0; i < tracks.size(); i++) if (tracks.get(i).id == ui.revealTrackId) {
-                    rows.jumpTo(i);
-                    break;
+                for (int i = 0; i < tracks.size(); i++) {
+                    if (tracks.get(i).id == ui.revealTrackId) {
+                        ui.revealTrackId = Long.MIN_VALUE;
+                        ui.scrollRecyclerToBodyIndex(i, 8);
+                        break;
+                    }
                 }
             }
-            return;
-        }
-
-        int lastDisc = -1;
-        for (int i = 0; i < tracks.size(); i++) {
-            int index = i;
-            TidalClient.Track track = tracks.get(i);
-            int disc = track.payload.optInt("disc_number", 0);
-            if (disc > 0 && disc != lastDisc) {
-                lastDisc = disc;
-                TextView discHeader = ui.text("Disc " + disc, 12, GOLD, true);
-                discHeader.setPadding(ui.dp(4), ui.dp(10), ui.dp(4), ui.dp(3));
-                ui.content.addView(discHeader);
-            }
-            ui.content.addView(ui.catalogueScreens.albumTrackEntry(track, i + 1, () -> ui.catalogueScreens.playTrackInList(tracks, index)));
         }
     }
 
@@ -2051,7 +1989,7 @@ final class LocalLibraryScreens {
             if (early) ui.handler.post(() -> {
                 if (ui.isDestroyed() || seq != searchSeq || ui.page != Page.SEARCH || ui.content != destination
                         || activeLib.revision() != rev || activeLib != ui.activeLibrary()) return;
-                destination.removeAllViews();
+                ui.resetListStageForReplace();
                 ui.searchKinds(new int[]{result.size(), 0, 0, 0});
                 ui.catalogueScreens.showTracks(result, false);
                 kindPickedFor = query;
@@ -2072,7 +2010,7 @@ final class LocalLibraryScreens {
                     ui.searchKinds(bundle.counts, true);
                     return;
                 }
-                destination.removeAllViews();
+                ui.resetListStageForReplace();
                 renderLocalSearchBundle(activeLib, cloudMode, query, bundle);
                 ui.renderedKey = ui.pageKey();
             });
@@ -2100,30 +2038,33 @@ final class LocalLibraryScreens {
             case 1:
             case 3:
                 List<LocalGroup> matches = ui.filter == 1 ? result.albums : result.artists;
-                if (matches.size() >= LibraryRows.THRESHOLD) {
-                    ui.content.addView(new LibraryRows(ui, matches.size(), LibraryRows.Style.ENTRY,
-                            i -> searchGroupRow(matches.get(i), scope)), new LinearLayout.LayoutParams(-1, -2));
-                    break;
-                }
-                ui.catalogueScreens.showGrowing(matches.size(), (from, to) -> {
-                    for (int i = from; i < to; i++) {
-                        ui.content.addView(searchGroupRow(matches.get(i), scope));
+                ui.mountRecycler(new RecyclerListKit.EntryAdapter(ui, matches.size(), (idx, out) -> {
+                    LocalGroup group = matches.get(idx);
+                    String detail = group.members.size() + " 首歌曲";
+                    if (!group.detail.isEmpty()) detail = group.detail + " · " + detail;
+                    out.title = group.label;
+                    out.detail = detail;
+                    if (!group.members.isEmpty()) {
+                        TidalClient.Track first = group.members.get(0);
+                        out.artLoader = img -> ui.artwork.load(img, first, 160);
                     }
-                });
+                    out.onClick = () -> ui.remoteScreens.openLocalGroup(scopedGroup(group, scope));
+                }));
                 break;
             case 2:
-                ui.catalogueScreens.showGrowing(result.playlists.size(), (from, to) -> {
-                    for (int i = from; i < to; i++) {
-                        String name = result.playlists.get(i);
-                        ui.content.addView(ui.entry(name, activeLib.search("", name).size() + " 首歌曲", "", () -> {
-                            ui.pushCurrentForBack();
-                            ui.localPlaylist = name;
-                            ui.localGroup = null;
-                            ui.localSmart = null;
-                            ui.openLocalDetail();
-                        }));
-                    }
-                });
+                List<String> plNames = result.playlists;
+                ui.mountRecycler(new RecyclerListKit.EntryAdapter(ui, plNames.size(), (idx, out) -> {
+                    String name = plNames.get(idx);
+                    out.title = name;
+                    out.detail = activeLib.search("", name).size() + " 首歌曲";
+                    out.onClick = () -> {
+                        ui.pushCurrentForBack();
+                        ui.localPlaylist = name;
+                        ui.localGroup = null;
+                        ui.localSmart = null;
+                        ui.openLocalDetail();
+                    };
+                }));
                 break;
             default:
                 ui.catalogueScreens.showTracks(result.tracks, false);
@@ -2255,7 +2196,8 @@ final class LocalLibraryScreens {
     }
 
     void clearContent() {
-        indexedRows = null;
+        recyclerIndexed = false;
+        activeSectionPlan = null;
         cancelSearch();
         pendingTab = null;
     }

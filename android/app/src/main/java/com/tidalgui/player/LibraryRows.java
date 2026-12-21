@@ -62,7 +62,16 @@ final class LibraryRows extends ViewGroup {
             case SONG: pitch = ui.dp(Math.round(18 + 65 * scale)); break;
             default: pitch = ui.dp(Math.round(18 + 71 * scale)); break;
         }
-        setMeasuredDimension(width, resolveSize(pitch * count, heightSpec));
+        setMeasuredDimension(width, resolveSize(safeTotalHeight(pitch, count), heightSpec));
+    }
+
+    /** Android View.MEASURED_SIZE_MASK is 24 bits (16,777,215 px); avoid wrap-around on huge libraries. */
+    static final int MAX_MEASURED_HEIGHT = 0x00ffffff;
+
+    static int safeTotalHeight(int pitchPx, int rowCount) {
+        if (pitchPx <= 0 || rowCount <= 0) return 0;
+        long total = (long) pitchPx * (long) rowCount;
+        return total > MAX_MEASURED_HEIGHT ? MAX_MEASURED_HEIGHT : (int) total;
     }
 
     int firstRow() { return first; }

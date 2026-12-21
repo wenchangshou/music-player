@@ -79,6 +79,20 @@ final class AlbumViews {
         slides.put(list, index);
     }
 
+    /** Full-page album list rendered inside the stage RecyclerView (or slideshow when selected). */
+    RecyclerListKit.StageAdapter showRecycler(String list, List<Item> items, RecyclerListKit.AlbumMarkLookup markLookup) {
+        if (items.isEmpty()) return null;
+        int mode = mode();
+        if (mode == SLIDES) {
+            slideshow(list, items);
+            return null;
+        }
+        if (mode == LIST) {
+            return ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, items.size(), false, false, items::get, markLookup));
+        }
+        return ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, items.size(), true, true, items::get, null), 3, 6, 6);
+    }
+
     /** All of {@code items} in the current mode, added to the page. */
     void show(String list, List<Item> items) {
         if (items.isEmpty()) return;

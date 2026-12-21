@@ -310,9 +310,8 @@ final class ClassicalGuideScreens {
             return;
         }
         ui.section("作品图鉴 · " + shown.size() + " 部");
-        ui.catalogueScreens.showGrowing(shown.size(), (start, end) -> {
-            for (int i = start; i < end; i++) ui.content.addView(workCard(shown.get(i), true), below(10));
-        });
+        ui.mountRecycler(new RecyclerListKit.SlotAdapter(ui, shown.size(), 10,
+                i -> workCard(shown.get(i), true)));
     }
 
     private Button selector(String title, String[] labels, int selected, UiKit.Choice choose) {

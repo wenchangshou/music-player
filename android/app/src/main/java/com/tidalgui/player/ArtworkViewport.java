@@ -2,11 +2,13 @@ package com.tidalgui.player;
 
 import android.os.Handler;
 import android.view.View;
-import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.widget.ImageView;
+
+import androidx.annotation.NonNull;
+import androidx.recyclerview.widget.RecyclerView;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -18,11 +20,39 @@ final class ArtworkViewport implements ViewTreeObserver.OnGlobalLayoutListener,
     private final Handler handler;
     private final ArtworkLoader loader;
     private ViewGroup root;
+    private RecyclerView recyclerRoot;
     private ViewTreeObserver observer;
     private Set<ImageView> shown = new HashSet<>(), next = new HashSet<>();
     private final ArrayList<ImageView> near = new ArrayList<>();
     private boolean scheduled, moving, fast, active = true;
     private int lastY;
+
+    private final RecyclerView.OnScrollListener recyclerScroll = new RecyclerView.OnScrollListener() {
+        @Override public void onScrolled(@NonNull RecyclerView rv, int dx, int dy) {
+            if (!active || root != rv) return;
+            if (dy == 0 && dx == 0) {
+                schedule();
+                return;
+            }
+            if (!fast && Math.abs(dy) > Math.max(24, rv.getHeight() / 24)) {
+                fast = true;
+                for (ImageView image : shown) loader.cancelRow(image);
+            }
+            moving = true;
+            handler.removeCallbacks(idle);
+            handler.postDelayed(idle, 110);
+            schedule();
+        }
+
+        @Override public void onScrollStateChanged(@NonNull RecyclerView rv, int newState) {
+            if (!active || root != rv) return;
+            if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                handler.removeCallbacks(idle);
+                moving = fast = false;
+                schedule();
+            }
+        }
+    };
 
     ArtworkViewport(Handler handler, ArtworkLoader loader) {
         this.handler = handler;
@@ -31,12 +61,20 @@ final class ArtworkViewport implements ViewTreeObserver.OnGlobalLayoutListener,
 
     void setRoot(ViewGroup view) {
         if (root == view) return;
+        if (recyclerRoot != null) {
+            recyclerRoot.removeOnScrollListener(recyclerScroll);
+            recyclerRoot = null;
+        }
         if (root != null) {
             root.removeOnAttachStateChangeListener(this);
             onViewDetachedFromWindow(root);
         }
         root = view;
         if (view == null) return;
+        if (view instanceof RecyclerView) {
+            recyclerRoot = (RecyclerView) view;
+            recyclerRoot.addOnScrollListener(recyclerScroll);
+        }
         view.addOnAttachStateChangeListener(this);
         if (view.isAttachedToWindow()) onViewAttachedToWindow(view);
     }
@@ -46,7 +84,9 @@ final class ArtworkViewport implements ViewTreeObserver.OnGlobalLayoutListener,
         lastY = view.getScrollY();
         observer = view.getViewTreeObserver();
         observer.addOnGlobalLayoutListener(this);
-        observer.addOnScrollChangedListener(this);
+        if (!(view instanceof RecyclerView)) {
+            observer.addOnScrollChangedListener(this);
+        }
         schedule();
     }
 

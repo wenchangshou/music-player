@@ -79,8 +79,7 @@ final class AiChatScreens {
             ui.updateSearchControls();
         }
         // The last row must scroll above the floating action so its own controls stay reachable.
-        ui.content.setPadding(ui.content.getPaddingLeft(), ui.content.getPaddingTop(), ui.content.getPaddingRight(),
-                ui.content.getPaddingBottom() + params.height + params.bottomMargin);
+        ui.addListBottomPadding(params.height + params.bottomMargin);
     }
 
     // --- 对话框 ---

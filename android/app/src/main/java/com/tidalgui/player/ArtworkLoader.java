@@ -328,12 +328,26 @@ final class ArtworkLoader {
         pending.clear();
     }
 
+    void clear(ImageView image) {
+        if (image == null) return;
+        cancelRow(image);
+        viewport.forget(image);
+        if (bindings.remove(image) != null) image.removeOnAttachStateChangeListener(attachment);
+        seeds.remove(image);
+        image.setTag(null);
+        image.setImageDrawable(null);
+    }
+
     private void load(ImageView image, Uri uri, int size, String revision, boolean custom, Uri legacy, int requested) {
         if (closed) return;
         Binding binding = uri == null ? null : new Binding(uri, size, revision, custom, legacy, requested);
         String key = binding == null ? "" : binding.key;
         Object old = image.getTag();
-        if (key.equals(old)) return;
+        if (key.equals(old)) {
+            // A recycled ViewHolder may retain the same tag after leaveRow() cleared its bitmap.
+            if (binding != null && !binding.loaded && image.isAttachedToWindow()) attached(image);
+            return;
+        }
         cancelRow(image);
         viewport.forget(image);
         if (bindings.remove(image) != null) image.removeOnAttachStateChangeListener(attachment);

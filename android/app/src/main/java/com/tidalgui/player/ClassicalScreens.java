@@ -570,12 +570,28 @@ final class ClassicalScreens {
             strip.addView(people);
             ui.content.addView(strip);
         }
-        if (matches.size() >= LibraryRows.THRESHOLD) {
-            ui.content.addView(new LibraryRows(ui, matches.size(), LibraryRows.Style.ENTRY,
-                    i -> recordingRow(matches.get(i))), new LinearLayout.LayoutParams(-1, -2));
-        } else {
-            for (Recording match : matches) ui.content.addView(recordingRow(match));
-        }
+        ui.mountRecycler(new RecyclerListKit.EntryAdapter(ui, matches.size(), (idx, out) -> {
+            Recording match = matches.get(idx);
+            ClassicalMeta.WorkEntry work = match.work;
+            ClassicalMeta.PerformanceEntry take = match.performance;
+            String release = releases.summary(take);
+            String name = ClassicalMeta.composerProfile(work.composerKey, work.composer).primaryName;
+            List<String> info = new ArrayList<>();
+            if (!take.performerLine.isEmpty()) info.add(take.performerLine);
+            if (!release.isEmpty()) info.add(release);
+            if (take.rehearsal()) info.add("排练");
+            info.add(take.tracks.size() + " 轨");
+            if (!take.album.isEmpty() && !info.contains(take.album)) info.add(take.album);
+            out.title = name + " · " + work.title;
+            out.detail = TextUtils.join(" · ", info);
+            out.rowTag = "recording:" + take.sample().id;
+            out.artLoader = img -> ui.artwork.load(img, take.sample(), 160);
+            out.onClick = () -> openWork(guide.index.display(work), false, guide.index.selectionKey(take));
+            out.trailingIcon = "play";
+            out.trailingClickable = true;
+            out.trailingDesc = "播放 " + work.title + " " + take.album;
+            out.onTrailingClick = () -> ui.catalogueScreens.playList(take.tracks, 0, false);
+        }));
     }
 
     private View recordingRow(Recording match) {
@@ -880,30 +896,8 @@ final class ClassicalScreens {
     }
 
     private void renderComposerGrid(List<ClassicalMeta.ComposerEntry> composers) {
-        int rowCount = (composers.size() + 1) / 2;
-        ui.catalogueScreens.showGrowing(rowCount, (fromRow, toRow) -> {
-            for (int r = fromRow; r < toRow; r++) {
-                LinearLayout pair = ui.row();
-                LinearLayout.LayoutParams pairLp = new LinearLayout.LayoutParams(-1, -2);
-                pairLp.bottomMargin = ui.dp(8);
-                pair.setLayoutParams(pairLp);
-
-                int leftIdx = r * 2;
-                int rightIdx = leftIdx + 1;
-                LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, -1, 1);
-                leftLp.rightMargin = ui.dp(4);
-                pair.addView(composerPortraitCard(composers.get(leftIdx)), leftLp);
-
-                LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, -1, 1);
-                rightLp.leftMargin = ui.dp(4);
-                if (rightIdx < composers.size()) {
-                    pair.addView(composerPortraitCard(composers.get(rightIdx)), rightLp);
-                } else {
-                    pair.addView(new View(ui), rightLp);
-                }
-                ui.content.addView(pair);
-            }
-        });
+        ui.mountRecycler(new RecyclerListKit.SlotAdapter(ui, composers.size(), 0,
+                i -> composerPortraitCard(composers.get(i))), 2, 8, 8);
     }
 
     private LinearLayout composerPortraitCard(ClassicalMeta.ComposerEntry comp) {
@@ -1178,12 +1172,8 @@ final class ClassicalScreens {
     }
 
     private void renderWorksList(List<ClassicalMeta.WorkEntry> works, boolean showComposer) {
-        ui.catalogueScreens.showGrowing(works.size(), (from, to) -> {
-            for (int i = from; i < to; i++) {
-                ClassicalMeta.WorkEntry work = works.get(i);
-                ui.content.addView(workRow(guide.index.display(work), showComposer));
-            }
-        });
+        ui.mountRecycler(new RecyclerListKit.SlotAdapter(ui, works.size(), 6,
+                i -> workRow(guide.index.display(works.get(i)), showComposer)));
     }
 
     private LinearLayout workRow(ClassicalMeta.WorkEntry work, boolean showComposer) {
@@ -1962,11 +1952,8 @@ final class ClassicalScreens {
             if (performerRoleFilter.isEmpty() || performerRoleFilter.equals(artists.category(p))
                     || "profiled".equals(performerRoleFilter) && artists.get(p) != null) shown.add(p);
         }
-        ui.catalogueScreens.showGrowing(shown.size(), (from, to) -> {
-            for (int i = from; i < to; i++) {
-                ui.content.addView(performerCard(shown.get(i)));
-            }
-        });
+        ui.mountRecycler(new RecyclerListKit.SlotAdapter(ui, shown.size(), 6,
+                i -> performerCard(shown.get(i))));
     }
 
     private LinearLayout performerCard(ClassicalMeta.PerformerEntry perf) {
@@ -2230,12 +2217,10 @@ final class ClassicalScreens {
 
         ClassicalPerformerProfile.Recording pick = artistPick(artist, selected.recordings);
         ClassicalArtistPick cue = pick == null ? null : artists.get(artist).pick;
-        ui.catalogueScreens.showGrowing(selected.recordings.size(), (from, to) -> {
-            for (int i = from; i < to; i++) {
-                ClassicalPerformerProfile.Recording recording = selected.recordings.get(i);
-                ui.content.addView(performerRecording(artist, recording, recording == pick ? cue : null));
-            }
-        });
+        ui.mountRecycler(new RecyclerListKit.SlotAdapter(ui, selected.recordings.size(), 6, i -> {
+            ClassicalPerformerProfile.Recording recording = selected.recordings.get(i);
+            return performerRecording(artist, recording, recording == pick ? cue : null);
+        }));
     }
 
     private LinearLayout performerRecording(ClassicalMeta.PerformerEntry artist,

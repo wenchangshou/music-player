@@ -64,7 +64,7 @@ final class CatalogueScreens {
         } else if (artistDetails != null) {
             if (!ui.tracks.isEmpty()) {
                 ui.section("热门歌曲");
-                showTracks(new ArrayList<>(ui.tracks), false, showAllArtistTracks ? Integer.MAX_VALUE : 8);
+                showTracks(new ArrayList<>(ui.tracks), false, showAllArtistTracks ? Integer.MAX_VALUE : 8, false);
                 if (ui.tracks.size() > 8) {
                     String label = showAllArtistTracks ? "收起热门歌曲" : "查看全部热门歌曲";
                     ui.content.addView(ui.action(label, label, () -> {
@@ -91,31 +91,42 @@ final class CatalogueScreens {
                 ui.empty("暂无艺人作品", "");
             }
         } else if (!ui.tracks.isEmpty() || !ui.collections.isEmpty()) {
+            boolean artistAlbumsFollow = ui.page == Page.COLLECTION && ui.collection != null
+                    && ui.collection.kind == TidalClient.Collection.Kind.ARTIST && !ui.collections.isEmpty();
             if (!ui.tracks.isEmpty()) {
                 List<TidalClient.Track> list = new ArrayList<>(ui.tracks);
                 if (ui.page != Page.COLLECTION || ui.collection == null
                         || ui.collection.kind != TidalClient.Collection.Kind.ALBUM
                         || !ui.classicalScreens.renderAlbumWithWorks(list)) {
-                    showTracks(list, ui.page == Page.LIBRARY);
+                    showTracks(list, ui.page == Page.LIBRARY, Integer.MAX_VALUE, !artistAlbumsFollow);
                 }
             }
-            if (ui.page == Page.COLLECTION && ui.collection.kind == TidalClient.Collection.Kind.ARTIST
-                    && !ui.collections.isEmpty()) {
-                // 网易云 and Qobuz artists: their albums, in the chosen album view.
-                List<AlbumViews.Item> albums = new ArrayList<>();
-                for (TidalClient.Collection item : ui.collections) albums.add(albumItem(item));
+            if (artistAlbumsFollow) {
+                // 网易云 and Qobuz artists: their albums, recycled in the chosen album view.
+                List<TidalClient.Collection> colSnapshot = new ArrayList<>(ui.collections);
+                List<AlbumViews.Item> albums = new ArrayList<>(colSnapshot.size());
+                for (TidalClient.Collection item : colSnapshot) albums.add(albumItem(item));
                 albumHeading("专辑");
-                ui.albumViews.show("artist:" + ui.collection.id, albums);
-                if (ui.albumViews.mode() == AlbumViews.LIST) markRows(ui.collections);
-            } else {
-                for (TidalClient.Collection item : ui.collections) collectionRow(item);
+                RecyclerListKit.AlbumMarkLookup lookup = ui.albumViews.mode() == AlbumViews.LIST
+                        ? idx -> {
+                            TidalClient.Collection item = colSnapshot.get(idx);
+                            return item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null
+                                    ? ui.downloaded.album(item) : 0;
+                        }
+                        : null;
+                RecyclerListKit.StageAdapter stage = ui.albumViews.showRecycler("artist:" + ui.collection.id, albums, lookup);
+                if (stage != null && lookup != null) {
+                    ui.downloadScreens.mark(stage::notifyDataSetChanged);
+                }
+            } else if (!ui.collections.isEmpty()) {
+                showCollections(new ArrayList<>(ui.collections));
             }
         } else if (ui.page == Page.SEARCH && ui.term.isEmpty()) {
             ui.searchStart("搜索 " + ui.searchSource.label, "输入歌曲名、艺人名，或按类型查找专辑和歌单");
         } else {
             ui.empty("暂无内容", "");
         }
-        if (hasMore) ui.content.addView(ui.action("加载更多", "加载更多", () -> load(true)));
+        if (hasMore) ui.addListFooter(ui.action("加载更多", "加载更多", () -> load(true)));
     }
 
     void load(boolean append) {
@@ -524,11 +535,35 @@ final class CatalogueScreens {
         }
     }
 
+    void showCollections(List<TidalClient.Collection> items) {
+        if (items.isEmpty()) return;
+        RecyclerListKit.EntryAdapter adapter = new RecyclerListKit.EntryAdapter(ui, items.size(), (idx, out) -> {
+            TidalClient.Collection item = items.get(idx);
+            String type = collectionKind(item);
+            String detail = item.displaySubtitle().isEmpty() ? type : item.displaySubtitle();
+            int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null
+                    ? ui.downloaded.album(item) : 0;
+            out.title = item.title;
+            out.detail = saved > 0 ? "已下载 " + saved + " 首 · " + detail : detail;
+            out.detailColor = saved > 0 ? ACCENT : MUTED;
+            out.artLoader = img -> ui.artwork.load(img, item.cover, 160, item.title);
+            out.onClick = () -> openCollection(item);
+        });
+        RecyclerListKit.StageAdapter stage = ui.mountRecycler(adapter);
+        if (stage != null) {
+            ui.downloadScreens.mark(stage::notifyDataSetChanged);
+        }
+    }
+
     void showTracks(List<TidalClient.Track> source, boolean favoriteList) {
-        showTracks(source, favoriteList, Integer.MAX_VALUE);
+        showTracks(source, favoriteList, Integer.MAX_VALUE, true);
     }
 
     void showTracks(List<TidalClient.Track> source, boolean favoriteList, int maximumVisible) {
+        showTracks(source, favoriteList, maximumVisible, maximumVisible == Integer.MAX_VALUE);
+    }
+
+    void showTracks(List<TidalClient.Track> source, boolean favoriteList, int maximumVisible, boolean useRecycler) {
         List<TidalClient.Track> downloadable = new ArrayList<>();
         for (TidalClient.Track track : source) {
             if (DownloadScreens.downloadable(track)) downloadable.add(track);
@@ -543,8 +578,6 @@ final class CatalogueScreens {
             ui.searchPlaybackActions = controls;
             ui.updateSearchControls();
         }
-        boolean local = !source.isEmpty()
-                && (source.get(0).isLocal() || source.get(0).isWebdav() || source.get(0).isSmb());
         int limit = Math.min(source.size(), maximumVisible);
         if (ui.revealTrackId != Long.MIN_VALUE) {
             for (int i = limit; i < source.size(); i++) {
@@ -554,20 +587,23 @@ final class CatalogueScreens {
                 }
             }
         }
-        if (local && limit >= LibraryRows.THRESHOLD) {
-            LibraryRows rows = new LibraryRows(ui, limit, LibraryRows.Style.SONG, index ->
-                    trackEntry(source.get(index), favoriteList, () -> playTrackInList(source, index)));
-            ui.content.addView(rows, new LinearLayout.LayoutParams(-1, -2));
+        if (useRecycler && limit > 0) {
+            List<TidalClient.Track> visible = limit == source.size() ? source : source.subList(0, limit);
+            ui.mountRecycler(new RecyclerListKit.TrackAdapter(ui, visible, favoriteList,
+                    index -> playTrackInList(source, index)));
             if (ui.revealTrackId != Long.MIN_VALUE) {
                 for (int i = 0; i < limit; i++) {
                     if (source.get(i).id == ui.revealTrackId) {
-                        rows.jumpTo(i);
+                        ui.revealTrackId = Long.MIN_VALUE;
+                        ui.scrollRecyclerToBodyIndex(i, 8);
                         break;
                     }
                 }
             }
             return;
         }
+        boolean local = !source.isEmpty()
+                && (source.get(0).isLocal() || source.get(0).isWebdav() || source.get(0).isSmb());
         RangeDrawer draw = (from, to) -> {
             for (int i = from; i < to; i++) {
                 int index = i;

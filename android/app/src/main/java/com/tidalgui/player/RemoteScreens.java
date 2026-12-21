@@ -332,7 +332,12 @@ final class RemoteScreens {
 
     /** After opening an album or artist from Now Playing, scroll that song into view. */
     void revealPlayingRow() {
-        if (ui.revealTrackId == Long.MIN_VALUE || ui.listScroll == null) return;
+        if (ui.revealTrackId == Long.MIN_VALUE) return;
+        if (ui.listRecycler != null) {
+            ui.revealTrackId = Long.MIN_VALUE;
+            return;
+        }
+        if (ui.listScroll == null) return;
         if (ui.catalogueLoading && ui.tracks.isEmpty() && ui.collections.isEmpty()) return;
         long id = ui.revealTrackId;
         ScrollView scroller = ui.listScroll;
@@ -1037,26 +1042,24 @@ final class RemoteScreens {
             }));
         }
         ui.section(state.queue.size() + " 首歌曲");
-        ui.catalogueScreens.showGrowing(state.queue.size(), (from, to) -> {
-            for (int i = from; i < to; i++) {
-                int at = i;
-                RemoteDevices.Track track = state.queue.get(at);
-                boolean playingNow = i == state.index;
-                LinearLayout entry = ui.entry(track.title,
-                        playingNow ? "正在播放" + (track.artist.isEmpty() ? "" : " · " + track.artist) : track.artist,
-                        track.cover, () -> remoteQueueCommand("play", at, 0));
-                if (playingNow) {
-                    entry.setTag(MainActivity.QUEUE_PLAYING);
-                    entry.setBackground(ui.shape(RAISED, 12));
-                    LinearLayout info = (LinearLayout) entry.getChildAt(1);
-                    ((TextView) info.getChildAt(0)).setTextColor(ACCENT);
-                    ((TextView) info.getChildAt(1)).setTextColor(ACCENT);
-                }
-                entry.addView(ui.iconButton("more", "调整队列 " + track.title, () -> editRemoteQueue(at, track)));
-                ui.content.addView(entry);
+        List<RemoteDevices.Track> snapshot = new ArrayList<>(state.queue);
+        RecyclerListKit.QueueAdapter adapter = new RecyclerListKit.QueueAdapter(ui, new RecyclerListKit.QueueData() {
+            @Override public int size() { return snapshot.size(); }
+            @Override public String titleAt(int index) { return snapshot.get(index).title; }
+            @Override public String artistAt(int index) { return snapshot.get(index).artist; }
+            @Override public void loadArt(ImageView image, int index) {
+                RemoteDevices.Track t = snapshot.get(index);
+                ui.artwork.load(image, t.cover, 160, t.title);
             }
-        });
-        if (ui.revealQueue && state.index >= MainActivity.LOCAL_PAGE_SIZE) ui.catalogueScreens.fillTo(state.index);
+            @Override public void onPlay(int index) { remoteQueueCommand("play", index, 0); }
+            @Override public void onMore(int index) { editRemoteQueue(index, snapshot.get(index)); }
+        }, state.index);
+        RecyclerListKit.StageAdapter stage = ui.mountRecycler(adapter);
+        adapter.attachStage(stage);
+        if (ui.revealQueue && state.index >= 0) {
+            ui.revealQueue = false;
+            ui.scrollRecyclerToBodyIndex(state.index, 48);
+        }
     }
 
     void editRemoteQueue(int at, RemoteDevices.Track track) {

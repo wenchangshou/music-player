@@ -147,30 +147,16 @@ final class LibraryScreens {
             }
             return;
         }
-        if (view.folders.size() >= LibraryRows.THRESHOLD) {
-            ui.content.addView(new LibraryRows(ui, view.folders.size(), LibraryRows.Style.ENTRY, index -> {
-                LibraryInsights.Folder folder = view.folders.get(index);
-                return linkRow("folder", folder.sample, folder.name, folder.songs + " 首歌曲", () -> openFolder(folder.path));
-            }), new LinearLayout.LayoutParams(-1, -2));
-            if (!view.tracks.isEmpty()) {
-                ui.section("本文件夹的歌曲");
-                ui.catalogueScreens.showTracks(view.tracks, false);
-            }
+        if (view.folders.isEmpty()) {
+            ui.catalogueScreens.showTracks(view.tracks, false);
             return;
         }
-        RangeDrawer drawFolders = (from, to) -> {
-            for (int index = from; index < to; index++) {
-                LibraryInsights.Folder folder = view.folders.get(index);
-                libraryLink("folder", folder.sample, folder.name, folder.songs + " 首歌曲", () -> openFolder(folder.path));
-            }
-        };
-        if (view.tracks.isEmpty()) {
-            ui.catalogueScreens.showGrowing(view.folders.size(), drawFolders);
-        } else {
-            drawFolders.draw(0, view.folders.size());
-            if (!view.folders.isEmpty()) ui.section("本文件夹的歌曲");
-            ui.catalogueScreens.showTracks(view.tracks, false);
-        }
+        ui.mountRecycler(new RecyclerListKit.FolderAndTrackAdapter(
+                ui,
+                view.folders,
+                view.tracks,
+                index -> openFolder(view.folders.get(index).path),
+                index -> ui.catalogueScreens.playTrackInList(view.tracks, index)));
     }
 
     /** Navigational rows take one tap or keyboard focus, including the trailing chevron. */

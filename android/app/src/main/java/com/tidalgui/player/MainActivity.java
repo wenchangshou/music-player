@@ -199,6 +199,13 @@ public final class MainActivity extends UiKit {
     RangeDrawer growDrawer;
     final android.util.SparseArray<View> indexAnchors = new android.util.SparseArray<>();
     ScrollView listScroll;
+    androidx.recyclerview.widget.RecyclerView listRecycler;
+    LinearLayout listFooter;
+    RecyclerListKit.StageAdapter activeStageAdapter;
+    RecyclerListKit.QueueAdapter activeQueueAdapter;
+    int listExtraBottomPadding;
+    int listExtraRightPadding;
+    RecyclerListKit.ScrollPos pendingRecyclerScroll;
     android.widget.FrameLayout listStage;
     android.widget.FrameLayout miniTrack;
     View miniProgress;
@@ -947,13 +954,38 @@ public final class MainActivity extends UiKit {
     }
 
     /** Scroll offset of each page the user has left, so going back lands where they were. */
-    final java.util.LinkedHashMap<String, Integer> scrollMemory = new java.util.LinkedHashMap<String, Integer>(16, 0.75f, true) {
-        @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Integer> eldest) { return size() > 40; }
-    };
+    final java.util.LinkedHashMap<String, RecyclerListKit.ScrollPos> scrollMemory =
+            new java.util.LinkedHashMap<String, RecyclerListKit.ScrollPos>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, RecyclerListKit.ScrollPos> eldest) {
+                    return size() > 40;
+                }
+            };
     String renderedKey;
     boolean backNavigation;
     /** Offset still to be reached once the page's content has loaded or grown; -1 when none. */
     int pendingScroll = -1;
+
+    private RecyclerListKit.ScrollPos captureScrollPos() {
+        if (listRecycler != null) {
+            if (pendingRecyclerScroll != null) return pendingRecyclerScroll;
+            androidx.recyclerview.widget.RecyclerView.LayoutManager lm = listRecycler.getLayoutManager();
+            if (lm instanceof androidx.recyclerview.widget.LinearLayoutManager) {
+                androidx.recyclerview.widget.LinearLayoutManager llm = (androidx.recyclerview.widget.LinearLayoutManager) lm;
+                int pos = llm.findFirstVisibleItemPosition();
+                if (pos == androidx.recyclerview.widget.RecyclerView.NO_POSITION) {
+                    return RecyclerListKit.ScrollPos.recycler(0, 0);
+                }
+                View first = llm.findViewByPosition(pos);
+                int offset = first == null ? 0 : first.getTop() - listRecycler.getPaddingTop();
+                return RecyclerListKit.ScrollPos.recycler(pos, offset);
+            }
+            return RecyclerListKit.ScrollPos.recycler(0, 0);
+        }
+        if (listScroll != null) {
+            return RecyclerListKit.ScrollPos.scrollView(pendingScroll >= 0 ? pendingScroll : listScroll.getScrollY());
+        }
+        return null;
+    }
 
     /** Identifies what a render shows, so a refresh of the same view can be told from a new one. */
     String pageKey() {
@@ -984,10 +1016,11 @@ public final class MainActivity extends UiKit {
         return key.toString();
     }
 
-    private Integer beginPageRender() {
+    private RecyclerListKit.ScrollPos beginPageRender() {
         String key = pageKey();
-        if (listScroll != null && renderedKey != null) {
-            scrollMemory.put(renderedKey, pendingScroll >= 0 ? pendingScroll : listScroll.getScrollY());
+        if (renderedKey != null) {
+            RecyclerListKit.ScrollPos current = captureScrollPos();
+            if (current != null) scrollMemory.put(renderedKey, current);
         }
         boolean samePage = key.equals(renderedKey);
         if (!samePage) {
@@ -1002,9 +1035,10 @@ public final class MainActivity extends UiKit {
         boolean returning = backNavigation;
         backNavigation = false;
         pendingScroll = -1;
+        pendingRecyclerScroll = null;
         boolean libraryRoot = page == Page.LOCAL && localPlaylist == null && localGroup == null
                 && localSmart == null && localFolder == null && !remoteScreens.remoteMode();
-        Integer remembered = samePage || returning || libraryRoot ? scrollMemory.get(key) : null;
+        RecyclerListKit.ScrollPos remembered = samePage || returning || libraryRoot ? scrollMemory.get(key) : null;
         if (!samePage && !returning && !libraryRoot) scrollMemory.remove(key);
         renderedKey = key;
         return remembered;
@@ -1012,7 +1046,7 @@ public final class MainActivity extends UiKit {
 
     void render() {
         nowPlaying.spectrum.park();
-        Integer remembered = beginPageRender();
+        RecyclerListKit.ScrollPos remembered = beginPageRender();
         remoteScreens.syncDevices();
         downloaded = downloadScreens.shownDownloads();
         markUpdates.clear();
@@ -1112,17 +1146,17 @@ public final class MainActivity extends UiKit {
         addTouchFeedback(root);
         root.requestApplyInsets();
         nowPlaying.updatePlayer();
-        if (homeScrollRestore >= 0 && listScroll != null) {
+        if (homeScrollRestore >= 0 && listScroll != null && listRecycler == null) {
             int y = homeScrollRestore;
             homeScrollRestore = -1;
             if (y > 0) restoreScroll(y);
-        } else if (remembered != null && remembered > 0 && revealTrackId == Long.MIN_VALUE && !revealQueue) {
+        } else if (remembered != null && !remembered.isAtTop() && revealTrackId == Long.MIN_VALUE && !revealQueue) {
             restoreScroll(remembered);
         }
         if (!localScreens.waitingForContent()) remoteScreens.revealPlayingRow();
         if (revealQueue) {
             revealQueue = false;
-            remoteScreens.revealTag(QUEUE_PLAYING);
+            if (listRecycler == null) remoteScreens.revealTag(QUEUE_PLAYING);
         }
     }
 
@@ -1137,7 +1171,7 @@ public final class MainActivity extends UiKit {
             render();
             return;
         }
-        Integer remembered = beginPageRender();
+        RecyclerListKit.ScrollPos remembered = beginPageRender();
         selectTab(localScreens.localTabs, LocalLibraryScreens.displayIndexForTab(tab));
         root.removeView(listStage);
         clearList();
@@ -1146,7 +1180,7 @@ public final class MainActivity extends UiKit {
         localScreens.browseLibrary(activeLibrary());
         aiChat.addFab(listStage);
         addTouchFeedback(listStage);
-        if (remembered != null && remembered > 0 && revealTrackId == Long.MIN_VALUE) restoreScroll(remembered);
+        if (remembered != null && !remembered.isAtTop() && revealTrackId == Long.MIN_VALUE) restoreScroll(remembered);
         if (!localScreens.waitingForContent()) remoteScreens.revealPlayingRow();
     }
 
@@ -1159,12 +1193,22 @@ public final class MainActivity extends UiKit {
         handler.removeCallbacks(delayedLocalSearch);
         artwork.setViewport(null);
         clearRows();
+        if (listRecycler != null) {
+            listRecycler.setAdapter(null);
+            listRecycler = null;
+        }
+        listFooter = null;
+        activeStageAdapter = null;
+        listExtraBottomPadding = 0;
+        listExtraRightPadding = 0;
+        pendingRecyclerScroll = null;
         listScroll = null;
         listStage = null;
     }
 
     private void clearRows() {
         searchPlaybackActions = null;
+        activeQueueAdapter = null;
         localScreens.clearContent();
         classicalScreens.cancelSearchTask();
         loadMore = null;
@@ -1172,6 +1216,175 @@ public final class MainActivity extends UiKit {
         grown = null;
         growDrawer = null;
         indexAnchors.clear();
+    }
+
+    void applyListPadding() {
+        int right = dp(16) + listExtraRightPadding;
+        int bottom = dp(18) + listExtraBottomPadding;
+        if (listRecycler != null) {
+            listRecycler.setPadding(dp(16), dp(6), right, bottom);
+            if (content != null) content.setPadding(0, 0, 0, 0);
+        } else if (content != null) {
+            content.setPadding(dp(16), dp(6), right, bottom);
+        }
+    }
+
+    void addListBottomPadding(int extraPx) {
+        listExtraBottomPadding += Math.max(0, extraPx);
+        applyListPadding();
+    }
+
+    void setListRightInset(int targetRightDp) {
+        listExtraRightPadding = Math.max(0, dp(targetRightDp) - dp(16));
+        applyListPadding();
+    }
+
+    RecyclerListKit.StageAdapter mountRecycler(RecyclerListKit.SectionAdapter body) {
+        return mountRecycler(body, 1, 0, 0);
+    }
+
+    RecyclerListKit.StageAdapter mountRecycler(RecyclerListKit.SectionAdapter body, int spanCount, int hGapDp, int vGapDp) {
+        if (listStage == null || content == null) return null;
+        if (listRecycler != null) unmountRecyclerToScroll();
+        if (content.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) content.getParent()).removeView(content);
+        }
+        listFooter = column();
+        RecyclerListKit.StageAdapter stage = new RecyclerListKit.StageAdapter(this, content, body, listFooter);
+        androidx.recyclerview.widget.RecyclerView rv = new androidx.recyclerview.widget.RecyclerView(this);
+        rv.setClipToPadding(false);
+        rv.setHasFixedSize(true);
+        rv.setItemViewCacheSize(8);
+        rv.setItemAnimator(null);
+        if (spanCount > 1) {
+            androidx.recyclerview.widget.GridLayoutManager glm =
+                    new androidx.recyclerview.widget.GridLayoutManager(this, spanCount);
+            glm.setSpanSizeLookup(stage.spanSizeLookup(spanCount));
+            rv.setLayoutManager(glm);
+            if (hGapDp > 0 || vGapDp > 0) {
+                rv.addItemDecoration(new RecyclerListKit.GridSpacingDecoration(spanCount, dp(hGapDp), dp(vGapDp)));
+            }
+        } else {
+            rv.setLayoutManager(new androidx.recyclerview.widget.LinearLayoutManager(this));
+        }
+        rv.setAdapter(stage);
+        rv.setOnTouchListener((view, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                pendingScroll = -1;
+                pendingRecyclerScroll = null;
+            }
+            return false;
+        });
+        if (listScroll != null && listScroll.getParent() == listStage) {
+            listStage.removeView(listScroll);
+        }
+        listStage.addView(rv, 0, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        listRecycler = rv;
+        activeStageAdapter = stage;
+        applyListPadding();
+        artwork.setViewport(rv);
+        if (pendingRecyclerScroll != null) {
+            RecyclerListKit.ScrollPos pos = pendingRecyclerScroll;
+            pendingRecyclerScroll = null;
+            if (pos.indexed && rv.getLayoutManager() instanceof androidx.recyclerview.widget.LinearLayoutManager) {
+                ((androidx.recyclerview.widget.LinearLayoutManager) rv.getLayoutManager())
+                        .scrollToPositionWithOffset(pos.position, pos.offset);
+            }
+        }
+        return stage;
+    }
+
+    private void unmountRecyclerToScroll() {
+        if (listRecycler == null) return;
+        listRecycler.setAdapter(null);
+        if (listStage != null && listRecycler.getParent() == listStage) {
+            listStage.removeView(listRecycler);
+        }
+        listRecycler = null;
+        listFooter = null;
+        activeStageAdapter = null;
+        activeQueueAdapter = null;
+        if (content != null && content.getParent() instanceof android.view.ViewGroup) {
+            ((android.view.ViewGroup) content.getParent()).removeView(content);
+        }
+        if (listScroll != null) {
+            if (content != null && content.getParent() == null) {
+                listScroll.addView(content, new android.widget.FrameLayout.LayoutParams(-1, -2));
+            }
+            if (listStage != null && listScroll.getParent() == null) {
+                listStage.addView(listScroll, 0, new android.widget.FrameLayout.LayoutParams(-1, -1));
+            }
+            artwork.setViewport(listScroll);
+        }
+    }
+
+    /** Clears list content in place without cancelling in-flight search or dismissing the IME. */
+    void resetListStageForReplace() {
+        pendingScroll = -1;
+        pendingRecyclerScroll = null;
+        markUpdates.clear();
+        searchPlaybackActions = null;
+        activeQueueAdapter = null;
+        loadMore = null;
+        loadingMore = false;
+        grown = null;
+        growDrawer = null;
+        indexAnchors.clear();
+        unmountRecyclerToScroll();
+        listExtraRightPadding = 0;
+        if (listStage != null) {
+            for (int i = listStage.getChildCount() - 1; i >= 0; i--) {
+                if ("index-rail".equals(listStage.getChildAt(i).getTag())) {
+                    listStage.removeViewAt(i);
+                }
+            }
+        }
+        if (content != null) content.removeAllViews();
+        applyListPadding();
+        if (listScroll != null) listScroll.scrollTo(0, 0);
+    }
+
+    /** Cancels in-flight list/search work and clears list content without dismissing the IME. */
+    void resetListContent() {
+        clearRows();
+        resetListStageForReplace();
+    }
+
+    void addListFooter(View view) {
+        if (listRecycler != null && listFooter != null && activeStageAdapter != null) {
+            addTouchFeedback(view);
+            listFooter.addView(view);
+            activeStageAdapter.refreshFooter();
+        } else if (content != null) {
+            content.addView(view);
+        }
+    }
+
+    void scrollRecyclerToBodyIndex(int bodyIndex, int topOffsetDp) {
+        if (listRecycler == null || activeStageAdapter == null) return;
+        pendingScroll = -1;
+        pendingRecyclerScroll = null;
+        int adapterPos = activeStageAdapter.toAdapterPos(bodyIndex);
+        androidx.recyclerview.widget.RecyclerView.LayoutManager lm = listRecycler.getLayoutManager();
+        if (lm instanceof androidx.recyclerview.widget.LinearLayoutManager) {
+            ((androidx.recyclerview.widget.LinearLayoutManager) lm).scrollToPositionWithOffset(adapterPos, dp(topOffsetDp));
+        } else {
+            listRecycler.scrollToPosition(adapterPos);
+        }
+    }
+
+    void restoreScroll(RecyclerListKit.ScrollPos pos) {
+        if (pos == null || pos.isAtTop()) return;
+        if (pos.indexed) {
+            if (listRecycler != null && listRecycler.getLayoutManager() instanceof androidx.recyclerview.widget.LinearLayoutManager) {
+                ((androidx.recyclerview.widget.LinearLayoutManager) listRecycler.getLayoutManager())
+                        .scrollToPositionWithOffset(pos.position, pos.offset);
+            } else {
+                pendingRecyclerScroll = pos;
+            }
+            return;
+        }
+        restoreScroll(pos.y);
     }
 
     private void buildListStage(int index) {
@@ -1481,11 +1694,7 @@ public final class MainActivity extends UiKit {
 
     void refreshLocalResults() {
         if (page != Page.SEARCH || content == null || listScroll == null) return;
-        pendingScroll = -1;
-        markUpdates.clear();
-        clearRows();
-        listScroll.scrollTo(0, 0);
-        content.removeAllViews();
+        resetListContent();
         localScreens.localResults(term);
         renderedKey = pageKey();
     }
@@ -1780,20 +1989,22 @@ public final class MainActivity extends UiKit {
             content.addView(menuRow("清空待播", "保留当前歌曲与播放进度", playback::clearUpcoming));
         }
         section(playback.queue.size() + " 首歌曲");
-        catalogueScreens.showGrowing(playback.queue.size(), (from, to) -> {
-            for (int i = from; i < to; i++) {
-                int at = i;
-                TidalClient.Track track = playback.queue.get(at);
-                LinearLayout entry = entry(displayTitle(track), track.artist,
-                        track.cover, () -> playback.playAt(at, 0, true));
-                artwork.load((ImageView) entry.getChildAt(0), track, 160);
-                styleQueueRow(entry, track, i == playback.index);
-                queueRows.put(at, entry);
-                entry.addView(iconButton("more", "调整队列 " + track.title, () -> remoteScreens.editQueue(at, track)));
-                content.addView(entry);
-            }
-        });
-        if (revealQueue && playback.index >= LOCAL_PAGE_SIZE) catalogueScreens.fillTo(playback.index);
+        List<TidalClient.Track> snapshot = new ArrayList<>(playback.queue);
+        RecyclerListKit.QueueAdapter adapter = new RecyclerListKit.QueueAdapter(this, new RecyclerListKit.QueueData() {
+            @Override public int size() { return snapshot.size(); }
+            @Override public String titleAt(int index) { return displayTitle(snapshot.get(index)); }
+            @Override public String artistAt(int index) { return snapshot.get(index).artist; }
+            @Override public void loadArt(ImageView image, int index) { artwork.load(image, snapshot.get(index), 160); }
+            @Override public void onPlay(int index) { if (playback != null) playback.playAt(index, 0, true); }
+            @Override public void onMore(int index) { remoteScreens.editQueue(index, snapshot.get(index)); }
+        }, playback.index);
+        RecyclerListKit.StageAdapter stage = mountRecycler(adapter);
+        adapter.attachStage(stage);
+        activeQueueAdapter = adapter;
+        if (revealQueue && playback.index >= 0) {
+            revealQueue = false;
+            scrollRecyclerToBodyIndex(playback.index, 48);
+        }
     }
 
     /** Queue rows built so far, by queue position, so a track change can restyle them in place. */
@@ -1829,6 +2040,11 @@ public final class MainActivity extends UiKit {
         if (next < 0 || next > last) return false;
         // Crossing the end changes whether the clear-upcoming action belongs on this page.
         if ((visibleQueueIndex < last) != (next < last)) return false;
+        if (activeQueueAdapter != null) {
+            visibleQueueIndex = next;
+            activeQueueAdapter.setPlayingIndex(next);
+            return true;
+        }
         LinearLayout old = queueRows.get(visibleQueueIndex);
         if (old != null && visibleQueueIndex < playback.queue.size()) {
             styleQueueRow(old, playback.queue.get(visibleQueueIndex), false);
