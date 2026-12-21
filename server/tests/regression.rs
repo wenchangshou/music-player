@@ -920,8 +920,11 @@ fn zones_control_stays_on_central_server_even_when_device_param_is_set() {
     assert!(ids2.contains(&m7_id.as_str()), "M7 missing in wrapped reply: {wrapped}");
 }
 
+static BACKUP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn full_backup_export_is_private_and_converts_only_the_copy() {
+    let _backup_guard = BACKUP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("full-backup");
     let st = make_state(&tmp);
     let url = "/admin/api/full-backup";
@@ -1240,6 +1243,7 @@ fn p1a_thumb_cache_dsd_precedence_staging_gc_and_cue_cjk() {
 
 #[test]
 fn html_gzip_etag_backup_ticket_and_build_metadata() {
+    let _backup_guard = BACKUP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("batch5");
     let st = make_state(&tmp);
 
