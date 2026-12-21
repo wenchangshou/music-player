@@ -1,0 +1,10 @@
+version: "3.8"
+services:
+  listening-room:
+    image: listening-room:qnap-amd64
+    restart: unless-stopped
+    ports:
+      - "8880:8880"
+    volumes:
+      - /share/Container/listening-room/data:/data
+      - /share/Music:/music:ro

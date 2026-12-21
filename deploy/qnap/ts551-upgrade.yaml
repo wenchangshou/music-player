@@ -1,0 +1,13 @@
+version: "3.8"
+services:
+  listening-room:
+    image: listening-room:0.7.94-amd64
+    restart: unless-stopped
+    ports:
+      - "8880:8880"
+    environment:
+      LR_ALLOW_RESTORE: "1"
+      LR_WATCH_SOURCES: "1"
+    volumes:
+      - "/share/Container/listening-room/data:/data:rw"
+      - "/share/CACHEDEV3_DATA/music:/music/music:rw"

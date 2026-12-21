@@ -8,8 +8,10 @@
 /android-session.json
 
 /backend/__pycache__/
+**/__pycache__/
 /backend/.pytest_cache/
 /.pytest_cache/
+*.hprof
 /admin-web/node_modules/
 /backend/admin_ui/dist/
 /release-staging/

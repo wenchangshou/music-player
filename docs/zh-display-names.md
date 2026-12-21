@@ -148,6 +148,16 @@ AI 的回复写入前还要经过以下校验（`reject_reason`），任何一�
    - 每个领取到的名称都要交回，否则它会一直留在清单里。
 5. 重复第 2 到 4 步，直到 `remaining` 为 0。
 6. `apply`（`confirm=true`）：启动 `external` 模式的写回任务。它只按词典写回，没有译名的名称记为失败；以后补交译名，再执行一次 `apply` 即可。
-7. `status`、`issues`、`rollback`（`job_id`、`confirm=true`）：与管理接口相同。
+7. `status`、`issues`、`cancel`、`rollback`（`job_id`、`confirm=true`）：与管理接口相同。
 
 所有操作在日志里记为 `MCP`。
+
+## 按艺人范围隔离的曲名中文化（`artist_id`）
+
+当只需要为特定艺人（如合并了 `Leehom Wang` 别名的「王力宏」）添加中文显示曲名时，可为 `library_zh_names` 传入可选参数 `artist_id`（支持规范艺人 ID、合并后艺人名、合并前别名或曲库艺人组 ID）：
+
+- **严格艺人范围**：按 `artist_merges` + `artist` 字段拆分后的规范艺人 ID 筛选，不按曲名、专辑名、专辑艺人或全文子串匹配归属（例如仅在曲名中出现 `feat. 王力宏` 但艺人字段为其他艺人的曲目不纳入）。
+- **只处理曲名（`title`）**：不翻译艺人名、专辑艺人名或专辑名。
+- **按艺人隔离词典**：译名写入独立的 `zh_name_artist_dict(artist_id, kind, original)`，不污染全库 `zh_name_dict`，其他艺人的同名曲目显示名绝不受影响。
+- **仅覆盖展示名**：写回时在 `zh_name_changes` 记录 `overlay_only = 1`，不修改 `source_tracks.meta_json` 里的源曲目名，也不改文件、文件名或内嵌标签；中文模式下显示中文名，原始模式显示原名，双语搜索均可命中，重扫或镜像同步后覆盖继续保留。
+- **范围锁定与校验**：`claim` 返回并锁定 `job_id` 与规范艺人范围；`submit` 拒绝非 `title` 或范围外的曲名；`apply`、`status`、`issues`、`cancel`、`rollback` 均返回并校验规范艺人名称与 ID。不传 `artist_id` 时原有全库流程保持不变。

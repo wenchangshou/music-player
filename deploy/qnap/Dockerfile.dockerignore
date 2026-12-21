@@ -1,0 +1,13 @@
+**
+!admin-web/package.json
+!admin-web/pnpm-lock.yaml
+!admin-web/index.html
+!admin-web/tsconfig.json
+!admin-web/vite.config.ts
+!admin-web/src/**
+!server/Cargo.*
+!server/src/**
+!server/data/**
+!android/app/src/main/assets/remote/**
+!android/app/src/main/assets/classical/**
+!android/app/src/main/res/drawable-nodpi/listening_room.webp
