@@ -5,7 +5,7 @@
   "scripts": {
     "build": "node build.js",
     "watch": "node build.js --watch",
-    "test": "node -c app.js"
+    "test": "node -c app.js && node --test"
   },
   "keywords": ["tidal", "audiophile", "music-player"],
   "author": "",

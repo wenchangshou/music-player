@@ -6,7 +6,7 @@
     if (key && !headers["Authorization"]) {
       headers["Authorization"] = `Bearer ${key}`;
     }
-    if (webPlayerMode && webClientId && !headers["X-Client-ID"]) {
+    if ((webPlayerMode || unifiedPage) && webClientId && !headers["X-Client-ID"]) {
       headers["X-Client-ID"] = webClientId;
     }
     try {
@@ -83,7 +83,7 @@
     "tidal-favorites", "netease-recommended", "tidal-audio-spec", "tidal-radio"
   ]);
   const MUTATING_LIBRARY_ACTIONS = new Set([
-    "create", "delete", "playlist-add", "playlist-remove",
+    "create", "delete", "delete-tracks", "delete-album", "playlist-add", "playlist-remove",
     "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-bookmarks", "local-bookmarks"
   ]);
 
@@ -114,7 +114,7 @@
 
   function remoteCacheNs() {
     if (central) return device ? "cloud:" + device : "";
-    if (webPlayerMode) return "web:" + (location.host || "local") + ":" + webClientId;
+    if (webPlayerMode) return "web:" + (location.host || "local");
     return "lan:" + (location.host || "local");
   }
 
@@ -305,8 +305,17 @@
       const action = fields.action || "";
       if (LOCAL_READ_LIBRARY_ACTIONS.has(action)) {
         if (!filesRev) return null;
-        const libPrefix = action === "classical" ? "classical-v23|" : (fields.category === 1 ? "album-v7|" : "");
-        return { ns, group: "files", rev: filesRev, ttl: 0, key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}` };
+        const libPrefix = action === "classical" ? "classical-v24|" : (fields.category === 1 ? "album-v8|" : "");
+        return {
+          ns, group: "files", rev: filesRev, ttl: 0,
+          key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}`,
+          shouldStore(res) {
+            if (action === "local" && fields.group && (!Array.isArray(res?.tracks) || res.tracks.length === 0)) {
+              return false;
+            }
+            return true;
+          }
+        };
       }
       if (action === "listening-guide" && !fields.generate && !fields.job) {
         if (!filesRev) return null;
@@ -348,7 +357,7 @@
       const action = fields.action || "";
       if (MUTATING_LIBRARY_ACTIONS.has(action) || (action === "listening-guide" && fields.generate)) {
         invalidateRemoteCacheGroup("files");
-        if (action === "classical-prefer" || action === "classical-bookmarks" || action === "local-bookmarks") {
+        if (action === "classical-prefer" || action === "classical-bookmarks" || action === "local-bookmarks" || action === "delete-tracks" || action === "delete-album") {
           remoteCacheMem.clear();
         }
       }
@@ -396,11 +405,20 @@
   const CLOUD_READ_LIBRARY_ACTIONS = new Set([
     "local", "classical", "lyrics", "album-notes",
     "classical-insights", "classical-bookmarks", "classical-prefer",
-    "classical-compare-ai", "classical-radio", "local-bookmarks"
+    "classical-compare-ai", "classical-radio", "local-bookmarks",
+    "home-discover", "smart-playlists", "smart-playlist-tracks",
+    "quick-search", "history-insights", "local-tags",
+    "album-credits", "credit-works", "album-versions"
   ]);
   const SERVER_ONLY_LIBRARY_ACTIONS = new Set([
     "classical-insights", "classical-bookmarks", "classical-prefer",
-    "classical-compare-ai", "classical-radio", "local-bookmarks"
+    "classical-compare-ai", "classical-radio", "local-bookmarks",
+    "home-discover", "smart-playlists", "smart-playlist-tracks",
+    "quick-search", "history-insights", "local-tags",
+    "album-credits", "credit-works", "album-versions"
+  ]);
+  const SERVER_ONLY_CONTROL_OPS = new Set([
+    "dlna", "share-link", "handoff", "zones"
   ]);
   const LIBRARY_SCOPE_KEY = "listening_room_library_scope";
   let libraryScope = (() => {
@@ -449,11 +467,16 @@
   }
 
   async function call(op, fields = {}) {
+    if (unifiedPage && SERVER_ONLY_CONTROL_OPS.has(op)) {
+      return callCloud(op, fields);
+    }
     if (op === "library" && (
       (cloudScopeActive() && CLOUD_READ_LIBRARY_ACTIONS.has(fields.action)) ||
       (unifiedPage && SERVER_ONLY_LIBRARY_ACTIONS.has(fields.action))
     )) {
-      return callCloud(op, fields);
+      const result = await callCloud(op, fields);
+      invalidateCacheAfterMutation(op, fields);
+      return result;
     }
     let spec = classifyRemoteCache(op, fields);
     if (!spec && !lastState && typeof waitInitialState === "function"

@@ -6,8 +6,47 @@
   let fileCurrentTracks = [];
   let fileDirRevision = 0;
 
+  function syncFolderPlayingHighlight() {
+    const list = $("filesItemList");
+    if (!list) return;
+    const playingId = Number(lastState?.nowPlaying?.id ?? lastState?.queue?.[lastState?.index]?.id ?? 0);
+    list.querySelectorAll("li[data-track-id]").forEach(li => {
+      li.classList.toggle("active", playingId !== 0 && Number(li.dataset.trackId) === playingId);
+    });
+  }
+
+  function applyFolderLocalFilter() {
+    const q = ($("fileFilterInput")?.value || "").trim().toLowerCase();
+    let visDirs = 0;
+    let visTracks = 0;
+    $("subfoldersGrid")?.querySelectorAll(".folder-card").forEach(card => {
+      const text = (card.title || card.textContent || "").toLowerCase();
+      const match = !q || text.includes(q);
+      card.hidden = !match;
+      if (match) visDirs++;
+    });
+    $("filesItemList")?.querySelectorAll("li.track-row").forEach(li => {
+      const text = (li.textContent || "").toLowerCase();
+      const match = !q || text.includes(q);
+      li.hidden = !match;
+      if (match) visTracks++;
+    });
+    if ($("subfoldersCount")) $("subfoldersCount").textContent = String(visDirs);
+    if ($("folderTracksCount")) $("folderTracksCount").textContent = String(visTracks);
+    if ($("subfoldersSection")) $("subfoldersSection").hidden = visDirs === 0;
+    if ($("folderTracksSection")) $("folderTracksSection").hidden = visTracks === 0;
+    const attVisible = $("folderAttachmentsSection") && !$("folderAttachmentsSection").hidden;
+    if ($("folderEmptyMessage")) {
+      $("folderEmptyMessage").hidden = visDirs > 0 || visTracks > 0 || (!q && attVisible);
+      $("folderEmptyMessage").textContent = q ? `当前目录中没有匹配「${$("fileFilterInput").value.trim()}」的项目` : "此文件夹为空";
+    }
+  }
+
+  const triedEmptyRoots = new Set();
+
   async function loadFiles() {
     try {
+      triedEmptyRoots.clear();
       if (!fileRoots.length || (fileCurrentRoot && !fileRoots.some(r => r.id === fileCurrentRoot))) {
         const res = await call("files", { rootsOnly: true });
         fileRoots = res.folders || [];
@@ -49,14 +88,22 @@
       btn.appendChild(iconSvg);
 
       const span = document.createElement("span");
-      let displayName = root.name;
+      let displayName = root.rawName || root.name || "";
       if (displayName.includes("external_sd1")) {
         displayName = "外置 SD 卡 (" + displayName.split(":").pop() + ")";
       } else if (displayName.includes("primary")) {
         displayName = "内置存储 (" + displayName.split(":").pop() + ")";
       }
       span.textContent = displayName;
+      btn.title = root.name || displayName;
       btn.appendChild(span);
+
+      if (typeof root.trackCount === "number" && root.trackCount > 0) {
+        const cnt = document.createElement("span");
+        cnt.className = "root-count";
+        cnt.textContent = String(root.trackCount);
+        btn.appendChild(cnt);
+      }
 
       btn.addEventListener("click", () => {
         if (fileCurrentRoot === root.id && fileCurrentPath === "") return;
@@ -120,7 +167,10 @@
     $("folderAttachmentsList").replaceChildren();
     $("folderAttachmentsSection").hidden = true;
     $("btnPlayFolder").hidden = true;
+    if ($("btnShuffleFolder")) $("btnShuffleFolder").hidden = true;
     $("btnAddFolderToQueue").hidden = true;
+    if ($("folderAlbumBanner")) $("folderAlbumBanner").hidden = true;
+    if ($("fileFilterInput")) $("fileFilterInput").value = "";
 
     try {
       const res = await call("file-directory", { root: fileCurrentRoot, path: fileCurrentPath });
@@ -128,23 +178,49 @@
       fileCurrentDirectoryData = res;
       renderBreadcrumbs();
       $("subfoldersGrid").replaceChildren();
+      $("subfoldersGrid").scrollTop = 0;
       $("filesItemList").replaceChildren();
       $("folderAttachmentsList").replaceChildren();
 
       const dirs = (res.directories || []).sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
       const allFiles = res.files || [];
-      const musicFiles = [];
       const attachmentFiles = [];
+      const unindexedAudioFiles = [];
+      const fallbackMusicFiles = [];
 
       allFiles.forEach(f => {
-        if (f.attachment) attachmentFiles.push(f);
-        else musicFiles.push(f);
+        if (f.attachment) {
+          attachmentFiles.push(f);
+        } else if (f.indexed === false) {
+          unindexedAudioFiles.push(f);
+        } else {
+          fallbackMusicFiles.push(f);
+        }
       });
-      musicFiles.sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
-      attachmentFiles.sort((a, b) => a.name.localeCompare(b.name, "zh-CN", { numeric: true }));
-      // 若默认根目录为空且存在其他非空根目录，自动切换至有内容的根目录
-      if (fileCurrentPath === "" && dirs.length === 0 && allFiles.length === 0 && fileRoots.length > 1) {
-        const other = fileRoots.find(r => r.id !== fileCurrentRoot);
+
+      const hasServerTracks = Array.isArray(res.tracks);
+      const playableTracks = hasServerTracks
+        ? res.tracks.slice()
+        : fallbackMusicFiles.slice().sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN", { numeric: true }));
+      if (hasServerTracks) {
+        playableTracks.sort((a, b) => {
+          const fnCmp = (a.fileName || a.name || "").localeCompare(b.fileName || b.name || "", "zh-CN", { numeric: true });
+          if (fnCmp !== 0 && a.fileName !== b.fileName) return fnCmp;
+          const dCmp = (a.discNumber || 1) - (b.discNumber || 1);
+          if (dCmp !== 0) return dCmp;
+          const tCmp = (a.trackNumber || 0) - (b.trackNumber || 0);
+          if (tCmp !== 0) return tCmp;
+          return (a.title || a.name || "").localeCompare(b.title || b.name || "", "zh-CN", { numeric: true });
+        });
+      }
+      unindexedAudioFiles.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN", { numeric: true }));
+      attachmentFiles.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-CN", { numeric: true }));
+
+      // 若默认根目录为空且存在其他非空根目录，自动切换至有内容的根目录（每个根目录最多尝试一次，避免多空根死循环）
+      if (fileCurrentPath === "" && dirs.length === 0 && playableTracks.length === 0 && unindexedAudioFiles.length === 0 && allFiles.length === 0 && fileRoots.length > 1) {
+        triedEmptyRoots.add(fileCurrentRoot);
+        const candidates = fileRoots.filter(r => !triedEmptyRoots.has(r.id));
+        const other = candidates.find(r => r.trackCount == null || r.trackCount > 0) || candidates[0];
         if (other) {
           fileCurrentRoot = other.id;
           renderStorageRoots();
@@ -152,7 +228,7 @@
         }
       }
 
-      fileCurrentTracks = musicFiles;
+      fileCurrentTracks = playableTracks;
 
       // 渲染子文件夹
       $("subfoldersCount").textContent = String(dirs.length);
@@ -189,48 +265,102 @@
         $("subfoldersGrid").appendChild(fragDirs);
       }
 
-      // 渲染音乐文件
-      $("folderTracksCount").textContent = String(musicFiles.length);
-      $("folderTracksSection").hidden = musicFiles.length === 0;
-      if (musicFiles.length > 0) {
+      // 渲染音乐曲目（支持整轨 CUE 分轨展开、封面、音频规格、点击从当前曲起播整目录）
+      const totalMusicCount = playableTracks.length + unindexedAudioFiles.length;
+      $("folderTracksCount").textContent = String(totalMusicCount);
+      $("folderTracksSection").hidden = totalMusicCount === 0;
+      if (playableTracks.length > 0) {
         $("btnPlayFolder").hidden = false;
+        if ($("btnShuffleFolder")) $("btnShuffleFolder").hidden = false;
         $("btnAddFolderToQueue").hidden = false;
+      }
+      if (totalMusicCount > 0) {
         const fragFiles = document.createDocumentFragment();
-        musicFiles.forEach((file, index) => {
+        const playFromFolderIndex = idx => {
+          if (playableTracks.length > 1 && typeof playTracks === "function") {
+            playTracks(playableTracks, false, idx);
+            toast(`开始播放目录：${playableTracks[idx].title || playableTracks[idx].name}`, "i-play");
+          } else {
+            const tr = playableTracks[idx];
+            call("library", { action: "song", id: tr.id, mode: "play" }).then(r => {
+              if (r && r.queue) renderPlayback(r);
+            }).catch(err => toast(`播放失败：${err.message}`, "i-trash"));
+            toast(`正在播放：${tr.title || tr.name}`, "i-play");
+          }
+        };
+
+        playableTracks.forEach((file, index) => {
           const li = document.createElement("li");
           li.className = "track-row";
+          li.dataset.trackId = String(file.id);
 
           const numSpan = document.createElement("span");
           numSpan.className = "track-num";
-          numSpan.textContent = String(index + 1);
+          numSpan.textContent = String(file.trackNumber > 0 ? file.trackNumber : index + 1);
           li.appendChild(numSpan);
 
           const thumbDiv = document.createElement("div");
-          thumbDiv.className = "track-thumb art-loaded";
-          thumbDiv.style.background = "rgba(var(--accent-rgb, 10, 207, 131), 0.15)";
-          thumbDiv.style.color = "var(--accent)";
-          thumbDiv.style.display = "grid";
-          thumbDiv.style.placeItems = "center";
-          const mIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-          mIcon.setAttribute("class", "icon");
-          const mUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
-          mUse.setAttribute("href", "#i-music");
-          mIcon.appendChild(mUse);
-          thumbDiv.appendChild(mIcon);
+          thumbDiv.className = "track-thumb";
+          const img = document.createElement("img");
+          img.alt = "";
+          thumbDiv.appendChild(img);
+          const coverUrl = typeof getArtworkUrl === "function" ? getArtworkUrl(file, 160) : "";
+          if (coverUrl && typeof applyArtwork === "function") {
+            applyArtwork(thumbDiv, img, coverUrl, file.title || file.name);
+          } else {
+            thumbDiv.classList.add("art-loaded");
+            thumbDiv.style.background = "rgba(var(--accent-rgb, 10, 207, 131), 0.15)";
+            thumbDiv.style.color = "var(--accent)";
+            thumbDiv.style.display = "grid";
+            thumbDiv.style.placeItems = "center";
+            thumbDiv.innerHTML = `<svg class="icon"><use href="#i-music"/></svg>`;
+          }
           li.appendChild(thumbDiv);
 
           const infoDiv = document.createElement("div");
           infoDiv.className = "track-info";
-          const titleDiv = document.createElement("div");
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "track-title-wrap";
+          const titleDiv = document.createElement("span");
           titleDiv.className = "track-title";
-          titleDiv.textContent = file.name;
-          infoDiv.appendChild(titleDiv);
+          titleDiv.textContent = file.title || file.name;
+          titleWrap.appendChild(titleDiv);
+
+          if (file.isCue) {
+            const cueBadge = document.createElement("span");
+            cueBadge.className = "badge-tag";
+            cueBadge.textContent = file.cueTrack > 0 ? `CUE ${String(file.cueTrack).padStart(2, "0")}` : "CUE";
+            titleWrap.appendChild(cueBadge);
+          }
+          if (file.audioBadge) {
+            const badge = document.createElement("span");
+            badge.className = "badge-tag";
+            badge.textContent = file.audioBadge;
+            if (file.audioSummary) badge.title = file.audioSummary;
+            titleWrap.appendChild(badge);
+          }
+          infoDiv.appendChild(titleWrap);
 
           const subDiv = document.createElement("div");
           subDiv.className = "track-subtitle";
-          subDiv.textContent = (file.name.split(".").pop() || "").toUpperCase() + " 音频文件";
+          const subParts = [];
+          if (file.artist) subParts.push(file.artist);
+          if (file.album) subParts.push(file.album);
+          if (!subParts.length) {
+            subParts.push(((file.fileName || file.name || "").split(".").pop() || "").toUpperCase() + " 音频文件");
+          } else if (file.fileName && file.fileName !== file.title && !file.isCue) {
+            subParts.push(file.fileName);
+          }
+          subDiv.textContent = subParts.join(" · ");
           infoDiv.appendChild(subDiv);
           li.appendChild(infoDiv);
+
+          const durDiv = document.createElement("div");
+          durDiv.className = "track-duration";
+          if (file.duration && file.duration > 0 && typeof formatTime === "function") {
+            durDiv.textContent = formatTime(file.duration);
+          }
+          li.appendChild(durDiv);
 
           const actionsDiv = document.createElement("div");
           actionsDiv.className = "track-actions";
@@ -238,19 +368,11 @@
           const btnPlay = document.createElement("button");
           btnPlay.type = "button";
           btnPlay.className = "icon-btn";
-          btnPlay.title = "立即播放";
-          const pSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-          pSvg.setAttribute("class", "icon");
-          const pUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
-          pUse.setAttribute("href", "#i-play");
-          pSvg.appendChild(pUse);
-          btnPlay.appendChild(pSvg);
+          btnPlay.title = "从此处播放当前目录";
+          btnPlay.innerHTML = `<svg class="icon"><use href="#i-play"/></svg>`;
           btnPlay.addEventListener("click", e => {
             e.stopPropagation();
-            call("library", { action: "song", id: file.id, mode: "play" }).then(r => {
-              if (r && r.queue) renderPlayback(r);
-            });
-            toast(`正在播放：${file.name}`, "i-play");
+            playFromFolderIndex(index);
           });
           actionsDiv.appendChild(btnPlay);
 
@@ -258,40 +380,149 @@
           btnAdd.type = "button";
           btnAdd.className = "icon-btn hover-only";
           btnAdd.title = "加入下一首播放";
-          const aSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-          aSvg.setAttribute("class", "icon");
-          const aUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
-          aUse.setAttribute("href", "#i-plus");
-          aSvg.appendChild(aUse);
-          btnAdd.appendChild(aSvg);
+          btnAdd.innerHTML = `<svg class="icon"><use href="#i-next"/></svg>`;
           btnAdd.addEventListener("click", e => {
             e.stopPropagation();
             call("library", { action: "song", id: file.id, mode: "next" }).then(r => {
               if (r && r.queue) renderPlayback(r);
             });
-            toast(`已加入下一首播放：${file.name}`);
+            toast(`已加入下一首播放：${file.title || file.name}`);
           });
           actionsDiv.appendChild(btnAdd);
 
-          addFilePreview(actionsDiv, "封面", file.name, { preview: "cover", id: file.id });
-          addFilePreview(actionsDiv, "歌词", file.name, { preview: "lyrics", id: file.id });
-          if (file.notes) addFilePreview(actionsDiv, "唱片手札", file.name, { preview: "notes", id: file.id });
-          if (file.guide) addFilePreview(actionsDiv, "聆听导览", file.name, { preview: "guide", id: file.id });
+          const btnComm = document.createElement("button");
+          btnComm.type = "button";
+          btnComm.className = "icon-btn hover-only";
+          btnComm.title = "网易云评论";
+          btnComm.innerHTML = `<svg class="icon"><use href="#i-comment"/></svg>`;
+          btnComm.addEventListener("click", e => {
+            e.stopPropagation();
+            if (typeof openTrackNeteaseComments === "function") openTrackNeteaseComments(file);
+          });
+          actionsDiv.appendChild(btnComm);
+
+          addFilePreview(actionsDiv, "封面", file.title || file.name, { preview: "cover", id: file.id });
+          addFilePreview(actionsDiv, "歌词", file.title || file.name, { preview: "lyrics", id: file.id });
+          if (file.notes) addFilePreview(actionsDiv, "唱片手札", file.title || file.name, { preview: "notes", id: file.id });
+          if (file.guide) addFilePreview(actionsDiv, "聆听导览", file.title || file.name, { preview: "guide", id: file.id });
+
+          if (Number(file.id) < 0) {
+            const btnDel = document.createElement("button");
+            btnDel.type = "button";
+            btnDel.className = "icon-btn hover-only btn-delete-file-track lr-delete-only";
+            btnDel.title = "删除歌曲";
+            btnDel.innerHTML = `<svg class="icon"><use href="#i-trash"/></svg>`;
+            btnDel.addEventListener("click", e => {
+              e.stopPropagation();
+              if (typeof openDeleteTrackModal === "function") {
+                openDeleteTrackModal(file, () => loadCurrentDirectory());
+              }
+            });
+            actionsDiv.appendChild(btnDel);
+          }
           li.appendChild(actionsDiv);
 
           li.addEventListener("click", () => {
-            call("library", { action: "song", id: file.id, mode: "play" }).then(r => {
-              if (r && r.queue) renderPlayback(r);
-            });
-            toast(`正在播放：${file.name}`, "i-play");
+            playFromFolderIndex(index);
           });
 
           fragFiles.appendChild(li);
         });
+
+        unindexedAudioFiles.forEach((file, idx) => {
+          const li = document.createElement("li");
+          li.className = "track-row folder-unindexed-row";
+
+          const numSpan = document.createElement("span");
+          numSpan.className = "track-num";
+          numSpan.textContent = String(playableTracks.length + idx + 1);
+          li.appendChild(numSpan);
+
+          const thumbDiv = document.createElement("div");
+          thumbDiv.className = "track-thumb art-loaded";
+          thumbDiv.style.background = "rgba(255,255,255,0.06)";
+          thumbDiv.style.color = "var(--muted)";
+          thumbDiv.style.display = "grid";
+          thumbDiv.style.placeItems = "center";
+          thumbDiv.innerHTML = `<svg class="icon"><use href="#i-music"/></svg>`;
+          li.appendChild(thumbDiv);
+
+          const infoDiv = document.createElement("div");
+          infoDiv.className = "track-info";
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "track-title-wrap";
+          const titleDiv = document.createElement("span");
+          titleDiv.className = "track-title";
+          titleDiv.textContent = file.name;
+          titleWrap.appendChild(titleDiv);
+          const unBadge = document.createElement("span");
+          unBadge.className = "badge-tag";
+          unBadge.textContent = "未入库";
+          titleWrap.appendChild(unBadge);
+          infoDiv.appendChild(titleWrap);
+
+          const subDiv = document.createElement("div");
+          subDiv.className = "track-subtitle";
+          subDiv.textContent = `${(file.name.split(".").pop() || "").toUpperCase()} · 请在后台扫描存储源后播放`;
+          infoDiv.appendChild(subDiv);
+          li.appendChild(infoDiv);
+
+          li.addEventListener("click", () => {
+            toast("该音频文件尚未扫描入库，请在管理后台扫描存储源后即可播放");
+          });
+          fragFiles.appendChild(li);
+        });
+
         $("filesItemList").appendChild(fragFiles);
+        syncFolderPlayingHighlight();
       }
 
-      // 渲染附件（LRC、JPG 等）
+      // 渲染当前目录专辑横幅（当目录内有可播放曲目时展示封面、艺人、总时长与音频规格）
+      const bannerEl = $("folderAlbumBanner");
+      if (bannerEl) {
+        if (playableTracks.length > 0) {
+          const first = playableTracks[0];
+          const folderName = fileCurrentPath ? fileCurrentPath.split("/").filter(Boolean).pop() : "";
+          const bannerTitle = first.album || folderName || "当前目录";
+          const artists = [...new Set(playableTracks.map(t => t.artist).filter(Boolean))];
+          const artistLabel = artists.length === 1 ? artists[0] : (artists.length > 1 ? `${artists[0]} 等 ${artists.length} 位艺人` : "");
+          let totalSec = 0;
+          playableTracks.forEach(t => { if (t.duration > 0) totalSec += Number(t.duration); });
+          const durLabel = totalSec > 0 && typeof formatTotalDuration === "function" ? formatTotalDuration(totalSec) : "";
+          const badgeLabel = first.audioBadge || "";
+
+          $("folderAlbumTitle").textContent = bannerTitle;
+          const metaEl = $("folderAlbumMeta");
+          metaEl.replaceChildren();
+          const mParts = [];
+          if (artistLabel) mParts.push(artistLabel);
+          mParts.push(`${playableTracks.length} 首曲目`);
+          if (durLabel) mParts.push(durLabel);
+          metaEl.appendChild(document.createTextNode(mParts.join(" · ")));
+          if (badgeLabel) {
+            const b = document.createElement("span");
+            b.className = "badge-tag";
+            b.textContent = badgeLabel;
+            metaEl.appendChild(b);
+          }
+          const coverWrap = $("folderAlbumCover");
+          const coverImg = $("folderAlbumCoverImg");
+          const coverUrl = typeof getArtworkUrl === "function" ? getArtworkUrl(first, 320) : "";
+          if (coverUrl && typeof applyArtwork === "function") {
+            applyArtwork(coverWrap, coverImg, coverUrl, bannerTitle);
+            coverWrap.onclick = () => {
+              if (typeof zoomCover === "function") {
+                zoomCover(typeof largeCover === "function" ? largeCover(coverUrl) : coverUrl, bannerTitle);
+              }
+            };
+          }
+          bannerEl.hidden = false;
+        } else {
+          bannerEl.hidden = true;
+        }
+      }
+
+      // 渲染附件（LRC、JPG、CUE 等）
       if (attachmentFiles.length > 0) {
         $("folderAttachmentsCount").textContent = String(attachmentFiles.length);
         $("folderAttachmentsSection").hidden = false;
@@ -304,6 +535,7 @@
           const ext = (att.name.split(".").pop() || "").toLowerCase();
           const isLrc = ext === "lrc";
           const isImg = ["jpg", "jpeg", "png", "webp"].includes(ext);
+          const isCue = ext === "cue";
 
           const thumbDiv = document.createElement("div");
           thumbDiv.className = "track-thumb art-loaded";
@@ -327,26 +559,30 @@
           infoDiv.appendChild(titleDiv);
           const subDiv = document.createElement("div");
           subDiv.className = "track-subtitle";
-          subDiv.textContent = isLrc ? "歌词文件 (LRC)" : isImg ? "专辑封面图片" : "附件文件";
+          subDiv.textContent = isLrc ? "歌词文件 (LRC)" : isImg ? "专辑封面图片" : isCue ? "CUE 分轨索引表" : "附件文件";
           infoDiv.appendChild(subDiv);
           li.appendChild(infoDiv);
 
           const actions = document.createElement("div");
           actions.className = "track-actions";
-          addFilePreview(actions, isImg ? "查看封面" : "查看歌词", att.name, { preview: "attachment", name: att.name });
+          addFilePreview(actions, isImg ? "查看封面" : isCue ? "查看 CUE" : isLrc ? "查看歌词" : "查看", att.name, { preview: "attachment", name: att.name });
           li.appendChild(actions);
           fragAtt.appendChild(li);
         });
         $("folderAttachmentsList").appendChild(fragAtt);
       }
 
-      if (dirs.length === 0 && musicFiles.length === 0 && attachmentFiles.length === 0) {
+      if (dirs.length === 0 && totalMusicCount === 0 && attachmentFiles.length === 0) {
         $("folderEmptyMessage").hidden = false;
       }
 
+      let totalFolderDur = 0;
+      playableTracks.forEach(t => { if (t.duration > 0) totalFolderDur += Number(t.duration); });
       const sumParts = [];
       if (dirs.length) sumParts.push(`${dirs.length} 个文件夹`);
-      if (musicFiles.length) sumParts.push(`${musicFiles.length} 首音乐`);
+      if (playableTracks.length) sumParts.push(`${playableTracks.length} 首曲目`);
+      if (totalFolderDur > 0 && typeof formatTotalDuration === "function") sumParts.push(formatTotalDuration(totalFolderDur));
+      if (unindexedAudioFiles.length) sumParts.push(`${unindexedAudioFiles.length} 个未入库音频`);
       if (attachmentFiles.length) sumParts.push(`${attachmentFiles.length} 个附件`);
       $("fileSummaryText").textContent = sumParts.length ? sumParts.join(" · ") : "此文件夹为空";
       restoreScrollForView("files");
@@ -364,9 +600,9 @@
     const rootObj = fileRoots.find(r => r.id === fileCurrentRoot);
     let rootName = "根目录";
     if (rootObj) {
-      if (rootObj.name.includes("external")) rootName = "外置SD卡";
-      else if (rootObj.name.includes("primary")) rootName = "内置存储";
-      else rootName = rootObj.name.split(":").pop();
+      if ((rootObj.name || "").includes("external")) rootName = "外置SD卡";
+      else if ((rootObj.name || "").includes("primary")) rootName = "内置存储";
+      else rootName = rootObj.rawName || (rootObj.name || "").split(":").pop();
     }
 
     const pathSegments = fileCurrentPath ? fileCurrentPath.split("/").filter(Boolean) : [];
@@ -420,14 +656,36 @@
   $("btnPlayFolder").addEventListener("click", async () => {
     if (!fileCurrentTracks.length) return;
     try {
-      const trackIds = fileCurrentTracks.map(t => ({ id: t.id }));
-      const r = await call("library", { action: "play-list", tracks: trackIds });
-      if (r && r.queue) renderPlayback(r);
-      toast(`开始播放文件夹：${trackIds.length} 首音乐`, "i-play");
+      if (typeof playTracks === "function") {
+        await playTracks(fileCurrentTracks, false, 0);
+      } else {
+        const trackIds = fileCurrentTracks.map(t => ({ id: t.id }));
+        const r = await call("library", { action: "play-list", tracks: trackIds });
+        if (r && r.queue) renderPlayback(r);
+      }
+      toast(`开始播放文件夹：${fileCurrentTracks.length} 首音乐`, "i-play");
     } catch (err) {
       toast(`播放失败：${err.message}`, "i-trash");
     }
   });
+
+  if ($("btnShuffleFolder")) {
+    $("btnShuffleFolder").addEventListener("click", async () => {
+      if (!fileCurrentTracks.length) return;
+      try {
+        if (typeof playTracks === "function") {
+          await playTracks(fileCurrentTracks, true, 0);
+        } else {
+          const trackIds = fileCurrentTracks.map(t => ({ id: t.id }));
+          const r = await call("library", { action: "play-list", tracks: trackIds, shuffle: true });
+          if (r && r.queue) renderPlayback(r);
+        }
+        toast(`随机播放文件夹：${fileCurrentTracks.length} 首音乐`, "i-shuffle");
+      } catch (err) {
+        toast(`播放失败：${err.message}`, "i-trash");
+      }
+    });
+  }
 
   $("btnAddFolderToQueue").addEventListener("click", async () => {
     if (!fileCurrentTracks.length) return;
@@ -992,11 +1250,17 @@
     viewFilesEl.addEventListener("drop", e => {
       e.preventDefault();
       e.stopPropagation();
+      if (typeof webPlayerMode !== "undefined" && webPlayerMode) return;
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
         parseAndAppendFiles(e.dataTransfer.files);
       }
     });
   }
 
-  $("btnRefreshFiles").addEventListener("click", loadCurrentDirectory);
+  $("fileFilterInput")?.addEventListener("input", applyFolderLocalFilter);
+  $("btnRefreshFiles").addEventListener("click", () => {
+    if (typeof invalidateRemoteCacheGroup === "function") invalidateRemoteCacheGroup("files");
+    fileRoots = [];
+    loadFiles();
+  });
 

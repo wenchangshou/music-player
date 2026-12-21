@@ -7,6 +7,10 @@ const remoteDir = __dirname;
 const srcDir = path.join(remoteDir, 'src');
 const outAppJs = path.join(remoteDir, 'app.js');
 
+const guidePath = path.join(remoteDir, '../classical/guide.json');
+
+const releasesPath = path.join(remoteDir, '../classical/releases.json');
+
 function build() {
   const startTime = Date.now();
   if (!fs.existsSync(srcDir)) {
@@ -36,6 +40,16 @@ function build() {
     const lineCount = content.split('\n').length;
     totalLines += lineCount;
     chunks.push(content);
+    // Ship one offline catalogue to both the Web client and Android's AssetManager.
+    if (file === '01-state.js') {
+      const { composers, cycles } = JSON.parse(fs.readFileSync(guidePath, 'utf8'));
+      chunks.push(`  const composerGuide = ${JSON.stringify(composers)};`);
+      chunks.push(`  const guideCycles = ${JSON.stringify(cycles)};`);
+      const artists = JSON.parse(fs.readFileSync(path.join(remoteDir, '../classical/artists.json'), 'utf8'));
+      const releases = JSON.parse(fs.readFileSync(releasesPath, 'utf8'));
+      chunks.push(`  const classicalReleases = ${JSON.stringify(releases)};`);
+      chunks.push(`  const classicalArtists = ${JSON.stringify(artists)};`);
+    }
   });
 
   const bundled = chunks.join('\n');
@@ -58,6 +72,8 @@ build();
 
 if (process.argv.includes('--watch')) {
   console.log(`Watching ${srcDir} for changes...`);
+  fs.watch(guidePath, build);
+  fs.watch(releasesPath, build);
   fs.watch(srcDir, { recursive: true }, (eventType, filename) => {
     if (filename && filename.endsWith('.js')) {
       console.log(`Change detected in ${filename}, rebuilding...`);

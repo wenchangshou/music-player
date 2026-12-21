@@ -58,9 +58,6 @@
 
   function dlStatus(job) {
     const label = DL_LABELS[job.state] || job.state;
-    if (job.state === "transferring" && job.total > 0) {
-      return `${label} · ${Math.floor(job.bytes * 100 / job.total)}% · ${mb(job.bytes)} / ${mb(job.total)} MB`;
-    }
     if (job.state === "failed") {
       const kind = DL_FAILURES[job.failure];
       return `${label}${kind ? `（${kind}）` : ""}：${job.error || "未知错误"}`;
@@ -84,7 +81,7 @@
     clearTimeout(dlTimer);
     dlTimer = null;
     if (!dlAutoRefresh) return;
-    const busy = Boolean(lastState?.downloadsActive) || Boolean(dlData && dlData.jobs.some(job => DL_ACTIVE.has(job.state)));
+    const busy = Boolean(lastState?.downloadsActive) || Boolean(dlData?.expanding?.active) || Boolean(dlData && dlData.jobs.some(job => DL_ACTIVE.has(job.state)));
     if (document.hidden && !busy) return;
     // 进行中任务：在下载管理页 1.2s 高频刷新实时速率与进度条，后台 3.5s 刷新角标；
     // 空闲时若停留在 Web 端下载管理页，每 3.5s 轻量轮询以便实时感知 MCP / 跨端新增任务。
@@ -148,7 +145,7 @@
     }
   }
 
-  // Download speed of each running task, from the bytes between two refreshes.
+  // Rate estimates are valid only within one byte-transfer phase.
   const dlSpeeds = new Map();
   const dlInfo = new Map();
   const dlExpanded = new Set();
@@ -156,19 +153,28 @@
   let dlGrouped = true;
   try { dlGrouped = localStorage.getItem("dl-grouped") !== "0"; } catch (_) {}
 
+  function dlTransferKind(job) {
+    if (job.state !== "transferring" || (job.total > 0 && job.bytes >= job.total)) return null;
+    if (job.stage === "uploading") return "write";
+    return !job.stage || job.stage === "downloading" ? "download" : null;
+  }
+
   function trackSpeeds(jobs) {
     const now = performance.now();
     const seen = new Set();
     for (const job of jobs) {
-      if (job.state !== "transferring") continue;
+      const kind = dlTransferKind(job);
+      if (!kind) continue;
       seen.add(job.id);
       const prev = dlSpeeds.get(job.id);
+      const bytes = Number(job.bytes || 0);
       let rate = null;
-      if (prev && job.bytes >= prev.bytes && now - prev.at > 300) {
-        const instant = (job.bytes - prev.bytes) / ((now - prev.at) / 1000);
+      if (prev && prev.kind === kind && bytes >= prev.bytes) {
+        if (now - prev.at <= 300) continue;
+        const instant = (bytes - prev.bytes) / ((now - prev.at) / 1000);
         rate = prev.rate == null ? instant : prev.rate * 0.5 + instant * 0.5;
-      } else if (prev) rate = prev.rate;
-      dlSpeeds.set(job.id, { bytes: job.bytes, at: now, rate });
+      }
+      dlSpeeds.set(job.id, { kind, bytes, at: now, rate });
     }
     for (const id of [...dlSpeeds.keys()]) if (!seen.has(id)) dlSpeeds.delete(id);
   }
@@ -192,30 +198,56 @@
   function dlStageLabel(job) {
     if (job.state === "preparing") return "准备解析中";
     if (job.state === "transferring") {
-      if (job.stage === "uploading") return "上传入库中";
-      if (job.stage === "tagging") return "写入标签中";
-      if (job.stage === "remuxing") return "封装无损中";
-      return "下载中";
+      switch (job.stage || "downloading") {
+        case "resolving": return "准备解析中";
+        case "uploading": return dlTransferKind(job) ? "写入音频" : "正在保存文件";
+        case "sidecars": return "处理封面和歌词";
+        case "database": return "写入曲库";
+        case "indexing": return "更新索引";
+        case "tagging": return "写入标签中";
+        case "remuxing": return "封装无损中";
+        case "downloading": return dlTransferKind(job) ? "下载中" : "下载收尾中";
+        default: return "处理中";
+      }
     }
     return DL_LABELS[job.state] || job.state;
   }
 
   function dlJobSpeed(job) {
-    if (job.state !== "transferring") return null;
-    if (job.stage && job.stage !== "downloading" && job.stage !== "uploading") return null;
+    const kind = dlTransferKind(job);
+    if (!kind) return null;
     if (Number(job.speedBps) > 0) return Number(job.speedBps);
-    const local = dlSpeeds.get(job.id)?.rate;
-    return local != null && local > 0 ? local : null;
+    const local = dlSpeeds.get(job.id);
+    return local?.kind === kind && local.rate > 0 ? local.rate : null;
+  }
+
+  function dlRateSummary(jobs, queue) {
+    // Old queues had a single mixed speedBps, so derive both rates from their jobs.
+    let download = 0, write = 0;
+    if (queue?.downloadBps == null || queue.writeBps == null) {
+      for (const job of jobs) {
+        const kind = dlTransferKind(job);
+        if (kind === "write") write += dlJobSpeed(job) || 0;
+        if (kind === "download") download += dlJobSpeed(job) || 0;
+      }
+    }
+    download = queue?.downloadBps ?? download;
+    write = queue?.writeBps ?? write;
+    return [download > 0 ? `下载 ${speedText(download)}` : "", write > 0 ? `写入 ${speedText(write)}` : ""]
+      .filter(Boolean).join(" · ");
   }
 
   function dlProgressText(job) {
+    const kind = dlTransferKind(job);
+    if (!kind) return "";
+    const bytes = Number(job.bytes || 0);
     const rate = dlJobSpeed(job);
     const parts = [];
     if (job.total > 0) {
-      parts.push(`${Math.min(100, Math.max(0, Math.round(job.bytes * 100 / job.total)))}%`, `${mb(job.bytes)} / ${mb(job.total)} MB`);
-    } else if (job.bytes > 0) parts.push(`已下载 ${mb(job.bytes)} MB`);
+      parts.push(`${Math.max(0, Math.floor(bytes * 100 / job.total))}%`, `${mb(bytes)} / ${mb(job.total)} MB`);
+    } else if (bytes > 0) parts.push(`${kind === "write" ? "已写入" : "已下载"} ${mb(bytes)} MB`);
     if (rate != null) parts.push(speedText(rate));
-    if (rate > 0 && job.total > job.bytes) parts.push(`剩余 ${durationText((job.total - job.bytes) / rate)}`);
+    if (rate > 0 && job.total - bytes >= rate) parts.push(`剩余 ${durationText((job.total - bytes) / rate)}`);
     return parts.join(" · ");
   }
 
@@ -407,9 +439,9 @@
     const statusCls = "dl-status-line " + (job.state || "");
     if (record.status.className !== statusCls) record.status.className = statusCls;
 
-    if (job.state === "transferring" && job.total > 0) {
+    if (dlTransferKind(job) && job.total > 0) {
       record.streamBar.hidden = false;
-      const pct = Math.min(100, Math.max(0, job.bytes * 100 / job.total));
+      const pct = Math.max(0, (job.bytes || 0) * 100 / job.total);
       record.streamFill.style.width = pct + "%";
     } else {
       record.streamBar.hidden = true;
@@ -452,13 +484,18 @@
     }
 
     if (dlExpanded.has(job.id)) {
-      if (!record.detailsBox) {
+      const infoRef = dlInfo.get(job.id);
+      const sig = infoRef === undefined ? "loading" : infoRef ? `${infoRef.size || 0}:${infoRef.path || ""}:${infoRef.resolution || ""}:${infoRef.error || ""}` : "empty";
+      if (!record.detailsBox || record.detailsSig !== sig) {
+        if (record.detailsBox) record.detailsBox.remove();
         record.detailsBox = dlDetails(job);
+        record.detailsSig = sig;
         record.root.appendChild(record.detailsBox);
       }
     } else if (record.detailsBox) {
       record.detailsBox.remove();
       record.detailsBox = null;
+      record.detailsSig = null;
     }
   }
 
@@ -538,7 +575,7 @@
     const running = album.filter(j => DL_ACTIVE.has(j.state));
     const failed = album.filter(j => j.state === "failed" || j.state === "cancelled");
     const batch = (album[0] && album[0].batch) || "";
-    const rate = running.reduce((sum, j) => sum + (dlJobSpeed(j) || 0), 0);
+    const rates = dlRateSummary(running);
     const open = dlGroupOpen.has(groupKey) ? dlGroupOpen.get(groupKey) : (running.length > 0 || failed.length > 0);
 
     record.root.classList.toggle("closed", !open);
@@ -560,10 +597,10 @@
     const coverUrl = coverJob ? getArtworkUrl(coverJob.cover, 160) : "";
     applyArtwork(record.thumb, record.img, coverUrl, groupTitle || first.artist);
 
-    const pct = album.length ? Math.round(done * 100 / album.length) : 0;
+    const pct = album.length ? Math.floor(done * 100 / album.length) : 0;
     record.progressFill.style.width = pct + "%";
 
-    const metaParts = [`${done} / ${album.length} 完成`, running.length ? `进行中 ${running.length}` : "", failed.length ? `失败 ${failed.length}` : "", rate > 0 ? speedText(rate) : ""].filter(Boolean);
+    const metaParts = [`${done} / ${album.length} 完成`, running.length ? `进行中 ${running.length}` : "", failed.length ? `失败 ${failed.length}` : "", rates].filter(Boolean);
     const countText = metaParts.join(" · ");
     if (record.count.textContent !== countText) record.count.textContent = countText;
 
@@ -680,23 +717,25 @@
     if ($("dlBadgeComplete")) $("dlBadgeComplete").textContent = String(done);
 
     if ($("dlOverallCount")) $("dlOverallCount").textContent = `${done} / ${total} 完成`;
-    const pct = total > 0 ? Math.round(done * 100 / total) : 0;
+    const pct = total > 0 ? Math.floor(done * 100 / total) : 0;
     if ($("dlOverallPercent")) $("dlOverallPercent").textContent = `${pct}%`;
     if ($("dlOverallFill")) $("dlOverallFill").style.width = `${pct}%`;
 
     if ($("btnDlRetryAllFailed")) $("btnDlRetryAllFailed").hidden = failed === 0;
 
-    const hasTransferring = jobs.some(job => job.state === "transferring" || job.state === "preparing");
-    const rate = jobs.reduce((sum, job) => sum + (dlJobSpeed(job) || 0), 0) || Number(dlData.speedBps || 0);
+    const current = jobs.find(job => DL_RUNNING.has(job.state));
+    const rates = dlRateSummary(jobs, dlData);
+    const expanding = dlData.expanding && dlData.expanding.active ? dlData.expanding : null;
     const speedBadge = $("dlSpeedBadge");
     const speedTextEl = $("dlSpeedText");
     if (speedBadge && speedTextEl) {
-      if (rate > 0) {
+      if (expanding) {
         speedBadge.classList.add("active");
-        speedTextEl.textContent = speedText(rate);
-      } else if (hasTransferring) {
+        const expText = `展开专辑 ${expanding.done || 0}/${expanding.total || 0}` + (rates ? ` · ${rates}` : "");
+        speedTextEl.textContent = expText;
+      } else if (rates || current) {
         speedBadge.classList.add("active");
-        speedTextEl.textContent = "正在下载传输…";
+        speedTextEl.textContent = rates || dlStageLabel(current);
       } else if (active > 0) {
         speedBadge.classList.add("active");
         speedTextEl.textContent = "排队准备中";
@@ -834,6 +873,173 @@
     }
   }
 
+  // --- Multi-spec album edition helpers & unlimited artist downloads ---
+  function editionRankScore(ed) {
+    if (!ed) return 0;
+    const label = String(ed.qualityLabel || "").toLowerCase();
+    const tier = String(ed.qualityTier || "").toUpperCase();
+    const mode = String(ed.audioMode || "").toUpperCase();
+    if (mode === "DOLBY_ATMOS" || tier === "DOLBY_ATMOS" || label.includes("atmos")) return 15;
+    if (mode === "SONY_360RA" || tier === "SONY_360RA" || label.includes("360")) return 10;
+    if (tier === "HI_RES_LOSSLESS" || tier === "27" || label === "max" || label.startsWith("hi-res")) {
+      return Number(ed.sampleRate || 0) > 96000 ? 55 : 50;
+    }
+    if (tier === "7") return 50;
+    if (tier === "LOSSLESS" || tier === "6" || label === "high" || label.startsWith("cd") || label === "sq") return 40;
+    if (tier === "HIGH" || tier === "LOW" || tier === "5" || label === "low" || label.includes("mp3")) return 20;
+    return 25;
+  }
+
+  function editionQualityToken(ed) {
+    if (!ed) return "BEST";
+    if (ed.qualityTier) return String(ed.qualityTier);
+    const r = editionRankScore(ed);
+    if (r >= 50) return "HI_RES_LOSSLESS";
+    if (r === 40) return "LOSSLESS";
+    if (r === 20) return "HIGH";
+    return "BEST";
+  }
+
+  function formatEditionDisplay(ed) {
+    if (!ed) return "默认规格";
+    const label = String(ed.qualityLabel || "").trim();
+    const mode = String(ed.audioMode || "").toUpperCase();
+    let main = label || "默认规格";
+    if (mode === "DOLBY_ATMOS" || label.toLowerCase().includes("atmos")) main = "Dolby Atmos（空间音频）";
+    else if (mode === "SONY_360RA" || label.includes("360")) main = "360 Reality Audio";
+    else if (label === "Max") main = "Max（Hi-Res 无损 FLAC）";
+    else if (label === "High") main = "High（CD 16-bit 无损 FLAC）";
+    else if (label === "Low") main = "Low（高品 AAC）";
+    const parts = [main];
+    if (Number(ed.trackCount) > 0) parts.push(`${ed.trackCount} 首`);
+    if (Array.isArray(ed.regions) && ed.regions.length) parts.push(ed.regions.join("/"));
+    return parts.join(" · ");
+  }
+
+  function pickEditionForStrategy(album, strategy) {
+    const eds = Array.isArray(album?.editions) && album.editions.length
+      ? album.editions
+      : [{ id: String(album?.id || album?.uuid || ""), qualityLabel: album?.qualityLabel || "", qualityTier: album?.qualityTier || "", audioMode: album?.audioMode || "STEREO" }];
+    if (eds.length === 1 || !strategy || strategy === "max") return eds[0];
+    if (strategy === "high") {
+      return eds.find(e => editionRankScore(e) === 40)
+        || eds.find(e => editionRankScore(e) >= 40)
+        || eds[0];
+    }
+    if (strategy === "low") {
+      return eds.find(e => editionRankScore(e) === 20)
+        || [...eds].reverse().find(e => String(e.audioMode || "STEREO").toUpperCase() === "STEREO")
+        || eds[eds.length - 1];
+    }
+    return eds[0];
+  }
+
+  function buildArtistDownloadItems(albums, strategy) {
+    const seen = new Set();
+    const out = [];
+    for (const album of albums || []) {
+      const ed = pickEditionForStrategy(album, strategy);
+      const id = String(ed?.id || album?.id || album?.uuid || "").trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ id, quality: editionQualityToken(ed) });
+    }
+    return out;
+  }
+
+  function openRadioChoiceModal(title, leadText, options, onChoose) {
+    $("dlEditionPicker")?.remove();
+    const box = document.createElement("div");
+    box.id = "dlEditionPicker";
+    box.style.cssText = "display:flex; flex-direction:column; gap:8px; margin-top:12px; max-height:280px; overflow:auto;";
+    let chosenValue = options[0]?.value;
+    options.forEach((opt, idx) => {
+      const row = document.createElement("label");
+      row.style.cssText = "display:flex; align-items:center; gap:10px; padding:10px 12px; border-radius:10px; border:1px solid var(--border); background:var(--surface-2, rgba(255,255,255,0.03)); cursor:pointer;";
+      const input = document.createElement("input");
+      input.type = "radio";
+      input.name = "dl-edition-choice";
+      input.value = String(opt.value);
+      input.checked = idx === 0;
+      input.addEventListener("change", () => { chosenValue = opt.value; });
+      const txt = document.createElement("span");
+      txt.style.cssText = "font-size:13.5px; line-height:1.4;";
+      txt.textContent = opt.label;
+      row.append(input, txt);
+      box.appendChild(row);
+    });
+    openConfirmModal(title, leadText, () => {
+      box.remove();
+      onChoose(chosenValue);
+    });
+    $("customModalLead").after(box);
+  }
+
+  function downloadAlbumWithEditionPicker(album, sourceExtra = {}) {
+    const name = album?.title || album?.name || "未知专辑";
+    const eds = Array.isArray(album?.editions) ? album.editions : [];
+    if (eds.length > 1) {
+      const options = eds.map((ed, idx) => ({ value: idx, label: formatEditionDisplay(ed) }));
+      openRadioChoiceModal(
+        `选择下载规格 · ${name}`,
+        `该专辑共有 ${eds.length} 种不同音质规格，请选择要下载的版本：`,
+        options,
+        idx => {
+          const ed = eds[Number(idx)] || eds[0];
+          const q = editionQualityToken(ed);
+          previewAndDownload(`专辑「${name}」（${ed.qualityLabel || q}）`, {
+            album: String(ed.id),
+            quality: q,
+            ...sourceExtra,
+          });
+        }
+      );
+      return;
+    }
+    const ed = eds[0] || null;
+    const q = ed ? editionQualityToken(ed) : "BEST";
+    previewAndDownload(`专辑「${name}」`, {
+      album: String((ed && ed.id) || album.id || album.uuid),
+      quality: q,
+      ...sourceExtra,
+    });
+  }
+
+  function downloadArtistAlbumsUnlimited(artistName, albums, source) {
+    const list = (albums || []).filter(a => a && (a.id || a.uuid));
+    if (!list.length) {
+      toast("还没有读到该艺人的专辑，请稍后再试");
+      return;
+    }
+    const hasMulti = list.some(a => Array.isArray(a.editions) && a.editions.length > 1);
+    const srcFields = source === "netease" || source === "qobuz" ? { source } : {};
+    const dispatch = strategy => {
+      const items = buildArtistDownloadItems(list, strategy);
+      const q = strategy === "low" ? "HIGH" : strategy === "high" ? "LOSSLESS" : "BEST";
+      previewAndDownload(`「${artistName}」的全部 ${items.length} 张专辑`, {
+        albums: items,
+        quality: q,
+        title: `${artistName} · ${items.length} 张专辑`,
+        ...srcFields,
+      });
+    };
+    if (!hasMulti) {
+      dispatch("max");
+      return;
+    }
+    const strategies = [
+      { value: "max", label: "优先最高规格（Max / Hi-Res 无损）" },
+      { value: "high", label: "优先 CD 无损（High / 16-bit FLAC）" },
+      { value: "low", label: "优先标准音质（Low / 省流量）" },
+    ];
+    openRadioChoiceModal(
+      `下载「${artistName}」全部 ${list.length} 张专辑`,
+      "不限制专辑数量。遇到多规格专辑时按以下策略自动匹配：",
+      strategies,
+      strategy => dispatch(strategy || "max")
+    );
+  }
+
   // Ask the phone what an album, playlist or artist download would do, then start it.
   async function previewAndDownload(what, fields) {
     toast("正在读取曲目信息…");
@@ -848,9 +1054,15 @@
       }
     }
     const start = async skipUnavailable => {
-      toast(webPlayerMode ? "正在加入无损下载队列…" : "正在向手机发送下载请求…");
+      toast(webPlayerMode ? "正在加入下载队列…" : "正在向手机发送下载请求…");
       try {
         const res = await call("download", { quality: "BEST", ...fields, ...(skipUnavailable ? { skipUnavailable: true } : {}) });
+        if (res.expanding) {
+          toast(`正在后台展开 ${res.queuedAlbums || ""} 张专辑并陆续加入下载队列…`, "i-download");
+          if (res.jobs) loadDownloads(res);
+          scheduleDownloads();
+          return;
+        }
         const skipped = res.skipped ? `，${res.skipped} 首已在下载队列或已下载` : "";
         toast(`已添加${what}：${res.queued ?? 0} 首${skipped}`, "i-music");
         if (res.jobs) loadDownloads(res);

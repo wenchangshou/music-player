@@ -14,6 +14,8 @@
   let standbyTrackQuality = "";
   let standbyReady = false;
   let gaplessSwitching = false;
+  let gaplessSwappedFromId = null;
+  let gaplessSwappedUntil = 0;
   let gaplessEnabled = true;
   let replayGainMode = "off"; // "off" | "album" | "track"
   try {
@@ -103,11 +105,16 @@
     }
   }
 
+  function canDeleteLibraryItems() {
+    return Boolean(isStreamingServerMode() && (!webPlayerMode || webAuthIsAdmin));
+  }
+
   function syncAdminConsoleEntry(isAdmin) {
     webAuthIsAdmin = Boolean(isAdmin);
     const show = webPlayerMode && webAuthIsAdmin && (Boolean(key) || webAuthOk);
     if ($("btnOpenAdminConsole")) $("btnOpenAdminConsole").hidden = !show;
     if ($("btnMobileAdminConsole")) $("btnMobileAdminConsole").hidden = !show;
+    document.documentElement.classList.toggle("lr-can-delete", canDeleteLibraryItems());
   }
 
   const WEB_QUALITY_STORAGE_KEY = "listening_room_web_stream_q";
@@ -129,7 +136,7 @@
   let webStreamQuality = (() => {
     try {
       const saved = localStorage.getItem(WEB_QUALITY_STORAGE_KEY);
-      if (saved === "3" || saved === "0" || saved === "1") return saved;
+      if (saved === "3" || saved === "0" || saved === "1" || saved === "2") return saved;
     } catch (_) {}
     // Default to "3" (原盘直通 · 302 网盘直连) so OpenList / WebDAV sources stream directly from cloud CDN!
     return "3";
@@ -144,14 +151,14 @@
     if (startSec > 0.2) {
       url += `&start=${startSec.toFixed(2)}`;
     }
-    if (forceProxy) {
+    if (forceProxy || (typeof peqProfile === "object" && peqProfile && peqProfile.enabled)) {
       url += `&proxy=1`;
     }
     return url;
   }
 
   function setWebStreamQuality(qVal) {
-    const clean = (qVal === "3" || qVal === "0" || qVal === "1") ? qVal : "3";
+    const clean = (qVal === "3" || qVal === "0" || qVal === "1" || qVal === "2") ? qVal : "3";
     if (clean === webStreamQuality) return;
     webStreamQuality = clean;
     try { localStorage.setItem(WEB_QUALITY_STORAGE_KEY, clean); } catch (_) {}
@@ -163,6 +170,7 @@
       "3": "已切换：原盘直通 · 302 网盘直连（客户端直连网盘 CDN，不占服务器流量）",
       "0": "已切换：无损稳流 · 48k FLAC（服务端实时重采样）",
       "1": "已切换：弱网畅听 · 320k AAC",
+      "2": "已切换：极速省流 · 96k AAC",
     };
     toast(labelMap[clean] || "音质档位已切换", "i-check");
 
@@ -293,28 +301,106 @@
     }
     const hoBtn = $("btnHandoff");
     if (hoBtn) hoBtn.hidden = !webPlayerMode;
+    if (typeof syncFsAudiophileControls === "function") syncFsAudiophileControls();
   }
 
-  // ─── 10-Band Web Audio Parametric Equalizer (PEQ) ──────────────────────
+  // ─── 10-Band Web Audio Parametric Equalizer (PEQ) + Stereo Analyser ────
   const PEQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
   let peqAudioCtx = null;
   let peqPreampNode = null;
   let peqFilterNodes = [];
+  let peqAnalyserFft = null;
+  let peqAnalyserL = null;
+  let peqAnalyserR = null;
   let peqConnectedEls = new WeakSet();
   let peqPresets = [];
+  let peqCategoryFilter = "all";
+  let peqSearchQuery = "";
+  let peqAiAutoMode = (() => { try { return localStorage.getItem("lr_peq_ai_auto") === "1"; } catch (_) { return false; } })();
+  let peqBaseHeadphoneId = (() => { try { return localStorage.getItem("lr_peq_base_hp") || ""; } catch (_) { return ""; } })();
+  const peqAiTrackCache = new Map();
+  let peqAiTuning = false;
   let peqProfile = {
     enabled: false,
     presetId: "flat",
     preampDb: 0,
     bands: PEQ_FREQS.map(f => ({ freq: f, gainDb: 0, q: 1.41 })),
     customPresets: [],
+    aiStyle: "",
+    aiReason: "",
+    aiBaseHeadphoneId: "",
   };
 
   function peqFindPresetName(id) {
+    if (id === "ai_smart") {
+      const s = String(peqProfile.aiStyle || "").replace(/^AI\s*/i, "").trim();
+      return s ? `AI·${s.slice(0, 5)}` : "AI智能";
+    }
     const all = [...(peqPresets || []), ...(peqProfile.customPresets || [])];
     const hit = all.find(p => p.id === id);
     if (!hit) return id === "custom" ? "自定义" : "";
     return String(hit.name || "").split("(")[0].trim().slice(0, 8);
+  }
+
+  async function triggerWebAiPeqTune(trackObj, preference = "", silent = false) {
+    const tr = trackObj || loadedWebTrackObj || lastState?.track || null;
+    const pref = String(preference || "").trim();
+    const baseHp = peqBaseHeadphoneId || (peqProfile.presetId === "ai_smart" ? (peqProfile.aiBaseHeadphoneId || "") : peqProfile.presetId) || "flat";
+    const cacheKey = `${tr?.id || "none"}|${baseHp}|${pref}`;
+    if (!pref && peqAiTrackCache.has(cacheKey)) {
+      const cached = peqAiTrackCache.get(cacheKey);
+      peqProfile = { ...peqProfile, ...cached };
+      applyWebPeqNodes();
+      if ($("peqModal") && !$("peqModal").hidden) renderPeqModal();
+      return;
+    }
+    if (peqAiTuning && silent) return;
+    peqAiTuning = true;
+    const btn = $("btnPeqAiTune");
+    if (btn && !silent) { btn.disabled = true; btn.textContent = "AI 调音中…"; }
+    try {
+      const res = await call("peq", {
+        action: "ai-tune",
+        headphoneId: baseHp,
+        title: tr?.origTitle || tr?.title || "",
+        artist: tr?.origArtist || tr?.artist || "",
+        album: tr?.origAlbum || tr?.album || "",
+        genre: tr?.genre || "",
+        classical: !!tr?.classical,
+        preference: pref,
+      });
+      if (res?.presets) peqPresets = res.presets;
+      if (res?.profile) {
+        peqProfile = { ...peqProfile, ...res.profile };
+        if (res.profile.aiBaseHeadphoneId) {
+          peqBaseHeadphoneId = res.profile.aiBaseHeadphoneId;
+          try { localStorage.setItem("lr_peq_base_hp", peqBaseHeadphoneId); } catch (_) {}
+        }
+        if (!pref) {
+          if (peqAiTrackCache.size > 40) peqAiTrackCache.clear();
+          peqAiTrackCache.set(cacheKey, {
+            enabled: peqProfile.enabled,
+            presetId: peqProfile.presetId,
+            preampDb: peqProfile.preampDb,
+            bands: peqProfile.bands,
+            aiStyle: peqProfile.aiStyle,
+            aiReason: peqProfile.aiReason,
+            aiBaseHeadphoneId: peqProfile.aiBaseHeadphoneId,
+          });
+        }
+        applyWebPeqNodes();
+        if ($("peqModal") && !$("peqModal").hidden) renderPeqModal();
+        if (!silent) {
+          const style = res?.ai?.style || peqProfile.aiStyle || "AI 智能调音";
+          toast(`✨ 已应用「${style}」`, "i-sparkles");
+        }
+      }
+    } catch (err) {
+      if (!silent) toast(`AI 智能调音失败：${err.message}`, "i-trash");
+    } finally {
+      peqAiTuning = false;
+      if (btn && !silent) { btn.disabled = false; btn.textContent = "✨ AI 智能匹配"; }
+    }
   }
 
   function ensureWebPeqGraph() {
@@ -338,12 +424,27 @@
           prev.connect(node);
           prev = node;
         }
+        // Tap stereo L/R + FFT analysers for Hi-Fi VU Meter & Spectrum Visualizer
+        try {
+          peqAnalyserFft = peqAudioCtx.createAnalyser();
+          peqAnalyserFft.fftSize = 256;
+          peqAnalyserFft.smoothingTimeConstant = 0.78;
+          const splitter = peqAudioCtx.createChannelSplitter(2);
+          peqAnalyserL = peqAudioCtx.createAnalyser();
+          peqAnalyserR = peqAudioCtx.createAnalyser();
+          peqAnalyserL.fftSize = 256;
+          peqAnalyserR.fftSize = 256;
+          prev.connect(peqAnalyserFft);
+          prev.connect(splitter);
+          splitter.connect(peqAnalyserL, 0);
+          splitter.connect(peqAnalyserR, 1);
+        } catch (_) {}
         prev.connect(peqAudioCtx.destination);
       }
       if (peqAudioCtx.state === "suspended") {
         peqAudioCtx.resume().catch(() => {});
       }
-      for (const el of [webAudioEl, webAudioElB]) {
+      for (const el of [webAudioDeckA, webAudioDeckB]) {
         if (el && !peqConnectedEls.has(el)) {
           try {
             const src = peqAudioCtx.createMediaElementSource(el);
@@ -384,17 +485,81 @@
 
     const pills = $("peqPresetPills");
     const descEl = $("peqPresetDesc");
-    const allPresets = [...(peqPresets || []), ...(peqProfile.customPresets || [])];
+    const allPresets = [
+      ...(peqPresets || []),
+      ...(peqProfile.customPresets || []).map(p => ({ ...p, category: "custom" })),
+    ];
     const activeP = allPresets.find(p => p.id === peqProfile.presetId);
-    if (descEl && activeP) descEl.textContent = activeP.desc || "10 段参数均衡曲线";
+    if (descEl) {
+      if (peqProfile.presetId === "ai_smart") {
+        descEl.textContent = `✨ ${peqProfile.aiStyle || "AI 智能调音"}${peqBaseHeadphoneId ? ` · 耳机基准：${peqFindPresetName(peqBaseHeadphoneId) || peqBaseHeadphoneId}` : ""}`;
+      } else if (activeP) {
+        descEl.textContent = activeP.desc || "10 段参数均衡曲线";
+      } else {
+        descEl.textContent = "自定义 10 段参数均衡曲线";
+      }
+    }
+    const aiAutoEl = $("peqAiAutoToggle");
+    if (aiAutoEl) aiAutoEl.checked = !!peqAiAutoMode;
+    const aiReasonEl = $("peqAiReason");
+    if (aiReasonEl) {
+      if (peqProfile.presetId === "ai_smart" && peqProfile.aiReason) {
+        aiReasonEl.style.display = "block";
+        aiReasonEl.textContent = `✨ ${peqProfile.aiStyle || "AI 智能调音"}：${peqProfile.aiReason}`;
+      } else {
+        aiReasonEl.style.display = "none";
+      }
+    }
     if (pills) {
       pills.replaceChildren();
-      allPresets.forEach(p => {
+      // Category filter tabs + quick headphone search bar
+      const toolbar = document.createElement("div");
+      toolbar.style.cssText = "width:100%;display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;";
+      const cats = [
+        { id: "all", label: "全部" },
+        { id: "over-ear", label: "头戴大耳" },
+        { id: "iem", label: "入耳耳塞" },
+        { id: "basic", label: "常见曲风" },
+        { id: "custom", label: "我的预设" },
+      ];
+      cats.forEach(c => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = peqCategoryFilter === c.id ? "subtle" : "ghost";
+        b.style.cssText = "padding:3px 9px;font-size:11.5px;" + (peqCategoryFilter === c.id ? "border-color:var(--accent);color:var(--accent);" : "");
+        b.textContent = c.label;
+        b.onclick = () => { peqCategoryFilter = c.id; renderPeqModal(); };
+        toolbar.appendChild(b);
+      });
+      const qInp = document.createElement("input");
+      qInp.type = "search";
+      qInp.placeholder = "搜索型号/曲风 (HD490 / Rockies / 摇滚 / 爵士)…";
+      qInp.value = peqSearchQuery;
+      qInp.style.cssText = "flex:1;min-width:150px;padding:4px 9px;font-size:11.5px;";
+      qInp.oninput = () => { peqSearchQuery = qInp.value; renderPeqModal(); };
+      toolbar.appendChild(qInp);
+      pills.appendChild(toolbar);
+
+      const qLow = peqSearchQuery.trim().toLowerCase();
+      const filtered = allPresets.filter(p => {
+        const cat = p.category || "basic";
+        if (peqCategoryFilter !== "all" && cat !== peqCategoryFilter) return false;
+        if (qLow && !(`${p.name || ""} ${p.desc || ""} ${p.id || ""}`).toLowerCase().includes(qLow)) return false;
+        return true;
+      });
+      if (!filtered.length) {
+        const empty = document.createElement("span");
+        empty.style.cssText = "font-size:12px;color:var(--muted);padding:4px 0;";
+        empty.textContent = "未匹配到耳机曲线，可手动调节下方 10 段滑杆并另存为预设。";
+        pills.appendChild(empty);
+      }
+      filtered.forEach(p => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = p.id === peqProfile.presetId ? "primary" : "ghost";
         btn.style.cssText = "padding:4px 10px;font-size:12px;";
         btn.textContent = p.name;
+        btn.title = p.desc || "";
         btn.addEventListener("click", () => {
           peqProfile.presetId = p.id;
           peqProfile.preampDb = Number(p.preampDb || 0);
@@ -403,6 +568,10 @@
             gainDb: Number((p.gains || [])[i] || 0),
             q: 1.41,
           }));
+          if (p.category === "over-ear" || p.category === "iem" || p.id === "flat") {
+            peqBaseHeadphoneId = p.id;
+            try { localStorage.setItem("lr_peq_base_hp", peqBaseHeadphoneId); } catch (_) {}
+          }
           if (p.id !== "flat") peqProfile.enabled = true;
           applyWebPeqNodes();
           renderPeqModal();
@@ -527,6 +696,25 @@
     }
   }
 
+  let lastMediaSessionPosAt = 0;
+
+  function updateMediaSessionPosition(force = false) {
+    if (!("mediaSession" in navigator) || typeof navigator.mediaSession.setPositionState !== "function") return;
+    const now = Date.now();
+    if (!force && now - lastMediaSessionPosAt < 4000) return;
+    const live = getWebAudioProgress();
+    if (!live || !Number.isFinite(live.dur) || live.dur <= 0) return;
+    const dur = Math.max(0.1, live.dur);
+    const pos = Math.max(0, Math.min(dur, Number.isFinite(live.pos) ? live.pos : 0));
+    const rate = (webAudioEl && Number.isFinite(webAudioEl.playbackRate) && webAudioEl.playbackRate > 0)
+      ? webAudioEl.playbackRate
+      : 1;
+    try {
+      navigator.mediaSession.setPositionState({ duration: dur, playbackRate: rate, position: pos });
+      lastMediaSessionPosAt = now;
+    } catch (_) {}
+  }
+
   function updateMacMediaSession(track, state) {
     if (!("mediaSession" in navigator) || !track) return;
     const cover = getArtworkUrl(track, 640);
@@ -547,6 +735,9 @@
       const targetState = state.playing ? "playing" : "paused";
       if (navigator.mediaSession.playbackState !== targetState) {
         navigator.mediaSession.playbackState = targetState;
+        updateMediaSessionPosition(true);
+      } else {
+        updateMediaSessionPosition(false);
       }
     } catch (_) {}
   }
@@ -577,6 +768,11 @@
     prevDownloadsActive = dlActive;
 
     const track = state.nowPlaying || state.queue?.[state.index] || null;
+    if (gaplessSwitching) return;
+    if (track && track.id === gaplessSwappedFromId && Date.now() < gaplessSwappedUntil && loadedWebTrackId && loadedWebTrackId !== gaplessSwappedFromId) {
+      // Ignore stale in-flight /api/state poll returning the previous track right after gapless swap.
+      return;
+    }
     if (!track || !track.id) {
       if (loadedWebTrackId !== null) {
         loadedWebTrackId = null;
@@ -611,6 +807,7 @@
     if (isNewTrack) {
       loadedWebTrackId = track.id;
       loadedWebTrackObj = track;
+      if (peqAiAutoMode) triggerWebAiPeqTune(track, "", true);
       loadedWebTrackQuality = webStreamQuality;
       autoplayBlockedTrackId = null;
       streamStartOffsetSec = 0;
@@ -706,7 +903,9 @@
       } catch (_) {}
     }
 
-    // 3. Proactive zero-gap handoff right at the tail boundary (<= 90ms left)
+    // 3. Proactive zero-gap or smart crossfade handoff right at the tail boundary
+    const cfSec = typeof getEffectiveCrossfadeSec === "function" ? getEffectiveCrossfadeSec(loadedWebTrackObj, nxt) : 0;
+    const triggerRem = cfSec > 0 ? Math.min(cfSec, Math.max(0.5, dur * 0.25)) : 0.09;
     if (
       gaplessEnabled &&
       !gaplessSwitching &&
@@ -715,13 +914,28 @@
       standbyTrackQuality === webStreamQuality &&
       dur > 2 &&
       rem > 0 &&
-      rem <= 0.09
+      rem <= triggerRem
     ) {
-      void performGaplessOrEndedHandoff(loadedWebTrackId, true);
+      void performGaplessOrEndedHandoff(loadedWebTrackId, true, cfSec > 0 ? triggerRem : 0);
     }
   }
 
-  async function performGaplessOrEndedHandoff(finishedId, proactive = false) {
+  let activeCrossfadeTimer = null;
+  function stopActiveCrossfade(oldDeck = null) {
+    if (activeCrossfadeTimer) {
+      clearInterval(activeCrossfadeTimer);
+      activeCrossfadeTimer = null;
+    }
+    if (oldDeck) {
+      try {
+        oldDeck.pause();
+        oldDeck.removeAttribute("src");
+        oldDeck.load();
+      } catch (_) {}
+    }
+  }
+
+  async function performGaplessOrEndedHandoff(finishedId, proactive = false, crossfadeDurSec = 0) {
     if (!finishedId || gaplessSwitching) return;
     gaplessSwitching = true;
     try {
@@ -735,16 +949,21 @@
         webAudioStandbyEl.readyState >= 2;
 
       if (canGaplessSwap) {
+        stopActiveCrossfade();
         const oldEl = webAudioEl;
         const newEl = webAudioStandbyEl;
         const newTrackId = standbyTrackId;
         const newTrackObj = standbyTrackObj || lastState?.nextTrack || null;
+        const oldStartVol = oldEl ? oldEl.volume : 0;
 
         // Swap active <-> standby decks synchronously and start playback immediately (0ms network wait!)
+        gaplessSwappedFromId = finishedId;
+        gaplessSwappedUntil = Date.now() + 3000;
         webAudioEl = newEl;
         webAudioStandbyEl = oldEl;
         loadedWebTrackId = newTrackId;
         loadedWebTrackObj = newTrackObj;
+        if (peqAiAutoMode && newTrackObj) triggerWebAiPeqTune(newTrackObj, "", true);
         loadedWebTrackQuality = webStreamQuality;
         streamStartOffsetSec = 0;
         webAudioProxyFallbackTried = false;
@@ -758,13 +977,36 @@
           webAudioEl.playbackRate = fsPlaybackRate;
         }
         setWebAudioVolume(typeof lastState?.volume === "number" ? lastState.volume : (lastAppliedAudioVol >= 0 ? lastAppliedAudioVol : 100), true);
-        webAudioEl.play().catch(() => {});
 
-        try {
-          oldEl.pause();
-          oldEl.removeAttribute("src");
-          oldEl.load();
-        } catch (_) {}
+        if (crossfadeDurSec > 0.2 && oldEl && !oldEl.paused && !webAudioEl.muted) {
+          const targetVol = webAudioEl.volume;
+          webAudioEl.volume = 0.01;
+          webAudioEl.play().catch(() => {});
+          const startedAt = Date.now();
+          const totalMs = Math.round(crossfadeDurSec * 1000);
+          activeCrossfadeTimer = setInterval(() => {
+            const p = Math.min(1, (Date.now() - startedAt) / totalMs);
+            const fadeIn = Math.sin(p * Math.PI * 0.5);
+            const fadeOut = Math.cos(p * Math.PI * 0.5);
+            try {
+              if (webAudioEl === newEl) newEl.volume = Math.max(0.01, Math.min(1, targetVol * fadeIn));
+              oldEl.volume = Math.max(0, Math.min(1, oldStartVol * fadeOut));
+            } catch (_) {}
+            if (p >= 1) {
+              if (webAudioEl === newEl) {
+                try { newEl.volume = targetVol; } catch (_) {}
+              }
+              stopActiveCrossfade(oldEl);
+            }
+          }, 50);
+        } else {
+          webAudioEl.play().catch(() => {});
+          try {
+            oldEl.pause();
+            oldEl.removeAttribute("src");
+            oldEl.load();
+          } catch (_) {}
+        }
 
         const nextState = await fetchJson("/api/control", {
           method: "POST",
@@ -817,17 +1059,53 @@
     }
   }
 
+  let cachedWebdavConns = [];
+  let davConnReturnToDirForm = false;
+  let srcBrowseCurrentPath = "/";
+  let srcBrowseParentPath = null;
+
+  function renderWebdavConnSelect(selectedId = "") {
+    const sel = $("srcDavConnSelect");
+    if (!sel) return;
+    sel.replaceChildren();
+    if (!cachedWebdavConns.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "暂无 WebDAV 连接（请点击右侧「+ 新建连接」）";
+      sel.appendChild(opt);
+      return;
+    }
+    cachedWebdavConns.forEach(c => {
+      const opt = document.createElement("option");
+      opt.value = c.id;
+      opt.textContent = `${c.name} (${c.url})`;
+      sel.appendChild(opt);
+    });
+    if (selectedId && cachedWebdavConns.some(c => c.id === selectedId)) {
+      sel.value = selectedId;
+    } else if (cachedWebdavConns.length) {
+      sel.value = cachedWebdavConns[0].id;
+    }
+  }
+
   function syncSourceKindFields() {
     const kind = $("srcKindSelect").value;
     $("srcFieldsWebdav").hidden = kind !== "webdav";
     $("srcFieldsSmb").hidden = kind !== "smb";
     $("srcFieldsLocal").hidden = kind !== "local";
-    // Auto-suggest anti-rate-limit when pointing at OpenList/AList (5244), CloudDrive2 (19798) or Baidu path
+    const useCustom = Boolean($("srcDavUseCustomChk")?.checked);
+    if ($("srcDavCustomWrap")) $("srcDavCustomWrap").hidden = !useCustom;
     if (!$("srcEditId").value && kind === "webdav") {
-      const url = ($("srcDavUrl").value || "").toLowerCase();
-      const sub = ($("srcDavSubpath").value || "").toLowerCase();
-      if (url.includes("5244") || url.includes("19798") || sub.includes("baidu") || sub.includes("百度") || sub.includes("115")) {
-        $("srcRateLimitedChk").checked = true;
+      if (!useCustom) {
+        const cid = $("srcDavConnSelect")?.value || "";
+        const hit = cachedWebdavConns.find(c => c.id === cid);
+        if (hit) $("srcRateLimitedChk").checked = Boolean(hit.rateLimited);
+      } else {
+        const url = ($("srcDavUrl").value || "").toLowerCase();
+        const sub = ($("srcDavSubpath").value || "").toLowerCase();
+        if (url.includes("5244") || url.includes("19798") || sub.includes("baidu") || sub.includes("百度") || sub.includes("115")) {
+          $("srcRateLimitedChk").checked = true;
+        }
       }
     }
   }
@@ -840,13 +1118,22 @@
     const rateLimited = $("srcRateLimitedChk").checked;
     let config = {};
     if (kind === "webdav") {
-      config = {
-        url: $("srcDavUrl").value.trim(),
-        subpath: $("srcDavSubpath").value.trim(),
-        username: $("srcDavUser").value.trim(),
-        password: $("srcDavPass").value,
-        direct302: $("srcDavDirect302Chk") ? Boolean($("srcDavDirect302Chk").checked) : true,
-      };
+      const useCustom = Boolean($("srcDavUseCustomChk")?.checked);
+      const connId = $("srcDavConnSelect")?.value || "";
+      if (!useCustom && connId) {
+        config = {
+          connectionId: connId,
+          subpath: $("srcDavSubpath").value.trim(),
+        };
+      } else {
+        config = {
+          url: $("srcDavUrl").value.trim(),
+          subpath: $("srcDavSubpath").value.trim(),
+          username: $("srcDavUser").value.trim(),
+          password: $("srcDavPass").value,
+          direct302: $("srcDavDirect302Chk") ? Boolean($("srcDavDirect302Chk").checked) : true,
+        };
+      }
     } else if (kind === "smb") {
       config = {
         host: $("srcSmbHost").value.trim(),
@@ -864,19 +1151,34 @@
     return { id, name, kind, libraryType, rateLimited, keepPassword: true, config };
   }
 
-  function showSourceEditForm(source = null) {
-    $("srcListView").hidden = true;
-    $("srcEditView").hidden = false;
+  function showSourcesSubView(viewName) {
+    $("srcListView").hidden = viewName !== "dirs";
+    $("srcEditView").hidden = viewName !== "dir-edit";
+    if ($("srcWebdavView")) $("srcWebdavView").hidden = viewName !== "webdav";
+    if ($("srcWebdavEditView")) $("srcWebdavEditView").hidden = viewName !== "webdav-edit";
+    const isWebdavTab = viewName === "webdav" || viewName === "webdav-edit";
+    if ($("btnSrcTabDirs")) $("btnSrcTabDirs").className = isWebdavTab ? "ghost" : "primary";
+    if ($("btnSrcTabWebdav")) $("btnSrcTabWebdav").className = isWebdavTab ? "primary" : "ghost";
+  }
+
+  function showSourceEditForm(source = null, presetConnId = "") {
+    showSourcesSubView("dir-edit");
     $("srcTestMsg").hidden = true;
+    if ($("srcDavBrowseBox")) $("srcDavBrowseBox").hidden = true;
 
     $("srcEditId").value = source ? source.id : "";
     $("srcKindSelect").value = source ? source.kind : "webdav";
     $("srcLibTypeSelect").value = source ? source.libraryType : (libraryTab === "classical" ? "classical" : "standard");
     $("srcNameInput").value = source ? source.name : "";
-    $("srcRateLimitedChk").checked = source ? Boolean(source.rateLimited) : false;
+    $("srcRateLimitedChk").checked = source ? Boolean(source.rateLimited) : true;
 
     const cfg = (source && source.config) || {};
-    $("srcDavUrl").value = cfg.url || "http://5ifly.art:5244/dav";
+    const targetConnId = presetConnId || cfg.connectionId || "";
+    renderWebdavConnSelect(targetConnId);
+    const useCustom = Boolean(source && source.kind === "webdav" && !cfg.connectionId);
+    if ($("srcDavUseCustomChk")) $("srcDavUseCustomChk").checked = useCustom;
+
+    $("srcDavUrl").value = cfg.url || "http://127.0.0.1:5244/dav";
     $("srcDavSubpath").value = cfg.subpath || "";
     $("srcDavUser").value = cfg.username || "";
     $("srcDavPass").value = "";
@@ -895,16 +1197,192 @@
 
     $("srcLocalPath").value = cfg.path || "";
     syncSourceKindFields();
+    if ($("srcKindSelect").value === "webdav" && !$("srcDavUseCustomChk")?.checked && $("srcDavConnSelect")?.value) {
+      browseSrcWebdavDir($("srcDavSubpath").value.trim() || "/");
+    }
   }
 
   function showSourcesListView() {
-    $("srcEditView").hidden = true;
-    $("srcListView").hidden = false;
+    showSourcesSubView("dirs");
+  }
+
+  function showWebdavConnEditForm(conn = null, returnToDirForm = false) {
+    davConnReturnToDirForm = returnToDirForm;
+    showSourcesSubView("webdav-edit");
+    if ($("davConnTestMsg")) $("davConnTestMsg").hidden = true;
+    $("davConnEditId").value = conn ? conn.id : "";
+    $("davConnName").value = conn ? conn.name : "";
+    $("davConnUrl").value = conn ? conn.url : "http://127.0.0.1:5244/dav";
+    $("davConnUser").value = conn ? (conn.username || "") : "";
+    $("davConnPass").value = "";
+    $("davConnPass").placeholder = conn?.hasPassword ? "已保存密码（留空保持不变）" : "密码（可选）";
+    $("davConnNotes").value = conn ? (conn.notes || "") : "";
+    $("davConnDirect302").checked = conn ? Boolean(conn.direct302) : true;
+    $("davConnRateLimited").checked = conn ? Boolean(conn.rateLimited) : true;
+  }
+
+  function renderWebdavConnectionsList(conns) {
+    cachedWebdavConns = conns || [];
+    const sum = $("srcWebdavSummary");
+    if (sum) {
+      sum.textContent = cachedWebdavConns.length
+        ? `共 ${cachedWebdavConns.length} 个 WebDAV 服务器连接（可被多个音乐目录共享引用）`
+        : "尚未配置 WebDAV 连接，点击右侧新建";
+    }
+    const box = $("webdavConnsListBox");
+    if (!box) return;
+    box.replaceChildren();
+    if (!cachedWebdavConns.length) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "text-align:center; padding:26px 14px; color:var(--muted); font-size:13px;";
+      empty.textContent = "暂无 WebDAV 连接。先建一个连接，再挂载多个音乐子目录，改密码/地址只需改一次。";
+      box.appendChild(empty);
+      return;
+    }
+    cachedWebdavConns.forEach(c => {
+      const card = document.createElement("div");
+      card.className = "src-card";
+      const main = document.createElement("div");
+      main.className = "src-card-main";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "src-card-title";
+      const nameEl = document.createElement("span");
+      nameEl.textContent = c.name;
+      titleRow.appendChild(nameEl);
+
+      const refPill = document.createElement("span");
+      refPill.className = "src-pill standard";
+      refPill.textContent = `已挂载 ${c.refCount || 0} 个目录`;
+      titleRow.appendChild(refPill);
+
+      if (c.direct302) {
+        const p = document.createElement("span");
+        p.className = "src-pill";
+        p.textContent = "⚡ 302直连";
+        titleRow.appendChild(p);
+      }
+      if (c.rateLimited) {
+        const p = document.createElement("span");
+        p.className = "src-pill safe";
+        p.textContent = "🛡️ 默认防风控";
+        titleRow.appendChild(p);
+      }
+
+      const sub = document.createElement("div");
+      sub.className = "src-card-sub";
+      sub.textContent = `${c.url}${c.username ? " · 用户 " + c.username : ""}${c.notes ? " · " + c.notes : ""}`;
+
+      main.append(titleRow, sub);
+
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex; gap:6px; flex-shrink:0; flex-wrap:wrap;";
+
+      const btnMount = document.createElement("button");
+      btnMount.type = "button";
+      btnMount.className = "primary";
+      btnMount.style.cssText = "padding:5px 10px; font-size:12px;";
+      btnMount.textContent = "+ 挂载目录";
+      btnMount.addEventListener("click", () => showSourceEditForm(null, c.id));
+
+      const btnTest = document.createElement("button");
+      btnTest.type = "button";
+      btnTest.className = "subtle";
+      btnTest.style.cssText = "padding:5px 10px; font-size:12px;";
+      btnTest.textContent = "测试";
+      btnTest.addEventListener("click", async () => {
+        btnTest.disabled = true;
+        try {
+          const r = await call("sources", { action: "webdav-test", id: c.id });
+          toast(`「${c.name}」连接正常（根目录 ${r.directories || 0} 个文件夹）`, "i-check");
+        } catch (err) {
+          toast(`连接失败：${err.message}`, "i-trash");
+        } finally {
+          btnTest.disabled = false;
+        }
+      });
+
+      const btnEdit = document.createElement("button");
+      btnEdit.type = "button";
+      btnEdit.className = "ghost";
+      btnEdit.style.cssText = "padding:5px 10px; font-size:12px;";
+      btnEdit.textContent = "编辑";
+      btnEdit.addEventListener("click", () => showWebdavConnEditForm(c, false));
+
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "ghost danger";
+      btnDel.style.cssText = "padding:5px 10px; font-size:12px;";
+      btnDel.textContent = "删除";
+      btnDel.disabled = (c.refCount || 0) > 0;
+      btnDel.title = (c.refCount || 0) > 0 ? "请先移除引用此连接的音乐目录" : "删除连接";
+      btnDel.addEventListener("click", () => {
+        openConfirmModal("删除 WebDAV 连接", `确定删除「${c.name}」吗？`, async () => {
+          try {
+            const res = await call("sources", { action: "webdav-delete", id: c.id });
+            renderWebdavConnectionsList(res.webdavConnections || []);
+            toast("已删除 WebDAV 连接");
+          } catch (err) {
+            toast(`删除失败：${err.message}`, "i-trash");
+          }
+        });
+      });
+
+      actions.append(btnMount, btnTest, btnEdit, btnDel);
+      card.append(main, actions);
+      box.appendChild(card);
+    });
+  }
+
+  async function browseSrcWebdavDir(path) {
+    const box = $("srcDavBrowseBox");
+    const list = $("srcDavBrowseList");
+    const pathEl = $("srcDavBrowsePath");
+    if (!box || !list) return;
+    box.hidden = false;
+    list.textContent = "读取目录中…";
+    try {
+      const useCustom = Boolean($("srcDavUseCustomChk")?.checked);
+      const payload = { action: "webdav-browse", path };
+      if (!useCustom && $("srcDavConnSelect")?.value) {
+        payload.id = $("srcDavConnSelect").value;
+      } else {
+        payload.url = $("srcDavUrl").value.trim();
+        payload.username = $("srcDavUser").value.trim();
+        payload.password = $("srcDavPass").value;
+      }
+      const res = await call("sources", payload);
+      srcBrowseCurrentPath = res.path || "/";
+      srcBrowseParentPath = res.parent || null;
+      if (pathEl) pathEl.textContent = `${srcBrowseCurrentPath}${res.audioCount ? ` (${res.audioCount} 首音频)` : ""}`;
+      if ($("btnSrcBrowseUp")) $("btnSrcBrowseUp").disabled = !srcBrowseParentPath;
+      list.replaceChildren();
+      const dirs = res.dirs || [];
+      if (!dirs.length) {
+        const empty = document.createElement("span");
+        empty.style.cssText = "font-size:12px; color:var(--muted);";
+        empty.textContent = "当前目录下没有子文件夹，可直接点击「选定此目录」。";
+        list.appendChild(empty);
+        return;
+      }
+      dirs.forEach(d => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "ghost";
+        b.style.cssText = "padding:4px 9px; font-size:12px;";
+        b.textContent = `📁 ${d.name}`;
+        b.addEventListener("click", () => browseSrcWebdavDir(d.path));
+        list.appendChild(b);
+      });
+    } catch (err) {
+      list.textContent = `读取失败：${err.message}`;
+    }
   }
 
   function formatSourceAddress(src) {
     const c = src.config || {};
     if (src.kind === "webdav") {
+      if (c.connectionName) return `${c.subpath || "/"} (${c.url || ""})`;
       return `${c.url || ""}${c.subpath ? " · " + c.subpath : ""}`;
     }
     if (src.kind === "smb") {
@@ -959,6 +1437,13 @@
       protoPill.className = "src-pill";
       protoPill.textContent = src.kind.toUpperCase();
       titleRow.appendChild(protoPill);
+
+      if (src.kind === "webdav" && src.config?.connectionName) {
+        const connPill = document.createElement("span");
+        connPill.className = "src-pill standard";
+        connPill.textContent = `🔗 ${src.config.connectionName}`;
+        titleRow.appendChild(connPill);
+      }
 
       const libPill = document.createElement("span");
       libPill.className = "src-pill " + (src.libraryType === "classical" ? "classical" : "standard");
@@ -1065,6 +1550,7 @@
   async function loadSourcesIntoModal() {
     try {
       const res = await call("sources", { action: "list" });
+      renderWebdavConnectionsList(res.webdavConnections || []);
       renderSourcesList(res.sources || [], res.scan);
       if (res.scan?.active) startScanWatcher();
     } catch (err) {
@@ -1338,23 +1824,122 @@
     }
   }
 
-  function syncWebAuthPanelCopy(needsSetup, message = "") {
+  let webAuthMode = "login";
+  let webRegPolicy = { allowInviteRegister: true, allowApplyRegister: true };
+  let webPendingInviteCode = (() => {
+    try {
+      const p = new URLSearchParams(location.search);
+      return (p.get("invite") || "").trim().toUpperCase();
+    } catch (_) {
+      return "";
+    }
+  })();
+
+  function setAdminMsg(text, isOk = false) {
+    const el = $("adminMessage");
+    if (!el) return;
+    el.textContent = text || "";
+    el.classList.toggle("ok", Boolean(isOk));
+  }
+
+  function setWebAuthMode(mode) {
+    const canReg = !webNeedsSetup && (webRegPolicy.allowInviteRegister || webRegPolicy.allowApplyRegister);
+    webAuthMode = (mode === "register" && canReg) ? "register" : "login";
+    syncWebAuthPanelCopy(webNeedsSetup, "", webRegPolicy, false);
+  }
+
+  function syncWebAuthPanelCopy(needsSetup, message = "", regPolicy = null, isOk = false) {
     webNeedsSetup = Boolean(needsSetup);
+    if (regPolicy && typeof regPolicy === "object") {
+      webRegPolicy = {
+        allowInviteRegister: Boolean(regPolicy.allowInviteRegister),
+        allowApplyRegister: Boolean(regPolicy.allowApplyRegister),
+      };
+    }
+    const canReg = !webNeedsSetup && (webRegPolicy.allowInviteRegister || webRegPolicy.allowApplyRegister);
+    if (!canReg) webAuthMode = "login";
+    if (webPendingInviteCode && canReg && webRegPolicy.allowInviteRegister) {
+      webAuthMode = "register";
+      const invEl = $("accountInviteCode");
+      if (invEl && !invEl.value) invEl.value = webPendingInviteCode;
+    }
+
     const panel = $("adminPanel");
     if (!panel) return;
     const h2 = panel.querySelector("h2");
     const lead = panel.querySelector(".modal-lead");
     const btn = $("accountForm")?.querySelector("button[type=submit], button");
+    const tabs = $("authModeTabs");
+    const tabLogin = $("authTabLogin");
+    const tabReg = $("authTabRegister");
+    const regFields = $("accountRegFields");
+    const pwEl = $("accountPassword");
+    const pw2El = $("accountPasswordConfirm");
+    const invEl = $("accountInviteCode");
+    const noteEl = $("accountRegNote");
+    const hintEl = $("accountRegHint");
+
+    if (tabs) tabs.hidden = !canReg;
+    if (tabLogin) {
+      tabLogin.classList.toggle("active", webAuthMode === "login");
+      tabLogin.setAttribute("aria-selected", webAuthMode === "login" ? "true" : "false");
+    }
+    if (tabReg) {
+      tabReg.classList.toggle("active", webAuthMode === "register");
+      tabReg.setAttribute("aria-selected", webAuthMode === "register" ? "true" : "false");
+    }
+
     if (webNeedsSetup) {
+      if (regFields) regFields.hidden = true;
+      if (pw2El) pw2El.required = false;
+      if (invEl) invEl.required = false;
+      if (pwEl) pwEl.autocomplete = "new-password";
       if (h2) h2.textContent = "初始化流媒体服务器 · 创建管理员账号";
       if (lead) lead.textContent = "首次访问请创建本流媒体服务器的独立账号（与云中枢互不绑定）。每个浏览器均为独立播放端，互不串播。";
       if (btn) btn.textContent = "创建账号并进入听音室";
+    } else if (webAuthMode === "register") {
+      if (regFields) regFields.hidden = false;
+      if (pwEl) pwEl.autocomplete = "new-password";
+      if (pw2El) pw2El.required = true;
+      if (invEl) {
+        invEl.hidden = !webRegPolicy.allowInviteRegister;
+        invEl.required = webRegPolicy.allowInviteRegister && !webRegPolicy.allowApplyRegister;
+        invEl.placeholder = webRegPolicy.allowApplyRegister
+          ? "邀请码（选填：填邀请码可立即激活，留空则提交审核）"
+          : "邀请码（必填，如 LR-XXXX-XXXX）";
+      }
+      if (noteEl) {
+        noteEl.hidden = !webRegPolicy.allowApplyRegister;
+      }
+      if (hintEl) {
+        if (webRegPolicy.allowInviteRegister && webRegPolicy.allowApplyRegister) {
+          hintEl.textContent = "提示：填写有效邀请码可直接激活登录；无邀请码提交后将进入待审核列表，管理员批准后即可登录。";
+        } else if (webRegPolicy.allowInviteRegister) {
+          hintEl.textContent = "提示：当前仅开放邀请码注册，请向管理员获取邀请码。";
+        } else {
+          hintEl.textContent = "提示：提交注册申请后，需等待管理员在后台审核通过后方可登录。";
+        }
+      }
+      if (h2) h2.textContent = "注册听音室账号";
+      if (lead) lead.textContent = "创建您的独立听音室账号，拥有独立的播放队列、收藏与听歌记录。";
+      if (btn) {
+        const hasInv = Boolean((invEl?.value || "").trim());
+        btn.textContent = (hasInv || !webRegPolicy.allowApplyRegister) ? "注册并进入听音室" : "提交注册申请";
+      }
     } else {
+      if (regFields) regFields.hidden = true;
+      if (pwEl) pwEl.autocomplete = "current-password";
+      if (pw2El) pw2El.required = false;
+      if (invEl) invEl.required = false;
       if (h2) h2.textContent = "登录听音室 · 独立流媒体播放端";
       if (lead) lead.textContent = "请输入本流媒体服务器的独立账号与密码。每个浏览器窗口均拥有独立的播放队列与进度。";
       if (btn) btn.textContent = "登录进入听音室";
     }
-    if ($("adminMessage")) $("adminMessage").textContent = message || "";
+    if (message || isOk) {
+      setAdminMsg(message, isOk);
+    } else if ($("adminMessage") && !$("adminMessage").classList.contains("ok")) {
+      setAdminMsg("", false);
+    }
   }
 
   async function webRequireLogin(message = "") {
@@ -1373,7 +1958,7 @@
     try {
       const res = await fetch("/account/bootstrap", { headers: { "Cache-Control": "no-store" } });
       const data = res.ok ? await res.json().catch(() => ({})) : {};
-      syncWebAuthPanelCopy(Boolean(data.needsSetup), message);
+      syncWebAuthPanelCopy(Boolean(data.needsSetup), message, data.registration || null);
     } catch (_) {
       syncWebAuthPanelCopy(webNeedsSetup, message);
     }
@@ -1481,6 +2066,24 @@
 
   function mountWebAuth() {
     if (!webPlayerMode) return;
+    $("authTabLogin")?.addEventListener("click", () => {
+      webPendingInviteCode = "";
+      setAdminMsg("", false);
+      setWebAuthMode("login");
+      setTimeout(() => $("accountName")?.focus(), 30);
+    });
+    $("authTabRegister")?.addEventListener("click", () => {
+      setAdminMsg("", false);
+      setWebAuthMode("register");
+      setTimeout(() => $("accountName")?.focus(), 30);
+    });
+    $("accountInviteCode")?.addEventListener("input", () => {
+      if (webAuthMode === "register" && !webNeedsSetup) {
+        const btn = $("accountForm")?.querySelector("button[type=submit], button");
+        const hasInv = Boolean(($("accountInviteCode")?.value || "").trim());
+        if (btn) btn.textContent = (hasInv || !webRegPolicy.allowApplyRegister) ? "注册并进入听音室" : "提交注册申请";
+      }
+    });
     const form = $("accountForm");
     if (form && !form.dataset.webAuthBound) {
       form.dataset.webAuthBound = "1";
@@ -1488,10 +2091,33 @@
         e.preventDefault();
         const btn = form.querySelector("button[type=submit], button");
         if (btn) btn.disabled = true;
-        if ($("adminMessage")) $("adminMessage").textContent = "";
+        setAdminMsg("", false);
         const uname = ($("accountName")?.value || "").trim();
         const pw = $("accountPassword")?.value || "";
-        const endpoint = webNeedsSetup ? "/account/setup" : "/account/login";
+        const isRegister = !webNeedsSetup && webAuthMode === "register";
+        if (isRegister) {
+          const pw2 = $("accountPasswordConfirm")?.value || "";
+          if (pw.length < 4) {
+            setAdminMsg("密码长度至少需要 4 位", false);
+            if (btn) btn.disabled = false;
+            return;
+          }
+          if (pw !== pw2) {
+            setAdminMsg("两次输入的密码不一致，请重新核对", false);
+            if (btn) btn.disabled = false;
+            return;
+          }
+        }
+        const endpoint = webNeedsSetup ? "/account/setup" : (isRegister ? "/account/register" : "/account/login");
+        const payload = {
+          username: uname,
+          password: pw,
+          name: `${navigator.platform || "Web"} · ${webClientId}`,
+        };
+        if (isRegister) {
+          payload.inviteCode = ($("accountInviteCode")?.value || "").trim().toUpperCase();
+          payload.note = ($("accountRegNote")?.value || "").trim();
+        }
         try {
           const res = await fetch(endpoint, {
             method: "POST",
@@ -1499,24 +2125,50 @@
               "Content-Type": "application/json",
               "X-Client-ID": webClientId,
             },
-            body: JSON.stringify({
-              username: uname,
-              password: pw,
-              name: `${navigator.platform || "Web"} · ${webClientId}`,
-            }),
+            body: JSON.stringify(payload),
           });
           const data = await res.json().catch(() => ({}));
-          if (!res.ok || !data.key) {
+          if (!res.ok) {
             if (typeof data.needsSetup === "boolean") {
-              syncWebAuthPanelCopy(data.needsSetup, data.error || "登录失败");
-            } else if ($("adminMessage")) {
-              $("adminMessage").textContent = data.error || `登录失败 (HTTP ${res.status})`;
+              syncWebAuthPanelCopy(data.needsSetup, data.error || "操作失败");
+            } else {
+              setAdminMsg(data.error || `操作失败 (HTTP ${res.status})`, false);
             }
+            return;
+          }
+          if (isRegister && data.pending) {
+            if ($("accountPassword")) $("accountPassword").value = "";
+            if ($("accountPasswordConfirm")) $("accountPasswordConfirm").value = "";
+            if ($("accountInviteCode")) $("accountInviteCode").value = "";
+            if ($("accountRegNote")) $("accountRegNote").value = "";
+            webPendingInviteCode = "";
+            try {
+              const u = new URL(location.href);
+              if (u.searchParams.has("invite")) {
+                u.searchParams.delete("invite");
+                history.replaceState(null, "", u.pathname + u.search + u.hash);
+              }
+            } catch (_) {}
+            webAuthMode = "login";
+            syncWebAuthPanelCopy(false, data.message || "注册申请已提交，请等待管理员审核通过后登录", webRegPolicy, true);
+            toast("注册申请已提交，请等待管理员审核", "i-check");
+            return;
+          }
+          if (!data.key) {
+            setAdminMsg(data.error || "登录失败，请稍后重试", false);
             return;
           }
           key = data.key;
           webAuthOk = true;
           webAuthUsername = data.username || uname;
+          webPendingInviteCode = "";
+          try {
+            const u = new URL(location.href);
+            if (u.searchParams.has("invite")) {
+              u.searchParams.delete("invite");
+              history.replaceState(null, "", u.pathname + u.search + u.hash);
+            }
+          } catch (_) {}
           syncAdminConsoleEntry(Boolean(data.isAdmin));
           applyWebUserPermissions(data.permissions || {});
           saveLanPair(key);
@@ -1524,14 +2176,23 @@
           if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
           if (typeof refreshAiStatus === "function") refreshAiStatus(true);
           if ($("accountPassword")) $("accountPassword").value = "";
+          if ($("accountPasswordConfirm")) $("accountPasswordConfirm").value = "";
+          if ($("accountInviteCode")) $("accountInviteCode").value = "";
+          if ($("accountRegNote")) $("accountRegNote").value = "";
           webSetLocked(false);
-          toast(webNeedsSetup ? `管理员账号 ${webAuthUsername} 创建成功！` : `欢迎回来，${webAuthUsername}`, "i-check");
+          toast(
+            webNeedsSetup
+              ? `管理员账号 ${webAuthUsername} 创建成功！`
+              : (isRegister ? `欢迎加入听音室，${webAuthUsername}！` : `欢迎回来，${webAuthUsername}`),
+            "i-check"
+          );
           webNeedsSetup = false;
+          webAuthMode = "login";
           pollState();
           if (typeof refreshAiStatus === "function") refreshAiStatus(true);
           applyRouteFromHash(location.hash);
         } catch (err) {
-          if ($("adminMessage")) $("adminMessage").textContent = err.message || "网络异常，请重试";
+          setAdminMsg(err.message || "网络异常，请重试", false);
         } finally {
           if (btn) btn.disabled = false;
         }
@@ -1658,6 +2319,7 @@
           `<option value="3">原盘直通 · 302网盘直连</option>`,
           `<option value="0">无损稳流 · 48k FLAC</option>`,
           `<option value="1">弱网畅听 · 320k AAC</option>`,
+          `<option value="2">极速省流 · 96k AAC</option>`,
         ].join("");
         qSel.value = webStreamQuality;
       }
@@ -1698,8 +2360,24 @@
         peqProfile.presetId = "flat";
         peqProfile.preampDb = 0;
         peqProfile.bands = PEQ_FREQS.map(f => ({ freq: f, gainDb: 0, q: 1.41 }));
+        peqProfile.aiStyle = "";
+        peqProfile.aiReason = "";
         applyWebPeqNodes();
         renderPeqModal();
+      });
+      $("peqAiAutoToggle")?.addEventListener("change", () => {
+        peqAiAutoMode = !!$("peqAiAutoToggle").checked;
+        try { localStorage.setItem("lr_peq_ai_auto", peqAiAutoMode ? "1" : "0"); } catch (_) {}
+        if (peqAiAutoMode) {
+          toast("✨ 已开启 AI 智能调音模式：切歌自动按耳机与曲风适配 EQ", "i-sparkles");
+          triggerWebAiPeqTune(loadedWebTrackObj || lastState?.track || null, "", false);
+        } else {
+          toast("已关闭 AI 切歌自动适配", "i-sparkles");
+        }
+      });
+      $("btnPeqAiTune")?.addEventListener("click", () => {
+        const pref = $("peqAiPrefInput")?.value || "";
+        triggerWebAiPeqTune(loadedWebTrackObj || lastState?.track || null, pref, false);
       });
       $("btnPeqSaveCustom")?.addEventListener("click", async () => {
         const name = window.prompt("为当前 10 段均衡曲线输入预设名称：", "我的耳机调音");
@@ -1738,13 +2416,20 @@
       setTimeout(() => { if (webPlayerMode) loadCloudPeqProfile(false); }, 1500);
       $("btnHandoff")?.addEventListener("click", async () => {
         if (!webPlayerMode) return;
+        const pushLocal = async () => {
+          const live = getWebAudioProgress();
+          const positionMs = live ? Math.max(0, Math.round(live.pos * 1000)) : Math.max(0, Math.round(lastState?.position || 0));
+          const playing = Boolean(webAudioEl && !webAudioEl.paused);
+          await call("handoff", { action: "push", deviceName: "Web 无损播放端", positionMs, playing });
+          const s = Math.floor(positionMs / 1000);
+          toast(`已推送当前进度（${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}）至云端接力，手机/M7 可一键续播`, "i-devices");
+        };
         try {
           const res = await call("handoff", { action: "get" });
           const ho = res?.handoff;
           if (!ho || !ho.trackId) {
             if (loadedWebTrackId) {
-              await call("handoff", { action: "push", deviceName: "Web 无损播放端" });
-              toast("已将当前播放进度推送至云端接力，手机/M7 可一键续播", "i-devices");
+              await pushLocal();
             } else {
               toast("暂无跨端播放记录", "i-devices");
             }
@@ -1752,15 +2437,42 @@
           }
           const sec = Math.floor((ho.positionMs || 0) / 1000);
           const posStr = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+          const sameAsHere = loadedWebTrackId && String(ho.trackId) === String(loadedWebTrackId)
+            && (ho.deviceName || "").includes("Web");
+          if (sameAsHere) {
+            await pushLocal();
+            return;
+          }
           openConfirmModal(
             "跨端播放接力",
-            `最近记录来自「${ho.deviceName || "其他设备"}」：\n${ho.title || "未知曲目"}${ho.artist ? " — " + ho.artist : ""}\n进度：${posStr}\n\n确认在此浏览器接力续播？（取消则把本端当前播放推送到云端）`,
+            `云端接力记录来自「${ho.deviceName || "其他设备"}」：\n${ho.title || "未知曲目"}${ho.artist ? " — " + ho.artist : ""}\n进度：${posStr}\n\n点「确定」在此浏览器接力续播；若想将本端正在播放的进度推送到云端，请先点击取消或确认后再点一次。`,
             async () => {
               const st = await call("handoff", { action: "resume" });
               if (st) renderPlayback(st);
               toast(`已接力续播：${ho.title || ""}（${posStr}）`, "i-play");
             }
           );
+          // Inject quick secondary "推送本端到云端" button inside confirm modal actions when playing locally
+          if (loadedWebTrackId) {
+            const cancelBtn = $("btnCustomModalCancel");
+            const actionsRow = cancelBtn?.parentElement;
+            if (actionsRow && !actionsRow.querySelector("#btnHandoffPushAlt")) {
+              const pushBtn = document.createElement("button");
+              pushBtn.id = "btnHandoffPushAlt";
+              pushBtn.type = "button";
+              pushBtn.className = "subtle";
+              pushBtn.textContent = "改为推送本端";
+              pushBtn.addEventListener("click", async () => {
+                pushBtn.remove();
+                closeCustomModal();
+                try { await pushLocal(); } catch (e) { toast(`推送失败：${e.message}`, "i-trash"); }
+              });
+              actionsRow.insertBefore(pushBtn, cancelBtn);
+              const cleanup = () => pushBtn.remove();
+              cancelBtn.addEventListener("click", cleanup, { once: true });
+              $("btnCustomModalConfirm")?.addEventListener("click", cleanup, { once: true });
+            }
+          }
         } catch (err) {
           toast(`跨端接力失败：${err.message}`, "i-trash");
         }
@@ -1857,7 +2569,21 @@
           if (shouldPlay) deck.play().catch(() => {});
           return;
         }
-        toast("音频流加载失败，请检查 WebDAV / NAS 连接状态", "i-trash");
+        const probeUrl = buildWebStreamUrl(loadedWebTrackId, streamStartOffsetSec, true);
+        fetch(probeUrl, { headers: { Range: "bytes=0-0" }, credentials: "same-origin" })
+          .then(async r => {
+            if (!r.ok) {
+              const j = await r.json().catch(() => null);
+              if (j && j.error) {
+                toast(j.error, "i-trash");
+                return;
+              }
+            }
+            toast("音频流加载失败，请检查云盘 / WebDAV 连接或授权状态", "i-trash");
+          })
+          .catch(() => {
+            toast("音频流加载失败，请检查网络连接或存储源状态", "i-trash");
+          });
       });
     };
 
@@ -1899,7 +2625,27 @@
           const ms = Math.round(details.seekTime * 1000);
           seekWebAudioMs(ms);
           call("seek", { ms });
+          updateMediaSessionPosition(true);
         }
+      });
+      safeHandler("seekbackward", details => {
+        const live = getWebAudioProgress();
+        if (!live) return;
+        const step = (details && details.seekOffset) || 10;
+        const ms = Math.max(0, Math.round((live.pos - step) * 1000));
+        seekWebAudioMs(ms);
+        call("seek", { ms });
+        updateMediaSessionPosition(true);
+      });
+      safeHandler("seekforward", details => {
+        const live = getWebAudioProgress();
+        if (!live) return;
+        const step = (details && details.seekOffset) || 10;
+        const maxMs = live.dur > 0 ? live.dur * 1000 : (live.pos + step) * 1000;
+        const ms = Math.min(Math.round(maxMs), Math.round((live.pos + step) * 1000));
+        seekWebAudioMs(ms);
+        call("seek", { ms });
+        updateMediaSessionPosition(true);
       });
     }
 
@@ -1911,6 +2657,97 @@
       if (e.target === $("sourcesModal")) $("sourcesModal").classList.remove("active");
     });
     $("btnAddSourceOpen")?.addEventListener("click", () => showSourceEditForm(null));
+    $("btnSrcTabDirs")?.addEventListener("click", () => showSourcesSubView("dirs"));
+    $("btnSrcTabWebdav")?.addEventListener("click", () => showSourcesSubView("webdav"));
+    $("btnAddWebdavConnOpen")?.addEventListener("click", () => showWebdavConnEditForm(null, false));
+    $("btnSrcNewConnInline")?.addEventListener("click", () => showWebdavConnEditForm(null, true));
+    $("btnDavConnCancel")?.addEventListener("click", () => {
+      if (davConnReturnToDirForm) showSourcesSubView("dir-edit");
+      else showSourcesSubView("webdav");
+    });
+    $("srcDavConnSelect")?.addEventListener("change", () => {
+      syncSourceKindFields();
+      if ($("srcKindSelect").value === "webdav" && !$("srcDavUseCustomChk")?.checked && $("srcDavConnSelect")?.value) {
+        browseSrcWebdavDir("/");
+      }
+    });
+    $("srcDavUseCustomChk")?.addEventListener("change", syncSourceKindFields);
+    $("btnSrcBrowseSubpath")?.addEventListener("click", () => {
+      browseSrcWebdavDir($("srcDavSubpath").value.trim() || "/");
+    });
+    $("btnSrcBrowseUp")?.addEventListener("click", () => {
+      if (srcBrowseParentPath) browseSrcWebdavDir(srcBrowseParentPath);
+    });
+    $("btnSrcBrowsePick")?.addEventListener("click", () => {
+      $("srcDavSubpath").value = srcBrowseCurrentPath === "/" ? "" : srcBrowseCurrentPath;
+      if (!$("srcNameInput").value.trim() && srcBrowseCurrentPath !== "/") {
+        const seg = srcBrowseCurrentPath.split("/").filter(Boolean).pop();
+        if (seg) $("srcNameInput").value = seg;
+      }
+      if ($("srcDavBrowseBox")) $("srcDavBrowseBox").hidden = true;
+    });
+    $("btnSrcBrowseClose")?.addEventListener("click", () => {
+      if ($("srcDavBrowseBox")) $("srcDavBrowseBox").hidden = true;
+    });
+    $("btnDavConnTest")?.addEventListener("click", async () => {
+      const msg = $("davConnTestMsg");
+      msg.hidden = false;
+      msg.style.color = "var(--muted)";
+      msg.textContent = "正在连接测试…";
+      try {
+        const res = await call("sources", {
+          action: "webdav-test",
+          id: $("davConnEditId").value.trim(),
+          url: $("davConnUrl").value.trim(),
+          username: $("davConnUser").value.trim(),
+          password: $("davConnPass").value,
+          direct302: Boolean($("davConnDirect302").checked),
+          keepPassword: true,
+        });
+        msg.style.color = "var(--accent)";
+        msg.textContent = `✓ 连接成功！根目录发现 ${res.directories || 0} 个文件夹、${res.audioFiles || 0} 个音频文件。`;
+      } catch (err) {
+        msg.style.color = "var(--danger)";
+        msg.textContent = `✕ 连接失败：${err.message}`;
+      }
+    });
+    $("srcWebdavEditView")?.addEventListener("submit", async e => {
+      e.preventDefault();
+      const btn = $("btnDavConnSave");
+      btn.disabled = true;
+      try {
+        const res = await call("sources", {
+          action: "webdav-save",
+          id: $("davConnEditId").value.trim(),
+          name: $("davConnName").value.trim(),
+          url: $("davConnUrl").value.trim(),
+          username: $("davConnUser").value.trim(),
+          password: $("davConnPass").value,
+          notes: $("davConnNotes").value.trim(),
+          direct302: Boolean($("davConnDirect302").checked),
+          rateLimited: Boolean($("davConnRateLimited").checked),
+          keepPassword: true,
+        });
+        renderWebdavConnectionsList(res.webdavConnections || []);
+        if (res.sources) renderSourcesList(res.sources, null);
+        toast("WebDAV 连接已保存", "i-check");
+        if (davConnReturnToDirForm) {
+          renderWebdavConnSelect(res.id || "");
+          if ($("srcDavUseCustomChk")) $("srcDavUseCustomChk").checked = false;
+          showSourcesSubView("dir-edit");
+          syncSourceKindFields();
+        } else {
+          showSourcesSubView("webdav");
+        }
+      } catch (err) {
+        const msg = $("davConnTestMsg");
+        msg.hidden = false;
+        msg.style.color = "var(--danger)";
+        msg.textContent = `保存失败：${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    });
     $("btnSrcCancelEdit")?.addEventListener("click", showSourcesListView);
     $("srcKindSelect")?.addEventListener("change", syncSourceKindFields);
     $("srcDavUrl")?.addEventListener("input", syncSourceKindFields);
@@ -1956,6 +2793,7 @@
         const payload = collectSourceFormPayload();
         const res = await call("sources", { action: "save", ...payload, scanNow: true });
         invalidateRemoteCacheGroup("files");
+        if (res.webdavConnections) renderWebdavConnectionsList(res.webdavConnections);
         showSourcesListView();
         renderSourcesList(res.sources || [], res.scan);
         refreshWebDownloadSettings();

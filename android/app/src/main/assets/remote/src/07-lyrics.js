@@ -49,7 +49,9 @@
         div.appendChild(translation);
       }
       div.addEventListener("click", () => {
-        call("seek", { ms: Math.round(item.time * 1000) });
+        const ms = Math.max(0, Math.round(item.time * 1000));
+        if (webPlayerMode && typeof seekWebAudioMs === "function") seekWebAudioMs(ms);
+        call("seek", { ms });
       });
       frag.appendChild(div);
     });

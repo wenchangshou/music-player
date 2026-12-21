@@ -15,17 +15,19 @@
     lyricsChoice = null;
   }
 
-  async function runLyricsCandidatesSearch(track, titleQuery, artistQuery) {
+  async function runLyricsCandidatesSearch(track, titleQuery, artistQuery, isAuto = false) {
     const seq = ++lyricsSearchSeq;
     const t = String(titleQuery || "").trim();
     const a = String(artistQuery || "").trim();
-    if (!t && !a) {
+    if (!isAuto && !t && !a) {
       $("lyricsModalLead").textContent = "请输入歌名或艺人关键词再搜索。";
       $("lyricsSearchTitle")?.focus();
       return;
     }
     const displayQ = a ? `${t} - ${a}` : t;
-    $("lyricsModalLead").textContent = `正在网易云、LRCLIB 和 TIDAL 中搜索「${displayQ}」…`;
+    $("lyricsModalLead").textContent = isAuto
+      ? `正在使用原文信息在网易云、LRCLIB 和 TIDAL 中搜索歌词…`
+      : `正在网易云、LRCLIB 和 TIDAL 中搜索「${displayQ}」…`;
     $("lyricsCandidates").hidden = false;
     $("lyricsCandidates").replaceChildren();
     $("lyricsPreview").hidden = true;
@@ -33,19 +35,27 @@
     $("btnLyricsSave").hidden = true;
     if ($("lyricsSearchForm")) $("lyricsSearchForm").hidden = false;
     try {
-      const res = await trackCall(track, "library", {
-        action: "lyrics-candidates",
-        id: track.id,
-        title: t,
-        artist: a,
-        query: [t, a].filter(Boolean).join(" ")
-      });
+      const payload = isAuto
+        ? { action: "lyrics-candidates", id: track.id, auto: true }
+        : {
+            action: "lyrics-candidates",
+            id: track.id,
+            title: t,
+            artist: a,
+            query: [t, a].filter(Boolean).join(" ")
+          };
+      const res = await trackCall(track, "library", payload);
       if (lyricsSong !== track || seq !== lyricsSearchSeq) return;
+      if (isAuto) {
+        if (res.searchTitle && $("lyricsSearchTitle")) $("lyricsSearchTitle").value = res.searchTitle;
+        if (res.searchArtist !== undefined && $("lyricsSearchArtist")) $("lyricsSearchArtist").value = res.searchArtist;
+      }
+      const effectiveQ = [res.searchTitle || t, res.searchArtist ?? a].filter(Boolean).join(" - ") || displayQ;
       const items = res.candidates || [];
       const length = lyricsTime(track.duration);
       $("lyricsModalLead").textContent = items.length
-        ? `当前曲目${length ? " " + length : ""} · ${track.artist || "未知艺人"}。✓ 表示歌名、艺人和时长匹配，也可以修改上方歌名重搜。`
-        : `未找到「${displayQ}」的歌词，可修改上方歌名（如去掉 Live / 括号）或留空艺人后重新搜索。`;
+        ? `按「${effectiveQ}」检索 · 当前曲目${length ? " " + length : ""}。✓ 表示歌名、艺人和时长匹配，也可以修改上方歌名重搜。`
+        : `未找到「${effectiveQ}」的歌词，可修改上方歌名（如去掉 Live / 括号）或留空艺人后重新搜索。`;
       if (!items.length) {
         $("lyricsSearchTitle")?.focus();
         return;
@@ -84,7 +94,7 @@
     if ($("lyricsSearchArtist")) $("lyricsSearchArtist").value = initArtist;
     if ($("lyricsSearchForm")) $("lyricsSearchForm").hidden = false;
     $("lyricsModal").classList.add("active");
-    await runLyricsCandidatesSearch(track, initTitle, initArtist);
+    await runLyricsCandidatesSearch(track, initTitle, initArtist, true);
   }
 
   $("lyricsSearchForm")?.addEventListener("submit", e => {

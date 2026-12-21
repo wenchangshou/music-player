@@ -1,3 +1,89 @@
+  // --- Session Queue History ("刚才播放过") ---
+  const SESSION_HISTORY_KEY = "tidal_session_queue_history_v1";
+  let sessionQueueHistory = (() => {
+    try {
+      const raw = sessionStorage.getItem(SESSION_HISTORY_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.slice(0, 20) : [];
+    } catch {
+      return [];
+    }
+  })();
+  let sessionHistoryCurrentTrack = null;
+
+  function recordSessionQueueHistory(track) {
+    if (!track || (!track.id && !track.title)) return;
+    const keyOf = t => (t && t.id != null && t.id !== 0) ? String(t.id) : `${t?.title || ""}|${t?.artist || ""}`;
+    const nextKey = keyOf(track);
+    const prevKey = sessionHistoryCurrentTrack ? keyOf(sessionHistoryCurrentTrack) : "";
+    if (nextKey === prevKey) return;
+    if (sessionHistoryCurrentTrack && prevKey) {
+      const slim = {
+        id: sessionHistoryCurrentTrack.id,
+        kind: sessionHistoryCurrentTrack.kind || (sessionHistoryCurrentTrack.isLocal ? "local" : "online"),
+        isLocal: Boolean(sessionHistoryCurrentTrack.isLocal || Number(sessionHistoryCurrentTrack.id || 0) < 0),
+        title: sessionHistoryCurrentTrack.title || "",
+        artist: sessionHistoryCurrentTrack.artist || "",
+        album: sessionHistoryCurrentTrack.album || "",
+        cover: sessionHistoryCurrentTrack.cover || "",
+        artworkId: sessionHistoryCurrentTrack.artworkId || sessionHistoryCurrentTrack.id || 0,
+        duration: sessionHistoryCurrentTrack.duration || 0
+      };
+      sessionQueueHistory = [slim, ...sessionQueueHistory.filter(x => keyOf(x) !== prevKey)].slice(0, 20);
+      try { sessionStorage.setItem(SESSION_HISTORY_KEY, JSON.stringify(sessionQueueHistory)); } catch {}
+      renderSessionQueueHistoryMount($("queueList"));
+      renderSessionQueueHistoryMount($("fsQueueList"));
+    }
+    sessionHistoryCurrentTrack = track;
+  }
+
+  function renderSessionQueueHistoryMount(list) {
+    if (!list || !list.parentElement) return;
+    const mountId = list.id === "fsQueueList" ? "fsQueueHistoryMount" : "mainQueueHistoryMount";
+    let box = $(mountId);
+    if (!sessionQueueHistory.length) {
+      if (box) box.remove();
+      return;
+    }
+    const histSig = sessionQueueHistory.map(t => `${t.id ?? ""}:${t.title || ""}`).join("|");
+    if (box && box._histSig === histSig) return;
+    const wasOpen = box ? box.open : false;
+    if (!box) {
+      box = document.createElement("details");
+      box.id = mountId;
+      box.className = "queue-history-details";
+      list.parentElement.insertBefore(box, list);
+    }
+    box._histSig = histSig;
+    box.open = wasOpen;
+    box.replaceChildren();
+    const sum = document.createElement("summary");
+    sum.className = "queue-history-summary";
+    sum.innerHTML = `<span>刚才播放过（${sessionQueueHistory.length}）</span><span style="font-size:11px;font-weight:500;">点击重播 ▾</span>`;
+    box.appendChild(sum);
+
+    const ul = document.createElement("ul");
+    ul.className = "queue-history-list";
+    sessionQueueHistory.forEach(t => {
+      const li = document.createElement("li");
+      li.className = "queue-history-item";
+      li.innerHTML = `
+        <div class="queue-history-thumb"><img alt="" loading="lazy"></div>
+        <div class="queue-history-meta">
+          <div class="queue-history-title">${escapeHtml(t.title || "未知曲目")}</div>
+          <div class="queue-history-sub">${escapeHtml([t.artist, t.album].filter(Boolean).join(" · "))}</div>
+        </div>
+      `;
+      applyArtwork(li.querySelector(".queue-history-thumb"), li.querySelector("img"), getArtworkUrl(t, 120), t.title);
+      li.onclick = () => {
+        playTracks([t], false, 0);
+        toast(`重播：${t.title}`, "i-play");
+      };
+      ul.appendChild(li);
+    });
+    box.appendChild(ul);
+  }
+
   // --- Paginated Queue Store & Rendering ---
   const QUEUE_PAGE_SIZE = 100;
   const queueStore = {
@@ -122,6 +208,7 @@
   }
 
   function renderQueue(queue, currentIndex, list = $("queueList"), state = lastState) {
+    renderSessionQueueHistoryMount(list);
     const queueOffset = state?.queueOffset || 0;
     const queueTotal = state?.queueTotal ?? queue.length;
     const rev = state?.revision ?? state?.queueRevision ?? "";
@@ -524,15 +611,17 @@
     });
   }
 
-  // --- Side Queue / Side Lyrics / Side Notes / Side Search Tab Switching ---
+  // --- Side Queue / Side Lyrics / Side Comments / Side Notes / Side Search Tab Switching ---
   function switchSideTab(tab) {
     activeRightTab = tab;
     $("tabSideQueue").setAttribute("aria-current", String(tab === "queue"));
     $("tabSideLyrics").setAttribute("aria-current", String(tab === "lyrics"));
+    if ($("tabSideComments")) $("tabSideComments").setAttribute("aria-current", String(tab === "comments"));
     if ($("tabSideNotes")) $("tabSideNotes").setAttribute("aria-current", String(tab === "notes"));
     $("tabSideSearch").setAttribute("aria-current", String(tab === "search"));
     $("sideQueueContent").hidden = tab !== "queue";
     $("sideLyricsContent").hidden = tab !== "lyrics";
+    if ($("sideCommentsContent")) $("sideCommentsContent").hidden = tab !== "comments";
     if ($("sideNotesContent")) $("sideNotesContent").hidden = tab !== "notes";
     $("sideSearchContent").hidden = tab !== "search";
     if (typeof syncDrawerTriggerButtons === "function") syncDrawerTriggerButtons();
@@ -542,6 +631,9 @@
       let pos = (lastState.position || 0) / 1000;
       activeLyricIndex = -1;
       syncLyricsPosition(pos);
+    }
+    if (tab === "comments" && typeof ensureNeteaseComments === "function") {
+      ensureNeteaseComments(false);
     }
     if (tab === "notes") {
       renderSideNotes();
@@ -554,6 +646,10 @@
 
   $("tabSideQueue").addEventListener("click", () => switchSideTab("queue"));
   $("tabSideLyrics").addEventListener("click", () => switchSideTab("lyrics"));
+  if ($("tabSideComments")) $("tabSideComments").addEventListener("click", () => {
+    if (typeof neCommentState === "object") neCommentState.pinnedTrack = null;
+    switchSideTab("comments");
+  });
   if ($("tabSideNotes")) $("tabSideNotes").addEventListener("click", () => switchSideTab("notes"));
   if ($("btnOpenNotes")) $("btnOpenNotes").addEventListener("click", () => toggleRightDrawer("notes"));
   $("tabSideSearch").addEventListener("click", () => switchSideTab("search"));

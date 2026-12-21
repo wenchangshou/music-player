@@ -25,7 +25,7 @@
     ready = true;
     if (state.webPlayer) webPlayerMode = true;
     $("status").textContent = state.webPlayer
-      ? (state.scanStatus?.active ? `扫描中 · ${state.scanStatus.discovered || 0}首` : (state.username ? `👤 ${state.username} · 独立播放端` : "💻 本机无损 · 独立播放端"))
+      ? (state.scanStatus?.active ? `扫描中 · ${state.scanStatus.discovered || 0}首` : (state.username ? state.username : "本机无损"))
       : (central && cloudDeviceName ? `已连接 · ${cloudDeviceName}` : "已连接设备");
     $("status").classList.add("ok");
     if (typeof syncWebPlayerAudio === "function" && state.webPlayer) syncWebPlayerAudio(state);
@@ -53,26 +53,32 @@
 
     // Titles & Info
     const title = track?.title || "未播放";
-    $("trackTitle").textContent = title;
+    renderClassicalStage(track, title);
 
     $("miniTrackTitle").textContent = title;
     $("miniTrackArtist").textContent = track?.artist || "听音室 · Hi-Res 播放";
-    $("fsTrackTitle").textContent = title;
+    const fsTitleEl = $("fsTrackTitle");
+    if (fsTitleEl.textContent !== title) {
+      fsTitleEl.textContent = title;
+      fsTitleEl.classList.remove("is-expanded");
+    }
     for (const id of ["trackArtist", "fsTrackArtist"]) {
       const artist = $(id);
       artist.textContent = track?.artist || (track ? "未知艺人" : "请选择曲目");
       artist.disabled = !track?.artist;
-      artist.title = track?.artist ? "搜索歌手或表演家" : "";
+      artist.title = track?.artist ? `${track.artist}（点击搜索歌手或表演家）` : "";
     }
     for (const id of ["trackAlbum", "fsTrackAlbum"]) {
       const album = $(id);
       album.textContent = track?.album || "";
       album.hidden = !track?.album;
-      album.title = track?.album ? "搜索这张专辑" : "";
+      album.title = track?.album ? `${track.album}（点击搜索这张专辑）` : "";
     }
     if ($("fsMetaDot")) $("fsMetaDot").hidden = !(track?.artist && track?.album);
     $("fullscreenPlayer")?.classList.toggle("is-paused", !isPlaying);
     if (typeof updateFsSignalInfo === "function") updateFsSignalInfo(state);
+    if (typeof fetchWaveformForTrack === "function") fetchWaveformForTrack(track);
+    if (typeof recordSessionQueueHistory === "function") recordSessionQueueHistory(track);
 
     // Badges & Audio Chain
     const source = track?.source || (track?.isLocal ? "本地音乐" : track?.isNetease ? "网易云" : "TIDAL");
@@ -155,6 +161,8 @@
 
     const sideLyricsOpen = document.body.classList.contains("right-drawer-open") && $("sideLyricsContent") && !$("sideLyricsContent").hidden;
     if (isStageLyricsVisible() || isLyricsViewFs || sideLyricsOpen) fetchAndRenderLyrics(track);
+    if (typeof onPlaybackTrackChangedForComments === "function") onPlaybackTrackChangedForComments(track);
+    if (typeof syncFolderPlayingHighlight === "function") syncFolderPlayingHighlight();
   }
 
   let shownCover = null;
@@ -240,6 +248,7 @@
         $("fsSeekSlider").value = pct;
         $("fsSeekSlider").style.setProperty("--pct", pctStr);
         $("miniProgressFill").style.width = pctStr;
+        if (typeof updateWaveformProgress === "function") updateWaveformProgress(pct);
       }
 
       // Update Labels only when formatted second changes

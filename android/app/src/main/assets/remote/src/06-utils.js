@@ -6,6 +6,28 @@
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   }
 
+  function livePlaybackProgress() {
+    let pos = Number(lastState?.position || 0) / 1000;
+    let dur = Number(lastState?.duration || 0) / 1000;
+    if (dur <= 0 && lastState?.nowPlaying?.duration) {
+      dur = Number(lastState.nowPlaying.duration);
+    }
+    if (typeof webPlayerMode !== "undefined" && webPlayerMode && typeof getWebAudioProgress === "function") {
+      const live = getWebAudioProgress();
+      if (live) {
+        pos = live.pos;
+        if (live.dur > 0) dur = live.dur;
+      }
+    } else if (lastState?.playing && !lastState?.loading && lastState?.time) {
+      const delta = Math.max(0, (Date.now() - lastState.time) / 1000);
+      pos += delta * (lastState.speed || 1);
+    }
+    pos = dur > 0 ? Math.min(dur, Math.max(0, pos)) : Math.max(0, pos);
+    return { pos, dur };
+  }
+  function livePlaybackSeconds() { return livePlaybackProgress().pos; }
+  function livePlaybackDuration() { return livePlaybackProgress().dur; }
+
   const tidalImage = /^https:\/\/resources\.tidal\.com\/images\/[a-f0-9/]+\/\d+x\d+\.jpg$/i;
   function maybeProxyOverseasArt(url) {
     if (!url || !webPlayerMode) return url;
@@ -41,7 +63,7 @@
 
   function letterOf(title) {
     const name = (title || "").trim().replace(/\.(flac|wav|mp3|m4a|aac|ogg|oga|opus|ape|wv|aiff?|alac|wma)$/i, "");
-    return name ? [...name][0].toUpperCase() : "♪";
+    return name.match(/[\p{L}\p{N}]/u)?.[0]?.toUpperCase() || "♪";
   }
 
   function hueOf(text) {
@@ -54,6 +76,25 @@
     if (!url) return "";
     try { return new URL(url, location.href).href; }
     catch { return url; }
+  }
+
+  const failedArtworkUrls = new Map();
+  const FAILED_ART_TTL_MS = 10 * 60 * 1000;
+
+  function isArtworkUrlFailed(url) {
+    if (!url) return false;
+    const key = artworkHref(url);
+    const until = failedArtworkUrls.get(key);
+    if (!until) return false;
+    if (Date.now() < until) return true;
+    failedArtworkUrls.delete(key);
+    return false;
+  }
+
+  function markArtworkUrlFailed(url) {
+    if (!url) return;
+    const ttl = url.includes("/artwork/m/") ? 15000 : FAILED_ART_TTL_MS;
+    failedArtworkUrls.set(artworkHref(url), Date.now() + ttl);
   }
 
   function applyArtwork(container, img, url, title) {
@@ -71,8 +112,19 @@
     const showing = !img.hidden && img.complete && img.naturalWidth > 0;
     // Already on screen: leave it so seek and volume do not reload the file.
     if (current === wanted && showing) return;
+    // Negative-cached 404 URL: never re-fetch on subsequent state polls.
+    if (url && isArtworkUrlFailed(wanted)) {
+      img.hidden = true;
+      if (current) img.removeAttribute("src");
+      if (container) {
+        container.classList.remove("art-loaded");
+        container.classList.add("art-failed");
+      }
+      return;
+    }
     // Hidden player covers must not use lazy loading, or the browser never fetches them.
-    const eager = img.hidden || !showing;
+    const thumbnail = container?.matches?.(".card-artwork, .track-thumb");
+    const eager = img.hidden || (!thumbnail && !showing);
     if (current === wanted && eager && img.loading === "eager" && !img.complete) return;
     img.loading = eager ? "eager" : "lazy";
     img.decoding = "async";
@@ -86,6 +138,7 @@
       return;
     }
     img.onload = () => {
+      failedArtworkUrls.delete(wanted);
       img.hidden = false;
       if (container) {
         container.classList.remove("art-failed");
@@ -93,7 +146,9 @@
       }
     };
     img.onerror = () => {
+      markArtworkUrlFailed(wanted);
       img.hidden = true;
+      img.removeAttribute("src");
       if (container) {
         container.classList.remove("art-loaded");
         container.classList.add("art-failed");

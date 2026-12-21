@@ -5,7 +5,7 @@
     if (light) document.documentElement.setAttribute("data-theme", "light");
     else document.documentElement.removeAttribute("data-theme");
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", light ? "#f6f7f9" : "#090c10");
+    if (meta) meta.setAttribute("content", light ? "#f8f7f4" : "#111213");
     const iconHref = light ? "#i-moon" : "#i-sun";
     const label = light ? "切换暗色主题" : "切换亮色主题";
     for (const id of ["btnThemeToggle", "btnMobileTheme"]) {
@@ -93,6 +93,7 @@
 
     // Global keyboard shortcuts ('/' focuses search, Space toggles play when not typing)
     document.addEventListener("keydown", e => {
+      if (typeof vsOpen !== "undefined" && vsOpen) return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable;
       if (e.key === "/" && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey) {

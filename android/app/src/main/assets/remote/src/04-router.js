@@ -1,7 +1,6 @@
   // --- Router & Location State Persistence System ---
   const STATE_STORAGE_KEY = "tidal-spa-location-state";
   let isRestoringState = false;
-  let ignoreNextHashChange = false;
 
   function getStoredState() {
     try {
@@ -27,34 +26,61 @@
       library: {
         tab: libraryTab,
         sub: libraryTab === "classical" && typeof classicalWebState !== "undefined" ? classicalWebState.tab : localSubCat,
-        playlist: currentPlaylist
+        playlist: currentPlaylist,
+        classical: libraryTab === "classical" ? classicalRouteParams().toString() : undefined
       },
       files: { root: fileCurrentRoot, path: fileCurrentPath },
       downloads: { filter: dlFilter, grouped: dlGrouped },
       scrolls: { ...(cur.scrolls || {}) }
     };
-    if (activeView) {
+    if (activeView && !(activeView === "library" && libraryTab === "classical")) {
       data.scrolls[activeView] = window.scrollY || document.documentElement.scrollTop || 0;
     }
     saveStoredState(data);
   }
 
   const scrollPosMap = new Map();
-  function recordCurrentScroll() {
+  let scrollPersistTimer = null;
+  function scheduleScrollPersist() {
+    if (typeof setTimeout !== "function") {
+      saveSpaSnapshot();
+      return;
+    }
+    if (scrollPersistTimer) clearTimeout(scrollPersistTimer);
+    scrollPersistTimer = setTimeout(() => {
+      scrollPersistTimer = null;
+      saveSpaSnapshot();
+    }, 600);
+  }
+  function recordCurrentScroll(deferPersist = false) {
     if (activeView && !isRestoringState) {
       const pos = window.scrollY || document.documentElement.scrollTop || 0;
-      scrollPosMap.set(activeView, pos);
-      saveSpaSnapshot();
+      if (activeView === "library" && libraryTab === "classical") {
+        if (location.hash === buildRouteHash("library")) {
+          history.replaceState({ ...history.state, classicalScroll: pos }, "");
+        }
+      } else {
+        scrollPosMap.set(activeView, pos);
+      }
+      if (deferPersist) scheduleScrollPersist();
+      else saveSpaSnapshot();
     }
   }
+  window.addEventListener("pagehide", () => {
+    if (scrollPersistTimer) {
+      clearTimeout(scrollPersistTimer);
+      scrollPersistTimer = null;
+      saveSpaSnapshot();
+    }
+  });
 
   let scrollThrottleTimer = null;
   window.addEventListener("scroll", () => {
     if (scrollThrottleTimer) return;
     scrollThrottleTimer = setTimeout(() => {
       scrollThrottleTimer = null;
-      recordCurrentScroll();
-    }, 120);
+      recordCurrentScroll(true);
+    }, activeView === "library" && libraryTab === "classical" ? 450 : 120);
   }, { passive: true });
 
   function restoreScrollForView(viewId) {
@@ -72,36 +98,87 @@
     }
   }
 
+  // URLs and startup snapshots share the same allowlist. Omitted fields always
+  // reset, including when going back to the unfiltered composer directory.
+  const classicalRouteKeys = ["composerKey", "performerKey", "workKey", "albumKey", "era", "form", "label", "alpha", "role", "sort", "guideScope", "cycleKey", "recordingStart", "partnerKey", "repertoireKey", "discLabel", "discDecade"];
+  const classicalRouteFlags = { hires: "hiRes", multi: "multiOnly", focus: "focusOpen", gallery: "galleryOpen" };
+
+  function classicalRouteState(params = new URLSearchParams()) {
+    const state = {};
+    for (const k of classicalRouteKeys) state[k] = params.get(k) || "";
+    for (const [name, key] of Object.entries(classicalRouteFlags)) state[key] = params.get(name) === "1";
+    const sub = params.get("sub");
+    state.tab = ["composers", "albums", "works", "performers", "guide", "labels"].includes(sub) ? sub
+      : state.workKey || state.composerKey || state.performerKey ? "works"
+      : state.albumKey ? "albums" : "composers";
+    if (!["title", "duration", "versions", "preferred"].includes(state.sort)) state.sort = "";
+    return state;
+  }
+
+  function classicalRouteParams() {
+    const params = new URLSearchParams({ tab: "classical" });
+    const { tab, workKey, albumKey } = classicalWebState;
+    if (tab && (tab !== "composers" || workKey || albumKey)) params.set("sub", tab);
+    for (const k of classicalRouteKeys) if (classicalWebState[k]) params.set(k, classicalWebState[k]);
+    for (const [name, key] of Object.entries(classicalRouteFlags)) if (classicalWebState[key]) params.set(name, "1");
+    const query = $("librarySearchInput").value.trim();
+    if (query) params.set("q", query);
+    return params;
+  }
+
+  function restoreClassicalRoute(params) {
+    clearTimeout(libraryFilterTimer);
+    detailStack = [];
+    currentDetail = currentCollection = currentGroup = null;
+    currentDetailTracks = [];
+    currentPlaylist = "";
+    classicalWebState = classicalRouteState(params);
+    $("librarySearchInput").value = params.get("q") || "";
+  }
+
+  function backFromClassicalDetail(kind) {
+    // Only traverse entries created here. A pasted URL must have a useful
+    // parent even if the previous browser entry belongs to another site.
+    if (history.state?.classicalBack) {
+      history.back();
+      return;
+    }
+    classicalWebState.albumKey = "";
+    if (kind === "work") {
+      classicalWebState.workKey = "";
+      classicalWebState.recordingStart = "";
+    }
+    if (kind === "cycle") classicalWebState.cycleKey = "";
+    restoreClassicalRoute(classicalRouteParams());
+    syncRouteToHash(true);
+    loadLibrary();
+  }
+
+  function restoreClassicalScroll(top, rev) {
+    // Large shelves are painted in chunks. Wait only while the list grows.
+    let height = -1;
+    function restore() {
+      if (rev !== libraryRevision || activeView !== "library") return;
+      window.scrollTo({ top, behavior: "instant" });
+      const next = document.documentElement.scrollHeight;
+      if (window.scrollY < top && next > height) {
+        height = next;
+        requestAnimationFrame(restore);
+      }
+    }
+    requestAnimationFrame(restore);
+  }
+
   function buildRouteHash(viewId) {
     if (viewId === "player") {
       return isLyricsViewStage ? "#/player?mode=lyrics" : "#/player";
     }
     if (viewId === "library") {
+      if (libraryTab === "classical") return `#/library?${classicalRouteParams()}`;
       const p = new URLSearchParams();
       if (libraryTab) p.set("tab", libraryTab);
-      if (libraryTab === "classical") {
-        if (typeof classicalWebState !== "undefined" && classicalWebState.tab && classicalWebState.tab !== "composers") {
-          p.set("sub", classicalWebState.tab);
-        }
-        if (typeof classicalWebState !== "undefined" && classicalWebState.era) {
-          p.set("era", classicalWebState.era);
-        }
-        if (typeof classicalWebState !== "undefined" && classicalWebState.form) {
-          p.set("form", classicalWebState.form);
-        }
-        if (typeof classicalWebState !== "undefined" && classicalWebState.label) {
-          p.set("label", classicalWebState.label);
-        }
-        if (typeof classicalWebState !== "undefined" && classicalWebState.hiRes) {
-          p.set("hires", "1");
-        }
-        if (typeof classicalWebState !== "undefined" && classicalWebState.multiOnly) {
-          p.set("multi", "1");
-        }
-      } else {
-        if (localSubCat && localSubCat !== "songs") p.set("sub", localSubCat);
-        if (currentPlaylist) p.set("playlist", currentPlaylist);
-      }
+      if (localSubCat && localSubCat !== "songs") p.set("sub", localSubCat);
+      if (currentPlaylist) p.set("playlist", currentPlaylist);
       const qs = p.toString();
       return qs ? `#/library?${qs}` : "#/library";
     }
@@ -138,8 +215,12 @@
       if (replace) {
         history.replaceState(null, "", target);
       } else {
-        ignoreNextHashChange = true;
-        location.hash = target;
+        const classicalBack = activeView === "library" && libraryTab === "classical"
+          && (location.hash === "#/home" || (location.hash.startsWith("#/library?")
+            && new URLSearchParams(location.hash.slice("#/library?".length)).get("tab") === "classical"));
+        if (classicalBack) history.replaceState({ ...history.state, classicalScroll: window.scrollY }, "");
+        // pushState doesn't dispatch hashchange, unlike setting location.hash.
+        history.pushState(classicalBack ? { classicalBack: true } : null, "", target);
       }
     }
     saveSpaSnapshot();
@@ -148,7 +229,7 @@
   function applyRouteFromHash(rawHash) {
     if (!rawHash || !rawHash.startsWith("#/")) {
       const snapshot = getStoredState();
-      if (snapshot.view && ["player", "library", "search", "files", "downloads"].includes(snapshot.view)) {
+      if (snapshot.view && ["home", "player", "library", "search", "files", "downloads"].includes(snapshot.view)) {
         restoreFromSnapshot(snapshot);
       } else {
         showView("player", false);
@@ -170,18 +251,10 @@
       const tab = params.get("tab") || "local";
       const sub = params.get("sub") || "";
       const pl = params.get("playlist") || "";
+      if (libraryTab === "classical" && tab !== "classical") restoreClassicalRoute(new URLSearchParams());
       libraryTab = tab;
       if (tab === "classical") {
-        if (typeof classicalWebState !== "undefined" && ["composers", "albums", "works", "performers"].includes(sub)) {
-          classicalWebState.tab = sub;
-        }
-        if (typeof classicalWebState !== "undefined") {
-          classicalWebState.era = params.get("era") || "";
-          classicalWebState.form = params.get("form") || "";
-          classicalWebState.label = params.get("label") || "";
-          classicalWebState.hiRes = params.get("hires") === "1";
-          classicalWebState.multiOnly = params.get("multi") === "1";
-        }
+        restoreClassicalRoute(params);
       } else {
         localSubCat = sub || "songs";
         currentPlaylist = pl;
@@ -234,13 +307,12 @@
     }
     if (snapshot.library) {
       libraryTab = snapshot.library.tab || "local";
-      if (libraryTab === "classical" && typeof classicalWebState !== "undefined"
-          && ["composers", "albums", "works", "performers"].includes(snapshot.library.sub)) {
-        classicalWebState.tab = snapshot.library.sub;
+      if (libraryTab === "classical") {
+        restoreClassicalRoute(new URLSearchParams(snapshot.library.classical || { sub: snapshot.library.sub || "" }));
       } else {
         localSubCat = snapshot.library.sub || "songs";
+        currentPlaylist = snapshot.library.playlist || "";
       }
-      currentPlaylist = snapshot.library.playlist || "";
       document.querySelectorAll("[data-lib]").forEach(b => b.setAttribute("aria-current", String(b.dataset.lib === libraryTab)));
       document.querySelectorAll("[data-local-cat]").forEach(b => b.setAttribute("aria-current", String(b.dataset.localCat === localSubCat)));
     }
@@ -261,22 +333,22 @@
   }
 
   window.addEventListener("hashchange", () => {
-    if (ignoreNextHashChange) {
-      ignoreNextHashChange = false;
-      return;
-    }
     applyRouteFromHash(location.hash);
   });
 
   // --- Navigation & View Switching ---
   function syncNavSelection(viewId = activeView) {
+    $("tabNavHome")?.setAttribute("aria-current", String(viewId === "home"));
     $("tabNavPlayer")?.setAttribute("aria-current", String(viewId === "player"));
     $("tabNavSearch")?.setAttribute("aria-current", String(viewId === "search"));
     $("tabNavFiles")?.setAttribute("aria-current", String(viewId === "files"));
     $("tabNavDownloads")?.setAttribute("aria-current", String(viewId === "downloads"));
 
+    const cloudLists = viewId === "library" && libraryTab === "local" &&
+      (localSubCat === "playlists" || !!currentPlaylist) && cloudPlaylistScope();
+    $("tabNavPlaylists")?.setAttribute("aria-current", String(cloudLists));
     document.querySelectorAll(".app-sidebar [data-lib]").forEach(btn => {
-      btn.setAttribute("aria-current", String(viewId === "library" && btn.dataset.lib === libraryTab));
+      btn.setAttribute("aria-current", String(!cloudLists && viewId === "library" && btn.dataset.lib === libraryTab));
     });
     document.querySelectorAll("#mobileLibSources [data-lib]").forEach(btn => {
       btn.setAttribute("aria-current", String(btn.dataset.lib === libraryTab));
@@ -284,6 +356,7 @@
     document.querySelectorAll("[data-mob-nav]").forEach(btn => {
       const target = btn.dataset.mobNav;
       const active =
+        (target === "home" && viewId === "home") ||
         (target === "local" && viewId === "library" && libraryTab !== "classical") ||
         (target === "classical" && viewId === "library" && libraryTab === "classical") ||
         (target === "search" && viewId === "search") ||
@@ -295,7 +368,6 @@
 
   function showView(viewId, updateHash = true, skipLoad = false) {
     if (webPlayerMode) {
-      if (viewId === "files") viewId = "library";
       if (viewId === "downloads" && (typeof webAuthPerms !== "object" || !webAuthPerms?.allowDownload)) {
         viewId = "library";
       }
@@ -308,6 +380,7 @@
     }
     activeView = viewId;
     document.body.dataset.view = viewId;
+    if ($("viewHome")) $("viewHome").hidden = viewId !== "home";
     $("viewPlayer").hidden = viewId !== "player";
     $("viewLibrary").hidden = viewId !== "library";
     $("viewSearch").hidden = viewId !== "search";
@@ -320,8 +393,13 @@
       syncRouteToHash();
     }
 
+    if (viewId === "home" && !skipLoad) {
+      if (typeof loadHomeDiscover === "function") loadHomeDiscover();
+      restoreScrollForView("home");
+    }
+
     if (viewId === "library" && !skipLoad) {
-      loadLibrary();
+      loadLibrary(false, !updateHash);
       if (!webPlayerMode) pollFill();
       renderAiMoodRadioChips("aiMoodRadioChipsLib");
     }
@@ -351,16 +429,16 @@
     btn.addEventListener("click", () => {
       const target = btn.dataset.mobNav;
       if (target === "local") {
-        if (libraryTab === "classical") libraryTab = "local";
+        if (libraryTab === "classical") {
+          restoreClassicalRoute(new URLSearchParams());
+          libraryTab = "local";
+        }
         detailStack = [];
         currentCollection = null;
         showView("library");
       } else if (target === "classical") {
         libraryTab = "classical";
-        classicalWebState = { tab: "composers", composerKey: "", performerKey: "", workKey: "", era: "", form: "", label: "", hiRes: false, multiOnly: false, focusOpen: false };
-        detailStack = [];
-        currentCollection = null;
-        $("librarySearchInput").value = "";
+        restoreClassicalRoute(new URLSearchParams());
         showView("library");
       } else if (target === "search") {
         showView("search");

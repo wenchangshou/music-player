@@ -1,0 +1,2194 @@
+{
+  "composers": [
+    {
+      "key": "vivaldi",
+      "name": "维瓦尔第",
+      "fullName": "安东尼奥·维瓦尔第",
+      "latin": "Antonio Vivaldi",
+      "years": "1678–1741",
+      "origin": "意大利",
+      "era": "巴洛克",
+      "bio": "在威尼斯的仁慈院，维瓦尔第长期为女乐手教学、作曲。他最擅长让独奏与全体乐队轮流登场，一段熟悉的合奏总会在独奏远行后回来。",
+      "timeline": [
+        [
+          "1678",
+          "出生于威尼斯"
+        ],
+        [
+          "1703",
+          "在仁慈院教授小提琴"
+        ],
+        [
+          "1725",
+          "含《四季》的第八号作品集出版"
+        ]
+      ],
+      "works": [
+        {
+          "code": "RV 269",
+          "title": "四季 · 春",
+          "english": "The Four Seasons Spring",
+          "form": "协奏曲",
+          "note": "听乐队齐奏之后，几只小鸟怎样轮番回应。",
+          "aliases": [
+            "Op. 8 No. 1",
+            "La primavera"
+          ],
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_E_major%2C_RV_269_%28Vivaldi%2C_Antonio%29#General_Information"
+        },
+        {
+          "code": "RV 315",
+          "title": "四季 · 夏",
+          "english": "The Four Seasons Summer",
+          "form": "协奏曲",
+          "note": "从闷热的开篇到终曲的暴雨，比较弦乐的弓速。",
+          "aliases": [
+            "Op. 8 No. 2",
+            "L'estate"
+          ],
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_G_minor%2C_RV_315_%28Vivaldi%2C_Antonio%29#General_Information"
+        },
+        {
+          "code": "RV 293",
+          "title": "四季 · 秋",
+          "english": "The Four Seasons Autumn",
+          "form": "协奏曲",
+          "note": "收获庆典过后，慢乐章用柔和的和弦描绘睡意。",
+          "aliases": [
+            "Op. 8 No. 3",
+            "L'autunno"
+          ],
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_F_major%2C_RV_293_%28Vivaldi%2C_Antonio%29#General_Information"
+        },
+        {
+          "code": "RV 297",
+          "title": "四季 · 冬",
+          "english": "The Four Seasons Winter",
+          "form": "协奏曲",
+          "note": "慢乐章里，拨弦的雨点落在绵长的独奏旋律旁。",
+          "aliases": [
+            "Op. 8 No. 4",
+            "L'inverno"
+          ],
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_F_minor%2C_RV_297_%28Vivaldi%2C_Antonio%29#General_Information"
+        },
+        {
+          "code": "RV 522",
+          "title": "A 小调双小提琴协奏曲",
+          "english": "Concerto for Two Violins in A minor",
+          "form": "协奏曲",
+          "note": "比较两个独奏声部轮换和并行时的色彩。",
+          "aliases": [
+            "Op. 3 No. 8"
+          ],
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Concerto_for_2_Violins_in_A_minor%2C_RV_522_%28Vivaldi%2C_Antonio%29#General_Information"
+        },
+        {
+          "code": "RV 589",
+          "title": "D 大调荣耀颂",
+          "english": "Gloria in D major",
+          "form": "合唱曲",
+          "note": "听开场乐队的跳进，如何引出合唱的整齐呼喊。"
+        }
+      ]
+    },
+    {
+      "key": "bach",
+      "name": "巴赫",
+      "fullName": "约翰·塞巴斯蒂安·巴赫",
+      "latin": "Johann Sebastian Bach",
+      "years": "1685–1750",
+      "origin": "德国",
+      "era": "巴洛克",
+      "bio": "巴赫从管风琴师做起，后来在莱比锡负责教堂音乐。听他的作品，可以先跟着最低的声部走一遍，再听上方几条旋律如何各自展开、彼此应答。",
+      "timeline": [
+        [
+          "1703",
+          "在阿恩施塔特担任管风琴师"
+        ],
+        [
+          "1721",
+          "献上六首《勃兰登堡协奏曲》"
+        ],
+        [
+          "1723",
+          "出任莱比锡圣托马斯教堂乐长"
+        ]
+      ],
+      "works": [
+        {
+          "code": "BWV 988",
+          "title": "哥德堡变奏曲",
+          "english": "Goldberg Variations",
+          "form": "变奏曲",
+          "note": "记住咏叹调的低音，再听它如何撑起三十次变化。",
+          "aliases": [
+            "戈德堡变奏曲"
+          ]
+        },
+        {
+          "code": "BWV 1007",
+          "title": "第一号无伴奏大提琴组曲",
+          "english": "Cello Suite No. 1 in G major",
+          "form": "组曲",
+          "note": "前奏曲里，一把大提琴同时勾勒出旋律和低音。"
+        },
+        {
+          "code": "BWV 1048",
+          "title": "第三号勃兰登堡协奏曲",
+          "english": "Brandenburg Concerto No. 3",
+          "form": "协奏曲",
+          "note": "听三组弦乐如何接力，把同一个节奏传遍乐队。"
+        },
+        {
+          "code": "BWV 1043",
+          "title": "D 小调双小提琴协奏曲",
+          "english": "Concerto for Two Violins in D minor",
+          "form": "协奏曲",
+          "note": "慢乐章里，两把小提琴交替唱出长句。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Concerto_for_2_Violins_in_D_minor%2C_BWV_1043_%28Bach%2C_Johann_Sebastian%29#General_Information"
+        },
+        {
+          "code": "BWV 244",
+          "title": "马太受难曲",
+          "english": "St Matthew Passion",
+          "form": "受难曲",
+          "note": "从开篇的两组合唱听起，辨认一问一答的声部。"
+        },
+        {
+          "code": "BWV 232",
+          "title": "B 小调弥撒",
+          "english": "Mass in B minor",
+          "form": "弥撒曲",
+          "note": "比较《求主垂怜》中相继进入的人声。"
+        },
+        {
+          "code": "BWV 846",
+          "title": "C 大调前奏曲与赋格",
+          "english": "Prelude and Fugue in C major",
+          "form": "键盘曲",
+          "note": "先听前奏曲起伏的和声，再追踪赋格的主题。",
+          "aliases": [
+            "平均律第一卷第一首"
+          ]
+        },
+        {
+          "code": "BWV 565",
+          "title": "D 小调托卡塔与赋格",
+          "english": "Toccata and Fugue in D minor",
+          "form": "键盘曲",
+          "note": "留意开头几次停顿，管风琴余音如何填满空间。"
+        }
+      ]
+    },
+    {
+      "key": "handel",
+      "name": "亨德尔",
+      "fullName": "乔治·弗里德里希·亨德尔",
+      "latin": "George Frideric Handel",
+      "years": "1685–1759",
+      "origin": "德国 / 英国",
+      "era": "巴洛克",
+      "bio": "亨德尔出生在哈勒，游历意大利后在伦敦发展歌剧事业。他把戏剧经验带进英语清唱剧，让合唱也能像舞台主角一样行动、叙述和评论。",
+      "timeline": [
+        [
+          "1703",
+          "进入汉堡歌剧院乐队"
+        ],
+        [
+          "1711",
+          "《里纳尔多》在伦敦首演"
+        ],
+        [
+          "1742",
+          "《弥赛亚》在都柏林首演"
+        ]
+      ],
+      "works": [
+        {
+          "code": "HWV 56",
+          "title": "弥赛亚",
+          "english": "Messiah",
+          "form": "清唱剧",
+          "note": "在《哈利路亚》中，听各声部的追逐如何汇成齐唱。",
+          "aliases": [
+            "哈利路亚"
+          ]
+        },
+        {
+          "code": "HWV 348",
+          "title": "水上音乐 · 第一组曲",
+          "english": "Water Music Suite No. 1",
+          "form": "组曲",
+          "note": "留意圆号和木管怎样在弦乐之间呼应。"
+        },
+        {
+          "code": "HWV 351",
+          "title": "皇家焰火音乐",
+          "english": "Music for the Royal Fireworks",
+          "form": "组曲",
+          "note": "比较序曲庄重的附点节奏与后面轻快的舞曲。"
+        },
+        {
+          "code": "HWV 17",
+          "title": "凯撒大帝",
+          "english": "Giulio Cesare in Egitto",
+          "form": "歌剧",
+          "note": "跟着独唱者的装饰音，听人物情绪在反复中变化。",
+          "aliases": [
+            "尤利乌斯·凯撒"
+          ]
+        },
+        {
+          "code": "HWV 7a",
+          "title": "里纳尔多",
+          "english": "Rinaldo",
+          "form": "歌剧",
+          "note": "从旋律简洁的《让我痛哭吧》听起。"
+        },
+        {
+          "code": "HWV 40",
+          "title": "塞尔斯",
+          "english": "Serse",
+          "form": "歌剧",
+          "note": "开场咏叹调《绿树成荫》把一句赞叹拉得很长。",
+          "aliases": [
+            "Xerxes"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "haydn",
+      "name": "海顿",
+      "fullName": "约瑟夫·海顿",
+      "latin": "Joseph Haydn",
+      "years": "1732–1809",
+      "origin": "奥地利",
+      "era": "古典主义",
+      "bio": "海顿长期在埃斯特哈齐家族供职，晚年两次赴伦敦演出。他熟悉听众对乐句的期待，常用一个休止、一声突强或一次延迟的收尾让人会心一笑。",
+      "timeline": [
+        [
+          "1732",
+          "出生于罗劳"
+        ],
+        [
+          "1791",
+          "首次赴伦敦"
+        ],
+        [
+          "1795",
+          "写成第一百零四交响曲"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Hob. I:94",
+          "title": "第九十四交响曲「惊愕」",
+          "english": "Symphony No. 94 Surprise",
+          "form": "交响曲",
+          "note": "第二乐章听过轻柔的主题后，留意乐队的突然回应。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.94_in_G_major%2C_Hob.I%3A94_%28Haydn%2C_Joseph%29#General_Information"
+        },
+        {
+          "code": "Hob. I:104",
+          "title": "第一百零四交响曲「伦敦」",
+          "english": "Symphony No. 104 London",
+          "form": "交响曲",
+          "note": "终曲的低音像风笛，托着一首轻快的民间舞曲。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.104_in_D_major%2C_Hob.I%3A104_%28Haydn%2C_Joseph%29#General_Information"
+        },
+        {
+          "code": "Hob. I:45",
+          "title": "第四十五交响曲「告别」",
+          "english": "Symphony No. 45 Farewell",
+          "form": "交响曲",
+          "note": "在终乐章末尾，数一数还剩几件乐器。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.45_in_F-sharp_minor%2C_Hob.I%3A45_%28Haydn%2C_Joseph%29#General_Information"
+        },
+        {
+          "code": "Hob. III:77",
+          "title": "C 大调弦乐四重奏「皇帝」",
+          "english": "String Quartet Emperor",
+          "form": "室内乐",
+          "note": "慢乐章里，主题轮流交到不同的乐器手中。",
+          "aliases": [
+            "Op. 76 No. 3"
+          ],
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/String_Quartet_in_C_major%2C_Hob.III%3A77_%28Haydn%2C_Joseph%29#General_Information"
+        },
+        {
+          "code": "Hob. VIIe:1",
+          "title": "降 E 大调小号协奏曲",
+          "english": "Trumpet Concerto",
+          "form": "协奏曲",
+          "note": "比较小号在慢乐章的连奏与终曲的跳音。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Trumpet_Concerto_in_E-flat_major%2C_Hob.VIIe%3A1_%28Haydn%2C_Joseph%29#General_Information"
+        },
+        {
+          "code": "Hob. XXI:2",
+          "title": "创世记",
+          "english": "Die Schöpfung",
+          "form": "清唱剧",
+          "note": "先听序奏飘忽的和声，再等合唱唱出光的瞬间。",
+          "aliases": [
+            "The Creation"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "mozart",
+      "name": "莫扎特",
+      "fullName": "沃尔夫冈·阿马德乌斯·莫扎特",
+      "latin": "Wolfgang Amadeus Mozart",
+      "years": "1756–1791",
+      "origin": "奥地利",
+      "era": "古典主义",
+      "bio": "莫扎特小时候随家人巡演欧洲，成年后在维也纳为音乐厅和歌剧院写作。他笔下的木管常像歌剧人物，时而接话，时而悄声改变弦乐的语气。",
+      "timeline": [
+        [
+          "1756",
+          "出生于萨尔茨堡"
+        ],
+        [
+          "1787",
+          "歌剧《唐璜》在布拉格首演"
+        ],
+        [
+          "1791",
+          "创作《魔笛》与未完成的《安魂曲》"
+        ]
+      ],
+      "works": [
+        {
+          "code": "K. 525",
+          "title": "G 大调弦乐小夜曲",
+          "english": "Eine kleine Nachtmusik",
+          "form": "小夜曲",
+          "note": "第一句像号角，下一句换成了轻快的舞步。",
+          "aliases": [
+            "第十三小夜曲"
+          ]
+        },
+        {
+          "code": "K. 550",
+          "title": "第四十交响曲",
+          "english": "Symphony No. 40 in G minor",
+          "form": "交响曲",
+          "note": "开场先有中提琴的脉动，旋律随即在上面浮现。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.40_in_G_minor%2C_K.550_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+        },
+        {
+          "code": "K. 467",
+          "title": "第二十一钢琴协奏曲",
+          "english": "Piano Concerto No. 21",
+          "form": "协奏曲",
+          "note": "听行板中独奏钢琴怎样接过弦乐的旋律。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.21_in_C_major%2C_K.467_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+        },
+        {
+          "code": "K. 622",
+          "title": "A 大调单簧管协奏曲",
+          "english": "Clarinet Concerto",
+          "form": "协奏曲",
+          "note": "留心单簧管在高低音区之间跳跃时的音色变化。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Clarinet_Concerto_in_A_major%2C_K.622_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+        },
+        {
+          "code": "K. 219",
+          "title": "第五小提琴协奏曲「土耳其」",
+          "english": "Violin Concerto No. 5 Turkish",
+          "form": "协奏曲",
+          "note": "小提琴第一次登场时，乐队意外放慢了脚步。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_No.5_in_A_major%2C_K.219_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+        },
+        {
+          "code": "K. 551",
+          "title": "第四十一交响曲「朱庇特」",
+          "english": "Symphony No. 41 Jupiter",
+          "form": "交响曲",
+          "note": "记住终乐章开头的四个音，听结尾各个主题交叠。",
+          "aliases": [
+            "木星"
+          ],
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.41_in_C_major%2C_K.551_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+        },
+        {
+          "code": "K. 492",
+          "title": "费加罗的婚礼",
+          "english": "Le nozze di Figaro",
+          "form": "歌剧",
+          "note": "从序曲窃窃私语般的弦乐听起，再听重唱里的争辩。"
+        },
+        {
+          "code": "K. 626",
+          "title": "安魂曲",
+          "english": "Requiem in D minor",
+          "form": "弥撒曲",
+          "note": "试着分辨《落泪之日》里向上攀升的人声与弦乐。"
+        },
+        {
+          "code": "K. 563",
+          "title": "降 E 大调弦乐三重奏嬉游曲",
+          "english": "Divertimento in E flat major",
+          "form": "室内乐",
+          "note": "听小提琴、中提琴与大提琴怎样在六个乐章里轮流领奏。",
+          "movements": 6,
+          "movementSource": "https://imslp.org/wiki/Divertimento_in_E-flat_major%2C_K.563_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+        }
+      ]
+    },
+    {
+      "key": "beethoven",
+      "name": "贝多芬",
+      "fullName": "路德维希·范·贝多芬",
+      "latin": "Ludwig van Beethoven",
+      "years": "1770–1827",
+      "origin": "德国",
+      "era": "古典主义",
+      "bio": "从波恩来到维也纳后，贝多芬以钢琴演奏和即兴创作闻名。他常用极短的动机写出一部长篇。试着记下开头的几个音，听它们在乐队里换多少种面貌。",
+      "timeline": [
+        [
+          "1792",
+          "由波恩移居维也纳"
+        ],
+        [
+          "1808",
+          "第五、第六交响曲在同一场音乐会上首演"
+        ],
+        [
+          "1824",
+          "第九交响曲在维也纳首演"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 67",
+          "title": "第五交响曲「命运」",
+          "english": "Symphony No. 5 in C minor",
+          "form": "交响曲",
+          "note": "开头的四个音一路追到谐谑曲，再听终曲怎样推开大门。",
+          "aliases": [
+            "命运交响曲"
+          ],
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.5%2C_Op.67_%28Beethoven%2C_Ludwig_van%29#General_Information"
+        },
+        {
+          "code": "Op. 27 No. 2",
+          "title": "第十四钢琴奏鸣曲「月光」",
+          "english": "Piano Sonata No. 14 Moonlight",
+          "form": "奏鸣曲",
+          "note": "听首乐章柔和的三连音如何在终乐章化为急流。",
+          "aliases": [
+            "月光奏鸣曲"
+          ],
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Piano_Sonata_No.14%2C_Op.27_No.2_%28Beethoven%2C_Ludwig_van%29#General_Information"
+        },
+        {
+          "code": "Op. 125",
+          "title": "第九交响曲「合唱」",
+          "english": "Symphony No. 9 Choral",
+          "form": "交响曲",
+          "note": "终乐章里，先听低弦如何回顾并打断前三个乐章。",
+          "aliases": [
+            "欢乐颂"
+          ],
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.9%2C_Op.125_%28Beethoven%2C_Ludwig_van%29#General_Information"
+        },
+        {
+          "code": "Op. 55",
+          "title": "第三交响曲「英雄」",
+          "english": "Symphony No. 3 Eroica",
+          "form": "交响曲",
+          "note": "两声强奏后，大提琴从一个朴素的和弦开始讲述。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.3%2C_Op.55_%28Beethoven%2C_Ludwig_van%29#General_Information"
+        },
+        {
+          "code": "Op. 68",
+          "title": "第六交响曲「田园」",
+          "english": "Symphony No. 6 Pastoral",
+          "form": "交响曲",
+          "note": "从溪边的鸟鸣一路听到暴风雨过后的牧歌。",
+          "movements": 5,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.6%2C_Op.68_%28Beethoven%2C_Ludwig_van%29#General_Information"
+        },
+        {
+          "code": "Op. 92",
+          "title": "第七交响曲",
+          "english": "Symphony No. 7 in A major",
+          "form": "交响曲",
+          "note": "第二乐章里，试着一直跟住低声部重复的节奏。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.7%2C_Op.92_%28Beethoven%2C_Ludwig_van%29#General_Information"
+        },
+        {
+          "code": "Op. 73",
+          "title": "第五钢琴协奏曲「皇帝」",
+          "english": "Piano Concerto No. 5 Emperor",
+          "form": "协奏曲",
+          "note": "听钢琴如何在开篇三个乐队和弦之间自由铺陈。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.5%2C_Op.73_%28Beethoven%2C_Ludwig_van%29#General_Information"
+        },
+        {
+          "code": "WoO 59",
+          "title": "致爱丽丝",
+          "english": "Für Elise",
+          "form": "钢琴曲",
+          "note": "每次听到开头徘徊的两个音，留意前一段留下的情绪。",
+          "aliases": [
+            "献给爱丽丝"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "field",
+      "name": "菲尔德",
+      "fullName": "约翰·菲尔德",
+      "latin": "John Field",
+      "years": "1782–1837",
+      "origin": "爱尔兰",
+      "era": "浪漫主义",
+      "bio": "在菲尔德的夜曲里，钢琴能像歌手那样换气。右手唱出一条悠长的旋律，左手以分解和弦铺开背景。这位都柏林出生的钢琴家在伦敦学艺，后来长期在俄罗斯演奏和教学。",
+      "timeline": [
+        [
+          "1782",
+          "出生于都柏林"
+        ],
+        [
+          "1793",
+          "在伦敦师从克莱门蒂"
+        ],
+        [
+          "1837",
+          "逝于莫斯科"
+        ]
+      ],
+      "works": [
+        {
+          "code": "H. 24",
+          "title": "第一夜曲 · 降 E 大调",
+          "english": "Nocturne No. 1 in E-flat major",
+          "form": "夜曲",
+          "note": "跟着左手的起伏，听高声部怎样把短句连成长线。"
+        },
+        {
+          "code": "H. 25",
+          "title": "第二夜曲 · C 小调",
+          "english": "Nocturne No. 2 in C minor",
+          "form": "夜曲",
+          "note": "留意右手旋律停顿时，低音怎样接着向前走。"
+        },
+        {
+          "code": "H. 26",
+          "title": "第三夜曲 · 降 A 大调",
+          "english": "Nocturne No. 3 in A-flat major",
+          "form": "夜曲",
+          "note": "开头的曲调再次出现时，试着分辨添进来的装饰音。"
+        }
+      ]
+    },
+    {
+      "key": "schubert",
+      "name": "舒伯特",
+      "fullName": "弗朗茨·舒伯特",
+      "latin": "Franz Schubert",
+      "years": "1797–1828",
+      "origin": "奥地利",
+      "era": "浪漫主义",
+      "bio": "舒伯特在维也纳的友人聚会中演奏作品。他为诗歌配乐时，常让钢琴扮演流水、马蹄或纺车。听他的器乐曲，也能听见歌唱般的呼吸。",
+      "timeline": [
+        [
+          "1814",
+          "写下《纺车旁的格蕾琴》"
+        ],
+        [
+          "1827",
+          "创作声乐套曲《冬之旅》"
+        ],
+        [
+          "1828",
+          "完成最后三首钢琴奏鸣曲"
+        ]
+      ],
+      "works": [
+        {
+          "code": "D. 667",
+          "title": "钢琴五重奏「鳟鱼」",
+          "english": "Piano Quintet Trout",
+          "form": "室内乐",
+          "note": "从第四乐章听起，熟悉的歌曲旋律在五件乐器之间游动。",
+          "aliases": [
+            "Op. 114",
+            "Forellenquintett"
+          ],
+          "movements": 5,
+          "movementSource": "https://imslp.org/wiki/Piano_Quintet_in_A_major%2C_D.667_%28Schubert%2C_Franz%29#General_Information"
+        },
+        {
+          "code": "D. 759",
+          "title": "B 小调交响曲「未完成」",
+          "english": "Unfinished Symphony",
+          "form": "交响曲",
+          "note": "先听低弦的低语，再等双簧管与单簧管唱出第一句。"
+        },
+        {
+          "code": "D. 911",
+          "title": "冬之旅",
+          "english": "Winterreise",
+          "form": "艺术歌曲",
+          "note": "首曲的脚步藏在钢琴里，歌者仿佛边走边回望。",
+          "aliases": [
+            "Op. 89"
+          ]
+        },
+        {
+          "code": "D. 960",
+          "title": "降 B 大调钢琴奏鸣曲",
+          "english": "Piano Sonata in B flat major",
+          "form": "奏鸣曲",
+          "note": "第一乐章的低音颤音，给平静的旋律投下阴影。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Piano_Sonata_in_B-flat_major%2C_D.960_%28Schubert%2C_Franz%29#General_Information"
+        },
+        {
+          "code": "D. 810",
+          "title": "弦乐四重奏「死神与少女」",
+          "english": "String Quartet Death and the Maiden",
+          "form": "室内乐",
+          "note": "听慢乐章如何让同一段节奏显出几种不同的表情。",
+          "aliases": [
+            "死与少女"
+          ],
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/String_Quartet_in_D_minor%2C_D.810_%28Schubert%2C_Franz%29#General_Information"
+        },
+        {
+          "code": "D. 956",
+          "title": "C 大调弦乐五重奏",
+          "english": "String Quintet in C major",
+          "form": "室内乐",
+          "note": "第二把大提琴的加入，让低音既能托底也能歌唱。",
+          "aliases": [
+            "Op. 163"
+          ],
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/String_Quintet%2C_D.956_%28Schubert%2C_Franz%29#General_Information"
+        }
+      ]
+    },
+    {
+      "key": "berlioz",
+      "name": "柏辽兹",
+      "fullName": "埃克托·柏辽兹",
+      "latin": "Hector Berlioz",
+      "years": "1803–1869",
+      "origin": "法国",
+      "era": "浪漫主义",
+      "bio": "柏辽兹爱把戏剧搬进音乐厅。在《幻想交响曲》里，同一条旋律从梦境追到舞会，又闯入终曲的怪诞狂欢。换一件乐器来演奏，故事中的人物也仿佛换了面孔。",
+      "timeline": [
+        [
+          "1803",
+          "出生于法国拉科特圣安德烈"
+        ],
+        [
+          "1830",
+          "《幻想交响曲》首演"
+        ],
+        [
+          "1834",
+          "写成《哈罗尔德在意大利》"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 14",
+          "title": "幻想交响曲",
+          "english": "Symphonie fantastique",
+          "form": "交响曲",
+          "note": "记住首乐章的恋人主题，再听终曲中尖细的单簧管怎样重唱它。",
+          "movements": 5,
+          "movementSource": "https://imslp.org/wiki/Symphonie_Fantastique,_Op.14_%28Berlioz,_Hector%29#General_Information"
+        },
+        {
+          "code": "Op. 16",
+          "title": "哈罗尔德在意大利",
+          "english": "Harold en Italie",
+          "form": "交响曲",
+          "note": "中提琴扮演旅行者，听它何时融入乐队，又在何时独白。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Harold_en_Italie,_Op.16_%28Berlioz,_Hector%29#General_Information"
+        },
+        {
+          "code": "Op. 17",
+          "title": "罗密欧与朱丽叶",
+          "english": "Roméo et Juliette",
+          "form": "交响曲",
+          "note": "在爱情场景里，试着辨认由乐队代替两位恋人说出的对白。"
+        }
+      ],
+      "portraitY": 0
+    },
+    {
+      "key": "mendelssohn",
+      "name": "门德尔松",
+      "fullName": "费利克斯·门德尔松",
+      "latin": "Felix Mendelssohn",
+      "years": "1809–1847",
+      "origin": "德国",
+      "era": "浪漫主义",
+      "bio": "门德尔松少年时就写出了弦乐八重奏和《仲夏夜之梦》序曲。他把多条旋律织得轻巧透明，尤其擅长用极轻的快速弦乐描写想象中的世界。",
+      "timeline": [
+        [
+          "1825",
+          "写成降 E 大调弦乐八重奏"
+        ],
+        [
+          "1826",
+          "创作《仲夏夜之梦》序曲"
+        ],
+        [
+          "1846",
+          "指挥清唱剧《以利亚》首演"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 64",
+          "title": "E 小调小提琴协奏曲",
+          "english": "Violin Concerto in E minor",
+          "form": "协奏曲",
+          "note": "几乎没有等待，独奏小提琴一开场就唱出主题。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.64_%28Mendelssohn,_Felix%29#General_Information"
+        },
+        {
+          "code": "Op. 90",
+          "title": "第四交响曲「意大利」",
+          "english": "Symphony No. 4 Italian",
+          "form": "交响曲",
+          "note": "听木管跳动的伴奏，为小提琴划出明亮的背景。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.4,_Op.90_%28Mendelssohn,_Felix%29#General_Information"
+        },
+        {
+          "code": "Op. 56",
+          "title": "第三交响曲「苏格兰」",
+          "english": "Symphony No. 3 Scottish",
+          "form": "交响曲",
+          "note": "记住序奏暗色的旋律，听它如何回到第一乐章。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.3,_Op.56_%28Mendelssohn,_Felix%29#General_Information"
+        },
+        {
+          "code": "Op. 26",
+          "title": "赫布里底群岛序曲",
+          "english": "The Hebrides Overture",
+          "form": "序曲",
+          "note": "开场低声部六个音的起伏，像反复涌来的波浪。",
+          "aliases": [
+            "芬格尔山洞",
+            "Fingal's Cave"
+          ]
+        },
+        {
+          "code": "Op. 20",
+          "title": "降 E 大调弦乐八重奏",
+          "english": "String Octet",
+          "form": "室内乐",
+          "note": "听第一小提琴如何越过其余七件乐器的层层脉动。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/String_Octet,_Op.20_%28Mendelssohn,_Felix%29#General_Information"
+        },
+        {
+          "code": "Op. 61",
+          "title": "仲夏夜之梦 · 戏剧配乐",
+          "english": "A Midsummer Night's Dream",
+          "form": "戏剧配乐",
+          "note": "不妨从谐谑曲转到夜曲，比较长笛和圆号的夜色。",
+          "aliases": [
+            "婚礼进行曲"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "chopin",
+      "name": "肖邦",
+      "fullName": "弗里德里克·肖邦",
+      "latin": "Frédéric Chopin",
+      "years": "1810–1849",
+      "origin": "波兰",
+      "era": "浪漫主义",
+      "bio": "肖邦在华沙学习音乐，后来以巴黎为家。他把波兰舞曲的节奏、歌剧般的长线条和细微的速度伸缩，都写进了钢琴的两只手之间。",
+      "timeline": [
+        [
+          "1810",
+          "出生于华沙附近的热拉佐瓦沃拉"
+        ],
+        [
+          "1836",
+          "结识作家乔治·桑"
+        ],
+        [
+          "1839",
+          "二十四首前奏曲出版"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 9 No. 2",
+          "title": "降 E 大调夜曲",
+          "english": "Nocturne in E flat major",
+          "form": "夜曲",
+          "note": "每次主旋律回来，右手都会为它换上新的装饰。"
+        },
+        {
+          "code": "Op. 28 No. 15",
+          "title": "降 D 大调前奏曲「雨滴」",
+          "english": "Prelude Raindrop",
+          "form": "前奏曲",
+          "note": "留意中段转暗时，那个反复敲响的音去了哪里。"
+        },
+        {
+          "code": "Op. 23",
+          "title": "第一叙事曲",
+          "english": "Ballade No. 1 in G minor",
+          "form": "叙事曲",
+          "note": "听两条主题在尾声前最后一次相遇。"
+        },
+        {
+          "code": "Op. 10 No. 3",
+          "title": "E 大调练习曲「离别」",
+          "english": "Étude in E major Tristesse",
+          "form": "练习曲",
+          "note": "在歌唱的高声部之下，还有一条轻柔移动的内声部。"
+        },
+        {
+          "code": "Op. 35",
+          "title": "第二钢琴奏鸣曲「葬礼进行曲」",
+          "english": "Piano Sonata No. 2 Funeral March",
+          "form": "奏鸣曲",
+          "note": "第三乐章中间的歌唱段落，暂时打断了沉重步伐。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Piano_Sonata_No.2,_Op.35_%28Chopin,_Fr%C3%A9d%C3%A9ric%29#General_Information"
+        },
+        {
+          "code": "Op. 11",
+          "title": "第一钢琴协奏曲",
+          "english": "Piano Concerto No. 1 in E minor",
+          "form": "协奏曲",
+          "note": "第二乐章里，弦乐轻轻托起钢琴的独白。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.1,_Op.11_%28Chopin,_Fr%C3%A9d%C3%A9ric%29#General_Information"
+        }
+      ],
+      "portraitY": 0
+    },
+    {
+      "key": "schumann",
+      "name": "舒曼",
+      "fullName": "罗伯特·舒曼",
+      "latin": "Robert Schumann",
+      "years": "1810–1856",
+      "origin": "德国",
+      "era": "浪漫主义",
+      "bio": "身为作曲家和乐评人，舒曼喜欢为音乐中的不同性格取名字。他的钢琴套曲像短篇故事集，几小节就能换一个人物，前面的旋律也会悄悄回来。",
+      "timeline": [
+        [
+          "1835",
+          "完成钢琴套曲《狂欢节》"
+        ],
+        [
+          "1838",
+          "创作《童年情景》和《克莱斯勒偶记》"
+        ],
+        [
+          "1850",
+          "写成大提琴协奏曲与「莱茵」交响曲"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 15",
+          "title": "童年情景",
+          "english": "Kinderszenen",
+          "form": "钢琴曲",
+          "note": "听完《梦幻曲》再听最后的《诗人说话》，像把记忆轻轻合上。",
+          "aliases": [
+            "梦幻曲"
+          ]
+        },
+        {
+          "code": "Op. 9",
+          "title": "狂欢节",
+          "english": "Carnaval",
+          "form": "钢琴曲",
+          "note": "短曲接续登场，试着为每一位舞会来宾记住一种节奏。"
+        },
+        {
+          "code": "Op. 16",
+          "title": "克莱斯勒偶记",
+          "english": "Kreisleriana",
+          "form": "钢琴曲",
+          "note": "听急促与沉思两种性格如何突然交换位置。"
+        },
+        {
+          "code": "Op. 54",
+          "title": "A 小调钢琴协奏曲",
+          "english": "Piano Concerto in A minor",
+          "form": "协奏曲",
+          "note": "开场钢琴和弦过后，主题先由双簧管唱出。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto,_Op.54_%28Schumann,_Robert%29#General_Information"
+        },
+        {
+          "code": "Op. 129",
+          "title": "A 小调大提琴协奏曲",
+          "english": "Cello Concerto in A minor",
+          "form": "协奏曲",
+          "note": "三个乐章紧紧相连，留心独奏如何跨过段落交界。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Cello_Concerto,_Op.129_%28Schumann,_Robert%29#General_Information"
+        },
+        {
+          "code": "Op. 97",
+          "title": "第三交响曲「莱茵」",
+          "english": "Symphony No. 3 Rhenish",
+          "form": "交响曲",
+          "note": "第四乐章的铜管突然营造出教堂般庄严的空间。",
+          "movements": 5,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.3,_Op.97_%28Schumann,_Robert%29#General_Information"
+        }
+      ]
+    },
+    {
+      "key": "liszt",
+      "name": "李斯特",
+      "fullName": "弗朗茨·李斯特",
+      "latin": "Franz Liszt",
+      "years": "1811–1886",
+      "origin": "匈牙利",
+      "era": "浪漫主义",
+      "bio": "李斯特以钢琴独奏家的身份巡演欧洲，在魏玛又把精力转向指挥与创作。他常让一段旋律在速度、音区和力度间变形，听起来仿佛换了一位主角。",
+      "timeline": [
+        [
+          "1839",
+          "开始长达多年的密集巡演"
+        ],
+        [
+          "1848",
+          "赴魏玛任职"
+        ],
+        [
+          "1861",
+          "迁往罗马"
+        ]
+      ],
+      "works": [
+        {
+          "code": "S. 541 No. 3",
+          "title": "爱之梦 · 第三首",
+          "english": "Liebesträume No. 3",
+          "form": "钢琴曲",
+          "note": "在两手交叠的琶音之间，试着一直跟住中间的歌声。",
+          "aliases": [
+            "Liebestraum"
+          ]
+        },
+        {
+          "code": "S. 178",
+          "title": "B 小调钢琴奏鸣曲",
+          "english": "Piano Sonata in B minor",
+          "form": "奏鸣曲",
+          "note": "记下开头的下行音阶，听它怎样为整首作品划分段落。"
+        },
+        {
+          "code": "S. 160",
+          "title": "旅行岁月 · 瑞士",
+          "english": "Années de pèlerinage Suisse",
+          "form": "钢琴曲",
+          "note": "从《泉边》开始，找出细碎音符下藏着的旋律。",
+          "aliases": [
+            "巡礼之年"
+          ]
+        },
+        {
+          "code": "S. 161",
+          "title": "旅行岁月 · 意大利",
+          "english": "Années de pèlerinage Italie",
+          "form": "钢琴曲",
+          "note": "把彼特拉克十四行诗与最后的但丁奏鸣曲连起来听。"
+        },
+        {
+          "code": "S. 244 No. 2",
+          "title": "第二匈牙利狂想曲",
+          "english": "Hungarian Rhapsody No. 2",
+          "form": "狂想曲",
+          "note": "留意缓慢的开头怎样让位给飞快的舞步。"
+        },
+        {
+          "code": "S. 163",
+          "title": "旅行岁月 · 第三年",
+          "english": "Années de pèlerinage Troisième année",
+          "form": "钢琴曲",
+          "note": "听《埃斯特别墅的喷泉》里不同音区的水花。"
+        }
+      ],
+      "portraitY": 0
+    },
+    {
+      "key": "wagner",
+      "name": "瓦格纳",
+      "fullName": "理查德·瓦格纳",
+      "latin": "Richard Wagner",
+      "years": "1813–1883",
+      "origin": "德国",
+      "era": "浪漫主义",
+      "bio": "瓦格纳自己写剧本，也让管弦乐队参与叙事。在《尼伯龙根的指环》中，一段旋律会跟随某件物品或某个人物出现，有时甚至比台上的人更早透露秘密。",
+      "timeline": [
+        [
+          "1843",
+          "《漂泊的荷兰人》在德累斯顿首演"
+        ],
+        [
+          "1876",
+          "《尼伯龙根的指环》在拜罗伊特完整上演"
+        ],
+        [
+          "1882",
+          "《帕西法尔》首演"
+        ]
+      ],
+      "works": [
+        {
+          "code": "WWV 86B",
+          "title": "女武神",
+          "english": "Die Walküre",
+          "form": "歌剧",
+          "note": "从第三幕前奏听圆号的骑行动机，再回到第一幕的风暴。",
+          "aliases": [
+            "尼伯龙根的指环",
+            "瓦尔基里"
+          ]
+        },
+        {
+          "code": "WWV 86A",
+          "title": "莱茵的黄金",
+          "english": "Das Rheingold",
+          "form": "歌剧",
+          "note": "持续的低音上，圆号一层层展开莱茵河的水流。",
+          "aliases": [
+            "尼伯龙根的指环"
+          ]
+        },
+        {
+          "code": "WWV 86C",
+          "title": "齐格弗里德",
+          "english": "Siegfried",
+          "form": "歌剧",
+          "note": "在森林低语中辨认鸟鸣，再听英雄的圆号回应。",
+          "aliases": [
+            "尼伯龙根的指环"
+          ]
+        },
+        {
+          "code": "WWV 86D",
+          "title": "诸神的黄昏",
+          "english": "Götterdämmerung",
+          "form": "歌剧",
+          "note": "葬礼进行曲借乐队重新讲述英雄的一生。",
+          "aliases": [
+            "尼伯龙根的指环"
+          ]
+        },
+        {
+          "code": "WWV 90",
+          "title": "特里斯坦与伊索尔德",
+          "english": "Tristan und Isolde",
+          "form": "歌剧",
+          "note": "把前奏曲与结尾《爱之死》并听，感受和声漫长的等待。"
+        },
+        {
+          "code": "WWV 111",
+          "title": "帕西法尔",
+          "english": "Parsifal",
+          "form": "歌剧",
+          "note": "开篇旋律之间的大片静默，也值得仔细听。"
+        }
+      ]
+    },
+    {
+      "key": "verdi",
+      "name": "威尔第",
+      "fullName": "朱塞佩·威尔第",
+      "latin": "Giuseppe Verdi",
+      "years": "1813–1901",
+      "origin": "意大利",
+      "era": "浪漫主义",
+      "bio": "从《纳布科》的大合唱到《奥赛罗》里的低声密语，威尔第总能让听众听清台上人物的处境。即使几个人同时开口，各自的旋律也会透露他们心里不同的盘算。",
+      "timeline": [
+        [
+          "1813",
+          "出生于布塞托附近"
+        ],
+        [
+          "1853",
+          "《茶花女》在威尼斯首演"
+        ],
+        [
+          "1887",
+          "《奥赛罗》在米兰首演"
+        ]
+      ],
+      "works": [
+        {
+          "code": "La traviata",
+          "title": "茶花女",
+          "english": "La traviata",
+          "form": "歌剧",
+          "note": "第一幕《饮酒歌》里，先数三拍，再听男女主角唱过的乐句怎样传给满座宾客。",
+          "aliases": [
+            "Brindisi"
+          ]
+        },
+        {
+          "code": "Aida",
+          "title": "阿依达",
+          "english": "Aida",
+          "form": "歌剧",
+          "note": "第二幕凯旋场面中，听小号的号角声怎样从合唱和乐队之间穿出来。",
+          "aliases": [
+            "Aïda"
+          ]
+        },
+        {
+          "code": "Otello",
+          "title": "奥赛罗",
+          "english": "Otello",
+          "form": "歌剧",
+          "note": "开场就到了风暴中的海港。试着分辨雷声、乐队描绘的风浪和岸上人群的祈祷。"
+        }
+      ]
+    },
+    {
+      "key": "smetana",
+      "name": "斯美塔那",
+      "fullName": "贝德里赫·斯美塔那",
+      "latin": "Bedřich Smetana",
+      "years": "1824–1884",
+      "origin": "捷克",
+      "era": "浪漫主义",
+      "bio": "从布拉格歌剧院到《我的祖国》的六首交响诗，斯美塔那把捷克语的节奏、舞步和河流写进音乐。他在失聪后继续作曲，第一弦乐四重奏还记录了他自己的听觉经历。",
+      "timeline": [
+        [
+          "1824",
+          "出生于利托米什尔"
+        ],
+        [
+          "1866",
+          "《被出卖的新娘》在布拉格首演"
+        ],
+        [
+          "1879",
+          "完成交响诗套曲《我的祖国》"
+        ]
+      ],
+      "works": [
+        {
+          "code": "JB 1:112",
+          "title": "我的祖国",
+          "english": "Má vlast",
+          "form": "交响诗",
+          "note": "第二首《伏尔塔瓦河》开篇，两股木管声部先后涌出，汇成弦乐的长旋律。"
+        },
+        {
+          "code": "Prodaná nevěsta",
+          "title": "被出卖的新娘",
+          "english": "The Bartered Bride",
+          "form": "歌剧",
+          "note": "从序曲开始，听快速的弦乐音型如何在不同声部间追逐。"
+        },
+        {
+          "code": "Z mého života",
+          "title": "第一弦乐四重奏《我的生活》",
+          "english": "From My Life",
+          "form": "室内乐",
+          "note": "终乐章忽然响起持续的尖细高音，打断此前的舞蹈节奏。"
+        }
+      ]
+    },
+    {
+      "key": "bruckner",
+      "name": "布鲁克纳",
+      "fullName": "安东·布鲁克纳",
+      "latin": "Anton Bruckner",
+      "years": "1824–1896",
+      "origin": "奥地利",
+      "era": "浪漫主义",
+      "bio": "布鲁克纳在圣弗洛里安修道院加入唱诗班，后来又回到那里担任管风琴师。他的交响曲里，弦乐与铜管常分组应答。两次齐奏之间的静默，也值得仔细听。",
+      "timeline": [
+        [
+          "1874",
+          "完成第四交响曲初稿"
+        ],
+        [
+          "1883",
+          "完成第七交响曲"
+        ],
+        [
+          "1896",
+          "去世时第九交响曲终乐章尚未写完"
+        ]
+      ],
+      "works": [
+        {
+          "code": "WAB 104",
+          "title": "第四交响曲「浪漫」",
+          "english": "Symphony No. 4 in E-flat major",
+          "form": "交响曲",
+          "note": "第一乐章开头，弦乐轻轻颤动。跟着圆号吹出的呼唤，听它在乐队中逐渐放大。",
+          "aliases": [
+            "Symphony No. 4",
+            "Romantic"
+          ]
+        },
+        {
+          "code": "WAB 107",
+          "title": "第七交响曲",
+          "english": "Symphony No. 7 in E major",
+          "form": "交响曲",
+          "note": "第一乐章开始时，听大提琴和圆号怎样一口气把主题拉得很长。",
+          "aliases": [
+            "Symphony No. 7"
+          ]
+        },
+        {
+          "code": "WAB 109",
+          "title": "第九交响曲",
+          "english": "Symphony No. 9 in D minor",
+          "form": "交响曲",
+          "note": "第二乐章里，细碎的拨弦忽然让位给全乐队的重击。再听一遍，试着预判那个落点。",
+          "aliases": [
+            "Symphony No. 9"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "brahms",
+      "name": "勃拉姆斯",
+      "fullName": "约翰内斯·勃拉姆斯",
+      "latin": "Johannes Brahms",
+      "years": "1833–1897",
+      "origin": "德国",
+      "era": "浪漫主义",
+      "bio": "从汉堡到维也纳，勃拉姆斯一直保留着室内乐演奏者的耳朵。即使在庞大的交响曲里，几件乐器间的轻声交谈也常常比全乐队的强奏更动人。",
+      "timeline": [
+        [
+          "1853",
+          "结识小提琴家约阿希姆和舒曼夫妇"
+        ],
+        [
+          "1876",
+          "第一交响曲首演"
+        ],
+        [
+          "1885",
+          "指挥第四交响曲首演"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 68",
+          "title": "第一交响曲",
+          "english": "Symphony No. 1 in C minor",
+          "form": "交响曲",
+          "note": "开头定音鼓不断敲击，弦乐和管乐向相反方向移动。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.1,_Op.68_%28Brahms,_Johannes%29#General_Information"
+        },
+        {
+          "code": "Op. 98",
+          "title": "第四交响曲",
+          "english": "Symphony No. 4 in E minor",
+          "form": "交响曲",
+          "note": "终乐章里，听固定的和声骨架如何承载一连串变奏。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.4,_Op.98_%28Brahms,_Johannes%29#General_Information"
+        },
+        {
+          "code": "Op. 77",
+          "title": "D 大调小提琴协奏曲",
+          "english": "Violin Concerto in D major",
+          "form": "协奏曲",
+          "note": "慢乐章先把歌唱的任务交给双簧管。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.77_%28Brahms,_Johannes%29#General_Information"
+        },
+        {
+          "code": "Op. 25",
+          "title": "第一钢琴四重奏",
+          "english": "Piano Quartet No. 1 in G minor",
+          "form": "室内乐",
+          "note": "末乐章舞曲节奏鲜明，听钢琴和弦乐轮流加速。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Piano_Quartet_No.1,_Op.25_%28Brahms,_Johannes%29#General_Information"
+        },
+        {
+          "code": "Op. 102",
+          "title": "小提琴与大提琴双协奏曲",
+          "english": "Double Concerto in A minor",
+          "form": "协奏曲",
+          "note": "听两件独奏乐器如何接成一个跨越宽广音区的声音。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Concerto_for_Violin_and_Cello,_Op.102_%28Brahms,_Johannes%29#General_Information"
+        },
+        {
+          "code": "Op. 45",
+          "title": "德意志安魂曲",
+          "english": "Ein deutsches Requiem",
+          "form": "合唱曲",
+          "note": "开头没有小提琴，先听中低音弦乐如何托住合唱。",
+          "aliases": [
+            "德国安魂曲"
+          ]
+        },
+        {
+          "code": "Op. 60",
+          "title": "第三钢琴四重奏",
+          "english": "Piano Quartet No. 3 in C minor",
+          "form": "室内乐",
+          "note": "第三乐章里，先听大提琴在钢琴上方缓缓展开独白。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Piano_Quartet_No.3,_Op.60_%28Brahms,_Johannes%29#General_Information"
+        }
+      ]
+    },
+    {
+      "key": "saint_saens",
+      "name": "圣桑",
+      "fullName": "卡米耶·圣桑",
+      "latin": "Camille Saint-Saëns",
+      "years": "1835–1921",
+      "origin": "法国",
+      "era": "浪漫主义",
+      "bio": "圣桑既是钢琴家，也是管风琴师。他能用大提琴的长线条画出一只天鹅，也能把管风琴放进交响乐队，等到关键时刻才让它显出全部力量。",
+      "timeline": [
+        [
+          "1835",
+          "出生于巴黎"
+        ],
+        [
+          "1872",
+          "写成第一大提琴协奏曲"
+        ],
+        [
+          "1886",
+          "写成《动物狂欢节》和第三交响曲"
+        ]
+      ],
+      "works": [
+        {
+          "code": "R. 125",
+          "title": "动物狂欢节",
+          "english": "The Carnival of the Animals",
+          "form": "组曲",
+          "note": "听第十三曲《天鹅》，大提琴的旋律平稳滑行，钢琴的音型却一直在流动。",
+          "aliases": [
+            "Le Carnaval des animaux",
+            "Carnival of the Animals",
+            "Le Cygne",
+            "天鹅"
+          ]
+        },
+        {
+          "code": "Op. 33",
+          "title": "A 小调第一大提琴协奏曲",
+          "english": "Cello Concerto No. 1 in A minor",
+          "form": "协奏曲",
+          "note": "乐队只奏出一个和弦，独奏大提琴就冲了进来。留心这串急促的音符何时再现。"
+        },
+        {
+          "code": "Op. 78",
+          "title": "C 小调第三交响曲「管风琴」",
+          "english": "Symphony No. 3 in C minor",
+          "form": "交响曲",
+          "note": "把慢段里管风琴轻柔的铺垫和末段响起的明亮大和弦放在一起听。",
+          "aliases": [
+            "Organ Symphony"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "bruch",
+      "name": "布鲁赫",
+      "fullName": "马克斯·布鲁赫",
+      "latin": "Max Bruch",
+      "years": "1838–1920",
+      "origin": "德国",
+      "era": "浪漫主义",
+      "bio": "布鲁赫既写合唱，也指挥乐团。他把歌唱般的线条交给弦乐独奏，让小提琴与乐队对答，又把苏格兰民歌编入幻想曲，留下许多可以随口哼唱的旋律。",
+      "timeline": [
+        [
+          "1838",
+          "出生于科隆"
+        ],
+        [
+          "1868",
+          "第一小提琴协奏曲修订版首演"
+        ],
+        [
+          "1880",
+          "完成《苏格兰幻想曲》"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 26",
+          "title": "第一小提琴协奏曲 · G 小调",
+          "english": "Violin Concerto No. 1 in G minor",
+          "form": "协奏曲",
+          "note": "听前奏曲末尾怎样不间断地流入慢乐章。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_No.1,_Op.26_%28Bruch,_Max%29#General_Information"
+        },
+        {
+          "code": "Op. 46",
+          "title": "苏格兰幻想曲",
+          "english": "Scottish Fantasy",
+          "form": "协奏曲",
+          "note": "在小提琴的长句之间，留意竖琴拨弦留下的回响。"
+        },
+        {
+          "code": "Op. 47",
+          "title": "晚祷",
+          "english": "Kol Nidrei",
+          "form": "协奏曲",
+          "note": "听大提琴从低音区出发，怎样把短短的叹息拉成长句。"
+        }
+      ]
+    },
+    {
+      "key": "tchaikovsky",
+      "name": "柴可夫斯基",
+      "fullName": "彼得·伊里奇·柴可夫斯基",
+      "latin": "Pyotr Ilyich Tchaikovsky",
+      "years": "1840–1893",
+      "origin": "俄罗斯",
+      "era": "浪漫主义",
+      "bio": "柴可夫斯基曾在司法部门工作，后来走进音乐学院。他笔下的舞蹈节奏常从芭蕾舞台走入交响曲，旋律也常在不同乐器间流转后突然升至高潮。",
+      "timeline": [
+        [
+          "1840",
+          "出生于沃特金斯克"
+        ],
+        [
+          "1880",
+          "创作《一八一二序曲》"
+        ],
+        [
+          "1893",
+          "指挥第六交响曲「悲怆」首演"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 71a",
+          "title": "胡桃夹子组曲",
+          "english": "The Nutcracker Suite",
+          "form": "组曲",
+          "note": "《糖梅仙子之舞》里，听钢片琴清脆的音粒。",
+          "aliases": [
+            "糖果仙子"
+          ]
+        },
+        {
+          "code": "Op. 20a",
+          "title": "天鹅湖组曲",
+          "english": "Swan Lake Suite",
+          "form": "组曲",
+          "note": "竖琴与弦乐衬托着双簧管，湖边的主题缓缓出现。"
+        },
+        {
+          "code": "Op. 64",
+          "title": "第五交响曲",
+          "english": "Symphony No. 5 in E minor",
+          "form": "交响曲",
+          "note": "跟着开场单簧管的低声主题，直到它在终曲变得明亮。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.5,_Op.64_%28Tchaikovsky,_Pyotr%29#General_Information"
+        },
+        {
+          "code": "Op. 74",
+          "title": "第六交响曲「悲怆」",
+          "english": "Symphony No. 6 Pathétique",
+          "form": "交响曲",
+          "note": "第三乐章的进行曲落幕后，等一等最后那段慢板。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.6,_Op.74_%28Tchaikovsky,_Pyotr%29#General_Information"
+        },
+        {
+          "code": "Op. 35",
+          "title": "D 大调小提琴协奏曲",
+          "english": "Violin Concerto in D major",
+          "form": "协奏曲",
+          "note": "听第二乐章的歌声怎样被终乐章的舞步打断。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.35_%28Tchaikovsky,_Pyotr%29#General_Information"
+        },
+        {
+          "code": "Op. 23",
+          "title": "第一钢琴协奏曲",
+          "english": "Piano Concerto No. 1 in B flat minor",
+          "form": "协奏曲",
+          "note": "开头钢琴敲出宽阔的和弦，主旋律却在弦乐里。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.1,_Op.23_%28Tchaikovsky,_Pyotr%29#General_Information"
+        }
+      ]
+    },
+    {
+      "key": "dvorak",
+      "name": "德沃夏克",
+      "fullName": "安东宁·德沃夏克",
+      "latin": "Antonín Dvořák",
+      "years": "1841–1904",
+      "origin": "捷克",
+      "era": "浪漫主义",
+      "bio": "德沃夏克熟悉故乡波希米亚的舞曲，也曾到纽约任教。从钢琴四手联弹的《斯拉夫舞曲》到在美国动笔的大提琴协奏曲，他常在悠长的歌唱中保留舞步的重音。",
+      "timeline": [
+        [
+          "1878",
+          "写成第一集《斯拉夫舞曲》"
+        ],
+        [
+          "1886",
+          "完成第二集《斯拉夫舞曲》的钢琴四手联弹版"
+        ],
+        [
+          "1892",
+          "前往纽约执教"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 104",
+          "title": "B 小调大提琴协奏曲",
+          "english": "Cello Concerto in B minor",
+          "form": "协奏曲",
+          "note": "第一乐章先听圆号吹出第二主题。等独奏大提琴再唱这段旋律，比较两者的呼吸。",
+          "aliases": [
+            "B. 191"
+          ],
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Cello_Concerto,_Op.104_%28Dvo%C5%99%C3%A1k,_Anton%C3%ADn%29#General_Information"
+        },
+        {
+          "code": "Op. 46",
+          "title": "斯拉夫舞曲 · 第一集",
+          "english": "Slavonic Dances, Book I",
+          "form": "组曲",
+          "note": "第一首是富里安特舞曲。跟着重音，试试把六拍分成两组三拍，再分成三组两拍。",
+          "aliases": [
+            "B. 78",
+            "B. 83"
+          ]
+        },
+        {
+          "code": "Op. 72",
+          "title": "斯拉夫舞曲 · 第二集",
+          "english": "Slavonic Dances, Book II",
+          "form": "组曲",
+          "note": "从第二首开始，听那段略带忧郁的旋律怎样在轻快的舞步之间回来。",
+          "aliases": [
+            "B. 145",
+            "B. 147"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "faure",
+      "name": "福雷",
+      "fullName": "加布里埃尔·福雷",
+      "latin": "Gabriel Fauré",
+      "years": "1845–1924",
+      "origin": "法国",
+      "era": "浪漫主义",
+      "bio": "福雷在巴黎的教堂担任管风琴师，也在音乐学院教过拉威尔。他的歌曲往往有一条平静的旋律。把注意力移到钢琴低音上，会发现和声在悄悄改变方向。",
+      "timeline": [
+        [
+          "1877",
+          "谱写艺术歌曲《梦后》"
+        ],
+        [
+          "1888",
+          "《安魂曲》首演"
+        ],
+        [
+          "1896",
+          "出任巴黎音乐学院作曲教授"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 7 No. 1",
+          "title": "梦后",
+          "english": "Après un rêve",
+          "form": "艺术歌曲",
+          "note": "先跟着钢琴反复的和弦数拍，再听上方的旋律怎样越过小节线，迟迟才落定。",
+          "aliases": [
+            "After a Dream"
+          ]
+        },
+        {
+          "code": "Op. 77",
+          "title": "蝴蝶",
+          "english": "Papillon",
+          "form": "室内乐",
+          "note": "听大提琴从轻快跳动的短音转向连贯的长句，再回到开头的振翅声。"
+        },
+        {
+          "code": "Op. 48",
+          "title": "安魂曲",
+          "english": "Requiem",
+          "form": "合唱曲",
+          "note": "从末曲《进入天堂》听起。女高音唱出旋律时，留心下方一直闪动的管风琴声。",
+          "aliases": [
+            "In paradisum"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "puccini",
+      "name": "普契尼",
+      "fullName": "贾科莫·普契尼",
+      "latin": "Giacomo Puccini",
+      "years": "1858–1924",
+      "origin": "意大利",
+      "era": "浪漫主义",
+      "bio": "普契尼写歌剧，常从日常小事落笔。《波希米亚人》里，一支熄灭的蜡烛让两个人在黑暗中相遇。留意人声从交谈滑入长长的咏叹调时，乐队怎样悄悄接过话头。",
+      "timeline": [
+        [
+          "1884",
+          "首部歌剧《Le Villi》上演"
+        ],
+        [
+          "1896",
+          "托斯卡尼尼指挥《波希米亚人》首演"
+        ],
+        [
+          "1924",
+          "去世时留下未完成的《图兰朵》"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Turandot",
+          "title": "图兰朵",
+          "english": "Turandot",
+          "form": "歌剧",
+          "note": "第三幕《今夜无人入睡》里，听远处的女声如何回应卡拉夫，直到他唱出最后的高音。",
+          "aliases": [
+            "Nessun dorma"
+          ]
+        },
+        {
+          "code": "La bohème",
+          "title": "波希米亚人",
+          "english": "La Bohème",
+          "form": "歌剧",
+          "note": "第一幕末，鲁道夫和咪咪各自唱完一段独白，试着听出二重唱里重现的旋律。",
+          "aliases": [
+            "艺术家的生涯"
+          ]
+        },
+        {
+          "code": "Tosca",
+          "title": "托斯卡",
+          "english": "Tosca",
+          "form": "歌剧",
+          "note": "第三幕《星光灿烂》开头，先听单簧管唱出旋律，再听男高音怎样接过它。",
+          "aliases": [
+            "E lucevan le stelle"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "mahler",
+      "name": "马勒",
+      "fullName": "古斯塔夫·马勒",
+      "latin": "Gustav Mahler",
+      "years": "1860–1911",
+      "origin": "奥地利",
+      "era": "浪漫主义",
+      "bio": "马勒在歌剧院指挥，常利用夏天写作。他把街头乐队、自然声响和歌曲放进交响曲，有时让它们从很远的地方传来。听不同录音时，尤其可以比较声音的远近。",
+      "timeline": [
+        [
+          "1889",
+          "第一交响曲在布达佩斯首演"
+        ],
+        [
+          "1902",
+          "完成第五交响曲"
+        ],
+        [
+          "1910",
+          "完成第九交响曲"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Symphony No. 5",
+          "title": "第五交响曲",
+          "english": "Symphony No. 5 in C sharp minor",
+          "form": "交响曲",
+          "note": "从第四乐章的小柔板听起，只有弦乐与竖琴相伴。",
+          "aliases": [
+            "Adagietto"
+          ],
+          "movements": 5,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.5_%28Mahler,_Gustav%29#General_Information"
+        },
+        {
+          "code": "Symphony No. 1",
+          "title": "第一交响曲「巨人」",
+          "english": "Symphony No. 1 in D major",
+          "form": "交响曲",
+          "note": "第三乐章里，低音提琴把熟悉的儿歌唱成小调。",
+          "aliases": [
+            "Titan"
+          ]
+        },
+        {
+          "code": "Symphony No. 2",
+          "title": "第二交响曲「复活」",
+          "english": "Symphony No. 2 Resurrection",
+          "form": "交响曲",
+          "note": "留意终乐章远处的号声与合唱极轻的进入。"
+        },
+        {
+          "code": "Symphony No. 4",
+          "title": "第四交响曲",
+          "english": "Symphony No. 4 in G major",
+          "form": "交响曲",
+          "note": "记住开头的雪橇铃声，再听最后女高音的讲述。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.4_%28Mahler,_Gustav%29#General_Information"
+        },
+        {
+          "code": "Symphony No. 9",
+          "title": "第九交响曲",
+          "english": "Symphony No. 9 in D major",
+          "form": "交响曲",
+          "note": "在终曲最后几分钟，听旋律如何逐渐分解为静默。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.9_%28Mahler,_Gustav%29#General_Information"
+        },
+        {
+          "code": "Das Lied von der Erde",
+          "title": "大地之歌",
+          "english": "Das Lied von der Erde",
+          "form": "声乐套曲",
+          "note": "在末曲《告别》里，留意歌声停下时乐队仍在说什么。"
+        }
+      ]
+    },
+    {
+      "key": "debussy",
+      "name": "德彪西",
+      "fullName": "克洛德·德彪西",
+      "latin": "Claude Debussy",
+      "years": "1862–1918",
+      "origin": "法国",
+      "era": "印象与现代",
+      "bio": "德彪西在巴黎学习和创作，常从诗歌与绘画汲取灵感。他喜欢把注意力从旋律引向音色，一件乐器的余音能成为下一句的起点。",
+      "timeline": [
+        [
+          "1894",
+          "完成《牧神午后前奏曲》"
+        ],
+        [
+          "1902",
+          "歌剧《佩利亚斯与梅丽桑德》首演"
+        ],
+        [
+          "1905",
+          "完成交响素描《大海》"
+        ]
+      ],
+      "works": [
+        {
+          "code": "L. 75",
+          "title": "贝加莫组曲",
+          "english": "Suite bergamasque",
+          "form": "组曲",
+          "note": "从第三首《月光》开始，听和弦如何化开成为流动的琶音。",
+          "aliases": [
+            "CD 82",
+            "月光",
+            "Clair de lune"
+          ]
+        },
+        {
+          "code": "L. 109",
+          "title": "大海",
+          "english": "La mer",
+          "form": "管弦乐",
+          "note": "第一幅素描从黎明写到正午，试着辨认逐渐亮起来的音色。",
+          "aliases": [
+            "CD 111"
+          ]
+        },
+        {
+          "code": "L. 86",
+          "title": "牧神午后前奏曲",
+          "english": "Prélude à l'après-midi d'un faune",
+          "form": "管弦乐",
+          "note": "长笛最先出现，随后每次回到这条旋律，周围的颜色都不同。",
+          "aliases": [
+            "CD 87"
+          ]
+        },
+        {
+          "code": "L. 91",
+          "title": "夜曲",
+          "english": "Nocturnes",
+          "form": "管弦乐",
+          "note": "从《云》的缓行听到《节日》的队伍，最后是无词女声。",
+          "aliases": [
+            "CD 98"
+          ]
+        },
+        {
+          "code": "L. 100",
+          "title": "版画",
+          "english": "Estampes",
+          "form": "钢琴曲",
+          "note": "第一首《塔》用不同音区叠出远近相间的钟声。",
+          "aliases": [
+            "CD 108"
+          ]
+        },
+        {
+          "code": "L. 117",
+          "title": "前奏曲 · 第一册",
+          "english": "Préludes Book 1",
+          "form": "前奏曲",
+          "note": "从《沉没的教堂》听起，和弦像从水底浮出又沉下。",
+          "aliases": [
+            "CD 125",
+            "亚麻色头发的少女"
+          ]
+        }
+      ]
+    },
+    {
+      "key": "sibelius",
+      "name": "西贝柳斯",
+      "fullName": "让·西贝柳斯",
+      "latin": "Jean Sibelius",
+      "years": "1865–1957",
+      "origin": "芬兰",
+      "era": "浪漫主义",
+      "bio": "西贝柳斯年轻时想当小提琴家，后来写下七部交响曲，也从芬兰史诗《卡勒瓦拉》中取材。他常让几个音在乐队里悄悄变形，等到旋律完整浮现，听来已似曾相识。",
+      "timeline": [
+        [
+          "1900",
+          "将庆典配乐中的《芬兰觉醒》改写为《芬兰颂》"
+        ],
+        [
+          "1905",
+          "小提琴协奏曲修订版在柏林首演"
+        ],
+        [
+          "1926",
+          "完成交响诗《塔皮奥拉》"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 47",
+          "title": "D 小调小提琴协奏曲",
+          "english": "Violin Concerto in D minor",
+          "form": "协奏曲",
+          "note": "开头先听弦乐极轻的颤音。独奏小提琴几乎立刻加入，一条清晰的长线从颤动的背景中浮起。",
+          "aliases": [
+            "小提琴协奏曲",
+            "Violin Concerto"
+          ],
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.47_%28Sibelius,_Jean%29#General_Information"
+        },
+        {
+          "code": "Op. 26",
+          "title": "芬兰颂",
+          "english": "Finlandia",
+          "form": "交响诗",
+          "note": "急促的节奏平息后，木管吹出赞歌般的旋律。再听弦乐接过同一段旋律时，音色怎样变暖。",
+          "aliases": [
+            "芬兰颂交响诗"
+          ]
+        },
+        {
+          "code": "Op. 112",
+          "title": "塔皮奥拉",
+          "english": "Tapiola",
+          "form": "交响诗",
+          "note": "记住定音鼓之后弦乐奏出的短句。临近结尾，听密集的弦乐怎样掀起风暴，又一点点归于平静。",
+          "aliases": [
+            "塔皮奥拉交响诗"
+          ]
+        }
+      ],
+      "source": "https://www.classicfm.com/composers/sibelius/",
+      "image": {
+        "url": "https://commons.wikimedia.org/wiki/File:Jean_Sibelius%2C_1913.jpg",
+        "credit": "Daniel Nyblin 摄，刊于 Anne S. Faulkner《What We Hear in Music》（1913 年）。",
+        "license": "公有领域",
+        "licenseUrl": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "position": 9
+      },
+      "portraitY": 9
+    },
+    {
+      "key": "ravel",
+      "name": "拉威尔",
+      "fullName": "莫里斯·拉威尔",
+      "latin": "Maurice Ravel",
+      "years": "1875–1937",
+      "origin": "法国",
+      "era": "印象与现代",
+      "bio": "拉威尔为独奏、室内乐和大乐队写作，对音色格外敏感。哪怕旋律几乎原样再来一遍，换一种乐器，或者让两个声部叠在一起，听感就变了。",
+      "timeline": [
+        [
+          "1903",
+          "完成 F 大调弦乐四重奏"
+        ],
+        [
+          "1928",
+          "赴美国巡演，同年写成《波莱罗》"
+        ],
+        [
+          "1931",
+          "完成 G 大调钢琴协奏曲"
+        ]
+      ],
+      "works": [
+        {
+          "code": "M. 81",
+          "title": "波莱罗",
+          "english": "Boléro",
+          "form": "管弦乐",
+          "note": "小鼓反复敲着同一个节奏。听过长笛和单簧管之后，猜猜下一个接过旋律的是谁。",
+          "aliases": [
+            "波莱罗舞曲"
+          ]
+        },
+        {
+          "code": "M. 35",
+          "title": "F 大调弦乐四重奏",
+          "english": "String Quartet in F major",
+          "form": "室内乐",
+          "note": "第二乐章开头，分辨四件弦乐器的拨弦，留心不同声部怎样把重音错开。",
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/String_Quartet_in_F_major,_M.35_%28Ravel,_Maurice%29#General_Information"
+        },
+        {
+          "code": "M. 83",
+          "title": "G 大调钢琴协奏曲",
+          "english": "Piano Concerto in G major",
+          "form": "协奏曲",
+          "note": "慢乐章先让钢琴独自歌唱。等英国管接过长旋律，再听钢琴在它周围绕出的细碎音符。",
+          "movements": 3,
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_in_G_major,_M.83_%28Ravel,_Maurice%29#General_Information"
+        }
+      ]
+    },
+    {
+      "key": "shostakovich",
+      "name": "肖斯塔科维奇",
+      "fullName": "德米特里·肖斯塔科维奇",
+      "latin": "Dmitri Shostakovich",
+      "years": "1906–1975",
+      "origin": "苏联",
+      "era": "印象与现代",
+      "bio": "肖斯塔科维奇早年为剧场写歌剧和芭蕾舞曲，后来写下十五部交响曲和十五部弦乐四重奏。剧场里的戏剧性也跟着他走进音乐厅，欢快的舞曲常常转眼就变得令人不安。",
+      "timeline": [
+        [
+          "1937",
+          "完成 D 小调第五交响曲"
+        ],
+        [
+          "1945",
+          "第九交响曲在列宁格勒首演"
+        ],
+        [
+          "1960",
+          "用三天写成第八弦乐四重奏"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Op. 47",
+          "title": "D 小调第五交响曲",
+          "english": "Symphony No. 5 in D minor",
+          "form": "交响曲",
+          "note": "记住开头弦乐一高一低、彼此追赶的短句。等乐队奏起进行曲时，再听听它变成了什么样。",
+          "aliases": [
+            "第五交响曲",
+            "Symphony No. 5"
+          ],
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.5,_Op.47_%28Shostakovich,_Dmitry%29#General_Information"
+        },
+        {
+          "code": "Op. 70",
+          "title": "降 E 大调第九交响曲",
+          "english": "Symphony No. 9 in E-flat major",
+          "form": "交响曲",
+          "note": "第四乐章里，长号和大号每次庄严地响起，答话的却只有一支低声叹息的大管。",
+          "aliases": [
+            "第九交响曲",
+            "Symphony No. 9"
+          ],
+          "movements": 5,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.9,_Op.70_%28Shostakovich,_Dmitry%29#General_Information"
+        },
+        {
+          "code": "Op. 93",
+          "title": "E 小调第十交响曲",
+          "english": "Symphony No. 10 in E minor",
+          "form": "交响曲",
+          "note": "第三乐章里，留意 D、降 E、C、B 这四个音。这是作曲家的音乐签名，在终曲又会响起。",
+          "aliases": [
+            "第十交响曲",
+            "Symphony No. 10"
+          ],
+          "movements": 4,
+          "movementSource": "https://imslp.org/wiki/Symphony_No.10,_Op.93_%28Shostakovich,_Dmitry%29#General_Information"
+        }
+      ],
+      "source": "https://www.boosey.com/pages/cr/composer/composer_main?composerid=2734&ttype=BIOGRAPHY",
+      "image": {
+        "url": "https://commons.wikimedia.org/wiki/File:Dmitri_Shostakovich_credit_Deutsche_Fotothek_adjusted.jpg",
+        "credit": "Roger & Renate Rössing / Deutsche Fotothek，1950 年。Commons 修订版由 Improvist、J. Rizzo-Weaver、Sergkarman、Þjarkur、D. Benjamin Miller 处理。",
+        "license": "CC BY-SA 3.0 DE",
+        "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/de/",
+        "position": 15
+      },
+      "portraitY": 15
+    },
+    {
+      "key": "einaudi",
+      "name": "埃伊纳乌迪",
+      "fullName": "卢多维科·埃伊纳乌迪",
+      "latin": "Ludovico Einaudi",
+      "years": "1955–",
+      "origin": "意大利",
+      "era": "印象与现代",
+      "bio": "埃伊纳乌迪生于都灵，曾跟随贝里奥学习作曲，也为舞蹈和电影写音乐。他常让钢琴反复弹奏一个短小的音型。高声部换个音区，低声部换个重音，熟悉的旋律便有了不同的语气。",
+      "timeline": [
+        [
+          "1982",
+          "获奖学金赴坦格尔伍德音乐节，接触美国极简主义音乐"
+        ],
+        [
+          "2001",
+          "发行受马里之行启发的钢琴专辑《I Giorni》"
+        ],
+        [
+          "2004",
+          "发行专辑《Una Mattina》，其中收有《白云》"
+        ]
+      ],
+      "works": [
+        {
+          "code": "Nuvole Bianche",
+          "title": "白云",
+          "english": "Nuvole Bianche",
+          "form": "钢琴曲",
+          "note": "先记住低声部起伏的分解和弦。等到琴声渐强，听高音旋律怎样在同一组和弦上越唱越高。"
+        },
+        {
+          "code": "I Giorni",
+          "title": "日子",
+          "english": "I Giorni",
+          "form": "钢琴曲",
+          "note": "试着跟唱右手的长音。每当旋律停在一个音上，数一数左手还弹了几个音。"
+        },
+        {
+          "code": "Una Mattina",
+          "title": "一个早晨",
+          "english": "Una Mattina",
+          "form": "钢琴曲",
+          "note": "记住开头短句之间的空隙。等这段旋律回来，听听前一句的余音有没有留到下一句。"
+        }
+      ],
+      "source": "https://ludovicoeinaudi.com/about/",
+      "image": {
+        "url": "https://commons.wikimedia.org/wiki/File:Ludovico_Einaudi_ep.jpg",
+        "credit": "Claudio Soavi 摄于 2012 年",
+        "license": "CC BY-SA 3.0",
+        "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+        "position": 26
+      },
+      "portraitY": 26
+    }
+  ],
+  "cycles": [
+    {
+      "key": "four-seasons",
+      "composerKey": "vivaldi",
+      "title": "四季",
+      "parts": [
+        {
+          "code": "RV 269",
+          "label": "春",
+          "movements": 3
+        },
+        {
+          "code": "RV 315",
+          "label": "夏",
+          "movements": 3
+        },
+        {
+          "code": "RV 293",
+          "label": "秋",
+          "movements": 3
+        },
+        {
+          "code": "RV 297",
+          "label": "冬",
+          "movements": 3
+        }
+      ]
+    }
+  ]
+}

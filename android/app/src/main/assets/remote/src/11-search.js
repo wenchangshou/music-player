@@ -171,6 +171,7 @@
           country: g.country || "",
           count: g.count || 0,
           isLocal: true,
+          ...(g.includeClassical ? { includeClassical: true } : {}),
         };
       });
     }
@@ -183,6 +184,7 @@
         cover: g.cover,
         artwork_id: g.artwork_id,
         isLocal: true,
+        ...(g.includeClassical ? { includeClassical: true } : {}),
       }));
     }
     return [];
@@ -337,7 +339,13 @@
         if (item.tracks) {
           tracks = item.tracks;
         } else if (kind === "ALBUM" && item.groupId) {
-          tracks = (await call("library", { action: "local", category: 1, group: item.groupId, limit: 500 })).tracks || [];
+          tracks = (await call("library", {
+            action: "local",
+            category: 1,
+            group: item.groupId,
+            ...(item.includeClassical ? { includeClassical: true } : {}),
+            limit: 500
+          })).tracks || [];
         } else {
           tracks = (await call("library", { action: "local", playlist: item.playlist, query: "" })).tracks || [];
         }
@@ -390,19 +398,11 @@
     const source = item.source === "netease" ? { source: "netease", title: name }
       : item.source === "qobuz" ? { source: "qobuz" } : {};
     if (kind === "ALBUM") {
-      previewAndDownload(`专辑「${name}」`, { album: String(item.id), ...source });
+      downloadAlbumWithEditionPicker(item, source);
     } else if (kind === "PLAYLIST") {
       previewAndDownload(`歌单「${name}」`, { playlist: String(item.uuid || item.id), ...source });
     } else if (kind === "ARTIST") {
-      const ids = (searchDetail.albums || []).map(album => String(album.id)).filter(Boolean);
-      if (!ids.length) {
-        toast("还没有读到该艺人的专辑，请稍后再试");
-        return;
-      }
-      const chosen = ids.slice(0, 20);
-      const more = ids.length > chosen.length ? `（共 ${ids.length} 张，每次最多下载前 20 张）` : "";
-      previewAndDownload(`「${name}」的 ${chosen.length} 张专辑${more}`,
-        { albums: chosen, ...(item.source === "netease" || item.source === "qobuz" ? { source: item.source } : {}) });
+      downloadArtistAlbumsUnlimited(name, searchDetail.albums || [], item.source);
     }
   });
 

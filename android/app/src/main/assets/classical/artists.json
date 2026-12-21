@@ -1,0 +1,442 @@
+[
+  {
+    "id": "herbert_von_karajan",
+    "name": "赫伯特·冯·卡拉扬",
+    "latin": "Herbert von Karajan",
+    "years": "1908–1989",
+    "role": "指挥",
+    "origin": "奥地利",
+    "aliases": [
+      "herbert von karajan",
+      "Herbert Karajan",
+      "H. von Karajan",
+      "Karajan",
+      "卡拉扬",
+      "卡拉揚",
+      "赫伯特·冯·卡拉扬",
+      "卡拉扬 · Herbert von Karajan"
+    ],
+    "bio": "卡拉扬执掌柏林爱乐乐团三十余年，尤其重视弦乐声部的连贯与融合。他还创办了萨尔茨堡复活节音乐节，并把立体声录音和音乐会影像带给更广泛的听众。",
+    "listen": "听贝多芬第七交响曲的第二乐章。跟着中低音弦乐的节奏，听旋律怎样一层层叠上来。",
+    "source": "https://karajan.org/portrait/",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:Herbert_von_Karajan_1963_%28cropped%29.jpg",
+      "credit": "Joop van Bilsen / Anefo，1963 年，荷兰国家档案馆藏，Commons 裁剪版",
+      "license": "CC0 1.0",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "position": 28
+    },
+    "pick": {
+      "workKey": "beethoven::cat:op92",
+      "title": "第七交响曲",
+      "movements": 4
+    }
+  },
+  {
+    "id": "yo_yo_ma",
+    "name": "马友友",
+    "latin": "Yo-Yo Ma",
+    "years": "1955–",
+    "role": "大提琴",
+    "origin": "美国",
+    "aliases": [
+      "yo-yo ma",
+      "yo yo ma",
+      "yoyo ma",
+      "yo‑yo ma",
+      "马友友",
+      "馬友友"
+    ],
+    "bio": "马友友出生于巴黎，四岁随父亲学大提琴，七岁迁居纽约。他先后三次录下巴赫的六首无伴奏大提琴组曲，还发起了“丝绸之路”计划，邀请来自不同音乐传统的演奏家一起创作。",
+    "listen": "听巴赫第一大提琴组曲的前奏曲，留意他在连绵的分解和弦之间怎样换气。",
+    "source": "https://www.yo-yoma.com/biography/",
+    "image": {
+      "credit": "Joi Ito 摄于 2018 年，Thelalife 于 2023 年裁剪",
+      "license": "CC BY 2.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
+      "position": 22,
+      "url": "https://commons.wikimedia.org/wiki/File:Yo-Yo_Ma_in_2018.jpg"
+    },
+    "pick": {
+      "workKey": "bach::cat:bwv1007#no1",
+      "title": "第一大提琴组曲",
+      "movements": 6
+    }
+  },
+  {
+    "id": "glenn_gould",
+    "name": "格伦·古尔德",
+    "latin": "Glenn Gould",
+    "years": "1932–1982",
+    "role": "钢琴",
+    "origin": "加拿大",
+    "aliases": [
+      "glenn gould",
+      "Gould, Glenn",
+      "Gould",
+      "古尔德",
+      "古爾德",
+      "格連·顧爾德",
+      "顧爾德",
+      "古尔德 · Glenn Gould"
+    ],
+    "bio": "古尔德以演奏巴赫闻名。1964 年，他告别公开音乐会，把精力转向录音室。他还制作广播纪录片，让多个人声交错穿插，像弹奏赋格那样安排不同声部。",
+    "listen": "听《哥德堡变奏曲》的开篇咏叹调，跟着左手的低音，留意每句末尾的停顿。",
+    "source": "https://glenngould.com/glenn-gould-remembered-meet-the-man-behind-the-genius/",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:Glenn_Gould_1_crop.jpg",
+      "credit": "Don Hunstein / Glenn Gould Foundation，拍摄年份未标明，Keg12345 裁剪版",
+      "license": "Attribution",
+      "licenseUrl": "https://commons.wikimedia.org/wiki/File:Glenn_Gould_1_crop.jpg#Summary",
+      "position": 9
+    },
+    "pick": {
+      "workKey": "bach::cat:bwv988",
+      "title": "哥德堡变奏曲",
+      "movements": 32
+    }
+  },
+  {
+    "id": "berlin_phil",
+    "name": "柏林爱乐乐团",
+    "latin": "Berliner Philharmoniker",
+    "role": "乐团",
+    "origin": "德国",
+    "years": "1882 年成立",
+    "aliases": [
+      "berliner philharmoniker",
+      "Berlin Philharmonic",
+      "Berlin Philharmonic Orchestra",
+      "柏林爱乐",
+      "柏林爱乐管弦乐团",
+      "柏林愛樂樂團"
+    ],
+    "bio": "1882 年，一群离开比尔泽乐团的乐手在柏林另组新团。富特文格勒、卡拉扬、阿巴多和拉特尔先后执棒，留下了跨越数代人的交响曲录音。",
+    "listen": "听贝多芬第五交响曲开头。低弦加入后，短短四个音的重量发生了怎样的变化？",
+    "source": "https://www.berliner-philharmoniker.de/en/about-us/orchestra/history/",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:Simon_Rattle_and_the_Berliner_Philharmoniker.jpg",
+      "credit": "Paul Haahr，2016 年",
+      "license": "CC BY 2.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
+      "position": 74,
+      "subject": "西蒙·拉特尔与柏林爱乐乐团"
+    },
+    "pick": {
+      "workKey": "beethoven::cat:op67",
+      "title": "第五交响曲",
+      "movements": 4
+    }
+  },
+  {
+    "id": "janine_jansen",
+    "name": "雅尼娜·扬森",
+    "latin": "Janine Jansen",
+    "role": "小提琴",
+    "origin": "荷兰",
+    "years": "1978–",
+    "aliases": [
+      "janine jansen",
+      "扬森",
+      "雅尼娜·扬森",
+      "詹妮·扬森",
+      "珍妮·扬森"
+    ],
+    "bio": "荷兰小提琴家扬森在协奏曲舞台之外，也是乌得勒支国际室内乐节的创办人和艺术总监。她与室内乐伙伴紧密合作，并在克龙贝格学院教授小提琴。",
+    "listen": "听《四季》之《春》开头的鸟鸣。试着数一数，独奏和其他小提琴之间有几次应答。",
+    "source": "https://www.janinejansen.com/biography/",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:Janine_Jansen_with_NY_Phil%2C_violinist_%28cropped%29.jpg",
+      "credit": "Steven Pisano，2020 年，取自 Commons 裁剪版",
+      "license": "CC BY 2.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
+      "position": 35
+    },
+    "pick": {
+      "workKey": "vivaldi::cat:rv269",
+      "title": "四季 · 春",
+      "movements": 3
+    }
+  },
+  {
+    "id": "seiji_ozawa",
+    "name": "小泽征尔",
+    "latin": "Seiji Ozawa",
+    "years": "1935–2024",
+    "role": "指挥",
+    "origin": "日本",
+    "aliases": [
+      "seiji ozawa",
+      "Ozawa Seiji",
+      "Seiji Ozawa",
+      "Ozawa",
+      "小澤征爾",
+      "小沢征爾",
+      "小泽征尔 · Seiji Ozawa"
+    ],
+    "bio": "小泽征尔师从斋藤秀雄，担任波士顿交响乐团音乐总监二十九年，积极委约和首演新作。他还与同伴创立斋藤纪念管弦乐团，在日本培养青年演奏家。",
+    "listen": "听德沃夏克的《斯拉夫舞曲》，试着跟住低音的节拍，再听旋律的重音落在哪里。",
+    "source": "https://www.bso.org/press/in-memoriam-seiji-ozawa",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:Seiji_Ozawa_-_a_candidate_for_membership_of_the_Japan_Art_Academy.png",
+      "credit": "日本文化庁「文化庁ホームページ」，2009 年前拍摄，令和三年度日本艺术院会员候选人资料",
+      "license": "CC BY 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "position": 26,
+      "ext": "png"
+    },
+    "pick": {
+      "workKey": "dvorak::cat:op72#no7",
+      "title": "斯拉夫舞曲"
+    }
+  },
+  {
+    "id": "andras_schiff",
+    "name": "安德拉斯·希夫",
+    "latin": "András Schiff",
+    "years": "1953–",
+    "role": "钢琴",
+    "origin": "匈牙利",
+    "aliases": [
+      "andrás schiff",
+      "andras schiff",
+      "sir andrás schiff",
+      "sir andras schiff",
+      "schiff andrás",
+      "schiff andras",
+      "希夫",
+      "席夫",
+      "安德拉斯·希夫",
+      "安德拉斯·席夫",
+      "安德拉什·希夫"
+    ],
+    "bio": "希夫生于布达佩斯，十四岁进入李斯特音乐学院，曾师从库尔塔格。他在苏黎世音乐厅现场录下贝多芬全部三十二首钢琴奏鸣曲，又用两架相隔约百年的钢琴分别录制《迪亚贝利变奏曲》。",
+    "listen": "听巴赫第五帕蒂塔开头跳跃的旋律，分辨双手怎样轮流接住短句。",
+    "source": "https://ecmrecords.com/artists/andras-schiff/",
+    "image": {
+      "credit": "Aliaksei Lastouski 摄于 2026 年",
+      "license": "CC0 1.0",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "position": 5,
+      "url": "https://commons.wikimedia.org/wiki/File:Andr%C3%A1s_Schiff_%282026%29.jpg"
+    },
+    "pick": {
+      "workKey": "bach::cat:bwv829#no5",
+      "title": "第五帕蒂塔",
+      "movements": 7
+    }
+  },
+  {
+    "id": "maurizio_pollini",
+    "name": "毛里齐奥·波利尼",
+    "latin": "Maurizio Pollini",
+    "years": "1942–2024",
+    "role": "钢琴",
+    "origin": "意大利",
+    "aliases": [
+      "maurizio pollini",
+      "pollini, maurizio",
+      "毛里齐奥·波利尼",
+      "毛里奇奥·波利尼",
+      "波利尼",
+      "波里尼",
+      "毛里齊奧·波利尼"
+    ],
+    "bio": "波利尼生于米兰，十八岁赢得华沙肖邦国际钢琴比赛。他长期研习贝多芬晚期奏鸣曲，也把同时代的音乐带进录音室。早在 1972 年，他就为德意志留声机录下布列兹的第二钢琴奏鸣曲。",
+    "listen": "听肖邦《雨滴前奏曲》里反复敲响的同一个音。进入中段后，它的音色和分量有什么变化？",
+    "source": "https://www.deutschegrammophon.com/en/artists/mauriziopollini",
+    "image": {
+      "credit": "Dundak 摄于 2009 年，D. Benjamin Miller 于 2023 年校正方向",
+      "license": "CC BY-SA 3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "position": 40,
+      "url": "https://commons.wikimedia.org/wiki/File:Maurizio_Pollini01.jpg"
+    },
+    "pick": {
+      "workKey": "chopin::cat:op28#no15",
+      "title": "雨滴前奏曲"
+    }
+  },
+  {
+    "id": "itzhak_perlman",
+    "name": "伊扎克·帕尔曼",
+    "latin": "Itzhak Perlman",
+    "role": "小提琴",
+    "origin": "以色列出生",
+    "years": "1945–",
+    "aliases": [
+      "itzhak perlman",
+      "帕尔曼",
+      "伊萨克·帕尔曼",
+      "伊扎克·帕爾曼"
+    ],
+    "bio": "帕尔曼在特拉维夫学习小提琴，后赴纽约茱莉亚学院深造。他为电影《辛德勒的名单》演奏小提琴独奏，也长期在帕尔曼音乐计划中指导年轻弦乐手。",
+    "listen": "听《四季》之《冬》的慢乐章。把注意力从拨弦移到独奏，听他如何拉长每一句。",
+    "source": "https://itzhakperlman.com/biography/",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:ItzhakPerlman2007.jpg",
+      "credit": "Shealah Craighead，美国白宫，2007 年",
+      "license": "公有领域 · 美国联邦政府作品",
+      "licenseUrl": "https://commons.wikimedia.org/wiki/File:ItzhakPerlman2007.jpg#Licensing",
+      "position": 35
+    },
+    "pick": {
+      "workKey": "vivaldi::cat:op8no4",
+      "title": "四季 · 冬",
+      "movements": 3
+    }
+  },
+  {
+    "id": "alfred_brendel",
+    "name": "阿尔弗雷德·布伦德尔",
+    "latin": "Alfred Brendel",
+    "years": "1931–2025",
+    "role": "钢琴",
+    "origin": "奥地利",
+    "aliases": [
+      "alfred brendel",
+      "brendel, alfred",
+      "阿尔弗雷德·布伦德尔",
+      "阿尔弗雷德·布兰德尔",
+      "布伦德尔",
+      "布兰德尔",
+      "布蘭德爾",
+      "布倫德爾"
+    ],
+    "bio": "布伦德尔生于摩拉维亚，幼年辗转于南斯拉夫和奥地利。他率先录齐贝多芬的钢琴作品，又在欧美多座城市以系列独奏会演遍三十二首奏鸣曲。舒伯特的晚期奏鸣曲也是他的代表曲目。",
+    "listen": "听舒伯特降 B 大调奏鸣曲 D. 960 开头，留意低音颤音后的停顿如何改变旋律的语气。",
+    "source": "https://www.alfredbrendel.com/lifeandcareer.php",
+    "image": {
+      "credit": "Jiyang Chen 摄于 2010 年",
+      "license": "CC BY-SA 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "position": 10,
+      "url": "https://commons.wikimedia.org/wiki/File:Alfredbrendel.jpg"
+    },
+    "pick": {
+      "workKey": "schubert::cat:d960#no21",
+      "title": "降 B 大调奏鸣曲",
+      "movements": 4
+    }
+  },
+  {
+    "id": "arthur_rubinstein",
+    "name": "阿图尔·鲁宾斯坦",
+    "latin": "Arthur Rubinstein",
+    "years": "1887–1982",
+    "role": "钢琴",
+    "origin": "波兰",
+    "aliases": [
+      "arthur rubinstein",
+      "Artur Rubinstein",
+      "Rubinstein, Arthur",
+      "Rubinstein, Artur",
+      "鲁宾斯坦",
+      "魯賓斯坦",
+      "鲁宾斯坦 · Arthur Rubinstein"
+    ],
+    "bio": "鲁宾斯坦以富于歌唱性的肖邦演奏著称。他在舞台上乐于冒险，看重乐句自然的起伏。留下的大量录音里，既有肖邦的独奏作品，也有柴可夫斯基的钢琴协奏曲。",
+    "listen": "听肖邦夜曲时，先跟着左手数拍，再听右手的装饰音怎样在稳定的节拍上舒展。",
+    "source": "https://arims.org.il/arthur-rubinstein/",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:Arthur_Rubinstein_%281971%29.jpg",
+      "credit": "Joost Evers / Anefo，1971 年，荷兰国家档案馆藏，编号 925-1174，Commons 裁剪版",
+      "license": "CC BY-SA 3.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/3.0/",
+      "position": 28
+    },
+    "pick": {
+      "workKey": "chopin::title:no 1 in b flat minor",
+      "title": "降 B 小调夜曲"
+    }
+  },
+  {
+    "id": "sf_symphony",
+    "name": "旧金山交响乐团",
+    "latin": "San Francisco Symphony",
+    "role": "乐团",
+    "origin": "美国",
+    "years": "1911 年成立",
+    "aliases": [
+      "san francisco symphony",
+      "San Francisco Symphony Orchestra",
+      "旧金山交响",
+      "三藩市交响乐团",
+      "舊金山交響樂團"
+    ],
+    "bio": "乐团于 1911 年举行首场音乐会，1980 年迁入戴维斯交响音乐厅。曾任音乐总监的迈克尔·蒂尔森·托马斯兼擅指挥与作曲，乐团也录下了他的作品。",
+    "listen": "听《Grace》里的声乐段落，分辨乐队何时托住人声，又在何时接过旋律。",
+    "source": "https://www.sfsymphony.org/getmedia/c1fa892a-7e18-4cd8-84c8-c5fdd2f84e4f/San-Francisco-Symphony_Facts-Firsts_August-2025.pdf",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:Davies_Symphony_Hall%2C_San_Francisco%2C_CA.jpg",
+      "credit": "Melinda Stuart，2019 年",
+      "license": "CC BY-SA 4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0/",
+      "position": 54,
+      "subject": "旧金山戴维斯交响音乐厅"
+    },
+    "pick": {
+      "workKey": "tilson_thomas::title:dear kitty",
+      "title": "Dear Kitty"
+    }
+  },
+  {
+    "id": "london_phil",
+    "name": "伦敦爱乐乐团",
+    "latin": "London Philharmonic Orchestra",
+    "role": "乐团",
+    "origin": "英国",
+    "years": "1932 年成立",
+    "aliases": [
+      "london philharmonic orchestra",
+      "The London Philharmonic Orchestra",
+      "伦敦爱乐",
+      "伦敦爱乐管弦乐团",
+      "倫敦愛樂樂團"
+    ],
+    "bio": "托马斯·比彻姆于 1932 年指挥了乐团的首场音乐会。伦敦爱乐既在皇家节日音乐厅演奏交响曲，也在格林德伯恩歌剧节的乐池里为歌者伴奏。",
+    "listen": "听《图兰朵》中独唱转向合唱的那一刻，留意铜管和打击乐如何加入。",
+    "source": "https://lpo.org.uk/who-we-are/about-the-lpo/",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:London_Philharmonic_Orchestra_rehearsal.jpg",
+      "credit": "Nittentrikken，2010 年",
+      "license": "CC0 1.0",
+      "licenseUrl": "https://creativecommons.org/publicdomain/zero/1.0/",
+      "position": 60,
+      "subject": "伦敦爱乐乐团排练现场"
+    },
+    "pick": {
+      "workKey": "puccini::title:turandot",
+      "title": "图兰朵"
+    }
+  },
+  {
+    "id": "singapore_symphony",
+    "name": "新加坡交响乐团",
+    "latin": "Singapore Symphony Orchestra",
+    "role": "乐团",
+    "origin": "新加坡",
+    "years": "1979 年成立",
+    "aliases": [
+      "singapore symphony orchestra",
+      "新加坡交响",
+      "新加坡交響樂團"
+    ],
+    "bio": "新加坡交响乐团于 1979 年在指挥朱晖的带领下举行首演。除了在滨海艺术中心音乐厅演出，乐团也把古典音乐带到公园，让听众在露天听交响乐。",
+    "listen": "听莫扎特的小提琴协奏曲。独奏进入之前，先记住乐队提出的第一句旋律。",
+    "source": "https://www.sso.org.sg/about/singapore-symphony-orchestra/our-story",
+    "image": {
+      "url": "https://commons.wikimedia.org/wiki/File:Singapore_Symphony_Orchestra_-_Concert_in_Park.jpg",
+      "credit": "Walter Lim，2010 年",
+      "license": "CC BY 2.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/2.0/",
+      "position": 56,
+      "subject": "新加坡交响乐团的公园音乐会"
+    },
+    "pick": {
+      "workKey": "mozart::cat:k216",
+      "title": "第三小提琴协奏曲",
+      "movements": 3
+    }
+  }
+]

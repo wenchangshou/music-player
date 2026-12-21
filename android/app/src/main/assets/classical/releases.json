@@ -1,0 +1,830 @@
+[
+  {
+    "id": "dd54ea001f15b",
+    "album": "A Nonesuch Retrospective",
+    "artists": [
+      "Henryk Gorecki"
+    ],
+    "label": "Nonesuch Records",
+    "source": "https://www.nonesuch.com/albums/g-recki-nonesuch-retrospective",
+    "note": "第三交响曲开头，试着数一数低音弦乐的旋律被多少个声部接过。"
+  },
+  {
+    "id": "dedf26a9a7879",
+    "album": "ALIKE - My Mother's Dream",
+    "artists": [
+      "Allison Charney"
+    ],
+    "label": "Studio 7 Media",
+    "source": "https://www.preformances.org/"
+  },
+  {
+    "id": "d4421daa043b4",
+    "album": "Appassionato [International Version]",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "source": "https://classical.music.apple.com/es/album/212797671",
+    "note": "从《四季·冬》的慢乐章听到《天鹅》，比较大提琴在两种伴奏上怎样唱歌。"
+  },
+  {
+    "id": "d8e5a6c9a41bc",
+    "album": "Bach Trios",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Nonesuch Records",
+    "recorded": "2016",
+    "source": "https://www.nonesuch.com/albums/bach-trios",
+    "recordedSource": "https://www.bach-cantatas.com/NVP/Thile-C.htm",
+    "note": "先跟曼陀林清脆的拨弦，再听大提琴和低音提琴怎样接过同一句旋律。"
+  },
+  {
+    "id": "d8ce801ff03ca",
+    "album": "Bach, J.S.: Cello Suites Nos. 1-6 (Casals) (1927-1939)",
+    "artists": [
+      "Pablo Casals"
+    ],
+    "label": "Naxos Historical",
+    "recorded": "1927–1939",
+    "source": "https://www.naxos.com/CatalogueDetail/?id=8.110915-16",
+    "recordedSource": "https://ci.nii.ac.jp/ncid/BA85851214",
+    "note": "六首组曲录于 1936 至 1939 年，组曲之后还有更早的录音。"
+  },
+  {
+    "id": "d4b0f77bcb09a",
+    "album": "Bach: Brandenburg Concertos Nos. 1 - 6, BWV 1046 - 1051",
+    "artists": [
+      "Nikolaus Harnoncourt"
+    ],
+    "label": "Warner Classics",
+    "source": "https://www.qobuz.com/us-en/album/bach-brandenburg-concertos-nos-1-6-bwv-1046-1051-nikolaus-harnoncourt/0825646901166",
+    "note": "第五协奏曲第一乐章里，听羽管键琴怎样从伴奏中走出来，独自接管舞台。"
+  },
+  {
+    "id": "da2300aa4e233",
+    "album": "Bach: Cello Suites",
+    "artists": [
+      "Anastasia Kobekina"
+    ],
+    "label": "Sony Classical",
+    "recorded": "2025",
+    "source": "https://www.sonyclassical.com/releases/releases-details/bach-cello-suites",
+    "recordedSource": "https://bachcellosuites.co.uk/bach-cello-suites-home/list-of-reviews/anastasia-kobekina/",
+    "note": "第一组曲的前奏曲里，试着在连绵的分解和弦下，只跟着低音走。"
+  },
+  {
+    "id": "d9a505d3a8305",
+    "album": "Bach: Cello Suites Nos. 1, 5 & 6",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "recorded": "1982",
+    "source": "https://www.qobuz.com/be-nl/album/bach-cello-suites-nos-1-5-6-yo-yo-ma/0696998979628",
+    "recordedSource": "https://www.stereophile.com/content/shanling-mc-30-music-center-cd-receiver-page-2",
+    "note": "对听第五和第六组曲的萨拉班德，留意单线条与和弦带来的不同分量。"
+  },
+  {
+    "id": "d0917754df68a",
+    "album": "Bach: Cello Suites Nos. 1-6, BWV 1007-1012",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "recorded": "1982",
+    "source": "https://www.qobuz.com/ca-en/album/bach-cello-suites-nos-1-6-bwv-1007-1012-yo-yo-ma/0828767875125",
+    "recordedSource": "https://bach-cantatas.com/NVP/Ma-YY.htm",
+    "note": "与《Six Evolutions》对听第一组曲前奏曲，比较每组分解和弦的重心。"
+  },
+  {
+    "id": "dbb09f3a407a1",
+    "album": "Bach: Goldberg Variations, BWV 988",
+    "artists": [
+      "Glenn Gould"
+    ],
+    "label": "Sony Classical",
+    "recorded": "1955、1981",
+    "source": "https://www.qobuz.com/us-en/album/bach-goldberg-variations-bwv-988-glenn-gould/0886443710016",
+    "recordedSource": "https://catalog.coloradocollege.edu/cgi-bin/koha/opac-detail.pl?biblionumber=1083448",
+    "note": "先对听两次录音的开篇咏叹调，再比第一变奏，听速度关系怎样变化。"
+  },
+  {
+    "id": "d9bac13be6632",
+    "album": "Bach: Partitas & The Well Tempered Clavier",
+    "artists": [
+      "András Schiff"
+    ],
+    "label": "UME - Global Clearing House",
+    "recorded": "1983–1985",
+    "source": "https://www.qobuz.com/fr-fr/album/bach-partitas-the-well-tempered-clavier-andras-schiff/cyzhvokxz07jb",
+    "recordedSource": "https://www.bach-cantatas.com/NVP/Schiff.htm",
+    "note": "从第一帕蒂塔的前奏曲转到《平均律》第一卷开篇，听希夫怎样突出内声部。"
+  },
+  {
+    "id": "d3621e6a07922",
+    "album": "Bach: Sonatas for Viola da Gamba and Harpsichord",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "recorded": "1982",
+    "source": "https://classical.music.apple.com/gb/album/493281721",
+    "recordedSource": "https://bach-cantatas.com/NVP/Ma-YY.htm",
+    "note": "把耳朵转向羽管键琴的高声部，听它和大提琴怎样一问一答。"
+  },
+  {
+    "id": "ddbe5456fc3ae",
+    "album": "Bach: The Goldberg Variations (1981) - Gould Remastered",
+    "artists": [
+      "Glenn Gould"
+    ],
+    "label": "Sony Classical",
+    "recorded": "1981",
+    "source": "https://www.qobuz.com/us-en/album/bach-the-goldberg-variations-1981-gould-remastered-glenn-gould/0886445085471",
+    "recordedSource": "https://catalog.coloradocollege.edu/cgi-bin/koha/opac-detail.pl?biblionumber=1083448",
+    "note": "听完第三十变奏先别停，留意咏叹调回来之前的停顿。"
+  },
+  {
+    "id": "d99025fb7fbb4",
+    "album": "Bach: The Goldberg Variations, BWV 988 (1955) - Gould Remastered",
+    "artists": [
+      "Glenn Gould"
+    ],
+    "label": "Sony Classical",
+    "recorded": "1955",
+    "source": "https://www.qobuz.com/us-en/album/bach-the-goldberg-variations-bwv-988-1955-gould-remastered-glenn-gould/0886445060102",
+    "recordedSource": "https://catalog.coloradocollege.edu/cgi-bin/koha/opac-detail.pl?biblionumber=1083448",
+    "note": "开篇咏叹调转入第一变奏时，听左手的跳进怎样带动节拍。"
+  },
+  {
+    "id": "d990aa3b9c2d9",
+    "album": "Barber: Cello Concerto, Op. 22 - Britten: Symphony for Cello & Orchestra, Op. 68",
+    "artists": [
+      "David Zinman",
+      "Baltimore Symphony Orchestra"
+    ],
+    "label": "Sony Classical",
+    "source": "https://classical.music.apple.com/us/album/718762369",
+    "note": "布里顿终乐章里，先记下反复的低音，再听独奏和乐队在它上面怎样变化。"
+  },
+  {
+    "id": "daf4f713f4739",
+    "album": "Beethoven & Schumann: Piano Quartets",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "recorded": "1992",
+    "source": "https://ci.nii.ac.jp/ncid/BA58140847",
+    "note": "舒曼第三乐章开头，跟着大提琴的旋律，留意钢琴的伴奏怎样挪动重心。"
+  },
+  {
+    "id": "d15990fa2cc21",
+    "album": "Beethoven - Pathétique, Moonlight, Appassionata",
+    "artists": [
+      "Yundi Li"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "2012",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/beethoven-pathetiquemoonlightappassionata-yundi-338",
+    "recordedSource": "https://www.allmusic.com/album/beethoven-path%C3%A9tique-moonlight-appassionata-mw0002435801",
+    "note": "把三首奏鸣曲的开头连起来听，比较和弦、三连音与低声齐奏的分量。"
+  },
+  {
+    "id": "d216f58515b78",
+    "album": "Beethoven : 9 Symphonies (1963)",
+    "artists": [
+      "Herbert von Karajan",
+      "Gundula Janowitz"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1961–1962",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/beethoven-9-symphonien-karajan-1963-cd-6135",
+    "recordedSource": "https://www.deutschegrammophon.com/de/kuenstler-innen/von-karajan/pressestimmen/die-ueberwindung-der-traegheit-karajans-beethoven-266813",
+    "note": "听《第七》第二乐章的低弦节奏，比较六十年代与七十年代两次演绎的步幅。"
+  },
+  {
+    "id": "d031fe89da8e1",
+    "album": "Beethoven : Missa Solemnis, Op.123",
+    "artists": [
+      "Gundula Janowitz",
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1966",
+    "source": "https://www.prestomusic.com/classical/products/8783094--beethoven-missa-solemnis-op-123",
+    "note": "《圣哉经》里，留意独奏小提琴何时从合唱上方浮现。"
+  },
+  {
+    "id": "dea4860998ba4",
+    "album": "Beethoven for Three: Symphonies Nos. 2 and 5",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "recorded": "2021",
+    "source": "https://ci.nii.ac.jp/ncid/BC15616713",
+    "note": "听《第五》开头的四音动机，分辨钢琴和两件弦乐器怎样接力。"
+  },
+  {
+    "id": "d058dcf62b267",
+    "album": "Beethoven for Three: Symphony No. 1 / Op. 70, No. 1 \"Ghost\" / Op. 11 \"Gassenhauer\"",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "source": "https://music.apple.com/us/album/beethoven-for-three-symphony-no-1-op-70-no-1-ghost/1825240698",
+    "note": "听《幽灵》三重奏的慢乐章，钢琴的颤动怎样衬着弦乐的长音。"
+  },
+  {
+    "id": "d3ca77ffd2ba5",
+    "album": "Beethoven for Three: Symphony No. 3 \"Eroica\" and Leonore Overture No. 3",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "source": "https://sonymusicmasterworks.com/news/beethoven-for-three/",
+    "note": "这次多了一把中提琴。在《英雄》的葬礼进行曲里找找它的声音。"
+  },
+  {
+    "id": "d576157e39be9",
+    "album": "Beethoven for Three: Symphony No. 4 and Op. 97 \"Archduke\"",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "source": "https://www.prestomusic.com/classical/products/9607144--beethoven-for-three-symphony-no-4-archduke-trio",
+    "note": "对照改编的《第四交响曲》和原为三重奏写的《大公》，听钢琴的分工。"
+  },
+  {
+    "id": "d8d47ddde605f",
+    "album": "Beethoven for Three: Symphony No. 6 \"Pastorale\" and Op. 1, No. 3",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "recorded": "2022",
+    "source": "https://www.sonyclassical.com/releases/releases-details/beethoven-for-three-symphony-no-6-pastorale-and-op-1-no-3-1",
+    "recordedSource": "https://www.allmusic.com/album/beethoven-for-three-symphony-no-6-pastorale-and-op-1-no-3-mw0003824449",
+    "note": "听《田园》里的暴风雨，三件乐器如何让雷声由远而近。"
+  },
+  {
+    "id": "d8b710cbe7df9",
+    "album": "Beethoven: 9 Symphonies",
+    "artists": [
+      "Berliner Philharmoniker",
+      "Anna Tomowa-Sintow"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1975–1977",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/beethoven-9-symphonien-karajan-1975-1977-3601",
+    "note": "把《第九》终乐章的低弦宣叙调和六十年代那套交替播放，比较句尾的收束。",
+    "yearTag": "-",
+    "titleMarker": "(Recorded 197"
+  },
+  {
+    "id": "da85efa62117a",
+    "album": "Beethoven: 9 Symphonies",
+    "artists": [
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1961–1962",
+    "source": "https://music.apple.com/us/album/beethoven-9-symphonies-recordings-from-1961-62/1440764800",
+    "note": "这套再版沿用六十年代初的录音。可从《第三》的两个开场和弦听起。",
+    "yearTag": "2014"
+  },
+  {
+    "id": "de296175ef8f0",
+    "album": "Beethoven: Complete Cello Sonatas",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "source": "https://classical.music.apple.com/us/album/158421403",
+    "note": "从第三奏鸣曲开头听起，留意大提琴独自唱出的旋律怎样交给钢琴。"
+  },
+  {
+    "id": "d8683be857b2b",
+    "album": "Beethoven: Piano Concerto No. 5; Piano Sonata No.28 in A, Op.101",
+    "artists": [
+      "Hélène Grimaud"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "2006–2007",
+    "source": "https://www.prestomusic.com/classical/products/8049190--beethoven-piano-concerto-no-5-piano-sonata-no-28-in-a-op-101",
+    "note": "《皇帝》第二乐章末尾，留心钢琴怎样悄悄试出下一乐章的主题。"
+  },
+  {
+    "id": "da553fdea59ec",
+    "album": "Beethoven: Piano Concerto No.5",
+    "artists": [
+      "Krystian Zimerman"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1989",
+    "source": "https://www.prestomusic.com/classical/products/7941371--beethoven-piano-concerto-no-5-in-e-flat-major-op-73-emperor",
+    "note": "维也纳现场。开场三个乐队和弦之后，分别听钢琴怎样回应。"
+  },
+  {
+    "id": "d8430c3727922",
+    "album": "Beethoven: Piano Sonatas Nos.8 \"Pathétique\", 13 & 14 \"Moonlight\"",
+    "artists": [
+      "Emil Gilels"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1980",
+    "source": "https://www.prestomusic.com/classical/products/7941496--beethoven-piano-sonata-no-8-in-c-minor-op-13-pathetique-etc",
+    "note": "第十三和第十四奏鸣曲都标作“如幻想曲般”，可对照两首的开篇。"
+  },
+  {
+    "id": "d36d24128d1ad",
+    "album": "Beethoven: Piano Sonatas Nos.8, 14, 21 & 22",
+    "artists": [
+      "Wilhelm Kempff"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://music.apple.com/us/album/beethoven-piano-sonatas-nos-8-14-21-22/1452214327",
+    "note": "听《黎明》末乐章，分辨高音旋律下持续翻滚的伴奏。"
+  },
+  {
+    "id": "d032ba941662d",
+    "album": "Beethoven: Symphonies Nos. 5 & 7",
+    "artists": [
+      "Wiener Philharmonic Orchestra"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1974–1976",
+    "source": "https://www.qobuz.com/ca-en/album/beethoven-symphonies-nos-5-7-wiener-philharmoniker-carlos-kleiber/fbbuj8ythznfa",
+    "recordedSource": "https://www.prestomusic.com/classical/products/7924447--beethoven-symphonies-nos-5-7",
+    "note": "听《第五》第三乐章最后的定音鼓，留心它怎样牵出终乐章的强奏。"
+  },
+  {
+    "id": "d13d1751e6b42",
+    "album": "Beethoven: Symphony No. 5 - Expanded Edition",
+    "artists": [
+      "Columbia Symphony Orchestra",
+      "Bruno Walter",
+      "New York Philharmonic"
+    ],
+    "label": "Sony Classical / Legacy",
+    "source": "https://www.qobuz.com/us-en/album/beethoven-symphony-no-5-expanded-edition-bruno-walter/0827969301227",
+    "note": "先听《第五》第一乐章，再切到末轨的排练片段，比较同一句的重音。"
+  },
+  {
+    "id": "dd5f629489621",
+    "album": "Beethoven: Symphony No. 7 in A Major, Op. 92",
+    "artists": [
+      "Teodor Currentzis"
+    ],
+    "label": "Sony Classical",
+    "recorded": "2018",
+    "source": "https://www.sonyclassical.com/releases/releases-details/beethoven-symphony-no-7-in-a-major-op-92-1",
+    "note": "跟住第二乐章反复的节奏，听旋律逐层叠起时，哪些声部一直留在原地。"
+  },
+  {
+    "id": "d73b95a830879",
+    "album": "Boccherini: Cello Concerto; J.C. Bach: Sinfionia Concertante",
+    "artists": [
+      "Pinchas Zukerman"
+    ],
+    "label": "Sony Classical",
+    "source": "https://classical.music.apple.com/ca/album/584959794"
+  },
+  {
+    "id": "d85a46a14509c",
+    "album": "Brahms - Yo-Yo Ma",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "source": "https://classical.music.apple.com/ma/album/843953493",
+    "note": "从《双重协奏曲》听到单簧管三重奏，比较大提琴与不同搭档的对话。"
+  },
+  {
+    "id": "d866d04903b0c",
+    "album": "Brahms : The Four Symphonies",
+    "artists": [
+      "Herbert von Karajan"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1963–1964",
+    "source": "https://www.qobuz.com/se-en/album/brahms-the-four-symphonies-berliner-philharmoniker-herbert-von-karajan/0002894798228",
+    "recordedSource": "https://static.qobuz.com/goodies/49/000101494.pdf#page=3",
+    "note": "《第四》终乐章里，试着在不断变化的音色下追踪开头的八小节。"
+  },
+  {
+    "id": "d92a29f66e207",
+    "album": "Bruckner:Symphonies No. 4 - No. 9",
+    "artists": [
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1975–1979",
+    "source": "https://www.prestomusic.com/classical/products/8648861--bruckner-symphonies-nos-4-9",
+    "note": "从《第四》开场的圆号独奏听起，留意弦乐颤音怎样托住远处的号声。"
+  },
+  {
+    "id": "d2f38f2c7ba68",
+    "album": "Butterfly Lovers Concerto & Paganini",
+    "artists": [
+      "Chloe Chua"
+    ],
+    "label": "PENTATONE",
+    "source": "https://www.pentatonemusic.com/product/butterfly-lovers-paganini/",
+    "recorded": "2023",
+    "recordedSource": "https://static.qobuz.com/goodies/42/000171524.pdf#page=8",
+    "note": "从《梁祝》开头的长笛听到小提琴入场，留意主题换了音色之后的呼吸。"
+  },
+  {
+    "id": "db95d3181785e",
+    "album": "Chopin: 24 Preludes, Op. 28",
+    "artists": [
+      "Ivo Pogorelich"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.prestomusic.com/classical/products/7941446--chopin-preludes-24-op-28",
+    "recorded": "1989",
+    "note": "同波利尼对照第十五首，听反复音在中段怎样从背景走到前景。"
+  },
+  {
+    "id": "da20064706787",
+    "album": "Chopin: Ballades; Barcarolle; Fantaisie",
+    "artists": [
+      "Krystian Zimerman"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.deutschegrammophon.com/de/katalog/produkte/chopin-ballades-zimerman-2333",
+    "recorded": "1987",
+    "recordedSource": "https://www.pianistdiscography.com/discography/pianistLabel.php?cdnum=462",
+    "note": "听第一叙事曲开头的独白，记住第一主题进入时左手的步幅。"
+  },
+  {
+    "id": "d6424c58ea624",
+    "album": "Chopin: Etudes",
+    "artists": [
+      "Maurizio Pollini"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.prestomusic.com/classical/products/7924044--chopin-etudes",
+    "recorded": "1972",
+    "note": "从作品十的第一首转到第二首，留意右手大跨度的线条怎样缩成半音阶。"
+  },
+  {
+    "id": "d5762222ceb0a",
+    "album": "Chopin: Piano Concerto No. 1; Ballades",
+    "artists": [
+      "Seong-Jin Cho"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://seongjin-cho.com/albums/chopin-piano-concerto-no-1-ballades/",
+    "recorded": "2016",
+    "recordedSource": "https://musicbrainz.org/release/8214ed2d-fd18-4647-b8f8-3517639fcfcb",
+    "note": "在钢琴协奏曲的慢乐章里，听钢琴的装饰音怎样绕过弦乐长音。"
+  },
+  {
+    "id": "d556ad7749fd7",
+    "album": "Chopin: Preludes Op.28",
+    "artists": [
+      "Maurizio Pollini"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.prestomusic.com/classical/products/7931208--chopin-preludes-24-op-28",
+    "recorded": "1974",
+    "note": "连听第十四首和第十五首，比较两首曲子里反复音的轻重。"
+  },
+  {
+    "id": "daae7a47a115f",
+    "album": "Field: Complete Nocturnes",
+    "artists": [
+      "Alice Sara Ott"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/field-complete-nocturnes-alice-sara-ott-13665",
+    "recorded": "2024",
+    "recordedSource": "https://www.prestomusic.com/classical/products/9743853--john-field-complete-nocturnes",
+    "note": "先跟着第一首夜曲的左手伴奏，再听右手如何在节拍之间停顿。"
+  },
+  {
+    "id": "d4aeb35701f10",
+    "album": "Glenn Gould plays Bach: The Well-Tempered Clavier Books I & II, BWV 846-893",
+    "artists": [
+      "Glenn Gould"
+    ],
+    "label": "Sony Classical",
+    "recorded": "1962–1971",
+    "source": "https://www.allmusic.com/album/release/glenn-gould-plays-bach-the-well-tempered-clavier-books-i-ii-mr0003734440",
+    "recordedSource": "https://ci.nii.ac.jp/ncid/BA19897992",
+    "note": "两卷都从 C 大调开始。先听各自的前奏曲，再追踪赋格主题的每次进入。"
+  },
+  {
+    "id": "d091d7041e587",
+    "album": "Grace: The Music of Michael Tilson Thomas",
+    "artists": [
+      "San Francisco Symphony",
+      "New World Symphony",
+      "Bay Brass",
+      "John Wilson",
+      "Sasha Cooke",
+      "Measha Brueggergosman-Lee",
+      "Ian Bousfield"
+    ],
+    "label": "PENTATONE",
+    "source": "https://www.pentatonemusic.com/presenting-grace-the-music-of-michael-tilson-thomas/",
+    "note": "连听《Street Song》的三段，辨一辨铜管的长音怎样变成短促的节奏。"
+  },
+  {
+    "id": "df32663b193d1",
+    "album": "J. S. Bach: Mass in B Minor, BWV 232",
+    "artists": [
+      "Raphaël Pichon"
+    ],
+    "label": "harmonia mundi",
+    "recorded": "2024",
+    "source": "https://ensemblepygmalion.com/en/enregistrement/bach-%C2%B7-mass-in-b-minor/",
+    "recordedSource": "https://www.bach-cantatas.com/Performers/Pichon-Rec2.htm",
+    "note": "第一段《垂怜经》的合唱开场过后，听乐队铺开旋律，人声再逐部加入。"
+  },
+  {
+    "id": "d6fc205f21c94",
+    "album": "J.S. Bach: Goldberg Variations (Live at Carnegie Hall, New York, 2025)",
+    "artists": [
+      "Yunchan Lim"
+    ],
+    "label": "Decca Classics",
+    "recorded": "2025",
+    "source": "https://www.prestomusic.com/classical/products/9828840--bach-goldberg-variations",
+    "note": "留意第十五变奏怎样收尾，再听第十六变奏的序曲节奏怎样拉开后半场。"
+  },
+  {
+    "id": "d57a16386ff5b",
+    "album": "J.S. Bach: Goldberg Variations, BWV 988",
+    "artists": [
+      "Zhu Xiao-Mei"
+    ],
+    "label": "Accentus Music",
+    "recorded": "2014",
+    "source": "https://www.qobuz.com/us-en/album/js-bach-goldberg-variations-bwv-988-zhu-xiao-mei/zmxtpohcwtasl",
+    "note": "听开篇咏叹调每句末尾的余响，再听快速变奏里音与音的间距。"
+  },
+  {
+    "id": "d0dfc4bc1fd78",
+    "album": "Johann Sebastian Bach : Suites for Solo Cello",
+    "artists": [
+      "Janos Starker"
+    ],
+    "label": "RCA Red Seal",
+    "recorded": "1992",
+    "source": "https://www.qobuz.com/us-en/album/johann-sebastian-bach-suites-for-solo-cello-janos-starker/0090266143627",
+    "recordedSource": "https://bachcellosuites.co.uk/bach-cello-suites-home/list-of-reviews/janos-starker-1992/",
+    "note": "第三组曲前奏曲从高处一路下行，听最低的空弦音怎样让琴身共鸣。"
+  },
+  {
+    "id": "db9ce373bd201",
+    "album": "Mahler: Symphony No. 9",
+    "artists": [
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1982",
+    "source": "https://www.prestomusic.com/classical/products/7924127--mahler-symphony-no-9",
+    "note": "现场版分轨很细。连续听到末乐章，留意最后几个音之间越来越长的静默。"
+  },
+  {
+    "id": "d760f0bcf749c",
+    "album": "Mendelssohn: Symphonies Nos.3 \"Scottish\" & 4 \"Italian\"; Overture \"The Hebrides\"",
+    "artists": [
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/mendelssohn-symphonies-nos-3-4-karajan-2707",
+    "note": "从《赫布里底群岛》的低声部转到《意大利》的开场，听两种不同的律动。"
+  },
+  {
+    "id": "d307b2ae9637c",
+    "album": "Messiaen: Turangalîla-Symphonie",
+    "artists": [
+      "Yuja Wang"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.bso.org/press/yuja-wang-andris-nelsons-and-the-bso-release-messiaens-epic-turangali%CC%82la-symphonie-with-deutsche-grammophon",
+    "recorded": "2024",
+    "note": "从第五乐章入耳，试着从密集的打击乐里辨认钢琴的节奏。"
+  },
+  {
+    "id": "d10534a5fa0e7",
+    "album": "Mozart: Violin Concertos",
+    "artists": [
+      "Chloe Chua"
+    ],
+    "label": "PENTATONE",
+    "source": "https://www.pentatonemusic.com/kindred-virtuosos-chloe-chua-comes-of-age-with-mozart/",
+    "recorded": "2022–2023",
+    "note": "在第三小提琴协奏曲的慢乐章，听独奏与长笛怎样交接旋律。"
+  },
+  {
+    "id": "d58b42167b525",
+    "album": "Puccini: Turandot",
+    "artists": [
+      "Dame Joan Sutherland",
+      "Luciano Pavarotti",
+      "Tom Krause",
+      "John Alldis Choir",
+      "Sabin Markov",
+      "Nicolaï Ghiaurov",
+      "Montserrat Caballé",
+      "London Philharmonic Orchestra",
+      "Peter Pears"
+    ],
+    "label": "Decca Classics",
+    "source": "https://musicwebinternational.com/2026/10/puccini-turandot-decca/",
+    "recorded": "1972",
+    "note": "把第一幕的合唱与柳儿的咏叹调放在一起听，留意舞台远近的变化。"
+  },
+  {
+    "id": "d8e046a622a60",
+    "album": "Ravel: Bolero / Debussy: La Mer / Mussorgsky: Pictures At An Exhibition",
+    "artists": [
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1964–1966",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/karajan-debussy-mussorgsky-ravel-6978",
+    "recordedSource": "https://www.prestomusic.com/classical/products/7924184--debussy-la-mer-etc",
+    "note": "跟着《波莱罗》不变的小鼓节拍，听同一段旋律换了几次音色。"
+  },
+  {
+    "id": "ddffaf606c1cc",
+    "album": "Rubinstein Collection, Vol. 49: Chopin: Nocturnes",
+    "artists": [
+      "Arthur Rubinstein"
+    ],
+    "label": "RCA Red Seal",
+    "source": "https://tower.jp/item/24313",
+    "recorded": "1965",
+    "recordedSource": "https://musicbrainz.org/release/7cc34e83-e43b-417f-897f-41ce448ac738",
+    "note": "听第一首夜曲右手长句的伸缩，拿左手的和弦作参照。"
+  },
+  {
+    "id": "de3ac1927f904",
+    "album": "Shostakovich: Symphonies Nos. 5, 8 & 9; Suite From \"Hamlet\"",
+    "artists": [
+      "Boston Symphony Orchestra"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/shostakovich-symphonies-nos-58-9-nelsons-2752",
+    "recorded": "2015–2016",
+    "recordedSource": "https://ci.nii.ac.jp/ncid/BB2194064X",
+    "note": "先听第五交响曲的谐谑曲，再听第九的开场，比较木管声部的重音。"
+  },
+  {
+    "id": "dbfffb0454520",
+    "album": "Shostakovich: Symphony No. 10 in E Minor, Op. 93 & Tormis: Overture No. 2",
+    "artists": [
+      "Cincinnati Symphony Orchestra"
+    ],
+    "label": "Telarc",
+    "source": "https://concord.com/concord-albums/shostakovich-symphony-no-10tormis-overture-no-2/",
+    "note": "第四乐章结束后，下一轨是托尔米斯的《第二序曲》。留意两部作品中铜管音色的变化。"
+  },
+  {
+    "id": "d321f0ecc1311",
+    "album": "Shostakovich: Symphony Nos. 5 & 9",
+    "artists": [
+      "Leonard Bernstein"
+    ],
+    "label": "Sony",
+    "source": "https://www.prestomusic.com/classical/products/8113667--shostakovich-symphonies-nos-5-9",
+    "note": "从第五交响曲的弦乐开场听起，和波士顿交响乐团的版本比较停顿的长度。"
+  },
+  {
+    "id": "d6f5691c7c35d",
+    "album": "Sibelius: Violin Concerto; Finlandia; Tapiola",
+    "artists": [
+      "Christian Ferras",
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1964",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/sibelius-violin-concerto-finlandia-tapiola-karajan-12414",
+    "recordedSource": "https://www.prestomusic.com/classical/products/7990536--sibelius-violin-concerto",
+    "note": "听协奏曲第一乐章的独奏华彩，回想开头那条小提琴旋律怎样变了形。"
+  },
+  {
+    "id": "ded6830f45927",
+    "album": "Six Evolutions - Bach: Cello Suites",
+    "artists": [
+      "Yo-Yo Ma"
+    ],
+    "label": "Sony Classical",
+    "recorded": "2017",
+    "source": "https://www.sonyclassical.com/news/news-details/yo-yo-ma-2",
+    "recordedSource": "https://ci.nii.ac.jp/ncid/BB27260579",
+    "note": "与早年录音对听第五组曲的萨拉班德，比较单音之间留出的呼吸。"
+  },
+  {
+    "id": "dfac7938ab352",
+    "album": "Tchaikovsky : Ballet Suites",
+    "artists": [
+      "Berliner Philharmoniker",
+      "Mstislav Rostropovich",
+      "Leon Spierer"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1978",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/tchaikovsky-ballet-suites-rostropovich-10059",
+    "recordedSource": "https://www.prestomusic.com/classical/products/9080382--tchaikovsky-ballet-suites",
+    "note": "《花之圆舞曲》开头，听竖琴的华彩怎样把舞步交给圆号。"
+  },
+  {
+    "id": "dc91e167b2225",
+    "album": "Tchaikovsky : Symphonies No. 1-6",
+    "artists": [
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1966–1979",
+    "source": "https://www.qobuz.com/us-en/album/tchaikovsky-symphonies-no-1-6-berliner-philharmoniker-herbert-von-karajan/0002894796495",
+    "recordedSource": "https://www.prestomusic.com/classical/products/7975919--tchaikovsky-symphonies-nos-1-6",
+    "note": "录音跨度含两首加曲。听《悲怆》第三乐章的强奏怎样让位给末乐章的弦乐。"
+  },
+  {
+    "id": "d9aa024e3973f",
+    "album": "The New Four Seasons - Vivaldi Recomposed",
+    "artists": [
+      "Max Richter"
+    ],
+    "label": "Deutsche Grammophon",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/the-new-four-seasons-vivaldi-recomposed-max-richter-12667",
+    "note": "把《春》的第一个片段与维瓦尔第原作对听，找出被反复循环的短句。"
+  },
+  {
+    "id": "d36167c0fb658",
+    "album": "The Summer Portraits",
+    "artists": [
+      "Ludovico Einaudi"
+    ],
+    "label": "Decca Classics",
+    "source": "https://www.deccaclassics.com/en/catalogue/products/the-summer-portraits-einaudi-13764",
+    "note": "从《Rose Bay》开始，听反复音型上方的旋律怎样向外展开。"
+  },
+  {
+    "id": "dc8395f5222b0",
+    "album": "Vivaldi: Four Seasons - Locatelli: Violin Concerto in D Major, Op. 3 No. 12 \"Il labirinto armonico\"",
+    "artists": [
+      "Chloe Chua"
+    ],
+    "label": "PENTATONE",
+    "source": "https://www.pentatonemusic.com/product/vivaldi-four-seasons-locatelli-harmonic-labyrinth/",
+    "recorded": "2022",
+    "recordedSource": "https://www.sso.org.sg/bravissimo/a-record-of-ssos-records",
+    "note": "在《夏》的终乐章里，听独奏的急速音群如何融进弦乐齐奏。"
+  },
+  {
+    "id": "d0db73cf2e004",
+    "album": "Vivaldi: The Four Seasons",
+    "artists": [
+      "Itzhak Perlman"
+    ],
+    "label": "Warner Classics",
+    "source": "https://www.prestomusic.com/classical/products/7983752--vivaldi-the-four-seasons",
+    "recorded": "1976",
+    "note": "选《冬》的慢乐章，听小提琴的连弓怎样从拨弦声中浮起。"
+  },
+  {
+    "id": "d76b4003cb9a4",
+    "album": "Vivaldi: The Four Seasons",
+    "artists": [
+      "Janine Jansen"
+    ],
+    "label": "Decca Classics",
+    "source": "https://www.hyperion-records.co.uk/dc.asp?dc=D_4756293",
+    "recorded": "2004",
+    "note": "在《春》的第一乐章里，试着分辨几把小提琴轮番模仿鸟鸣的方向。"
+  },
+  {
+    "id": "d71f0c36143a7",
+    "album": "Vivaldi: The Four Seasons by Felix Ayo",
+    "artists": [
+      "Felix Ayo"
+    ],
+    "label": "Alexandre Bak - Classical Music Reference Recording",
+    "source": "https://www.qobuz.com/us-en/album/vivaldi-the-four-seasons-by-felix-ayo-antonio-vivaldi-felix-ayo-i-musici/dg69b3a7qrvza",
+    "recorded": "1959",
+    "note": "听《秋》的首乐章，比较舞曲齐奏与独奏插句的强弱反差。"
+  },
+  {
+    "id": "dd9ab596bdca4",
+    "album": "Wagner: Der Ring des Nibelungen",
+    "artists": [
+      "Berliner Philharmoniker"
+    ],
+    "label": "Deutsche Grammophon",
+    "recorded": "1966–1970",
+    "source": "https://www.deutschegrammophon.com/en/catalogue/products/wagner-ring-karajan-1571",
+    "recordedSource": "https://karajan.org/news/new-edition-of-karajans-ring/",
+    "note": "记住《莱茵的黄金》开头逐层展开的和弦，听圆号怎样把它推向水面的歌声。"
+  }
+]

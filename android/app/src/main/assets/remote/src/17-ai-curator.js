@@ -15,9 +15,38 @@
   let notesRenderVersion = 0;
   const notesInflight = new Map();
 
+  function syncFsNotesMirror(track = null, markdown = null) {
+    const src = $("sideNotesContainer");
+    const dst = $("fsNotesContainer");
+    if (!src || !dst) return;
+    // Strip duplicate element IDs when mirroring into fullscreen notes pane
+    dst.innerHTML = src.innerHTML
+      .replace(/\sid="btnTriggerGenerateNotes"/g, ' data-fs-note-action="generate"')
+      .replace(/\sid="btnCopyNote"/g, ' data-fs-note-action="copy"')
+      .replace(/\sid="btnRegenNote"/g, ' data-fs-note-action="regen"');
+    const curTrack = track || lastState?.queue?.[lastState.index] || lastState?.nowPlaying;
+    dst.querySelector('[data-fs-note-action="generate"]')?.addEventListener("click", () => {
+      if (curTrack) generateNotesForTrack(curTrack, true);
+    });
+    if (markdown) {
+      dst.querySelector('[data-fs-note-action="copy"]')?.addEventListener("click", () => {
+        navigator.clipboard?.writeText(markdown).then(() => toast("手札文本已复制到剪贴板"));
+      });
+      dst.querySelector('[data-fs-note-action="regen"]')?.addEventListener("click", () => {
+        if (!curTrack) return;
+        openConfirmModal("重新生成唱片手札", "确定要重新向 AI 请求生成本张唱片的手札吗？", () => {
+          generateNotesForTrack(curTrack, true, true);
+        });
+      });
+    }
+  }
+
   function maybeRefreshSideNotes(state) {
-    const pane = $("sideNotesContent");
-    if (!pane || pane.hidden) return;
+    const sidePane = $("sideNotesContent");
+    const fsPane = $("fsNotesSection");
+    const fsOpen = $("fullscreenPlayer")?.classList.contains("active") && fsPane && !fsPane.hidden;
+    const sideOpen = sidePane && !sidePane.hidden;
+    if (!sideOpen && !fsOpen) return;
     const key = getNoteRenderKey(state?.queue?.[state.index]);
     if (key !== notesRenderedKey) renderSideNotes();
   }
@@ -36,11 +65,13 @@
           <div style="font-weight:600; margin-bottom:6px;">尚未播放唱片</div>
           <p style="font-size:12.5px; color:var(--muted);">请先在曲库或搜索中点播一张唱片。</p>
         </div>`;
+      syncFsNotesMirror();
       return;
     }
 
     if (track.kind === "local") {
       container.textContent = "正在读取播放器上的手札…";
+      syncFsNotesMirror(track);
       try {
         const saved = await call("library", { action: "album-notes", id: track.id });
         if (notesRenderVersion !== version) return;
@@ -90,6 +121,7 @@
       </div>`;
 
     $("btnTriggerGenerateNotes")?.addEventListener("click", () => generateNotesForTrack(track, true));
+    syncFsNotesMirror(track);
   }
 
   async function generateNotesForTrack(track, interactive = true, refresh = false) {
@@ -105,6 +137,7 @@
         </div>
         <div style="font-size:12px; color:var(--muted); margin-top:10px;">《${escapeHtml(albumName)}》</div>
       </div>`;
+    syncFsNotesMirror(track);
 
     // Facts the song carries (tags, source); the model may cite these, nothing else specific.
     const noteFacts = [["year", "年份"], ["releaseDate", "发行日期"], ["genre", "流派"], ["albumArtist", "专辑艺人"],
@@ -245,6 +278,7 @@ ${noteFacts ? `\n已知资料（来自音乐文件标签或音源，可信）：
         generateNotesForTrack(track, true, true);
       });
     });
+    syncFsNotesMirror(track, markdown);
   }
 
   // --- 专辑详情页 AI 发烧导赏与声学手札 ---
