@@ -1237,3 +1237,144 @@ fn p1a_thumb_cache_dsd_precedence_staging_gc_and_cue_cjk() {
     let decoded_gb = listening_room_server::cue::decode_cue_bytes(&gb_bytes);
     assert!(decoded_gb.contains("春风十里"), "expected GB18030 decode, got: {decoded_gb}");
 }
+
+#[test]
+fn html_gzip_etag_backup_ticket_and_build_metadata() {
+    let tmp = TempDir::new("batch5");
+    let st = make_state(&tmp);
+
+    // 1. /health keeps exact JSON body and exposes X-Server-Version header
+    let rep_health = route(&st, req(Method::GET, "/health", &[], &[], b"", "203.0.113.5"));
+    assert_eq!(rep_health.status, 200);
+    assert!(!hdr(&rep_health, "X-Server-Version").is_empty());
+    assert_eq!(reply_bytes(rep_health), br#"{"ok":true}"#);
+
+    // 2. /metrics exposes build.version & build.gitSha
+    let rep_metrics = route(&st, req(Method::GET, "/metrics", &[], &[], b"", "127.0.0.1"));
+    let (code, metrics_json) = reply_json(rep_metrics);
+    assert_eq!(code, 200);
+    assert!(!metrics_json["build"]["version"].as_str().unwrap_or("").is_empty());
+    assert!(!metrics_json["build"]["gitSha"].as_str().unwrap_or("").is_empty());
+
+    // 3. index.html gzip + ETag + 304 + locked vs unlocked variant isolation
+    let rep_locked = route(
+        &st,
+        req(Method::GET, "/", &[], &[("accept-encoding", "gzip")], b"", "203.0.113.5"),
+    );
+    assert_eq!(rep_locked.status, 200);
+    assert_eq!(hdr(&rep_locked, "Content-Encoding"), "gzip");
+    assert_eq!(hdr(&rep_locked, "Vary"), "Accept-Encoding");
+    let etag_locked = hdr(&rep_locked, "ETag").to_string();
+    assert!(!etag_locked.is_empty());
+    let plain_locked = String::from_utf8(
+        listening_room_server::util::gunzip_bytes(&reply_bytes(rep_locked)).unwrap(),
+    )
+    .unwrap();
+    assert!(plain_locked.contains("data-unified=\"1\""));
+    assert!(plain_locked.contains("cloud-locked"));
+
+    let rep_304 = route(
+        &st,
+        req(
+            Method::GET,
+            "/",
+            &[],
+            &[("accept-encoding", "gzip"), ("if-none-match", &etag_locked)],
+            b"",
+            "203.0.113.5",
+        ),
+    );
+    assert_eq!(rep_304.status, 304);
+    assert!(reply_bytes(rep_304).is_empty());
+
+    // 4. Setup admin, verify unlocked HTML has distinct ETag and overview exposes build metadata
+    let setup = serde_json::to_vec(&json!({"username": "admin", "password": "backup-secret-password", "name": "B5"})).unwrap();
+    let (_, login) = reply_json(route(&st, req(Method::POST, "/account/setup", &[], &[], &setup, "127.0.0.1")));
+    let tok = login["key"].as_str().unwrap().to_string();
+    let auth_hdr = format!("Bearer {tok}");
+
+    let rep_unlocked = route(
+        &st,
+        req(
+            Method::GET,
+            "/",
+            &[],
+            &[("accept-encoding", "gzip"), ("authorization", &auth_hdr)],
+            b"",
+            "127.0.0.1",
+        ),
+    );
+    assert_eq!(rep_unlocked.status, 200);
+    let etag_unlocked = hdr(&rep_unlocked, "ETag").to_string();
+    assert_ne!(etag_locked, etag_unlocked);
+    let plain_unlocked = String::from_utf8(
+        listening_room_server::util::gunzip_bytes(&reply_bytes(rep_unlocked)).unwrap(),
+    )
+    .unwrap();
+    assert!(!plain_unlocked.contains("cloud-locked"));
+
+    let (ov_code, ov) = reply_json(route(
+        &st,
+        req(Method::GET, "/admin/api/overview", &[], &[("authorization", &auth_hdr)], b"", "127.0.0.1"),
+    ));
+    assert_eq!(ov_code, 200);
+    assert_eq!(ov["server"]["version"], listening_room_server::BUILD_VERSION);
+    assert_eq!(ov["server"]["gitSha"], listening_room_server::BUILD_GIT_SHA);
+
+    // 5. Full backup one-time streaming ticket: issue -> HEAD does not consume -> GET streams -> replay 403
+    let ticket_body = serde_json::to_vec(&json!({
+        "password": "backup-secret-password",
+        "qnap": false,
+        "mode": "ticket",
+        "filename": "custom-snapshot.tar.gz"
+    }))
+    .unwrap();
+    let (tk_code, tk_json) = reply_json(route(
+        &st,
+        req(
+            Method::POST,
+            "/admin/api/full-backup",
+            &[],
+            &[("authorization", &auth_hdr), ("x-backup-request", "1")],
+            &ticket_body,
+            "127.0.0.1",
+        ),
+    ));
+    assert_eq!(tk_code, 200);
+    let ticket = tk_json["ticket"].as_str().unwrap().to_string();
+    assert!(ticket.len() >= 24);
+
+    let rep_head = route(
+        &st,
+        req(Method::HEAD, "/admin/api/full-backup", &[("ticket", &ticket)], &[], b"", "127.0.0.1"),
+    );
+    assert_eq!(rep_head.status, 405);
+
+    let rep_dl = route(
+        &st,
+        req(Method::GET, "/admin/api/full-backup", &[("ticket", &ticket)], &[], b"", "127.0.0.1"),
+    );
+    assert_eq!(rep_dl.status, 200);
+    assert_eq!(hdr(&rep_dl, "Content-Type"), "application/gzip");
+    assert_eq!(hdr(&rep_dl, "Content-Disposition"), "attachment; filename=\"custom-snapshot.tar.gz\"");
+    let gz_bytes = reply_bytes(rep_dl);
+    assert!(gz_bytes.len() > 20);
+    assert_eq!(&gz_bytes[..2], &[0x1f, 0x8b]); // valid gzip magic
+
+    // Replay must fail
+    let rep_replay = route(
+        &st,
+        req(Method::GET, "/admin/api/full-backup", &[("ticket", &ticket)], &[], b"", "127.0.0.1"),
+    );
+    assert_eq!(rep_replay.status, 403);
+
+    // 6. Verify Engine::with_session deferred SQLite persistence is still synchronous before return
+    let vol_body = serde_json::to_vec(&json!({"op": "volume", "value": 63})).unwrap();
+    let (v_code, _) = reply_json(route(
+        &st,
+        req(Method::POST, "/api/control", &[], &[("authorization", &auth_hdr)], &vol_body, "127.0.0.1"),
+    ));
+    assert_eq!(v_code, 200);
+    let saved = st.eng.store.get_kv_json("saved_queue_v2:admin:main");
+    assert_eq!(saved["volume"], 63);
+}

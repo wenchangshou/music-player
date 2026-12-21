@@ -1,4 +1,7 @@
 //! 听音室 unified backend (Rust): web player, relay hub, library mirror, downloads, AI gateway.
+pub const BUILD_VERSION: &str = env!("LR_BUILD_VERSION");
+pub const BUILD_GIT_SHA: &str = env!("LR_GIT_SHA");
+
 pub mod auth;
 pub mod catalogue;
 pub mod labels;

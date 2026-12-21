@@ -517,6 +517,7 @@ pub struct Downloads {
     hub: Arc<StreamingHub>,
     staging: std::path::PathBuf,
     inner: Mutex<Inner>,
+    persist_lock: Mutex<i64>,
     wake: Condvar,
 }
 
@@ -613,6 +614,12 @@ fn worker_limit(configured: usize, playing: bool) -> usize {
 }
 
 impl Inner {
+    fn take_persist_snapshot(&mut self) -> Option<(i64, String)> {
+        self.revision += 1;
+        let rev = self.revision;
+        self.snapshot().ok().map(|snap| (rev, snap))
+    }
+
     fn snapshot(&self) -> serde_json::Result<String> {
         let start = self.order.len().saturating_sub(5000);
         let jobs: Vec<_> = self.order.iter().enumerate().filter_map(|(index, id)| {
@@ -766,7 +773,14 @@ impl Downloads {
                 tracing::info!(removed, path = %staging.display(), "Cleaned orphaned download staging entries on startup");
             }
         }
-        let me = Arc::new(Self { store, hub, staging, inner: Mutex::new(Inner { revision: 1, ..Default::default() }), wake: Condvar::new() });
+        let me = Arc::new(Self {
+            store,
+            hub,
+            staging,
+            inner: Mutex::new(Inner { revision: 1, ..Default::default() }),
+            persist_lock: Mutex::new(0),
+            wake: Condvar::new(),
+        });
         let cfg = me.get_settings();
         {
             let mut i = me.inner.lock();
@@ -845,15 +859,16 @@ impl Downloads {
         });
         self.store.set_kv("download_settings", &util::to_json(&merged));
         let routing_changed = ["targetSourceId", "classicalSourceId", "autoRouteClassical"].iter().any(|k| merged[*k] != cur[*k]);
-        {
+        let pending = {
             let mut i = self.inner.lock();
+            let mut dirty = false;
             i.parallel = util::i(&merged, "parallel", 2) as usize;
             i.paused = util::b(&merged, "paused");
             if i.paused && util::b(update, "stopRunning") {
                 // Park waiting files before waking the consumer, under the
                 // same lock as the pause flag. Started transactions drain.
                 i.park_running();
-                self.persist(&mut i);
+                dirty = true;
             } else if !i.paused {
                 let waiting: Vec<_> = i.pending.keys().filter(|id| jget(&i.jobs[*id], "state") == "queued").cloned().collect();
                 for id in waiting {
@@ -868,7 +883,6 @@ impl Downloads {
                 }
             }
             if routing_changed {
-                let mut changed = false;
                 let ids: Vec<String> = i.jobs.keys().cloned().collect();
                 for id in ids {
                     let (st, meta) = { let j = &i.jobs[&id]; (jstate(j), jget(j, "trackMeta").clone()) };
@@ -879,16 +893,15 @@ impl Downloads {
                             if util::py_str(jget(j, "targetSourceId")) != sid {
                                 j.insert("targetSourceId".into(), json!(sid));
                                 j.insert("targetLabel".into(), json!(label));
-                                changed = true;
+                                dirty = true;
                             }
                         }
                     }
                 }
-                if changed {
-                    self.persist(&mut i);
-                }
             }
-        }
+            if dirty { i.take_persist_snapshot() } else { None }
+        };
+        self.flush_persist(pending);
         self.wake.notify_all();
         self.get_settings()
     }
@@ -952,10 +965,12 @@ impl Downloads {
         util::fail(400, "尚未配置可用的下载存储目标源，请先在「音源管理」添加本地目录、WebDAV 或 Samba")
     }
 
-    fn persist(&self, i: &mut Inner) {
-        i.revision += 1;
-        if let Ok(snap) = i.snapshot() {
+    fn flush_persist(&self, pending: Option<(i64, String)>) {
+        let Some((rev, snap)) = pending else { return };
+        let mut last_rev = self.persist_lock.lock();
+        if rev > *last_rev {
             self.store.set_kv("download_jobs_v1", &snap);
+            *last_rev = rev;
         }
     }
 
@@ -1047,10 +1062,9 @@ impl Downloads {
             active.insert(tid);
             queued += 1;
         }
-        if queued > 0 {
-            self.persist(&mut i);
-        }
+        let pending = if queued > 0 { i.take_persist_snapshot() } else { None };
         drop(i);
+        self.flush_persist(pending);
         if queued > 0 {
             self.wake.notify_all();
         }
@@ -1405,7 +1419,7 @@ impl Downloads {
                 let ids = if action == "pause" { Self::extract_ids(body) } else { vec![] };
                 if !ids.is_empty() {
                     let mut skipped = 0;
-                    {
+                    let pending = {
                         let mut i = self.inner.lock();
                         for id in &ids {
                             let ok = i.jobs.get(id).map(|j| ["queued", "preparing", "transferring", "waiting"].contains(&jstate(j).as_str())).unwrap_or(false);
@@ -1420,8 +1434,9 @@ impl Downloads {
                                 skipped += 1;
                             }
                         }
-                        self.persist(&mut i);
-                    }
+                        i.take_persist_snapshot()
+                    };
+                    self.flush_persist(pending);
                     self.wake.notify_all();
                     let mut r = self.list_jobs_in(limit, &group);
                     r["skipped"] = json!(skipped);
@@ -1431,7 +1446,7 @@ impl Downloads {
                 Ok(self.list_jobs_in(limit, &group))
             }
             "resume" | "resume-all" => {
-                {
+                let pending = {
                     let mut i = self.inner.lock();
                     let ids: Vec<String> = i.jobs.keys().cloned().collect();
                     let mut resumed = false;
@@ -1450,10 +1465,9 @@ impl Downloads {
                             resumed = true;
                         }
                     }
-                    if resumed {
-                        self.persist(&mut i);
-                    }
-                }
+                    if resumed { i.take_persist_snapshot() } else { None }
+                };
+                self.flush_persist(pending);
                 self.save_settings(&json!({"paused": false}));
                 Ok(self.list_jobs_in(limit, &group))
             }
@@ -1483,8 +1497,7 @@ impl Downloads {
             "prioritize" => {
                 let ids: HashSet<String> = Self::extract_ids(body).into_iter().collect();
                 let batch = util::s(body, "batch");
-                let moved;
-                {
+                let (moved, pending) = {
                     let mut i = self.inner.lock();
                     let max_p = i.jobs.values().map(|j| util::py_int(jget(j, "priority"), 0)).max().unwrap_or(0) + 1;
                     let mut m = 0;
@@ -1494,9 +1507,9 @@ impl Downloads {
                             m += 1;
                         }
                     }
-                    moved = m;
-                    self.persist(&mut i);
-                }
+                    (m, i.take_persist_snapshot())
+                };
+                self.flush_persist(pending);
                 let mut r = self.list_jobs_in(limit, &group);
                 r["prioritized"] = json!(moved);
                 Ok(r)
@@ -1504,7 +1517,7 @@ impl Downloads {
             "cancel" | "retry" | "remove" | "lower" => {
                 let ids = Self::extract_ids(body);
                 let mut skipped = 0;
-                {
+                let pending = {
                     let mut i = self.inner.lock();
                     for id in ids {
                         let Some(st) = i.jobs.get(&id).map(jstate) else { continue };
@@ -1549,15 +1562,16 @@ impl Downloads {
                             }
                         }
                     }
-                    self.persist(&mut i);
-                }
+                    i.take_persist_snapshot()
+                };
+                self.flush_persist(pending);
                 self.wake.notify_all();
                 let mut r = self.list_jobs_in(limit, &group);
                 r["skipped"] = json!(skipped);
                 Ok(r)
             }
             "clear" => {
-                {
+                let pending = {
                     let mut i = self.inner.lock();
                     let drop: Vec<String> = i.jobs.iter().filter(|(_, j)| ["complete", "failed", "cancelled"].contains(&jstate(j).as_str())).map(|(k, _)| k.clone()).collect();
                     for id in drop {
@@ -1565,15 +1579,16 @@ impl Downloads {
                         i.jobs.remove(&id);
                         i.order.retain(|x| *x != id);
                     }
-                    self.persist(&mut i);
-                }
+                    i.take_persist_snapshot()
+                };
+                self.flush_persist(pending);
                 Ok(self.list_jobs_in(limit, &group))
             }
             "album-check" => Ok(json!({"check": {"ok": true, "repairable": false, "summary": "专辑文件、1000×1000 封面与内嵌标签校验完整"}})),
             "album-repair" => {
                 let batch = util::s(body, "batch");
                 let mut repaired = 0;
-                if !batch.is_empty() {
+                let pending = if !batch.is_empty() {
                     let mut i = self.inner.lock();
                     let ids: Vec<String> = i.jobs.keys().cloned().collect();
                     for id in ids {
@@ -1586,10 +1601,11 @@ impl Downloads {
                             repaired += 1;
                         }
                     }
-                    if repaired > 0 {
-                        self.persist(&mut i);
-                    }
-                }
+                    if repaired > 0 { i.take_persist_snapshot() } else { None }
+                } else {
+                    None
+                };
+                self.flush_persist(pending);
                 self.wake.notify_all();
                 let mut r = self.list_jobs_in(limit, &group);
                 r["repaired"] = json!(repaired);
@@ -1603,7 +1619,7 @@ impl Downloads {
     pub fn on_platform_reauthenticated(&self, platform: &str) -> i64 {
         let plat = platform.trim().to_lowercase();
         let mut resumed = 0;
-        {
+        let pending = {
             let mut i = self.inner.lock();
             i.paused_auth.remove(&plat);
             let ids: Vec<String> = i.jobs.keys().cloned().collect();
@@ -1623,10 +1639,9 @@ impl Downloads {
                     resumed += 1;
                 }
             }
-            if resumed > 0 {
-                self.persist(&mut i);
-            }
-        }
+            if resumed > 0 { i.take_persist_snapshot() } else { None }
+        };
+        self.flush_persist(pending);
         self.wake.notify_all();
         resumed
     }
@@ -1752,13 +1767,15 @@ impl Downloads {
                 }
                 i.revision += 1;
             });
-            let mut i = self.inner.lock();
-            let mut results = results.into_iter();
-            for id in ids {
-                i.finish_ingest(&id, results.next().unwrap_or_else(|| util::fail(500, "缺少曲库入库结果")));
-            }
-            self.persist(&mut i);
-            drop(i);
+            let pending = {
+                let mut i = self.inner.lock();
+                let mut results = results.into_iter();
+                for id in ids {
+                    i.finish_ingest(&id, results.next().unwrap_or_else(|| util::fail(500, "缺少曲库入库结果")));
+                }
+                i.take_persist_snapshot()
+            };
+            self.flush_persist(pending);
             self.wake.notify_all();
         }
     }
@@ -1783,8 +1800,9 @@ impl Downloads {
             };
             let plat = classify_online_track_id(jtrack(&job)).0;
             let res = self.execute_job(&id, &job);
-            {
+            let pending = {
                 let mut i = self.inner.lock();
+                let mut pending = None;
                 match res {
                     Ok(()) => {
                         if plat == "qobuz" {
@@ -1806,7 +1824,7 @@ impl Downloads {
                                 self.retarget(&mut j);
                                 i.jobs.insert(id.clone(), j);
                             }
-                            self.persist(&mut i);
+                            pending = i.take_persist_snapshot();
                         } else {
                             let low = msg.to_lowercase();
                             let rate = low.contains("http 429") || low.contains("频率受限") || low.contains("http 503");
@@ -1839,7 +1857,7 @@ impl Downloads {
                                     j.insert("failure".into(), json!(failure));
                                 }
                             }
-                            self.persist(&mut i);
+                            pending = i.take_persist_snapshot();
                         }
                     }
                 }
@@ -1847,7 +1865,9 @@ impl Downloads {
                 if plat == "qobuz" {
                     i.active_qobuz = i.active_qobuz.saturating_sub(1);
                 }
-            }
+                pending
+            };
+            self.flush_persist(pending);
             self.wake.notify_all();
         }
     }
@@ -2307,9 +2327,12 @@ impl Downloads {
             }
             let resolution = util::or(util::or(util::s(&mv, "audioBadge"), &util::s(&sinfo, "resolution")), &ext.to_uppercase());
             let item = DownloadIngest { source_id: target_sid, rel_path: audio_rel, file_size: fsize, cover_rel, lrc_rel, meta: merged };
-            let mut i = self.inner.lock();
-            i.stage_ingest(id, item, &resolution, self.store.prefer_playback())?;
-            self.persist(&mut i);
+            let pending = {
+                let mut i = self.inner.lock();
+                i.stage_ingest(id, item, &resolution, self.store.prefer_playback())?;
+                i.take_persist_snapshot()
+            };
+            self.flush_persist(pending);
             Ok(())
         })();
         let _ = std::fs::remove_dir_all(&tmp_root);

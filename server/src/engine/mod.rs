@@ -32,6 +32,13 @@ static CLIENT_ID_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"^[A-Za-z0-9_.:-]{4,
 const ADMIN_ONLY_OPS: &[&str] = &["web-users", "sources", "library-scan", "central-relay", "mcp-config", "file-ops"];
 const ADMIN_ONLY_LIBRARY: &[&str] = &["genre-update", "lyrics-fill", "lyrics-stop", "lyrics-save", "delete-tracks", "delete-album"];
 
+#[derive(Debug, Default, Clone)]
+struct PendingSessionIo {
+    persist_queue: bool,
+    plays: Vec<(i64, i64, String, String, i64)>,
+    kv_writes: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlayerSession {
     pub session_key: String,
@@ -50,6 +57,8 @@ pub struct PlayerSession {
     pub queue_revision: i64,
     pub auto_dj: bool,
     pub last_active: f64,
+    persist_seq: u64,
+    pending_io: PendingSessionIo,
 }
 
 impl PlayerSession {
@@ -71,6 +80,8 @@ impl PlayerSession {
             queue_revision: 1,
             auto_dj: true,
             last_active: util::now_f64(),
+            persist_seq: 0,
+            pending_io: PendingSessionIo::default(),
         }
     }
 
@@ -135,6 +146,7 @@ pub struct Engine {
     pub mcp_token: Mutex<String>,
     pub central: OnceLock<Arc<crate::central::Central>>,
     sessions: Mutex<HashMap<String, PlayerSession>>,
+    queue_persist_seq: Mutex<HashMap<String, u64>>,
     default_quality: i64,
     lrc_cache: Mutex<HashMap<String, Value>>,
     watch_status: Mutex<Value>,
@@ -195,6 +207,7 @@ impl Engine {
             mcp_token: Mutex::new(mcp_token),
             central: OnceLock::new(),
             sessions: Mutex::new(HashMap::new()),
+            queue_persist_seq: Mutex::new(HashMap::new()),
             default_quality,
             lrc_cache: Mutex::new(HashMap::new()),
             watch_status: Mutex::new(json!({})),
@@ -302,22 +315,56 @@ impl Engine {
     }
 
     /// Run `f` with the (created or restored) session for `key`, holding the session lock.
+    /// Cold session hydration and deferred SQLite writes (queue snapshot, play log, handoff)
+    /// execute outside `self.sessions.lock()`, synchronously before returning.
     pub fn with_session<R>(&self, key: &str, f: impl FnOnce(&mut PlayerSession) -> R) -> R {
         let key = if key.is_empty() { DEFAULT_SESSION_KEY } else { key };
-        let mut sessions = self.sessions.lock();
-        if !sessions.contains_key(key) {
-            let ps = self.restore_session(key);
-            if sessions.len() >= 64 {
-                let oldest = sessions.iter().filter(|(k, _)| *k != DEFAULT_SESSION_KEY).min_by(|a, b| a.1.last_active.total_cmp(&b.1.last_active)).map(|(k, _)| k.clone());
-                if let Some(k) = oldest {
-                    sessions.remove(&k);
+        let missing = !self.sessions.lock().contains_key(key);
+        let restored = if missing { Some(self.restore_session(key)) } else { None };
+        let (out, queue_write, kv_writes, plays) = {
+            let mut sessions = self.sessions.lock();
+            if !sessions.contains_key(key) {
+                let ps = restored.unwrap_or_else(|| self.restore_session(key));
+                if sessions.len() >= 64 {
+                    let oldest = sessions
+                        .iter()
+                        .filter(|(k, _)| *k != DEFAULT_SESSION_KEY)
+                        .min_by(|a, b| a.1.last_active.total_cmp(&b.1.last_active))
+                        .map(|(k, _)| k.clone());
+                    if let Some(k) = oldest {
+                        sessions.remove(&k);
+                    }
                 }
+                sessions.insert(key.to_string(), ps);
             }
-            sessions.insert(key.to_string(), ps);
+            let ps = sessions.get_mut(key).unwrap();
+            ps.last_active = util::now_f64();
+            let out = f(ps);
+            let pending = std::mem::take(&mut ps.pending_io);
+            let queue_write = if pending.persist_queue {
+                ps.persist_seq += 1;
+                Some((ps.session_key.clone(), ps.persist_seq, Self::build_queue_payload(ps)))
+            } else {
+                None
+            };
+            (out, queue_write, pending.kv_writes, pending.plays)
+        };
+        for (tid, played_ms, device, username, completed) in plays {
+            self.store.record_play(tid, played_ms, &device, &username, completed);
         }
-        let ps = sessions.get_mut(key).unwrap();
-        ps.last_active = util::now_f64();
-        f(ps)
+        for (k, v) in kv_writes {
+            self.store.set_kv(&k, &v);
+        }
+        if let Some((skey, seq, payload)) = queue_write {
+            let serialized = util::to_json(&payload);
+            let mut guard = self.queue_persist_seq.lock();
+            let entry = guard.entry(skey.clone()).or_insert(0);
+            if seq > *entry {
+                self.store.set_kv(&format!("saved_queue_v2:{skey}"), &serialized);
+                *entry = seq;
+            }
+        }
+        out
     }
 
     pub fn session_quality(&self, key: &str) -> i64 {
@@ -381,9 +428,9 @@ impl Engine {
         }
     }
 
-    fn persist_queue(&self, ps: &PlayerSession) {
+    fn build_queue_payload(ps: &PlayerSession) -> Value {
         let keep = ["id", "kind", "source", "title", "artist", "album", "cover", "duration", "lossless", "qualityLabel"];
-        let payload = json!({
+        json!({
             "ids": ps.queue.iter().take(500).filter(|t| t.get("id").is_some()).map(|t| t["id"].clone()).collect::<Vec<_>>(),
             "tracks": ps.queue.iter().take(300).filter(|t| t.get("id").is_some()).map(|t| {
                 let mut m = Map::new();
@@ -395,8 +442,11 @@ impl Engine {
                 Value::Object(m)
             }).collect::<Vec<_>>(),
             "index": ps.index, "volume": ps.volume, "repeat": ps.repeat, "shuffle": ps.shuffle, "quality": ps.quality,
-        });
-        self.store.set_kv(&format!("saved_queue_v2:{}", ps.session_key), &util::to_json(&payload));
+        })
+    }
+
+    fn persist_queue(&self, ps: &mut PlayerSession) {
+        ps.pending_io.persist_queue = true;
     }
 
     fn select_index(&self, ps: &mut PlayerSession, idx: i64, play: bool) {
@@ -413,7 +463,7 @@ impl Engine {
         ps.duration_ms = util::i(&cur, "duration", 0) * 1000;
         ps.state_time = util::now_f64();
         ps.playing = play;
-        self.store.record_play(tid_of(&cur), 0, "", "", 0);
+        ps.pending_io.plays.push((tid_of(&cur), 0, String::new(), String::new(), 0));
         self.persist_queue(ps);
         if play {
             let next_i = (ps.index + 1) as usize;
@@ -1330,10 +1380,10 @@ impl Engine {
                 if tid_of(&cur) < 0 {
                     let pos = ps.position();
                     if pos >= 15000 {
-                        self.store.record_play(tid_of(&cur), pos, "Web 无损播放端", username, 0);
+                        ps.pending_io.plays.push((tid_of(&cur), pos, "Web 无损播放端".into(), username.to_string(), 0));
                     }
                     if !username.is_empty() {
-                        self.save_handoff(username, ps, "Web 无损播放端");
+                        self.queue_handoff(username, ps, "Web 无损播放端");
                     }
                 }
             }
@@ -1369,17 +1419,27 @@ impl Engine {
         Some(res)
     }
 
-    fn save_handoff(&self, username: &str, ps: &PlayerSession, device: &str) -> Value {
-        let Some(cur) = ps.current() else { return json!({}) };
+    fn build_handoff_snap(ps: &PlayerSession, device: &str) -> Option<Value> {
+        let cur = ps.current()?;
         let start = (ps.index - 15).max(0) as usize;
         let slice: Vec<&Value> = ps.queue.iter().skip(start).take(60).collect();
         let rel = (ps.index - start as i64).clamp(0, (slice.len() as i64 - 1).max(0));
-        let snap = json!({
+        Some(json!({
             "trackId": tid_of(cur), "title": util::s(cur, "title"), "artist": util::s(cur, "artist"), "album": util::s(cur, "album"),
             "queueIds": slice.iter().map(|t| tid_of(t)).filter(|i| *i != 0).collect::<Vec<_>>(), "index": rel,
             "positionMs": ps.position(), "playing": ps.playing, "deviceName": util::clip(&util::or(device.to_string(), "Web 无损播放端"), 64),
             "updatedAt": util::now_secs(),
-        });
+        }))
+    }
+
+    fn queue_handoff(&self, username: &str, ps: &mut PlayerSession, device: &str) -> Value {
+        let Some(snap) = Self::build_handoff_snap(ps, device) else { return json!({}) };
+        ps.pending_io.kv_writes.push((format!("handoff_v1:{}", username.to_lowercase()), util::to_json(&snap)));
+        snap
+    }
+
+    fn save_handoff(&self, username: &str, ps: &PlayerSession, device: &str) -> Value {
+        let Some(snap) = Self::build_handoff_snap(ps, device) else { return json!({}) };
         self.store.set_kv(&format!("handoff_v1:{}", username.to_lowercase()), &util::to_json(&snap));
         snap
     }
@@ -1428,7 +1488,7 @@ impl Engine {
                 if let Some(pl) = playing_override {
                     ps.playing = pl;
                 }
-                self.save_handoff(&uname, ps, &dev)
+                self.queue_handoff(&uname, ps, &dev)
             });
             if !util::truthy(&snap) {
                 return util::fail(400, "当前没有正在播放的曲目可推送");
@@ -1820,7 +1880,7 @@ impl Engine {
                             ps.position_ms = pos;
                             ps.state_time = util::now_f64();
                         }
-                        self.save_handoff(&uname, ps, "本浏览器");
+                        self.queue_handoff(&uname, ps, "本浏览器");
                         (q, i, pos, "本浏览器".to_string())
                     })
                 } else {

@@ -1634,7 +1634,10 @@ impl Engine {
         json!({
             "currentUser": current_user,
             "server": {
-                "version": "web-2.0-rs", "startedAt": self.started_at as i64, "uptimeSec": (util::now_f64() - self.started_at).max(0.0) as i64,
+                "version": crate::BUILD_VERSION,
+                "gitSha": crate::BUILD_GIT_SHA,
+                "engineVersion": "web-2.0-rs",
+                "startedAt": self.started_at as i64, "uptimeSec": (util::now_f64() - self.started_at).max(0.0) as i64,
                 "dataDir": self.store.data_dir.to_string_lossy(), "hostName": hostname(),
             },
             "library": {"tracks": util::i(&summary, "tracks", 0), "albums": util::i(&summary, "albums", 0), "classical": cls_stats, "scan": self.store.scan_snapshot()},

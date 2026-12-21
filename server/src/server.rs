@@ -338,18 +338,93 @@ fn ota(st: &AppState, r: &Req, head: bool) -> Reply {
     base.with_body(s.body)
 }
 
-fn page_html(st: &AppState, r: &Req, marker: &[u8]) -> Reply {
-    let Some(mut html) = read(&st.eng.assets_dir.join("index.html")) else { return r.json(404, &json!({"error": "Not found"})) };
-    let attr_space = [b"<html ".as_ref(), marker, b" "].concat();
-    html = replace_once(&html, b"<html ", &attr_space);
-    if !contains(&html, marker) {
-        html = replace_once(&html, b"<html>", &[b"<html ".as_ref(), marker, b">"].concat());
+struct CachedHtml {
+    etag: String,
+    raw: Vec<u8>,
+    gz: Vec<u8>,
+}
+
+type HtmlCacheKey = (PathBuf, u64, Option<std::time::SystemTime>, Vec<u8>, bool);
+
+static PAGE_HTML_CACHE: LazyLock<parking_lot::Mutex<HashMap<HtmlCacheKey, CachedHtml>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+fn etag_matches(header_val: &str, etag: &str) -> bool {
+    header_val.split(',').any(|t| {
+        let t = t.trim();
+        t == "*" || t == etag
+    })
+}
+
+fn page_html(st: &AppState, r: &Req, marker: &[u8], head: bool) -> Reply {
+    let path = st.eng.assets_dir.join("index.html");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return r.json(404, &json!({"error": "Not found"}));
+    };
+    let len = meta.len();
+    let mtime = meta.modified().ok();
+    let locked = r.session(&st.eng.auth).is_none();
+    let key: HtmlCacheKey = (path.clone(), len, mtime, marker.to_vec(), locked);
+    let (etag, raw_len, use_gz, body) = {
+        let mut cache = PAGE_HTML_CACHE.lock();
+        if !cache.contains_key(&key) {
+            let Ok(mut html) = std::fs::read(&path) else {
+                return r.json(404, &json!({"error": "Not found"}));
+            };
+            let attr_space = [b"<html ".as_ref(), marker, b" "].concat();
+            html = replace_once(&html, b"<html ", &attr_space);
+            if !contains(&html, marker) {
+                html = replace_once(&html, b"<html>", &[b"<html ".as_ref(), marker, b">"].concat());
+            }
+            if locked {
+                html = replace_once(&html, b"<body>", b"<body class=\"cloud-locked\">");
+                html = replace_once(&html, b"id=\"adminPanel\" hidden", b"id=\"adminPanel\"");
+            }
+            let etag = format!("W/\"{}\"", &util::sha256_hex(&html)[..16]);
+            let gz = util::gzip_bytes(&html);
+            if cache.len() >= 16 {
+                cache.clear();
+            }
+            cache.insert(key.clone(), CachedHtml { etag, raw: html, gz });
+        }
+        let c = cache.get(&key).unwrap();
+        if etag_matches(r.h("if-none-match"), &c.etag) {
+            return Reply::new(304)
+                .header("ETag", c.etag.clone())
+                .header("Vary", "Accept-Encoding")
+                .header("Cache-Control", "private, no-cache");
+        }
+        let use_gz = r.gzip_ok() && !head;
+        let body = if head {
+            Vec::new()
+        } else if use_gz {
+            c.gz.clone()
+        } else {
+            c.raw.clone()
+        };
+        (c.etag.clone(), c.raw.len(), use_gz, body)
+    };
+    if head {
+        return Reply::new(200)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("ETag", etag)
+            .header("Vary", "Accept-Encoding")
+            .header("Cache-Control", "private, no-cache")
+            .header("Content-Length", raw_len.to_string());
     }
-    if r.session(&st.eng.auth).is_none() {
-        html = replace_once(&html, b"<body>", b"<body class=\"cloud-locked\">");
-        html = replace_once(&html, b"id=\"adminPanel\" hidden", b"id=\"adminPanel\"");
+    if use_gz {
+        return Reply::new(200)
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("Content-Encoding", "gzip")
+            .header("ETag", etag)
+            .header("Vary", "Accept-Encoding")
+            .header("Cache-Control", "private, no-cache")
+            .header("Content-Length", body.len().to_string())
+            .with_body(RBody::Bytes(body));
     }
-    Reply::bytes(200, "text/html; charset=utf-8", html, "no-cache")
+    Reply::bytes(200, "text/html; charset=utf-8", body, "private, no-cache")
+        .header("ETag", etag)
+        .header("Vary", "Accept-Encoding")
 }
 
 fn gz_bytes(r: &Req, ctype: &str, raw: Vec<u8>, cache: &str, head: bool) -> Reply {
@@ -532,6 +607,7 @@ fn metrics_reply(st: &AppState, r: &Req) -> Reply {
     if r.q("format") == "prom" || (r.h("accept").contains("text/plain") && !r.h("accept").contains("application/json")) {
         let out = format!(
             concat!(
+                "# TYPE listening_room_build_info gauge\nlistening_room_build_info{{version=\"{}\",git_sha=\"{}\"}} 1\n",
                 "# TYPE listening_room_uptime_seconds gauge\nlistening_room_uptime_seconds {}\n",
                 "# TYPE listening_room_process_rss_bytes gauge\nlistening_room_process_rss_bytes {}\n",
                 "# TYPE listening_room_process_rss_anon_bytes gauge\nlistening_room_process_rss_anon_bytes {}\n",
@@ -549,6 +625,8 @@ fn metrics_reply(st: &AppState, r: &Req) -> Reply {
                 "# TYPE listening_room_sessions gauge\nlistening_room_sessions {}\n",
                 "# TYPE listening_room_relay_devices_online gauge\nlistening_room_relay_devices_online {}\n"
             ),
+            crate::BUILD_VERSION,
+            crate::BUILD_GIT_SHA,
             uptime,
             util::i(&mem, "rssBytes", 0),
             util::i(&mem, "rssAnonBytes", 0),
@@ -570,6 +648,10 @@ fn metrics_reply(st: &AppState, r: &Req) -> Reply {
     }
     r.json(200, &json!({
         "ok": true,
+        "build": {
+            "version": crate::BUILD_VERSION,
+            "gitSha": crate::BUILD_GIT_SHA,
+        },
         "uptimeSecs": uptime,
         "performance": st.metrics.perf.snapshot(),
         "disk": audio::cache_disk(&st.eng.cache.cache_dir).map(|(total,free,reserve)| json!({"total":total,"free":free,"reserve":reserve})),
@@ -597,7 +679,9 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
     }
     match path {
         "/health" => {
-            let reply = r.json(200, &json!({"ok": true}));
+            let reply = r
+                .json(200, &json!({"ok": true}))
+                .header("X-Server-Version", format!("{}-{}", crate::BUILD_VERSION, crate::BUILD_GIT_SHA));
             let id = r.h("x-restore-id");
             if id.len()==32 && eng.store.data_dir.file_name().and_then(|p|p.to_str())==Some(&format!(".lr-version-{id}")) {
                 return reply.header("X-Restore-Active", "1");
@@ -605,6 +689,16 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
             return reply;
         }
         "/metrics" | "/admin/api/metrics" => return metrics_reply(st, r),
+        "/admin/api/full-backup" => {
+            if head {
+                return Reply::error(405, "Method not allowed");
+            }
+            let Some((qnap, filename, username)) = backup::take_ticket(r.q("ticket")) else {
+                return Reply::error(403, "备份下载票据无效或已过期，请重新输入管理员密码发起备份");
+            };
+            eng.logs.add("INFO", "backup", "通过一次性票据开始流式下载完整备份", &username);
+            return backup::download_named(st, qnap, Some(&filename));
+        }
         "/updates/android/latest.json" | "/updates/android/apk" => return ota(st, r, head),
         "/device/android/latest" | "/device/android/apk" => {
             return match eng.relay.device_for_token(r.h("x-device-id"), r.h("authorization")) {
@@ -613,8 +707,8 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
                 Err(e) => r.err(&e),
             };
         }
-        "/classic" | "/classic/" => return page_html(st, r, b"data-web-player=\"1\""),
-        "/" | "/index.html" | "/remote" | "/remote/" => return page_html(st, r, b"data-unified=\"1\""),
+        "/classic" | "/classic/" => return page_html(st, r, b"data-web-player=\"1\"", head),
+        "/" | "/index.html" | "/remote" | "/remote/" => return page_html(st, r, b"data-unified=\"1\"", head),
         "/room.webp" => {
             let p = eng.assets_dir.join("room.webp");
             let p = if p.is_file() { p } else { eng.assets_dir.join("../../res/drawable-nodpi/listening_room.webp") };
@@ -1347,8 +1441,17 @@ fn post(st: &AppState, r: &Req) -> Reply {
                 eng.auth.confirm_password(session.username.clone(), password, &r.peer).is_err() {
                 return Reply::error(403, "管理员密码错误或尝试过于频繁");
             }
+            let qnap = body["qnap"].as_bool().unwrap_or(false);
+            if util::st(&body, "mode") == "ticket" || r.q("mode") == "ticket" {
+                let filename = body["filename"].as_str().unwrap_or("");
+                let ticket = backup::issue_ticket(qnap, filename, &session.username);
+                eng.logs.add("INFO", "backup", "签发一次性完整备份流式下载票据", &session.username);
+                return r
+                    .json(200, &json!({"ticket": ticket, "expiresIn": 90}))
+                    .header("Cache-Control", "private, no-store");
+            }
             eng.logs.add("INFO", "backup", "请求完整数据库、配置及封面备份", &session.username);
-            return backup::download(st, body["qnap"].as_bool().unwrap_or(false));
+            return backup::download(st, qnap);
         }
         "/admin/api/action" => {
             return match admin(st, r) {

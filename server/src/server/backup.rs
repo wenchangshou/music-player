@@ -4,15 +4,79 @@ use anyhow::{ensure, Result};
 use flate2::{write::GzEncoder, Compression};
 use rusqlite::{backup::Backup, Connection, OpenFlags};
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write},
     path::Path,
-    sync::Mutex,
-    time::Duration,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
 pub(super) static RUNNING: Mutex<()> = Mutex::new(());
+
+struct BackupTicket {
+    qnap: bool,
+    filename: String,
+    username: String,
+    expires: Instant,
+}
+
+static TICKETS: LazyLock<parking_lot::Mutex<HashMap<String, BackupTicket>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+pub(super) fn sanitize_filename(raw: &str, qnap: bool) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(96)
+        .collect();
+    if cleaned.ends_with(".tar.gz") && !cleaned.starts_with('.') && !cleaned.contains("..") {
+        cleaned
+    } else if qnap {
+        "listening-room-qnap.tar.gz".to_string()
+    } else {
+        "listening-room.tar.gz".to_string()
+    }
+}
+
+pub(super) fn issue_ticket(qnap: bool, filename: &str, username: &str) -> String {
+    let now = Instant::now();
+    let mut map = TICKETS.lock();
+    map.retain(|_, v| v.expires > now);
+    if map.len() >= 8 {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, v)| v.expires)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    let token = crate::util::token_urlsafe(24);
+    map.insert(
+        token.clone(),
+        BackupTicket {
+            qnap,
+            filename: sanitize_filename(filename, qnap),
+            username: username.to_string(),
+            expires: now + Duration::from_secs(90),
+        },
+    );
+    token
+}
+
+pub(super) fn take_ticket(token: &str) -> Option<(bool, String, String)> {
+    let tok = token.trim();
+    if tok.is_empty() || tok.len() > 128 {
+        return None;
+    }
+    let now = Instant::now();
+    let mut map = TICKETS.lock();
+    map.retain(|_, v| v.expires > now);
+    map.remove(tok).map(|t| (t.qnap, t.filename, t.username))
+}
 type Sender = mpsc::Sender<io::Result<bytes::Bytes>>;
 struct Sink(Sender);
 impl Write for Sink {
@@ -28,6 +92,10 @@ impl Write for Sink {
 }
 
 pub(super) fn download(st: &AppState, qnap: bool) -> Reply {
+    download_named(st, qnap, None)
+}
+
+pub(super) fn download_named(st: &AppState, qnap: bool, filename: Option<&str>) -> Reply {
     let dir = st.eng.store.data_dir.clone();
     let config = st.backup_config.clone();
     let (tx, rx) = mpsc::channel(16);
@@ -48,13 +116,15 @@ pub(super) fn download(st: &AppState, qnap: bool) -> Reply {
     if start.recv().is_err() {
         return Reply::error(409, "已有备份正在下载");
     }
+    let disposition = match filename {
+        Some(name) => format!("attachment; filename=\"{}\"", sanitize_filename(name, qnap)),
+        None => "attachment; filename=listening-room.tar.gz".to_string(),
+    };
     Reply::new(200)
         .header("Content-Type", "application/gzip")
-        .header(
-            "Content-Disposition",
-            "attachment; filename=listening-room.tar.gz",
-        )
+        .header("Content-Disposition", disposition)
         .header("Cache-Control", "private, no-store")
+        .header("Referrer-Policy", "no-referrer")
         .header("X-Accel-Buffering", "no")
         .with_body(Body::Stream(rx))
 }
