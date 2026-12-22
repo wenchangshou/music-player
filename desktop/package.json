@@ -1,6 +1,6 @@
 {
   "name": "listening-room-desktop",
-  "version": "0.8.0",
+  "version": "0.9.3",
   "description": "听音室 · Hi-Res Lossless Desktop Player (Unified Linux / Windows / macOS)",
   "homepage": "https://stream.5ifly.art",
   "author": "Listening Room <admin@5ifly.art>",
@@ -29,12 +29,17 @@
     },
     "files": [
       "main.js",
+      "hifi.js",
+      "desktop-layout.css",
+      "discovery.js",
+      "official.js",
       "preload.js",
       "lyrics-preload.js",
       "lyrics.html",
       "offline.html",
       "assets/**/*"
     ],
+    "deb": {"depends":["mpv", "libgtk-3-0", "libnotify4", "libnss3", "libxss1", "libxtst6", "xdg-utils", "libatspi2.0-0", "libuuid1", "libsecret-1-0"]},
     "linux": {
       "icon": "assets/icon.png",
       "category": "AudioVideo;Audio;Player;",

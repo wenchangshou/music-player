@@ -2710,7 +2710,11 @@
       body: JSON.stringify({ action, ...extra }),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `操作失败 (HTTP ${res.status})`);
+    if (!res.ok) {
+      const error = new Error(data.error || `操作失败 (HTTP ${res.status})`);
+      error.status = res.status;
+      throw error;
+    }
     return data;
   }
 
@@ -4049,6 +4053,14 @@
 
     const rightControls = document.createElement("div");
     rightControls.className = "shelf-nav-right";
+    if (webPlayerMode && webAuthIsAdmin) {
+      const manage = document.createElement("button");
+      manage.type = "button";
+      manage.className = "subtle";
+      manage.textContent = "古典库管理";
+      manage.onclick = () => openClassicalGovernance();
+      rightControls.appendChild(manage);
+    }
     const insightsBtn = document.createElement("button");
     insightsBtn.type = "button";
     insightsBtn.className = "subtle";

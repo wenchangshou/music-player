@@ -3283,6 +3283,8 @@ impl Engine {
             "tidal-audio-spec" => hub
                 .tidal_resolve_stream(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), "HI_RES_LOSSLESS")
                 .map(|s| json!({"bitDepth": s.get("bitDepth").cloned().unwrap_or(json!(0)), "sampleRate": s.get("sampleRate").cloned().unwrap_or(json!(0))})),
+            "qobuz-discovery" => hub.qobuz_discovery(&util::s(body, "feed"), offset)
+                .map(|items| json!({"collections": items, "feed": util::s(body, "feed")})),
             "qobuz-search" => hub.qobuz_search_tracks(&q, offset).map(|t| json!({"tracks": t})),
             "qobuz-collections" => hub.qobuz_collections(&kind, &q, offset).map(|c| json!({"collections": c})),
             "qobuz-collection" => hub.qobuz_collection_tracks(&kind, &col, offset).map(|t| json!({"tracks": t})),

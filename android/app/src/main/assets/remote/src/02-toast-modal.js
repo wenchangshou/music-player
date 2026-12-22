@@ -42,6 +42,8 @@
     $("cloudPlaylistPicker")?.remove();
     $("dlEditionPicker")?.remove();
     $("dlPreviewSkip")?.remove();
+    $("dlTargetPicker")?.remove();
+    $("btnCustomModalConfirm").disabled = false;
     $("cloudPlaylistCoverInput")?.remove();
     $("customModalOverlay").classList.remove("active");
     $("customModalInput").style.display = "";

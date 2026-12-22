@@ -19,6 +19,11 @@ pub mod ai;
 pub mod services;
 pub mod downloads;
 pub mod health;
+pub mod classical_directory_preview;
+#[cfg(target_os = "linux")]
+pub mod classical_physical_manifest;
+#[cfg(target_os = "linux")]
+pub mod classical_physical_jobs;
 pub mod zh_names;
 pub mod archive;
 pub mod engine;

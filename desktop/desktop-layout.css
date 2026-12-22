@@ -1,0 +1,110 @@
+/* Preserve document scrolling for the web router and library history. */
+body.is-desktop-app :is(.app-sidebar, .sidebar-nav) {
+  scrollbar-width: none;
+  overscroll-behavior-y: contain;
+}
+body.is-desktop-app :is(.app-sidebar, .sidebar-nav)::-webkit-scrollbar {
+  display: none;
+}
+@media (min-width: 960px) {
+  body.is-desktop-app .sidebar-nav {
+    gap: clamp(12px, 1.55vh, 22px);
+  }
+  body.is-desktop-app {
+    --lr-top: var(--dtb-h, 38px);
+    --lr-pane-height: calc(100dvh - var(--lr-top) - var(--player-bar-h));
+  }
+  body.is-desktop-app .app-shell {
+    min-height: var(--lr-pane-height);
+  }
+  body.is-desktop-app #rightDrawer {
+    top: var(--lr-top);
+    height: var(--lr-pane-height);
+    align-self: start;
+    overscroll-behavior: contain;
+  }
+  body.is-desktop-app #rightDrawer .drawer-top-row {
+    flex: none;
+  }
+  body.is-desktop-app #rightDrawer .side-content {
+    min-height: 0;
+    overscroll-behavior-y: contain;
+  }
+  body.is-desktop-app #sideNotesContent .notes-content-box > div:first-child:has(h3) {
+    position: sticky;
+    top: -14px;
+    z-index: 4;
+    background: inherit;
+    margin: -16px -16px 0;
+    padding: 16px 16px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  body.is-desktop-app .app-main .page-header:not(#searchDetailBar) {
+    position: sticky;
+    top: var(--lr-top);
+    z-index: 30;
+    background: var(--bg);
+    padding-block: 16px 12px;
+    margin-top: -16px;
+    margin-bottom: 6px;
+  }
+  body.is-desktop-app .app-main :is(.track-row, .card-item, .alpha-pill) {
+    scroll-margin-top: calc(var(--lr-top) + 80px);
+  }
+}
+
+#lrDiscover {
+  margin: 14px 0 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  border-radius: 14px;
+  color: var(--ink);
+}
+#lrDiscover .lr-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#lrDiscover strong { font-size: 15px; margin-right: 8px; }
+#lrDiscover small { color: var(--muted); font-size: 12px; }
+#lrDiscover button {
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  color: inherit;
+  padding: 5px 9px;
+  font-size: 13px;
+  cursor: pointer;
+}
+#lrDiscover button:is(:hover, [aria-pressed="true"]) {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--accent);
+}
+#lrDiscover .lr-tags { margin-top: 8px; gap: 3px; }
+#lrDiscover .lr-picks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+#lrDiscover .lr-picks button {
+  text-align: left;
+  min-width: 0;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+#lrDiscover .lr-picks button:hover { border-color: var(--accent); }
+#lrDiscover span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#lrDiscover span { display: block; font-weight: 650; }
+#lrDiscover span + span { margin-top: 5px; font-weight: 400; color: var(--muted); }
+#lrDiscover strong { margin-right: auto; }
+#lrDiscover small { display: block; margin-top: 9px; }
+#lrDiscover .lr-picks { max-height: min(39vh, 380px); overflow-y: auto; overscroll-behavior: contain; }
+#lrDiscover .lr-picks:empty { display: none; }

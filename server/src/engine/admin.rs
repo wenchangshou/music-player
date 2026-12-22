@@ -8,6 +8,7 @@ use crate::sources::DEVICE_ID;
 use crate::text::rx;
 use crate::util::{self, ApiError, ApiResult};
 use regex::Regex;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -18,6 +19,91 @@ use std::time::Duration;
 static ARTIST_SPLIT: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\s*(?:~|;|；|、|/|\bfeat\.?|\bft\.)\s*"));
 static ALBUM_KEY: LazyLock<Regex> = LazyLock::new(|| rx(r"[^a-z0-9\x{4e00}-\x{9fff}]+"));
 static YEAR: LazyLock<Regex> = LazyLock::new(|| rx(r"(19|20)\d{2}"));
+
+// Keep the read/merge/write within a single write transaction so another
+// editor or ingestion connection cannot lose fields between the two steps.
+fn patch_track_metadata(db: &mut rusqlite::Connection, tid: i64, body: &Value) -> ApiResult<Map<String, Value>> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let raw: Option<String> = tx.query_row("SELECT meta_json FROM source_tracks WHERE id=?", [tid], |r| r.get(0)).optional()?;
+    let raw = raw.ok_or_else(|| ApiError::not_found("找不到该曲目"))?;
+    let value: Value = serde_json::from_str(&raw).map_err(|_| ApiError::internal("曲目元数据损坏，未保存更改"))?;
+    let mut meta = value.as_object().cloned().ok_or_else(|| ApiError::internal("曲目元数据格式无效，未保存更改"))?;
+    let fields = ["title", "artist", "album", "albumArtist", "genre", "country", "year", "composer", "work", "part", "conductor", "ensemble"];
+    if let Some(expected) = body.get("expected") {
+        let expected = expected.as_object().ok_or_else(|| ApiError::bad("expected 必须是对象"))?;
+        for f in fields {
+            if body.get(f).is_some_and(|v| !v.is_null()) {
+                let original = expected.get(f).ok_or_else(|| ApiError::bad(format!("expected 缺少字段 {f} 的原值")))?;
+                let original = if original.is_null() { "" } else {
+                    original.as_str().ok_or_else(|| ApiError::bad(format!("expected.{f} 必须是字符串或 null")))?
+                };
+                if util::st(&value, f) != original {
+                    return Err(ApiError::new(409, format!("字段 {f} 已被修改，请刷新后重试")));
+                }
+            }
+        }
+    }
+    for f in fields {
+        if let Some(v) = body.get(f).filter(|v| !v.is_null()) {
+            meta.insert(f.into(), json!(util::py_str(v).trim()));
+        }
+    }
+    let encoded = serde_json::to_string(&meta).map_err(|e| ApiError::internal(e.to_string()))?;
+    let changed = tx.execute("UPDATE source_tracks SET meta_json=?, tags_enriched=1 WHERE id=?", rusqlite::params![encoded, tid])?;
+    if changed != 1 { return util::fail(404, "找不到该曲目"); }
+    tx.commit()?;
+    Ok(meta)
+}
+
+// Apply only explicitly reviewed fields in enabled classical sources. A single
+// immediate transaction makes stale snapshots and write errors all-or-nothing.
+fn patch_classical_batch(db: &mut rusqlite::Connection, body: &Value) -> ApiResult<Vec<i64>> {
+    const FIELDS: &[&str] = &["composer", "work", "part", "album", "albumArtist", "conductor", "ensemble"];
+    const APPROVED_ROOTS: &[&str] = &["/music/music/Classical", "/music/music/索尼精选/古典", "/music/music/Classical3"];
+    let items = body.get("items").and_then(Value::as_array).ok_or_else(|| ApiError::bad("items 必须是数组"))?;
+    if items.is_empty() || items.len() > 200 { return util::fail(400, "请选择 1 到 200 条曲目"); }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut ids = Vec::with_capacity(items.len());
+    let mut seen = HashSet::new();
+    for item in items {
+        let obj = item.as_object().ok_or_else(|| ApiError::bad("每个项目必须是对象"))?;
+        if obj.keys().any(|k| !["id", "sourceId", "fields", "expected"].contains(&k.as_str())) {
+            return util::fail(400, "项目包含不支持的参数");
+        }
+        // Stable source track IDs can be negative; zero is reserved as missing.
+        let id = item.get("id").and_then(Value::as_i64).filter(|id| *id != 0).ok_or_else(|| ApiError::bad("曲目 ID 必须是非零整数"))?;
+        let source = item.get("sourceId").and_then(Value::as_str).filter(|s| !s.is_empty() && s.trim() == *s).ok_or_else(|| ApiError::bad("必须指定 sourceId"))?;
+        if !seen.insert(id) { return util::fail(400, "批次包含重复曲目 ID"); }
+        let fields = item.get("fields").and_then(Value::as_object).filter(|m| !m.is_empty()).ok_or_else(|| ApiError::bad("fields 必须是非空对象"))?;
+        let expected = item.get("expected").and_then(Value::as_object).ok_or_else(|| ApiError::bad("expected 必须是对象"))?;
+        if fields.keys().any(|k| !FIELDS.contains(&k.as_str())) || expected.len() != fields.len() || expected.keys().any(|k| !fields.contains_key(k)) {
+            return util::fail(400, "字段或对应原值无效");
+        }
+        let found: Option<(String, String)> = tx.query_row(
+            "SELECT t.meta_json, s.config_json FROM source_tracks t JOIN sources s ON s.id=t.source_id WHERE t.id=?1 AND t.source_id=?2 AND s.enabled=1 AND s.library_type='classical' AND s.kind='local'",
+            rusqlite::params![id, source], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let (raw, config) = found.ok_or_else(|| ApiError::not_found("找不到指定古典来源中的曲目"))?;
+        let source_config: Value = serde_json::from_str(&config).map_err(|_| ApiError::bad("来源配置无效，批次未保存"))?;
+        let path = source_config.get("path").and_then(Value::as_str).ok_or_else(|| ApiError::bad("来源路径无效，批次未保存"))?;
+        if !APPROVED_ROOTS.contains(&path) { return util::fail(403, "来源不在授权的古典目录内，批次未保存"); }
+        let value: Value = serde_json::from_str(&raw).map_err(|_| ApiError::internal("曲目元数据损坏，批次未保存"))?;
+        let mut meta = value.as_object().cloned().ok_or_else(|| ApiError::internal("曲目元数据格式无效，批次未保存"))?;
+        for (field, new_value) in fields {
+            let new_value = new_value.as_str().ok_or_else(|| ApiError::bad("字段新值必须是字符串"))?;
+            let old = expected.get(field).ok_or_else(|| ApiError::bad("缺少字段原值"))?;
+            let old = if old.is_null() { "" } else { old.as_str().ok_or_else(|| ApiError::bad("字段原值必须是字符串或 null"))? };
+            if util::st(&value, field) != old { return Err(ApiError::new(409, format!("曲目 {id} 字段 {field} 已被修改，批次未保存"))); }
+            meta.insert(field.clone(), json!(new_value.trim()));
+        }
+        let encoded = serde_json::to_string(&meta).map_err(|e| ApiError::internal(e.to_string()))?;
+        if tx.execute("UPDATE source_tracks SET meta_json=?1, tags_enriched=1 WHERE id=?2 AND source_id=?3", rusqlite::params![encoded,id,source])? != 1 {
+            return util::fail(404, "找不到指定曲目，批次未保存");
+        }
+        ids.push(id);
+    }
+    tx.commit()?;
+    Ok(ids)
+}
 
 /// `_infer_region(meta)` for a raw `meta_json` dict.
 pub fn region_of_meta(meta: &Value) -> String {
@@ -259,16 +345,30 @@ impl Engine {
         if tid == 0 {
             return util::fail(400, "缺少曲目 ID");
         }
-        let mut meta = self.meta_of(tid)?;
-        for f in ["title", "artist", "album", "albumArtist", "genre", "country", "year", "composer", "work", "part", "conductor", "ensemble"] {
-            if let Some(v) = body.get(f).filter(|v| !v.is_null()) {
-                meta.insert(f.into(), json!(util::py_str(v).trim()));
-            }
-        }
-        self.write_meta(tid, &meta);
+        let meta = {
+            let _scan = self.store.try_index_edit_guard()
+                .ok_or_else(|| ApiError::new(409, "音源正在扫描或刷新，请稍后重试"))?;
+            let mut db = self.store.db();
+            patch_track_metadata(&mut db, tid, body)?
+        };
         self.store.sync_mirror_from_db();
         self.logs.add("INFO", "library", &format!("编辑曲目元数据 #{tid}: {}", util::s(&Value::Object(meta.clone()), "title")), actor);
         Ok(json!({"ok": true, "id": tid, "meta": meta}))
+    }
+
+    /// Reviewed index edits only: no file access or automatic inference.
+    pub fn admin_classical_batch_edit(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        let ids = {
+            let _scan = self.store.try_index_edit_guard()
+                .ok_or_else(|| ApiError::new(409, "音源正在扫描或刷新，请稍后重试"))?;
+            let mut db = self.store.db();
+            patch_classical_batch(&mut db, body)?
+        };
+        self.store.sync_mirror_from_db();
+        self.logs.add("INFO", "library", &format!("批量编辑古典曲目索引 {} 条", ids.len()), actor);
+        // sync_mirror_from_db currently does not return errors; consumers must
+        // separately verify the mirror rather than treating this as proof.
+        Ok(json!({"ok": true, "ids": ids, "indexCommitted": true, "mirrorVerified": false}))
     }
 
     pub fn admin_batch_meta(&self, body: &Value, actor: &str) -> ApiResult<Value> {
@@ -1922,6 +2022,7 @@ impl Engine {
                 Ok(ov)
             }
             "library-edit-track" => self.admin_edit_track(body, current_user),
+            "classical-batch-edit-index" => self.admin_classical_batch_edit(body, current_user),
             "library-batch-meta" => self.admin_batch_meta(body, current_user),
             "library-delete-tracks" => self.admin_delete_tracks(util::as_arr(body.get("ids")), current_user),
             "library-verify-lossless" => {
@@ -1937,6 +2038,18 @@ impl Engine {
             "listening-stats" => Ok(self.store.get_listening_stats(util::i(body, "days", 30), &util::s(body, "username"))),
             "peq" => crate::services::peq_handle(&self.store, Some(&self.ai), body, current_user),
             "library-health-scan" => Ok(self.health.scan()),
+            "classical-governance-audit" => self.health.classical_governance_audit(body),
+            "classical-directory-preview" => crate::classical_directory_preview::directory_preview(&self.store, body),
+            #[cfg(target_os = "linux")]
+            "classical-physical-manifest-sources" => Ok(crate::classical_physical_jobs::sources(&self.store)),
+            #[cfg(target_os = "linux")]
+            "classical-physical-manifest-start" => crate::classical_physical_jobs::start(&self.store, body),
+            #[cfg(target_os = "linux")]
+            "classical-physical-manifest-status" => crate::classical_physical_jobs::status(body),
+            #[cfg(not(target_os = "linux"))]
+            "classical-physical-manifest-sources" | "classical-physical-manifest-start" | "classical-physical-manifest-status" | "classical-physical-manifest-cancel" => util::fail(501, "该系统不支持安全物理清单"),
+            #[cfg(target_os = "linux")]
+            "classical-physical-manifest-cancel" => crate::classical_physical_jobs::cancel(body),
             "library-dedupe-delete" => {
                 let me2 = self.clone();
                 let actor = current_user.to_string();
@@ -2057,4 +2170,191 @@ impl Engine {
 
 fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod classical_metadata_write_tests {
+    use super::*;
+
+    fn schema(db: &rusqlite::Connection) {
+        db.execute_batch("CREATE TABLE source_tracks (id INTEGER PRIMARY KEY, meta_json TEXT NOT NULL, tags_enriched INTEGER NOT NULL DEFAULT 0); INSERT INTO source_tracks VALUES (1,'{\"composer\":\"Bach\",\"work\":\"Suite\",\"extra\":\"preserve\"}',0);").unwrap();
+    }
+
+    #[test]
+    fn concurrent_patches_preserve_unrelated_fields() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = rusqlite::Connection::open(tmp.path()).unwrap();
+        schema(&db);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for patch in [json!({"composer":"Mozart", "expected":{"composer":"Bach"}}), json!({"work":"Sonata", "expected":{"work":"Suite"}})] {
+            let path = tmp.path().to_owned();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut db = rusqlite::Connection::open(path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                barrier.wait();
+                patch_track_metadata(&mut db, 1, &patch).unwrap();
+            }));
+        }
+        barrier.wait();
+        for h in handles { h.join().unwrap(); }
+        let raw: String = db.query_row("SELECT meta_json FROM source_tracks WHERE id=1", [], |r| r.get(0)).unwrap();
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["composer"], "Mozart");
+        assert_eq!(value["work"], "Sonata");
+        assert_eq!(value["extra"], "preserve");
+    }
+
+    #[test]
+    fn concurrent_same_field_rejects_stale_snapshot_atomically() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let db = rusqlite::Connection::open(tmp.path()).unwrap();
+        schema(&db);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let mut handles = Vec::new();
+        for composer in ["Mozart", "Chopin"] {
+            let path = tmp.path().to_owned();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut db = rusqlite::Connection::open(path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                barrier.wait();
+                patch_track_metadata(&mut db, 1, &json!({"composer":composer,"work":composer,"expected":{"composer":"Bach","work":"Suite"}}))
+            }));
+        }
+        barrier.wait();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(results.iter().filter(|r| matches!(r, Err(e) if e.status == 409)).count(), 1);
+        let raw: String = db.query_row("SELECT meta_json FROM source_tracks WHERE id=1", [], |r| r.get(0)).unwrap();
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["composer"], value["work"]);
+        assert_eq!(value["extra"], "preserve");
+    }
+
+    #[test]
+    fn expected_validation_and_empty_values() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        schema(&db);
+        for body in [json!({"composer":"Mozart", "expected":null}), json!({"composer":"Mozart", "expected":{}}), json!({"composer":"Mozart", "expected":{"composer":42}})] {
+            assert_eq!(patch_track_metadata(&mut db, 1, &body).unwrap_err().status, 400);
+        }
+        assert_eq!(patch_track_metadata(&mut db, 1, &json!({"composer":"Mozart", "work":"Sonata", "expected":{"composer":"Bach","work":"stale"}})).unwrap_err().status, 409);
+        let raw: String = db.query_row("SELECT meta_json FROM source_tracks WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["composer"], "Bach");
+        patch_track_metadata(&mut db, 1, &json!({"part":"I", "expected":{"part":null}})).unwrap();
+        patch_track_metadata(&mut db, 1, &json!({"conductor":"Name", "expected":{"conductor":""}})).unwrap();
+        // The original unguarded API remains compatible.
+        patch_track_metadata(&mut db, 1, &json!({"composer":"Mozart"})).unwrap();
+    }
+
+    #[test]
+    fn errors_do_not_report_success_or_discard_metadata() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        schema(&db);
+        assert_eq!(patch_track_metadata(&mut db, 99, &json!({"composer":"Bach"})).unwrap_err().status, 404);
+        db.execute("UPDATE source_tracks SET meta_json='not-json' WHERE id=1", []).unwrap();
+        assert!(patch_track_metadata(&mut db, 1, &json!({"composer":"Bach"})).is_err());
+        let before: String = db.query_row("SELECT meta_json FROM source_tracks WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(before, "not-json");
+        db.execute("UPDATE source_tracks SET meta_json='{}' WHERE id=1", []).unwrap();
+        db.execute_batch("PRAGMA query_only=ON;").unwrap();
+        assert!(patch_track_metadata(&mut db, 1, &json!({"composer":"Bach"})).is_err());
+        let after: String = db.query_row("SELECT meta_json FROM source_tracks WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(after, "{}");
+    }
+}
+
+#[cfg(test)]
+mod classical_batch_index_tests {
+    use super::*;
+    fn database() -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sources(id TEXT PRIMARY KEY, enabled INTEGER, library_type TEXT, kind TEXT, config_json TEXT);
+            CREATE TABLE source_tracks(id INTEGER PRIMARY KEY, source_id TEXT, meta_json TEXT NOT NULL, tags_enriched INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO sources VALUES('classical',1,'classical','local','{\"path\":\"/music/music/Classical\"}'),('disabled',0,'classical','local','{\"path\":\"/music/music/Classical\"}'),('standard',1,'standard','local','{\"path\":\"/music/music/Classical\"}'),('outside',1,'classical','local','{\"path\":\"/music/music/Other\"}'),('remote',1,'classical','webdav','{\"path\":\"/music/music/Classical\"}');
+            INSERT INTO source_tracks VALUES(1,'classical','{\"composer\":\"Various Composers\",\"extra\":\"keep\"}',0),
+            (2,'classical','{\"composer\":\"Bach\",\"work\":\"Suite\"}',0),
+            (3,'standard','{}',0),(4,'disabled','{}',0),(5,'outside','{}',0),(6,'remote','{}',0);").unwrap();
+        db
+    }
+    fn read(db: &rusqlite::Connection, id: i64) -> String {
+        db.query_row("SELECT meta_json FROM source_tracks WHERE id=?", [id], |r| r.get(0)).unwrap()
+    }
+    #[test]
+    fn applies_multiple_reviewed_edits_and_preserves_other_fields() {
+        let mut db = database();
+        let body = json!({"items":[
+            {"id":1,"sourceId":"classical","fields":{"composer":"Bach"},"expected":{"composer":"Various Composers"}},
+            {"id":2,"sourceId":"classical","fields":{"work":"Sonata","part":"I"},"expected":{"work":"Suite","part":null}}
+        ]});
+        assert_eq!(patch_classical_batch(&mut db, &body).unwrap(), vec![1,2]);
+        let a: Value=serde_json::from_str(&read(&db,1)).unwrap();
+        let b: Value=serde_json::from_str(&read(&db,2)).unwrap();
+        assert_eq!(a["extra"],"keep"); assert_eq!(a["composer"],"Bach");
+        assert_eq!(b["work"],"Sonata"); assert_eq!(b["part"],"I");
+    }
+    #[test]
+    fn accepts_negative_stable_track_ids_and_rejects_zero() {
+        let mut db = database();
+        db.execute("INSERT INTO source_tracks VALUES(-21,'classical','{}',0)", []).unwrap();
+        let item = json!({"id":-21,"sourceId":"classical","fields":{"composer":"Bach"},"expected":{"composer":null}});
+        assert_eq!(patch_classical_batch(&mut db, &json!({"items":[item]})).unwrap(), vec![-21]);
+        assert!(read(&db, -21).contains("Bach"));
+        let zero = json!({"items":[{"id":0,"sourceId":"classical","fields":{"composer":"Bach"},"expected":{"composer":null}}]});
+        assert_eq!(patch_classical_batch(&mut db, &zero).unwrap_err().status, 400);
+    }
+    #[test]
+    fn stale_or_wrong_source_rolls_back_all() {
+        let mut db=database(); let original=read(&db,1);
+        for second in [
+            json!({"id":2,"sourceId":"classical","fields":{"work":"Sonata"},"expected":{"work":"stale"}}),
+            json!({"id":3,"sourceId":"standard","fields":{"work":"Sonata"},"expected":{"work":null}}),
+            json!({"id":4,"sourceId":"disabled","fields":{"work":"Sonata"},"expected":{"work":null}}),
+            json!({"id":5,"sourceId":"outside","fields":{"work":"Sonata"},"expected":{"work":null}}),
+            json!({"id":6,"sourceId":"remote","fields":{"work":"Sonata"},"expected":{"work":null}}),
+            json!({"id":2,"sourceId":"wrong","fields":{"work":"Sonata"},"expected":{"work":"Suite"}})
+        ] {
+            let first=json!({"id":1,"sourceId":"classical","fields":{"composer":"Bach"},"expected":{"composer":"Various Composers"}});
+            assert!(patch_classical_batch(&mut db,&json!({"items":[first,second]})).is_err());
+            assert_eq!(read(&db,1),original);
+        }
+    }
+    #[test]
+    fn rejects_duplicates_invalid_fields_and_missing_expected() {
+        let mut db=database(); let first=json!({"id":1,"sourceId":"classical","fields":{"composer":"Bach"},"expected":{"composer":"Various Composers"}});
+        for body in [json!({"items":[first.clone(),first.clone()]}),json!({"items":[{"id":1,"sourceId":"classical","fields":{"composer":"Bach"},"expected":{}}]}),json!({"items":[{"id":1,"sourceId":"classical","fields":{"favorite":"0"},"expected":{"favorite":"1"}}]}),json!({"items":[{"id":1,"sourceId":"classical","fields":{"composer":3},"expected":{"composer":"Various Composers"}}]})] {
+            assert_eq!(patch_classical_batch(&mut db,&body).unwrap_err().status,400);
+        }
+        assert!(read(&db,1).contains("Various Composers"));
+    }
+    #[test]
+    fn only_three_exact_local_roots_are_accepted() {
+        let mut db=database();
+        for (idx, path, allowed) in [
+            (10, "/music/music/Classical", true),
+            (11, "/music/music/索尼精选/古典", true),
+            (12, "/music/music/Classical3", true),
+            (13, "/music/music/Classical/", false),
+            (14, "/music/music/Classical/../Classical3", false),
+            (15, "/music/music/Other", false),
+        ] {
+            let source=format!("src{idx}");
+            db.execute("INSERT INTO sources VALUES(?1,1,'classical','local',?2)", rusqlite::params![source, json!({"path":path}).to_string()]).unwrap();
+            db.execute("INSERT INTO source_tracks VALUES(?1,?2,'{}',0)", rusqlite::params![idx, source]).unwrap();
+            let result=patch_classical_batch(&mut db,&json!({"items":[{"id":idx,"sourceId":source,"fields":{"work":"Suite"},"expected":{"work":null}}]}));
+            assert_eq!(result.is_ok(),allowed, "path {path}");
+            if !allowed { assert_eq!(read(&db,idx),"{}"); }
+        }
+    }
+    #[test]
+    fn sqlite_write_failure_rolls_back() {
+        let mut db=database();
+        db.execute_batch("CREATE TRIGGER reject_second BEFORE UPDATE ON source_tracks WHEN OLD.id=2 BEGIN SELECT RAISE(ABORT,'blocked'); END;").unwrap();
+        let first=read(&db,1);
+        let body=json!({"items":[{"id":1,"sourceId":"classical","fields":{"composer":"Bach"},"expected":{"composer":"Various Composers"}},{"id":2,"sourceId":"classical","fields":{"work":"Sonata"},"expected":{"work":"Suite"}}]});
+        assert!(patch_classical_batch(&mut db,&body).is_err());
+        assert_eq!(read(&db,1),first);
+    }
 }

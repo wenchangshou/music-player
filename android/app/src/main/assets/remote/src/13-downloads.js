@@ -1076,10 +1076,20 @@
         return;
       }
     }
-    const start = async skipUnavailable => {
+    let settings = null;
+    if (webPlayerMode) {
+      try {
+        settings = (await call("downloads", { action: "settings" })).settings;
+        if (!Array.isArray(settings?.sources) || !settings.sources.length) throw new Error("没有可用的下载目录");
+      } catch (err) {
+        toast(`无法选择下载目标：${err.message}`, "i-trash");
+        return;
+      }
+    }
+    const start = async (skipUnavailable, targetSourceId) => {
       toast(webPlayerMode ? "正在加入下载队列…" : "正在向手机发送下载请求…");
       try {
-        const res = await call("download", { quality: "BEST", ...fields, ...(skipUnavailable ? { skipUnavailable: true } : {}) });
+        const res = await call("download", { quality: "BEST", ...fields, ...(targetSourceId !== undefined ? { targetSourceId } : {}), ...(skipUnavailable ? { skipUnavailable: true } : {}) });
         if (res.expanding) {
           toast(`正在后台展开 ${res.queuedAlbums || ""} 张专辑并陆续加入下载队列…`, "i-download");
           if (res.jobs) loadDownloads(res);
@@ -1093,7 +1103,8 @@
         toast(`下载失败：${err.message}`, "i-trash");
       }
     };
-    if (!preview) return start(false);
+    if (!preview && !webPlayerMode) return start(false);
+    preview ||= { summary: "暂时无法获取自动分流建议，请手动选择保存方式。", unavailable: [] };
     const failing = (preview.unavailable || []).length;
     const lead = $("customModalLead");
     lead.style.whiteSpace = "pre-line";
@@ -1111,11 +1122,36 @@
     }
     const cleanup = () => { const el = document.getElementById("dlPreviewSkip"); if (el) el.remove(); };
     $("btnCustomModalCancel").addEventListener("click", cleanup, { once: true });
+    let targetSelect = null;
     openConfirmModal(`下载${what}`, preview.summary || "", () => {
       const skipping = !!(skip && skip.checked);
+      const selected = targetSelect?.value || "";
+      if (targetSelect && !selected) return;
       cleanup();
-      start(skipping);
+      start(skipping, targetSelect ? (selected === "auto" ? "" : selected.slice(7)) : undefined);
     });
+    if (settings) {
+      const box = document.createElement("label");
+      box.id = "dlTargetPicker";
+      box.style.cssText = "display:flex; flex-direction:column; gap:8px; margin-top:14px;";
+      box.append(document.createTextNode("请确认本次保存方式（人工选择优先于自动分流）"));
+      targetSelect = document.createElement("select");
+      targetSelect.setAttribute("aria-label", "本次保存方式");
+      const choices = [{ value: "", label: "请选择保存方式" },
+        { value: "auto", label: "按上面的建议逐曲自动分流" },
+        ...settings.sources.map(s => ({ value: `source:${s.id}`, label: `全部保存到 ${s.name} [${String(s.kind || "").toUpperCase()}]` }))];
+      for (const choice of choices) {
+        const opt = document.createElement("option");
+        opt.value = choice.value;
+        opt.textContent = choice.label;
+        targetSelect.appendChild(opt);
+      }
+      const confirm = $("btnCustomModalConfirm");
+      confirm.disabled = true;
+      targetSelect.addEventListener("change", () => { confirm.disabled = !targetSelect.value; });
+      box.appendChild(targetSelect);
+      lead.after(box);
+    }
   }
 
   // Completeness of finished albums, checked once per state on the phone. Keyed like the groups.

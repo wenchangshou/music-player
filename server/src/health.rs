@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -87,6 +87,88 @@ pub struct Health {
     stop: AtomicBool,
 }
 
+/// An audit record is constructed entirely from the existing source_tracks index.
+struct ClassicalAuditRow {
+    id: i64,
+    source_id: String,
+    source_name: String,
+    source_type: String,
+    file_name: String,
+    meta_json: String,
+}
+
+pub(crate) fn generic_composer(s: &str) -> bool {
+    matches!(s.trim().to_lowercase().as_str(),
+        "various" | "various artists" | "various composers" | "unknown" |
+        "unknown composer" | "unknown composers" | "群星" | "未知" |
+        "未知作曲家" | "多位作曲家" | "佚名" | "匿名")
+}
+
+fn validate_classical_issue(body: &Value) -> ApiResult<()> {
+    let issue = util::st(body, "issue");
+    if !["", "all", "allTracks", "missingComposer", "genericComposer", "missingWork", "missingAlbum"].contains(&issue.as_str()) {
+        return util::fail(400, "未知的古典馆问题筛选类型");
+    }
+    Ok(())
+}
+
+fn read_classical_audit_rows(db: &rusqlite::Connection) -> ApiResult<Vec<ClassicalAuditRow>> {
+    let mut stmt = db.prepare("SELECT t.id, t.source_id, s.name, s.library_type, t.file_name, t.meta_json FROM source_tracks t JOIN sources s ON s.id = t.source_id WHERE s.enabled = 1 AND s.library_type = 'classical'")?;
+    let mapped = stmt.query_map([], |r| Ok(ClassicalAuditRow {
+        id: r.get(0)?, source_id: r.get(1)?, source_name: r.get(2)?, source_type: r.get(3)?,
+        file_name: r.get(4)?, meta_json: r.get(5)?,
+    }))?;
+    Ok(mapped.collect::<Result<Vec<_>, _>>()?)
+}
+
+fn classical_audit_rows(rows: Vec<ClassicalAuditRow>, body: &Value) -> Value {
+    let query = util::st(body, "query").to_lowercase();
+    let issue_filter = util::st(body, "issue");
+    let offset = util::i(body, "offset", 0).max(0) as usize;
+    let limit = util::i(body, "limit", 50).clamp(1, 200) as usize;
+    let mut albums = HashSet::new();
+    let mut composers = HashSet::new();
+    let (mut tracks, mut missing_composer, mut generic_count, mut missing_work, mut missing_album) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut issues = Vec::new();
+    for row in rows {
+        let meta = util::parse_json_or(&row.meta_json, json!({}));
+        if row.source_type != "classical" { continue; }
+        tracks += 1;
+        let title = util::or(util::st(&meta, "title"), &row.file_name);
+        let artist = util::st(&meta, "artist");
+        let album = util::st(&meta, "album");
+        let album_artist = util::st(&meta, "albumArtist");
+        let composer = util::st(&meta, "composer");
+        let work = util::st(&meta, "work");
+        let part = util::st(&meta, "part");
+        let conductor = util::st(&meta, "conductor");
+        let ensemble = util::st(&meta, "ensemble");
+        let mut flags = Vec::new();
+        if composer.is_empty() { missing_composer += 1; flags.push("missingComposer"); }
+        else if generic_composer(&composer) { generic_count += 1; flags.push("genericComposer"); }
+        else { composers.insert(composer.to_lowercase()); }
+        if work.is_empty() { missing_work += 1; flags.push("missingWork"); }
+        if album.is_empty() { missing_album += 1; flags.push("missingAlbum"); }
+        else { albums.insert((row.source_id.clone(), album_artist.to_lowercase(), album.to_lowercase())); }
+        if (flags.is_empty() && issue_filter != "allTracks") ||
+            (!issue_filter.is_empty() && issue_filter != "all" && issue_filter != "allTracks" && !flags.contains(&issue_filter.as_str())) { continue; }
+        let hay = [title.as_str(), artist.as_str(), album.as_str(), album_artist.as_str(), row.source_name.as_str(), composer.as_str(), work.as_str(), part.as_str(), conductor.as_str(), ensemble.as_str()].join(" ").to_lowercase();
+        if !query.is_empty() && !hay.contains(&query) { continue; }
+        issues.push(json!({"id":row.id,"sourceId":row.source_id,"title":title,"artist":artist,"album":album,"albumArtist":album_artist,"sourceName":row.source_name,
+            "composer":composer,"work":work,"part":part,"conductor":conductor,"ensemble":ensemble,"issues":flags}));
+    }
+    issues.sort_by(|a,b| util::s(a,"sourceName").to_lowercase().cmp(&util::s(b,"sourceName").to_lowercase())
+        .then_with(|| util::s(a,"album").to_lowercase().cmp(&util::s(b,"album").to_lowercase()))
+        .then_with(|| util::s(a,"title").to_lowercase().cmp(&util::s(b,"title").to_lowercase()))
+        .then_with(|| util::i(a,"id",0).cmp(&util::i(b,"id",0))));
+    let total = issues.len();
+    let page: Vec<Value> = issues.into_iter().skip(offset).take(limit).collect();
+    json!({"summary":{"tracks":tracks,"albums":albums.len(),"composers":composers.len(),
+        "missingComposer":missing_composer,"genericComposer":generic_count,"missingWork":missing_work,"missingAlbum":missing_album},
+        "issues":page,"total":total,"offset":offset,"limit":limit,
+        "scope":"enabled classical sources, raw indexed tracks; summary is unfiltered"})
+}
+
 fn fresh_state(running: bool, mode: &str, current: &str) -> Map<String, Value> {
     let v = json!({
         "running": running, "mode": mode, "done": 0, "total": 0, "fixed": 0, "failed": 0, "current": current,
@@ -107,6 +189,16 @@ impl Health {
             m.insert(k.clone(), v.clone());
         }
         Value::Object(m)
+    }
+
+    /// Read the existing SQLite index only; does not access or scan storage sources.
+    pub fn classical_governance_audit(&self, body: &Value) -> ApiResult<Value> {
+        validate_classical_issue(body)?;
+        let rows = {
+            let db = self.store.db();
+            read_classical_audit_rows(&db)?
+        }; // release the database lock before filtering, sorting and serializing
+        Ok(classical_audit_rows(rows, body))
     }
 
     fn bump(&self, k: &str, by: i64) {
@@ -676,6 +768,76 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn audit_row(id: i64, source: &str, meta: Value) -> ClassicalAuditRow {
+        ClassicalAuditRow { id, source_id: source.into(), source_name: source.into(),
+            source_type: if source == "classical" { "classical" } else { "standard" }.into(),
+            file_name: format!("{id}.flac"), meta_json: meta.to_string() }
+    }
+
+    #[test]
+    fn classical_audit_keeps_performances_separate_and_filters_issues() {
+        let rows = || vec![
+            audit_row(1, "classical", json!({"title":"Symphony I", "album":"Symphony", "artist":"Orchestra A", "composer":"Various Composers", "work":""})),
+            audit_row(2, "classical", json!({"title":"Symphony I", "album":"Symphony", "artist":"Orchestra B", "composer":"", "work":""})),
+            audit_row(3, "classical", json!({"title":"Adagio", "composer":"Bach", "work":"Suite", "albumArtist":"Bach Estate", "conductor":"Gardiner", "ensemble":"English Baroque Soloists"})),
+            audit_row(4, "classical", json!({"title":"Classical flag", "classical":true, "album":"Other", "composer":"Bach", "work":"Suite"})),
+            audit_row(5, "standard", json!({"title":"Pop", "album":"Pop"})),
+            audit_row(6, "standard", json!({"title":"Standard marked classical", "classical":true})),
+        ];
+        let all = classical_audit_rows(rows(), &json!({}));
+        assert_eq!(all["summary"]["tracks"], 4);
+        assert_eq!(all["summary"]["albums"], 2);
+        assert_eq!(all["summary"]["composers"], 1);
+        assert_eq!(all["summary"]["missingComposer"], 1);
+        assert_eq!(all["summary"]["genericComposer"], 1);
+        assert_eq!(all["summary"]["missingWork"], 2);
+        assert_eq!(all["summary"]["missingAlbum"], 1);
+        assert_eq!(all["total"], 3); // neither identical titles nor distinct performances are merged
+        let every = classical_audit_rows(rows(), &json!({"issue":"allTracks"}));
+        assert_eq!(every["total"], 4); // includes a clean classical track, never includes a non-classical track
+        assert!(every["issues"].as_array().unwrap().iter().any(|r| r["id"] == 4 && r["issues"].as_array().unwrap().is_empty()));
+        assert!(!every["issues"].as_array().unwrap().iter().any(|r| r["id"] == 5 || r["id"] == 6));
+        let filtered_every = classical_audit_rows(rows(), &json!({"issue":"allTracks", "query":"classical flag", "limit":1}));
+        assert_eq!(filtered_every["total"], 1);
+        assert_eq!(filtered_every["issues"][0]["id"], 4);
+        let page = classical_audit_rows(rows(), &json!({"issue":"missingWork", "limit":1, "offset":1}));
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(page["summary"], all["summary"]); // filters do not silently change totals
+        let search = classical_audit_rows(rows(), &json!({"query":"orchestra b", "issue":"missingComposer"}));
+        assert_eq!(search["total"], 1);
+        assert_eq!(search["issues"][0]["id"], 2);
+        let credits = classical_audit_rows(rows(), &json!({"query":"gardiner"}));
+        assert_eq!(credits["issues"][0]["albumArtist"], "Bach Estate");
+        assert_eq!(credits["issues"][0]["conductor"], "Gardiner");
+        assert_eq!(credits["issues"][0]["ensemble"], "English Baroque Soloists");
+        assert_eq!(classical_audit_rows(rows(), &json!({"issue":"genericComposer"}))["issues"][0]["id"], 1);
+    }
+
+    #[test]
+    fn classical_audit_reads_index_and_returns_errors() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        assert!(read_classical_audit_rows(&db).is_err()); // missing schema is not an empty catalogue
+        db.execute_batch("CREATE TABLE sources (id TEXT, name TEXT, library_type TEXT, enabled INTEGER);\
+            CREATE TABLE source_tracks (id INTEGER, source_id TEXT, file_name TEXT, meta_json TEXT);\
+            INSERT INTO sources VALUES ('c','Ancient','classical',1);\
+            INSERT INTO sources VALUES ('off','Disabled','classical',0);\
+            INSERT INTO sources VALUES ('std','Standard','standard',1);\
+            INSERT INTO source_tracks VALUES (7,'c','track.flac','{\"title\":\"Movement\",\"composer\":\"Various Composers\"}');\
+            INSERT INTO source_tracks VALUES (8,'off','track.flac','{}');\
+            INSERT INTO source_tracks VALUES (9,'std','track.flac','{\"classical\":true}');\
+            INSERT INTO source_tracks VALUES (10,'orphan','track.flac','{}');").unwrap();
+        let rows = read_classical_audit_rows(&db).unwrap();
+        let result = classical_audit_rows(rows, &json!({"query":"movement", "issue":"genericComposer", "limit":500}));
+        assert_eq!(result["summary"]["tracks"], 1);
+        assert_eq!(result["limit"], 200);
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["issues"][0]["sourceName"], "Ancient");
+        assert!(validate_classical_issue(&json!({"issue":"missingWork"})).is_ok());
+        assert!(validate_classical_issue(&json!({"issue":"allTracks"})).is_ok());
+        assert!(validate_classical_issue(&json!({"issue":"nonsense"})).is_err());
+    }
 
     #[test]
     fn helpers() {

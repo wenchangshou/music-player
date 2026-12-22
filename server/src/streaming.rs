@@ -29,6 +29,19 @@ fn tidal_default_client() -> (String, String) {
     (a.to_string(), b.to_string())
 }
 
+// Match the ordinary TIDAL API path: on an authentication rejection, refresh
+// the saved session once and retry the same request before reporting failure.
+fn retry_tidal_unauthorized<T, E>(
+    response: (u16, T),
+    token: &mut String,
+    refresh: impl FnOnce() -> Result<String, E>,
+    request: impl FnOnce(&str) -> Result<(u16, T), E>,
+) -> Result<(u16, T), E> {
+    if response.0 != 401 { return Ok(response); }
+    *token = refresh()?;
+    request(token)
+}
+
 /// ('local'|'tidal'|'qobuz'|'netease', native id)
 pub fn classify_online_track_id(tid: i64) -> (&'static str, i64) {
     if tid < 0 {
@@ -1477,7 +1490,7 @@ impl StreamingHub {
     }
 
     pub fn tidal_resolve_stream(&self, track_id: i64, quality: &str) -> ApiResult<Value> {
-        let (token, country, _) = self.ensure_tidal_token(false)?;
+        let (mut token, country, _) = self.ensure_tidal_token(false)?;
         let hires = if quality == "HI_RES_LOSSLESS" { self.ensure_tidal_hires_token() } else { String::new() };
         let url = format!("https://api.tidal.com/v1/tracks/{track_id}/playbackinfopostpaywall");
         let get = |tok: &str, q: &str| -> ApiResult<(u16, Value)> {
@@ -1503,6 +1516,11 @@ impl StreamingHub {
             Some(r) => r,
             None => get(&token, quality)?,
         };
+        (s, info) = retry_tidal_unauthorized(
+            (s, info), &mut token,
+            || self.ensure_tidal_token(true).map(|session| session.0),
+            |refreshed| get(refreshed, quality),
+        )?;
         if s >= 400 && quality == "HI_RES_LOSSLESS" {
             (s, info) = get(&token, "LOSSLESS")?;
         }
@@ -2364,6 +2382,19 @@ impl StreamingHub {
     }
 
     pub fn qobuz_collections(&self, kind: &str, query: &str, offset: i64) -> ApiResult<Vec<Value>> {
+        self.qobuz_catalog(kind, query, offset, "new-releases-full")
+    }
+
+    pub fn qobuz_discovery(&self, feed: &str, offset: i64) -> ApiResult<Vec<Value>> {
+        let selection = match feed {
+            "new" => "new-releases-full",
+            "top" => "most-streamed",
+            _ => return util::fail(400, "未知的 Qobuz 栏目"),
+        };
+        self.qobuz_catalog("ALBUM", "", offset, selection)
+    }
+
+    fn qobuz_catalog(&self, kind: &str, query: &str, offset: i64, selection: &str) -> ApiResult<Vec<Value>> {
         let k = if kind.is_empty() { "ALBUM".to_string() } else { kind.to_uppercase() };
         let mut qtype = match k.as_str() {
             "ARTIST" => "artists",
@@ -2377,7 +2408,9 @@ impl StreamingHub {
             )?
         } else {
             qtype = "albums";
-            self.qobuz_call_all_regions("album/getFeatured", &[("type", "new-releases-full".into()), ("limit", "40".into())])?
+            self.qobuz_call_all_regions("album/getFeatured", &[
+                ("type", selection.into()), ("limit", "40".into()), ("offset", offset.to_string()),
+            ])?
         };
         let mut buckets: Vec<(String, Vec<Value>)> = Vec::with_capacity(per_region.len());
         for (region, r) in per_region {
@@ -3426,6 +3459,31 @@ pub fn split_qobuz_batch_paste(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tidal_401_refreshes_once_and_preserves_non_auth_responses() {
+        use std::cell::Cell;
+        let refreshed = Cell::new(0);
+        let requested = Cell::new(0);
+        let mut token = "old".to_string();
+        let result: Result<(u16, &str), ()> = retry_tidal_unauthorized(
+            (401, "expired"), &mut token,
+            || { refreshed.set(refreshed.get() + 1); Ok("new".into()) },
+            |value| { requested.set(requested.get() + 1); assert_eq!(value, "new"); Ok((200, "ok")) },
+        );
+        assert_eq!(result.unwrap(), (200, "ok"));
+        assert_eq!((refreshed.get(), requested.get()), (1, 1));
+        let result: Result<(u16, &str), ()> = retry_tidal_unauthorized(
+            (403, "forbidden"), &mut token,
+            || panic!("403 must not refresh"), |_| panic!("403 must not retry"),
+        );
+        assert_eq!(result.unwrap(), (403, "forbidden"));
+        let result: Result<(u16, &str), ()> = retry_tidal_unauthorized(
+            (401, "expired"), &mut token,
+            || Ok("newer".into()), |_| Ok((401, "still unauthorized")),
+        );
+        assert_eq!(result.unwrap(), (401, "still unauthorized"));
+    }
 
     #[test]
     fn ids_and_pastes() {

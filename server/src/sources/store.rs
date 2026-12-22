@@ -576,6 +576,14 @@ impl Store {
         self.readers.get()
     }
 
+    /// Serialize reviewed index edits with in-process source scans and refreshes.
+    /// Callers must acquire this before acquiring the database mutex and release
+    /// it before rebuilding the mirror. A busy scan is reported rather than
+    /// making an interactive edit wait for an unbounded directory traversal.
+    pub(crate) fn try_index_edit_guard(&self) -> Option<parking_lot::MutexGuard<'_, ()>> {
+        self.scan_lock.try_lock()
+    }
+
     pub fn checkpoint_wal(&self) -> (i64, i64, i64) {
         let db = self.db();
         util::checkpoint_sqlite_wal(&db)
@@ -2077,7 +2085,7 @@ impl Store {
             .name("network-source-scan".into())
             .spawn(move || {
                 let _g = me.scan_lock.lock();
-                let _ = if sid.is_empty() { me.scan_all_with(full).map(|_| ()) } else { me.scan_source_with(&sid, full).map(|_| ()) };
+                let _ = if sid.is_empty() { me.scan_all_with(full).map(|_| ()) } else { me.scan_source_inner(&sid, full, None, None).map(|_| ()) };
                 me.status_update(&[("active", json!(false)), ("updatedAt", json!(util::now_secs()))]);
                 me.scan_active.store(false, Ordering::SeqCst);
             })
@@ -2086,6 +2094,7 @@ impl Store {
     }
 
     pub fn scan_all_sync(&self) -> ApiResult<Value> {
+        let _guard = self.scan_lock.lock();
         let res = self.scan_all_with(true);
         self.status_update(&[("active", json!(false)), ("updatedAt", json!(util::now_secs()))]);
         self.scan_active.store(false, Ordering::SeqCst);
@@ -2096,7 +2105,7 @@ impl Store {
         let mut total = 0;
         for s in self.list_sources(false) {
             if util::b(&s, "enabled") {
-                if let Ok(r) = self.scan_source_with(&util::s(&s, "id"), full) {
+                if let Ok(r) = self.scan_source_inner(&util::s(&s, "id"), full, None, None) {
                     total += util::i(&r, "total", 0);
                 }
             }
@@ -2116,6 +2125,7 @@ impl Store {
     }
 
     pub fn scan_source_with(&self, source_id: &str, full: bool) -> ApiResult<Value> {
+        let _guard = self.scan_lock.lock();
         self.scan_source_inner(source_id,full,None,None)
     }
 
@@ -2127,7 +2137,7 @@ impl Store {
     pub fn scheduled_scan(&self, sid:&str) -> ApiResult<Value> {
         let _guard=self.scan_lock.lock();
         if self.scan_active.swap(true,Ordering::SeqCst) {return util::fail(409,"已有扫描任务")}
-        let result=self.scan_source_with(sid,false);
+        let result=self.scan_source_inner(sid,false,None,None);
         self.finish_scan();
         result
     }
@@ -6590,6 +6600,31 @@ fn post_alert_webhook(url: &str, title: &str, text: &str) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::sources::drivers::LocalDriver;
+
+    #[test]
+    fn index_edits_and_public_scans_use_the_same_guard() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        let edit_guard = store.try_index_edit_guard().expect("initial guard");
+        assert!(store.try_index_edit_guard().is_none());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_store = store.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = worker_store.scan_source_with("missing-source", false);
+            done_tx.send(result.is_err()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err(), "scan must wait for index edit guard");
+        drop(edit_guard);
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        worker.join().unwrap();
+        assert!(store.try_index_edit_guard().is_some());
+    }
 
     #[test]
     fn stable_ids_match_python() {

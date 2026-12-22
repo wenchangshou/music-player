@@ -13,18 +13,92 @@ use rand::Rng;
 use regex::Regex;
 use reqwest::blocking::Client;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-static CLASSICAL_GENRE: LazyLock<Regex> =
-    LazyLock::new(|| rx(r"(?i)(classical|baroque|romantic|opera|symphon|chamber|concerto|sonata|choral|古典|交响|协奏|奏鸣|室内乐)"));
+// Reuse the catalogue's genre, composer and catalogue-number rules rather than
+// treating any nonempty WORK or CONDUCTOR credit as proof of classical music.
+fn download_is_classical(track: &Value) -> bool {
+    crate::mirror::normalize_track(track)
+        .map(|t| crate::mirror::heur::is_classical(&t))
+        .unwrap_or(false)
+}
+
+fn classical_destination(settings: &Value, track: &Value, explicit: &str) -> ApiResult<String> {
+    let sources = util::as_arr(settings.get("sources"));
+    if !explicit.is_empty() {
+        if sources.iter().any(|s| util::s(s, "id") == explicit) {
+            return Ok(explicit.to_string());
+        }
+        return util::fail(400, "指定的下载目标源不可用，请重新选择");
+    }
+    if util::b(settings, "autoRouteClassical") && download_is_classical(track) {
+        let id = util::s(settings, "classicalSourceId");
+        if sources.iter().any(|s| util::s(s, "id") == id && util::s(s, "libraryType") == "classical") {
+            return Ok(id);
+        }
+        return util::fail(400, "未配置可用的古典下载目标，请在下载设置中选择古典馆目录");
+    }
+    let id = util::s(settings, "targetSourceId");
+    if sources.iter().any(|s| util::s(s, "id") == id) {
+        return Ok(id);
+    }
+    util::fail(400, "尚未配置可用的下载存储目标源，请先在「音源管理」添加本地目录、WebDAV 或 Samba")
+}
+
+// A preview must not present the standard default as the destination for all
+// tracks when automatic routing can send them elsewhere.
+fn preview_destinations(settings: &Value, explicit: &str, tracks: Option<&[Value]>) -> String {
+    let sources = util::as_arr(settings.get("sources"));
+    let label = |id: &str| sources.iter().find(|s| util::s(s, "id") == id)
+        .map(|s| format!("{} [{}]", util::s(s, "name"), util::s(s, "kind").to_uppercase()));
+    if !explicit.is_empty() {
+        return match label(explicit) {
+            Some(s) => format!("指定下载目标：\n📁 {s}"),
+            None => "指定的下载目标不可用，加入队列时将报错。".into(),
+        };
+    }
+    if let Some(items) = tracks.filter(|items| !items.is_empty()) {
+        let mut destinations: BTreeMap<String, usize> = BTreeMap::new();
+        let mut unresolved = 0;
+        for track in items {
+            match classical_destination(settings, track, "").ok().and_then(|id| label(&id)) {
+                Some(s) => *destinations.entry(s).or_default() += 1,
+                None => unresolved += 1,
+            }
+        }
+        let mut lines = vec!["根据当前曲目信息预计保存到：".to_string()];
+        for (name, count) in destinations { lines.push(format!("📁 {name}：{count} 首")); }
+        if unresolved > 0 { lines.push(format!("{unresolved} 首的目标不可用，加入队列时将报错。")); }
+        lines.push("加入队列时会重新确认目标；具体结果以任务详情为准。".into());
+        return lines.join("\n");
+    }
+    let standard = label(&util::s(settings, "targetSourceId")).unwrap_or_else(|| "未配置".into());
+    if !util::b(settings, "autoRouteClassical") {
+        return format!("默认下载目标：\n📁 {standard}");
+    }
+    let classical = label(&util::s(settings, "classicalSourceId")).unwrap_or_else(|| "未配置（识别为古典时无法加入队列）".into());
+    format!("尚未逐首确认目标；加入队列时按曲目信息分流：\n📁 古典：{classical}\n📁 其他或无法识别：{standard}")
+}
 static BAD_CHARS: LazyLock<Regex> = LazyLock::new(|| rx(r#"[\\/:*?"<>|\x00-\x1f]+"#));
 static SPACES: LazyLock<Regex> = LazyLock::new(|| rx(r"\s+"));
 static TIDAL_UUID: LazyLock<Regex> = LazyLock::new(|| rx(r"^[0-9a-fA-F-]{36}$"));
 static CONTENT_RANGE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)^bytes\s+(\d+)-(\d+)/(\d+|\*)"));
+static PREVIEW_FETCH_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn collection_tracks(hub: &StreamingHub, src: &str, kind: &str, id: &str) -> ApiResult<Vec<Value>> {
+    if src == "qobuz" || id.starts_with("qobuz:") {
+        hub.qobuz_collection_tracks(kind, id, 0)
+    } else if src == "netease" {
+        hub.netease_collection_tracks(kind, id, 0)
+    } else {
+        hub.tidal_collection_tracks(kind, id, 0)
+    }
+}
 
 struct Profile {
     gap: (f64, f64),
@@ -819,15 +893,17 @@ impl Downloads {
             .or(sources.first())
             .map(|s| util::s(s, "id"))
             .unwrap_or_default();
-        let cls_default = sources.iter().find(|s| util::s(s, "libraryType") == "classical").map(|s| util::s(s, "id")).unwrap_or_else(|| std_default.clone());
+        let cls_default = sources.iter().find(|s| util::s(s, "libraryType") == "classical").map(|s| util::s(s, "id")).unwrap_or_default();
         let valid: HashSet<String> = sources.iter().map(|s| util::s(s, "id")).collect();
         let mut target = util::s(&cfg, "targetSourceId");
         if !valid.contains(&target) {
             target = std_default;
         }
         let mut cls = util::s(&cfg, "classicalSourceId");
-        if !valid.contains(&cls) {
+        if cls.is_empty() {
             cls = cls_default;
+        } else if !sources.iter().any(|s| util::s(s, "id") == cls && util::s(s, "libraryType") == "classical") {
+            cls.clear();
         }
         let mut q = util::or(util::s(&cfg, "qobuzSafeMode"), "balanced").to_lowercase();
         if !["strict", "balanced", "fast"].contains(&q.as_str()) {
@@ -886,7 +962,7 @@ impl Downloads {
                 let ids: Vec<String> = i.jobs.keys().cloned().collect();
                 for id in ids {
                     let (st, meta) = { let j = &i.jobs[&id]; (jstate(j), jget(j, "trackMeta").clone()) };
-                    if (st == "queued" || st == "waiting") && !i.pending.contains_key(&id) {
+                    if (st == "queued" || st == "waiting") && !i.pending.contains_key(&id) && util::py_str(jget(&i.jobs[&id], "explicitTargetSourceId")).is_empty() {
                         if let Ok(sid) = self.pick_target(&meta, "") {
                             let label = self.target_label(&sid);
                             let j = i.jobs.get_mut(&id).unwrap();
@@ -915,7 +991,8 @@ impl Downloads {
 
     fn find_failover_source(&self, failed: &str) -> Option<String> {
         let failed_cfg = self.store.get_source_raw(failed).map(|s| serde_json::to_string(&s.config).unwrap_or_default().to_lowercase()).unwrap_or_default();
-        let sources: Vec<Value> = self.store.list_sources(true).into_iter().filter(|s| util::b(s, "enabled") && util::s(s, "id") != failed).collect();
+        let failed_type = self.store.get_source_raw(failed).map(|s| s.library_type).unwrap_or_default();
+        let sources: Vec<Value> = self.store.list_sources(true).into_iter().filter(|s| util::b(s, "enabled") && util::s(s, "id") != failed && util::s(s, "libraryType") == failed_type).collect();
         let cfg_of = |s: &Value| serde_json::to_string(s.get("config").unwrap_or(&Value::Null)).unwrap_or_default().to_lowercase();
         if failed_cfg.contains("115") {
             let (mut local, mut remote) = (vec![], vec![]);
@@ -947,22 +1024,7 @@ impl Downloads {
     }
 
     fn pick_target(&self, track: &Value, explicit: &str) -> ApiResult<String> {
-        let st = self.get_settings();
-        let valid: HashSet<String> = util::as_arr(st.get("sources")).iter().map(|s| util::s(s, "id")).collect();
-        if !explicit.is_empty() && valid.contains(explicit) {
-            return Ok(explicit.to_string());
-        }
-        if util::b(&st, "autoRouteClassical") && util::b(&st, "classicalSourceId") {
-            let cls = util::b(track, "work") || util::b(track, "conductor") || CLASSICAL_GENRE.is_match(&util::s(track, "genre")) || CLASSICAL_GENRE.is_match(&util::s(track, "title"));
-            if cls {
-                return Ok(util::s(&st, "classicalSourceId"));
-            }
-        }
-        let t = util::s(&st, "targetSourceId");
-        if !t.is_empty() {
-            return Ok(t);
-        }
-        util::fail(400, "尚未配置可用的下载存储目标源，请先在「音源管理」添加本地目录、WebDAV 或 Samba")
+        classical_destination(&self.get_settings(), track, explicit)
     }
 
     fn flush_persist(&self, pending: Option<(i64, String)>) {
@@ -979,7 +1041,7 @@ impl Downloads {
     }
 
     fn retarget(&self, j: &mut Map<String, Value>) {
-        if let Ok(sid) = self.pick_target(jget(j, "trackMeta"), "") {
+        if let Ok(sid) = self.pick_target(jget(j, "trackMeta"), &util::py_str(jget(j, "explicitTargetSourceId"))) {
             j.insert("targetLabel".into(), json!(self.target_label(&sid)));
             j.insert("targetSourceId".into(), json!(sid));
         }
@@ -988,13 +1050,29 @@ impl Downloads {
     // ------------------------------------------------------------------ enqueue & control
 
     fn collection(&self, src: &str, kind: &str, id: &str) -> ApiResult<Vec<Value>> {
-        if src == "qobuz" || id.starts_with("qobuz:") {
-            self.hub.qobuz_collection_tracks(kind, id, 0)
-        } else if src == "netease" {
-            self.hub.netease_collection_tracks(kind, id, 0)
-        } else {
-            self.hub.tidal_collection_tracks(kind, id, 0)
+        collection_tracks(&self.hub, src, kind, id)
+    }
+
+    fn preview_album_tracks(&self, src: &str, id: &str) -> Option<Vec<Value>> {
+        // One bounded background request prevents a slow provider from hanging
+        // the confirmation dialog or spawning an unbounded number of workers.
+        if PREVIEW_FETCH_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return None;
         }
+        struct Reset;
+        impl Drop for Reset { fn drop(&mut self) { PREVIEW_FETCH_ACTIVE.store(false, Ordering::Release); } }
+        let hub = self.hub.clone();
+        let src = src.to_string();
+        let id = id.to_string();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if std::thread::Builder::new().name("dl-preview".into()).spawn(move || {
+            let _reset = Reset;
+            let _ = tx.send(collection_tracks(&hub, &src, "ALBUM", &id));
+        }).is_err() {
+            PREVIEW_FETCH_ACTIVE.store(false, Ordering::Release);
+            return None;
+        }
+        rx.recv_timeout(Duration::from_secs(8)).ok().and_then(Result::ok)
     }
 
     fn track_for_id(&self, tid: i64, body: Option<&Value>) -> ApiResult<Value> {
@@ -1018,6 +1096,9 @@ impl Downloads {
         let mut i = self.inner.lock();
         let mut active: HashSet<i64> =
             i.jobs.values().filter(|j| ["queued", "preparing", "transferring", "complete"].contains(&jstate(j).as_str())).map(jtrack).collect();
+        // Resolve all new destinations before inserting anything: an unavailable
+        // classical target must not leave a partially queued album behind.
+        let mut planned = Vec::new();
         for tr in tracks {
             let tid = util::py_int(tr.get("id").unwrap_or(&Value::Null), 0);
             if tid == 0 || active.contains(&tid) {
@@ -1025,6 +1106,10 @@ impl Downloads {
                 continue;
             }
             let sid = self.pick_target(tr, explicit)?;
+            active.insert(tid);
+            planned.push((tr, tid, sid));
+        }
+        for (tr, tid, sid) in planned {
             let plat = classify_online_track_id(tid).0;
             let pname = match plat {
                 "netease" => "网易云",
@@ -1052,14 +1137,13 @@ impl Downloads {
                 "quality": q_label, "requestedQuality": req_quality, "resolution": "", "state": "queued",
                 "stage": "", "bytes": 0, "total": 0, "speedBps": 0, "priority": 0,
                 "batch": if batch.is_empty() { util::s(tr, "album") } else { batch.to_string() },
-                "targetSourceId": sid, "targetLabel": self.target_label(&sid), "savedPath": "", "error": "",
+                "targetSourceId": sid, "targetLabel": self.target_label(&sid), "explicitTargetSourceId": explicit, "savedPath": "", "error": "",
                 "failure": "", "attempts": 0, "trackMeta": tr, "createdAt": util::now_secs(),
             });
             if let Value::Object(m) = job {
                 i.jobs.insert(jid.clone(), m);
             }
             i.order.push(jid);
-            active.insert(tid);
             queued += 1;
         }
         let pending = if queued > 0 { i.take_persist_snapshot() } else { None };
@@ -1389,9 +1473,17 @@ impl Downloads {
             }),
             "preview" => {
                 let st = self.get_settings();
-                let tgt = util::as_arr(st.get("sources")).iter().find(|s| s["id"] == st["targetSourceId"]).cloned();
-                let desc = tgt.map(|t| format!("{} [{}]", util::s(&t, "name"), util::s(&t, "kind").to_uppercase())).unwrap_or_else(|| "默认音源目录".into());
-                let note = if util::b(&st, "autoRouteClassical") { "\n（已开启古典自动分流：古典专辑将自动归入古典音乐馆目录）" } else { "" };
+                let explicit = util::st(body, "targetSourceId");
+                let src = util::st(body, "source").to_lowercase();
+                let kind = util::st(body, "kind").to_uppercase();
+                let album = if util::b(body, "album") { util::st(body, "album") }
+                    else if kind == "ALBUM" { util::st(body, "collection") } else { String::new() };
+                // Use the same collection and routing functions as enqueue. If metadata
+                // cannot be loaded, describe the policy rather than inventing a result.
+                let tracks = if !explicit.is_empty() { None }
+                    else if !album.is_empty() { self.preview_album_tracks(&src, &album) }
+                    else { body.get("track").filter(|t| t.is_object()).map(|t| vec![t.clone()]) };
+                let destination = preview_destinations(&st, &explicit, tracks.as_deref());
                 let req_q = normalize_requested_quality(&util::st(body, "quality"));
                 let q_desc = match req_q.as_str() {
                     "HI_RES_LOSSLESS" => "Max（Hi-Res 无损 FLAC）",
@@ -1409,7 +1501,7 @@ impl Downloads {
                 } else {
                     String::new()
                 };
-                Ok(json!({"preview": {"queue": album_cnt.max(1), "unavailable": [], "summary": format!("将以{q_desc}下载，自动内嵌 1000×1000 封面与歌词，并直接写入：\n📁 {desc}{note}{batch_note}")}}))
+                Ok(json!({"preview": {"queue": album_cnt.max(1), "unavailable": [], "summary": format!("将以{q_desc}下载，自动内嵌 1000×1000 封面与歌词。\n{destination}{batch_note}")}}))
             }
             "parallel" => {
                 self.save_settings(&json!({"parallel": util::py_int(body.get("count").unwrap_or(&json!(2)), 2).clamp(1, 4)}));
@@ -2285,10 +2377,16 @@ impl Downloads {
                 if self.cancelled(id) {
                     anyhow::bail!("已取消");
                 }
+                // A destination explicitly chosen by the user must never be
+                // silently replaced with a different source after a write error.
+                if !util::py_str(jget(job, "explicitTargetSourceId")).is_empty() {
+                    return Err(e);
+                }
                 let errno = e.downcast_ref::<std::io::Error>().and_then(|io| io.raw_os_error());
                 let txt = e.to_string().to_lowercase();
                 let fuse_dead = matches!(errno, Some(5 | 95 | 107 | 131))
                     || ["operation not supported", "transport endpoint", "not recoverable", "errno 95", "os error 95", "os error 107", "os error 5)"].iter().any(|k| txt.contains(k));
+                let failed_is_classical = self.store.get_source_raw(&target_sid).map(|s| s.library_type == "classical").unwrap_or(false);
                 let alt = if fuse_dead { self.find_failover_source(&target_sid) } else { None };
                 let Some(alt) = alt else { return Err(e) };
                 let alt_drv = self.store.get_driver(&alt).map_err(|e| anyhow::anyhow!(e.message))?;
@@ -2298,7 +2396,7 @@ impl Downloads {
                 target_sid = alt.clone();
                 drv = alt_drv;
                 self.set_job(id, &[("targetSourceId", json!(alt)), ("targetLabel", json!(self.target_label(&alt)))]);
-                if util::s(&self.get_settings(), "targetSourceId") != alt {
+                if !failed_is_classical && util::s(&self.get_settings(), "targetSourceId") != alt {
                     self.save_settings(&json!({"targetSourceId": alt}));
                 }
             }
@@ -2535,6 +2633,50 @@ mod tests {
         assert!(super::validate_download_format("qobuz", "mp3").is_ok());
     }
     use super::*;
+
+    #[test]
+    fn classical_download_routing_uses_classification_and_respects_explicit_target() {
+        let cfg = json!({"autoRouteClassical": true, "targetSourceId": "pop", "classicalSourceId": "classical",
+            "sources": [{"id":"pop", "libraryType":"standard"}, {"id":"classical", "libraryType":"classical"}]});
+        let classical = json!({"id":1,"genre":"Classical","title":"Adagio"});
+        let rock = json!({"id":2,"genre":"Rock","title":"Opera House", "work":"A Rock Song", "conductor":"Someone"});
+        let bach = json!({"id":3,"title":"Goldberg Variations, BWV 988", "artist":"J. S. Bach"});
+        assert_eq!(classical_destination(&cfg, &classical, "").unwrap(), "classical");
+        assert_eq!(classical_destination(&cfg, &bach, "").unwrap(), "classical");
+        assert_eq!(classical_destination(&cfg, &rock, "").unwrap(), "pop");
+        assert_eq!(classical_destination(&cfg, &classical, "pop").unwrap(), "pop");
+        assert!(classical_destination(&cfg, &classical, "missing").is_err());
+        let mut disabled = cfg.clone();
+        disabled["autoRouteClassical"] = json!(false);
+        assert_eq!(classical_destination(&disabled, &classical, "").unwrap(), "pop");
+        let mut missing = cfg.clone();
+        missing["classicalSourceId"] = json!("pop");
+        assert!(classical_destination(&missing, &classical, "").is_err());
+    }
+
+    #[test]
+    fn download_preview_reports_actual_per_track_targets_or_uncertainty() {
+        let cfg = json!({"autoRouteClassical": true, "targetSourceId": "pop", "classicalSourceId": "classical",
+            "sources": [{"id":"pop", "name":"Standard", "kind":"local", "libraryType":"standard"},
+                        {"id":"classical", "name":"Classical", "kind":"local", "libraryType":"classical"}]});
+        let tracks: Vec<Value> = (1..=21).map(|id| json!({"id":id,"genre":"Classical","title":"Schubert"})).collect();
+        let summary = preview_destinations(&cfg, "", Some(&tracks));
+        assert!(summary.contains("Classical [LOCAL]：21 首"));
+        assert!(!summary.contains("Standard [LOCAL]"));
+        let mixed = vec![tracks[0].clone(), json!({"id":22,"genre":"Rock","title":"Song"})];
+        let summary = preview_destinations(&cfg, "", Some(&mixed));
+        assert!(summary.contains("Classical [LOCAL]：1 首"));
+        assert!(summary.contains("Standard [LOCAL]：1 首"));
+        assert!(preview_destinations(&cfg, "pop", Some(&tracks)).contains("指定下载目标：\n📁 Standard [LOCAL]"));
+        assert!(preview_destinations(&cfg, "gone", Some(&tracks)).contains("不可用"));
+        let unknown = preview_destinations(&cfg, "", None);
+        assert!(unknown.contains("尚未逐首确认目标"));
+        assert!(unknown.contains("古典：Classical [LOCAL]"));
+        assert!(unknown.contains("其他或无法识别：Standard [LOCAL]"));
+        let mut invalid = cfg.clone();
+        invalid["classicalSourceId"] = json!("");
+        assert!(preview_destinations(&invalid, "", Some(&tracks)).contains("21 首的目标不可用"));
+    }
 
     #[test]
     fn filenames() {

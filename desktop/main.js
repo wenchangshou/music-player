@@ -59,6 +59,79 @@ function loadConfig() {
 }
 
 let cfg = null;
+const hifi = require("./hifi");
+const nativePlayer = hifi.player();
+const official = require("./official").official(url => shell.openExternal(url), process.env.LISTENING_ROOM_TIDAL_CLIENT_ID);
+ipcMain.handle("lr:official", async (ev,feed,id) => {
+  if(ev.sender !== mainWindow?.webContents || ev.senderFrame !== ev.sender.mainFrame || !isTrustedMainSender(ev) || !/^https?:/.test(ev.senderFrame.url)) return {error:"请先连接听音室"};
+  try { return await official(feed,id); } catch(e) {return {error:e.message};}
+});
+function hifiSender(ev) {
+  return (
+    process.platform === "linux" &&
+    ev.sender === mainWindow?.webContents &&
+    ev.senderFrame === ev.sender.mainFrame &&
+    isTrustedMainSender(ev) &&
+    /^https?:/.test(ev.senderFrame.url)
+  );
+}
+ipcMain.on("hifi:init", (ev) => {
+  ev.returnValue = hifiSender(ev) ? { device: cfg.usbCard || "" } : null;
+});
+ipcMain.on("hifi:menu", (ev) => {
+  if (!hifiSender(ev)) return;
+  const choose = (usbCard) => {
+    nativePlayer.stop();
+    saveConfig({ usbCard });
+    mainWindow.reload();
+  };
+  Menu.buildFromTemplate([
+    { label: "系统共享输出", type: "radio", checked: !cfg.usbCard, click: () => choose("") },
+    ...hifi
+      .devices()
+      .map((d) => ({
+        label: d.name + " · ALSA 独占",
+        type: "radio",
+        checked: cfg.usbCard === d.id,
+        click: () => choose(d.id),
+      })),
+    { type: "separator" },
+    { label: "切换将刷新页面。独占前请降低音量，关闭其他播放。", enabled: false },
+  ]).popup({ window: mainWindow });
+});
+ipcMain.on("hifi:control", (ev, op, arg) => {
+  if (!hifiSender(ev) || !cfg.usbCard) return;
+  if (op !== "play") return nativePlayer.control(op, arg);
+  if (!arg || typeof arg.src !== "string" || !Number.isSafeInteger(arg.key)) return;
+  const send = (m) => {
+    if (!ev.sender.isDestroyed()) ev.sender.send("hifi:state", { ...m, key: arg.key });
+  };
+  const dev = hifi.devices().find((d) => d.id === cfg.usbCard);
+  if (!dev) return send({ error: "USB DAC 未连接，请重新选择" });
+  if (!fs.existsSync("/usr/bin/mpv")) return send({ error: "请安装 mpv 后重试" });
+  const origin = normalizeOrigin(cfg.serverOrigin);
+  let url;
+  try {
+    url = new URL(arg.src, origin);
+  } catch {
+    return;
+  }
+  if (url.origin !== origin || !/^\/api\/stream\/-?\d+$/.test(url.pathname))
+    return send({ error: "此音源不支持独占播放" });
+  const target = new URL(url.pathname, origin);
+  target.searchParams.set("q", "3");
+  target.searchParams.set("proxy", "1");
+  for (const k of ["cid", "start"])
+    if (url.searchParams.has(k)) target.searchParams.set(k, url.searchParams.get(k));
+  const session = ev.sender.session;
+  nativePlayer.start(
+    dev,
+    (opts) => session.fetch(target.href, { ...opts, credentials: "include", cache: "no-store" }),
+    send,
+    arg.volume,
+    arg.position,
+  );
+});
 
 function saveConfig(patch = {}) {
   cfg = { ...cfg, ...patch };
@@ -69,7 +142,9 @@ function saveConfig(patch = {}) {
 }
 
 function normalizeOrigin(raw) {
-  let s = String(raw || "").trim().replace(/\/+$/, "");
+  let s = String(raw || "")
+    .trim()
+    .replace(/\/+$/, "");
   if (!s) return DEFAULT_ORIGIN;
   if (!/^https?:\/\//i.test(s)) s = `https://${s}`;
   try {
@@ -177,6 +252,20 @@ function createMainWindow() {
     },
   });
 
+  const contents = mainWindow.webContents;
+  contents.on("dom-ready", () => {
+    if (!/^https?:/.test(contents.getURL())) return;
+    const layout = fs.readFileSync(path.join(__dirname, "desktop-layout.css"), "utf8");
+    contents.insertCSS(layout).catch((error) => console.warn("Desktop layout", error.message));
+    const discovery = fs.readFileSync(path.join(__dirname, "discovery.js"), "utf8");
+    contents.executeJavaScriptInIsolatedWorld(1001, [{code: discovery}])
+      .catch((error) => console.warn("Discovery", error.message));
+  });
+  mainWindow.webContents.on("did-start-navigation", (_event,_url,inPlace,main)=>{
+    if(main && !inPlace)nativePlayer.stop();
+  });
+  mainWindow.webContents.on("render-process-gone", nativePlayer.stop);
+  mainWindow.on("closed",nativePlayer.stop);
   if (b.maximized) mainWindow.maximize();
 
   let boundsTimer = null;
@@ -616,6 +705,7 @@ app.on("before-quit", () => {
   isQuitting = true;
 });
 app.on("will-quit", () => {
+  nativePlayer.stop();
   globalShortcut.unregisterAll();
 });
 app.on("window-all-closed", () => {

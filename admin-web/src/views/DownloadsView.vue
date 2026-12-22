@@ -60,6 +60,16 @@
           />
         </n-gi>
         <n-gi span="4 m:2 l:1">
+          <div class="field-lbl">古典下载存储源</div>
+          <n-select
+            v-model:value="dlSettings.classicalSourceId"
+            :options="classicalSourceOptions"
+            size="small"
+            placeholder="选择古典馆目录"
+            @update:value="saveSettings"
+          />
+        </n-gi>
+        <n-gi span="4 m:2 l:1">
           <div class="field-lbl">Qobuz 防封护航策略</div>
           <n-select
             v-model:value="dlSettings.qobuzSafeMode"
@@ -92,6 +102,7 @@
           </n-checkbox>
         </n-gi>
       </n-grid>
+      <div class="field-lbl" style="margin-top: 8px">按音源提供的类型、作品编号和作曲家等信息识别；信息不足时使用默认目标。手动指定目标优先。</div>
     </n-card>
 
     <!-- Cloud Search & Quick Enqueue -->
@@ -649,6 +660,7 @@ const dlData = ref<DownloadListResponse | null>(null);
 const parallel = ref(2);
 const dlSettings = reactive({
   targetSourceId: "",
+  classicalSourceId: "",
   qobuzSafeMode: "balanced" as "balanced" | "strict" | "fast",
   autoRouteClassical: true,
 });
@@ -773,6 +785,12 @@ const targetSourceOptions = computed(() =>
     label: `[${s.kind.toUpperCase()}${s.libraryType === "classical" ? " · 古典" : ""}] ${s.name}`,
     value: s.id,
   }))
+);
+
+const classicalSourceOptions = computed(() =>
+  (dlData.value?.settings?.sources ?? [])
+    .filter((s) => s.libraryType === "classical")
+    .map((s) => ({ label: `[${s.kind.toUpperCase()}] ${s.name}`, value: s.id }))
 );
 
 const filteredJobs = computed(() =>
@@ -1029,6 +1047,7 @@ function applyDlData(data: DownloadListResponse) {
   dlData.value = data;
   if (data.settings) {
     dlSettings.targetSourceId = data.settings.targetSourceId || "";
+    dlSettings.classicalSourceId = data.settings.classicalSourceId || "";
     dlSettings.qobuzSafeMode = data.settings.qobuzSafeMode || "balanced";
     dlSettings.autoRouteClassical = Boolean(data.settings.autoRouteClassical);
   }
@@ -1096,6 +1115,7 @@ async function saveSettings() {
       action: "settings",
       save: {
         targetSourceId: dlSettings.targetSourceId,
+        classicalSourceId: dlSettings.classicalSourceId,
         qobuzSafeMode: dlSettings.qobuzSafeMode,
         autoRouteClassical: dlSettings.autoRouteClassical,
       },
