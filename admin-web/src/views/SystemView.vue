@@ -99,15 +99,28 @@
     <div class="two-col-grid" style="margin-bottom: 16px">
       <n-card title="🤖 MCP 智能体控制接口 (Streamable HTTP)" size="small">
         <template #header-extra>
-          <n-tag type="success" size="small" round :bordered="false">
-            ✓ {{ mcp?.toolsCount ?? 0 }} 个工具
-          </n-tag>
+          <n-space :size="6" align="center">
+            <n-tag type="success" size="small" round :bordered="false">
+              ✓ {{ mcp?.toolsCount ?? 0 }} 工具 · {{ mcp?.resourcesCount ?? 6 }} 资源
+            </n-tag>
+          </n-space>
         </template>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap">
+          <n-radio-group v-model:value="mcpTokenMode" size="small">
+            <n-radio-button value="admin">管理员 Token（完整读写）</n-radio-button>
+            <n-radio-button value="readonly">只读 Token（体检 / 预览 / 导出）</n-radio-button>
+          </n-radio-group>
+          <span class="sub" style="margin-top: 0">
+            {{ mcpTokenMode === "readonly" ? "禁止一切写操作，适合外部检索与巡检 Agent" : "支持歌单/流派/曲库/运维等全部控制操作" }}
+          </span>
+        </div>
         <n-input :value="mcpUrl" readonly size="small" style="margin-bottom: 10px" />
         <n-space wrap style="margin-bottom: 12px">
           <n-button size="small" secondary @click="copyMcpUrl">复制 URL</n-button>
           <n-button size="small" type="primary" @click="copyMcpJson">复制 mcpServers JSON</n-button>
-          <n-button size="small" type="error" secondary @click="rotateMcpToken">重置 Token</n-button>
+          <n-button size="small" type="error" secondary @click="rotateMcpToken">
+            {{ mcpTokenMode === "readonly" ? "重置只读 Token" : "重置管理员 Token" }}
+          </n-button>
         </n-space>
         <n-space :size="6" wrap>
           <n-tag v-for="t in mcp?.tools ?? []" :key="t.name" size="tiny" :bordered="false" :title="t.description">
@@ -158,6 +171,55 @@
         </n-list>
       </n-card>
     </div>
+
+    <!-- MCP Change Batches Audit & One-Click Rollback -->
+    <n-card title="🧾 MCP 变更批次审计与一键回滚" size="small" style="margin-bottom: 16px">
+      <template #header-extra>
+        <n-space align="center">
+          <n-radio-group v-model:value="batchStatusFilter" size="small" @update:value="loadMcpBatches">
+            <n-radio-button value="">全部</n-radio-button>
+            <n-radio-button value="applied">已生效</n-radio-button>
+            <n-radio-button value="rolled_back">已回滚</n-radio-button>
+          </n-radio-group>
+          <n-button size="tiny" secondary :loading="loadingBatches" @click="loadMcpBatches">刷新批次</n-button>
+        </n-space>
+      </template>
+      <n-data-table
+        v-if="mcpBatches.length"
+        :columns="batchColumns"
+        :data="mcpBatches"
+        size="small"
+        :bordered="false"
+        :pagination="{ pageSize: 8 }"
+      />
+      <n-empty v-else description="暂无 MCP 变更批次记录（Agent 执行歌单、流派、元数据或别名批量修改后会自动记录在此）" style="padding: 16px 0" />
+    </n-card>
+
+    <n-modal v-model:show="showBatchModal" preset="card" :title="`变更批次清单 · ${activeBatchDetail?.batchId ?? ''}`" style="width: min(760px, 94vw)">
+      <div v-if="activeBatchDetail">
+        <n-space style="margin-bottom: 10px" align="center" wrap>
+          <n-tag size="small" :type="activeBatchDetail.status === 'rolled_back' ? 'default' : 'success'" :bordered="false">
+            {{ activeBatchDetail.status === "rolled_back" ? "已回滚" : "已生效" }}
+          </n-tag>
+          <n-tag size="small" type="info" :bordered="false">{{ batchKindLabel(activeBatchDetail.kind) }}</n-tag>
+          <span class="sub" style="margin-top: 0">
+            {{ activeBatchDetail.summary }} · 目标 {{ activeBatchDetail.rollbackTargetCount }} 项 · {{ fmtDateTime(activeBatchDetail.createdAt) }}
+          </span>
+        </n-space>
+        <pre class="log-terminal mono">{{ JSON.stringify(activeBatchDetail.manifest, null, 2) }}</pre>
+        <n-space justify="end" style="margin-top: 12px">
+          <n-button
+            v-if="activeBatchDetail.status === 'applied'"
+            size="small"
+            type="warning"
+            @click="confirmRollbackBatch(activeBatchDetail)"
+          >
+            预览并回滚此批次
+          </n-button>
+          <n-button size="small" secondary @click="showBatchModal = false">关闭</n-button>
+        </n-space>
+      </div>
+    </n-modal>
 
     <FullBackup />
     <FullRestore />
@@ -276,6 +338,7 @@ import {
   NInput,
   NList,
   NListItem,
+  NModal,
   NRadioButton,
   NRadioGroup,
   NSelect,
@@ -287,7 +350,7 @@ import {
 } from "naive-ui";
 import { callAdmin, callControl } from "../api/client";
 import { useAdminStore } from "../stores/admin";
-import type { CentralRelayStatus, LogEvent } from "../types/api";
+import type { CentralRelayStatus, LogEvent, McpBatchDetail, McpBatchItem } from "../types/api";
 import { fmtBytes, fmtDateTime } from "../utils/format";
 
 const store = useAdminStore();
@@ -343,7 +406,76 @@ const loadingPins = ref(false);
 const central = computed(() => store.overview?.centralRelay ?? null);
 const mcp = computed(() => store.overview?.mcp ?? null);
 const storage = computed(() => store.overview?.storage ?? null);
-const mcpUrl = computed(() => (mcp.value?.token ? `${location.origin}/mcp?token=${mcp.value.token}` : ""));
+const mcpTokenMode = ref<"admin" | "readonly">("admin");
+const activeMcpToken = computed(() =>
+  mcpTokenMode.value === "readonly" ? mcp.value?.readonlyToken || "" : mcp.value?.token || ""
+);
+const mcpUrl = computed(() => (activeMcpToken.value ? `${location.origin}/mcp?token=${activeMcpToken.value}` : ""));
+
+const mcpBatches = ref<McpBatchItem[]>([]);
+const loadingBatches = ref(false);
+const batchStatusFilter = ref<"" | "applied" | "rolled_back">("");
+const showBatchModal = ref(false);
+const activeBatchDetail = ref<McpBatchDetail | null>(null);
+
+const BATCH_KIND_LABELS: Record<string, string> = {
+  playlist_links_repair: "歌单失效修复",
+  playlist_manage: "歌单管理",
+  playlist_restore: "歌单备份恢复",
+  genre_synonyms: "流派同义合并",
+  genre_batch_set: "批量改流派",
+  library_track_edit: "单曲元数据",
+  library_batch_meta: "批量流派/地区",
+  artist_merge: "歌手别名合并",
+  artist_merge_batch: "批量歌手合并",
+  artist_unmerge: "撤销歌手合并",
+  tag_mappings: "标签规范化",
+  ai_enrich_apply: "AI 元数据补全",
+  classical_batch_edit: "古典索引修订",
+};
+
+function batchKindLabel(kind: string): string {
+  return BATCH_KIND_LABELS[kind] || kind;
+}
+
+const batchColumns: DataTableColumns<McpBatchItem> = [
+  { title: "时间", key: "createdAt", width: 155, render: (r) => fmtDateTime(r.createdAt) },
+  {
+    title: "类型",
+    key: "kind",
+    width: 115,
+    render: (r) => h(NTag, { size: "tiny", type: "info", bordered: false }, { default: () => batchKindLabel(r.kind) }),
+  },
+  { title: "摘要", key: "summary" },
+  {
+    title: "状态",
+    key: "status",
+    width: 82,
+    render: (r) =>
+      h(
+        NTag,
+        { size: "tiny", type: r.status === "rolled_back" ? "default" : "success", bordered: false },
+        { default: () => (r.status === "rolled_back" ? "已回滚" : "已生效") }
+      ),
+  },
+  { title: "操作人", key: "actor", width: 72 },
+  {
+    title: "操作",
+    key: "actions",
+    width: 155,
+    render: (r) =>
+      h(NSpace, { size: 6 }, () => [
+        h(NButton, { size: "tiny", secondary: true, onClick: () => openBatchDetail(r.batchId) }, { default: () => "清单" }),
+        r.status === "applied"
+          ? h(
+              NButton,
+              { size: "tiny", type: "warning", secondary: true, onClick: () => confirmRollbackBatch(r) },
+              { default: () => "一键回滚" }
+            )
+          : null,
+      ]),
+  },
+];
 
 const logColumns: DataTableColumns<LogEvent> = [
   { title: "时间", key: "ts", width: 165, render: (r) => fmtDateTime(r.ts) },
@@ -482,13 +614,14 @@ async function copyMcpUrl() {
 }
 
 async function copyMcpJson() {
+  const serverName = mcpTokenMode.value === "readonly" ? "listening-room-readonly" : "listening-room";
   const cfg = JSON.stringify(
     {
       mcpServers: {
-        "listening-room": {
+        [serverName]: {
           type: "streamable-http",
           url: `${location.origin}/mcp`,
-          headers: { Authorization: `Bearer ${mcp.value?.token || ""}` },
+          headers: { Authorization: `Bearer ${activeMcpToken.value}` },
         },
       },
     },
@@ -497,24 +630,86 @@ async function copyMcpJson() {
   );
   try {
     await navigator.clipboard.writeText(cfg);
-    message.success("已复制 mcpServers JSON 配置");
+    message.success(mcpTokenMode.value === "readonly" ? "已复制只读 mcpServers JSON 配置" : "已复制管理员 mcpServers JSON 配置");
   } catch {
     message.error("复制失败");
   }
 }
 
 function rotateMcpToken() {
+  const isRo = mcpTokenMode.value === "readonly";
   dialog.warning({
-    title: "重置 MCP Token",
-    content: "重置后，原有已接入此服务器的 Agent 客户端需要更新为新 Token。",
+    title: isRo ? "重置 MCP 只读 Token" : "重置 MCP 管理员 Token",
+    content: isRo
+      ? "重置后，使用旧只读 Token 接入的 Agent 需要更新为新只读 Token（不影响管理员 Token）。"
+      : "重置后，原有已接入此服务器的管理员 Agent 客户端需要更新为新 Token。",
     positiveText: "确认重置",
     negativeText: "取消",
     onPositiveClick: async () => {
-      const res = await callControl<{ token: string }>("mcp-config", { rotate: true });
-      if (store.overview?.mcp) store.overview.mcp.token = res.token;
-      message.success("MCP Token 已重置");
+      const res = await callControl<{ token: string; readonlyToken?: string }>(
+        "mcp-config",
+        isRo ? { rotateReadonly: true } : { rotate: true }
+      );
+      if (store.overview?.mcp) {
+        store.overview.mcp.token = res.token;
+        if (res.readonlyToken) store.overview.mcp.readonlyToken = res.readonlyToken;
+      }
+      message.success(isRo ? "MCP 只读 Token 已重置" : "MCP 管理员 Token 已重置");
     },
   });
+}
+
+async function loadMcpBatches() {
+  loadingBatches.value = true;
+  try {
+    const res = await callAdmin<{ batches?: McpBatchItem[] }>("mcp-batches-list", {
+      status: batchStatusFilter.value,
+      limit: 50,
+    });
+    mcpBatches.value = res.batches || [];
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "加载 MCP 变更批次失败");
+  } finally {
+    loadingBatches.value = false;
+  }
+}
+
+async function openBatchDetail(batchId: string) {
+  try {
+    activeBatchDetail.value = await callAdmin<McpBatchDetail>("mcp-batch-detail", { batchId });
+    showBatchModal.value = true;
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "读取批次清单失败");
+  }
+}
+
+async function confirmRollbackBatch(batch: McpBatchItem) {
+  try {
+    const preview = await callAdmin<{ restored: number; conflicts: number }>("mcp-batch-rollback", {
+      batchId: batch.batchId,
+      preview: true,
+    });
+    const hasConflicts = (preview.conflicts || 0) > 0;
+    const runRollback = async (force: boolean) => {
+      const res = await callAdmin<{ restored: number; conflicts: number }>("mcp-batch-rollback", {
+        batchId: batch.batchId,
+        preview: false,
+        force,
+      });
+      message.success(`已回滚批次 ${batch.batchId}：恢复 ${res.restored} 项${res.conflicts ? `，跳过冲突 ${res.conflicts} 项` : ""}`);
+      showBatchModal.value = false;
+      await Promise.all([store.refreshOverview(), loadMcpBatches(), loadLogs()]);
+    };
+    dialog.warning({
+      title: `回滚批次 ${batch.batchId}`,
+      content: `摘要：${batch.summary}\n预计恢复 ${preview.restored} 项${hasConflicts ? `，检测到 ${preview.conflicts} 项后续已改动冲突（默认跳过冲突项）` : "，无冲突"}。确认执行回滚？`,
+      positiveText: hasConflicts ? "安全回滚（跳过冲突）" : "确认回滚",
+      negativeText: "取消",
+      onPositiveClick: () => runRollback(false),
+    });
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "预览回滚失败");
+  }
 }
 
 function clearCache(target: "audio" | "ext_art" | "all") {
@@ -678,7 +873,7 @@ async function unpinTrack(tid: number) {
 }
 
 async function refreshAll() {
-  await Promise.all([store.refreshOverview(), loadLogs(), loadSafetyState()]);
+  await Promise.all([store.refreshOverview(), loadMcpBatches(), loadLogs(), loadSafetyState()]);
 }
 
 onMounted(() => {

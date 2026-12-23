@@ -1382,3 +1382,635 @@ fn html_gzip_etag_backup_ticket_and_build_metadata() {
     let saved = st.eng.store.get_kv_json("saved_queue_v2:admin:main");
     assert_eq!(saved["volume"], 63);
 }
+
+#[test]
+fn mcp_protocol_resources_and_schema_contract() {
+    let tmp = TempDir::new("mcp-proto-schema");
+    let st = make_state(&tmp);
+
+    // 1. initialize returns version, capabilities.resources and instructions
+    let (code, init) = listening_room_server::mcp::handle_payload(
+        &st.eng,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
+    );
+    assert_eq!(code, 200);
+    let res = &init.unwrap()["result"];
+    assert_eq!(res["serverInfo"]["version"], listening_room_server::BUILD_VERSION);
+    assert!(res["capabilities"]["resources"].is_object());
+    assert!(res["instructions"].as_str().unwrap_or("").contains("先检查与预览"));
+
+    // 2. tools/list schema integrity
+    let (code, tlist) = listening_room_server::mcp::handle_payload(
+        &st.eng,
+        &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    );
+    assert_eq!(code, 200);
+    let tools = tlist.unwrap()["result"]["tools"].as_array().unwrap().clone();
+    assert!(tools.len() >= 25);
+    let mut seen = std::collections::HashSet::new();
+    for t in &tools {
+        let name = t["name"].as_str().unwrap();
+        assert!(seen.insert(name.to_string()), "duplicate tool {name}");
+        assert_eq!(t["inputSchema"]["type"], "object", "tool {name} inputSchema type");
+        assert!(t["annotations"].is_object(), "tool {name} missing annotations");
+    }
+    for required in ["playlist_manage", "playlist_links", "genre_manage", "backup_rollback", "server_admin", "library_tracks", "library_governance", "classical_manage", "files_manage", "users_manage", "archive_manage", "playback_devices"] {
+        assert!(seen.contains(required), "missing tool {required}");
+    }
+
+    // 3. resources/list & resources/read
+    let (code, rlist) = listening_room_server::mcp::handle_payload(
+        &st.eng,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
+    );
+    assert_eq!(code, 200);
+    let resources = rlist.unwrap()["result"]["resources"].as_array().unwrap().clone();
+    assert_eq!(resources.len(), 6);
+    for r in &resources {
+        let uri = r["uri"].as_str().unwrap();
+        let (rc, rbody) = listening_room_server::mcp::handle_payload(
+            &st.eng,
+            &json!({"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": uri}}),
+        );
+        assert_eq!(rc, 200, "resource {uri}");
+        let text = rbody.unwrap()["result"]["contents"][0]["text"].as_str().unwrap().to_string();
+        assert!(serde_json::from_str::<Value>(&text).is_ok(), "invalid json in resource {uri}");
+    }
+
+    // 4. GET /mcp endpoint reports version, toolsCount & resourcesCount
+    let tok = st.eng.mcp_token.lock().clone();
+    let (hc, hbody) = reply_json(route(
+        &st,
+        req(Method::GET, "/mcp", &[], &[("authorization", &format!("Bearer {tok}"))], b"", "127.0.0.1"),
+    ));
+    assert_eq!(hc, 200);
+    assert_eq!(hbody["version"], listening_room_server::BUILD_VERSION);
+    assert_eq!(hbody["toolsCount"].as_u64().unwrap() as usize, tools.len());
+    assert_eq!(hbody["resourcesCount"], 6);
+}
+
+#[test]
+fn mcp_playlist_health_scoped_repair_management_and_rollback() {
+    let tmp = TempDir::new("mcp-playlist-ops");
+    let st = make_state(&tmp);
+    {
+        let db = st.eng.store.db();
+        db.execute("INSERT INTO sources (id, name, kind, config_json) VALUES ('s1', '测试源', 'local', '{}')", []).unwrap();
+        for (id, meta) in [
+            (-100i64, json!({"title": "Song A", "artist": "Artist 1", "album": "Album 1", "duration": 200})),
+            (-101, json!({"title": "Song B", "artist": "Artist 1", "album": "Album 1", "duration": 180})),
+            (-102, json!({"title": "Dup Song", "artist": "Artist 2", "album": "Album 2", "duration": 210})),
+            (-103, json!({"title": "Dup Song", "artist": "Artist 2", "album": "Album 2", "duration": 211})),
+            (-104, json!({"title": "Hist Song", "artist": "Artist 3", "album": "Album 3", "duration": 240})),
+            (-105, json!({"title": "Dur Mismatch", "artist": "Artist 4", "album": "Album 4", "duration": 300})),
+        ] {
+            db.execute(
+                "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (?, 's1', ?, ?, ?)",
+                rusqlite::params![id, format!("{id}.flac"), format!("{id}.flac"), meta.to_string()],
+            ).unwrap();
+        }
+        // Play history for a dead ID (-902) that has no saved snapshot
+        db.execute(
+            "INSERT INTO play_events (track_id, title, artist, album, duration_ms, played_at) VALUES (-902, 'Hist Song', 'Artist 3', 'Album 3', 240000, 1000)",
+            [],
+        ).unwrap();
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    // Seed two playlists directly with broken, ambiguous, unmatched, local & online items
+    {
+        let db = st.eng.store.db();
+        let p1_items = json!([
+            {"id": -100, "kind": "local", "title": "Song A", "artist": "Artist 1", "album": "Album 1", "duration": 200},
+            {"id": -901, "kind": "local", "title": "Song B", "artist": "Artist 1", "album": "Album 1", "duration": 180},
+            {"id": -902, "kind": "local"},
+            {"id": -903, "kind": "local", "title": "Dup Song", "artist": "Artist 2", "album": "Album 2", "duration": 210},
+            {"id": -904, "kind": "local"},
+            {"id": -905, "kind": "local", "title": "Dur Mismatch", "artist": "Artist 4", "album": "Album 4", "duration": 120},
+            {"id": 888001, "kind": "tidal", "source": "TIDAL", "title": "Online Track", "artist": "Online Artist", "album": "Online Album", "duration": 190}
+        ]);
+        db.execute("INSERT INTO playlists (name, ids_json, updated_at) VALUES ('P1', '[-100,-901,-902,-903,-904,-905]', 100)", []).unwrap();
+        db.execute("INSERT INTO playlist_meta (name, description, cover_url, items_json, updated_at) VALUES ('P1', 'desc1', 'https://cov/1.jpg', ?, 100)", [p1_items.to_string()]).unwrap();
+
+        let p2_items = json!([
+            {"id": -999, "kind": "local", "title": "Song B", "artist": "Artist 1", "album": "Album 1", "duration": 180}
+        ]);
+        db.execute("INSERT INTO playlists (name, ids_json, updated_at) VALUES ('P2', '[-999]', 90)", []).unwrap();
+        db.execute("INSERT INTO playlist_meta (name, description, cover_url, items_json, updated_at) VALUES ('P2', 'desc2', '', ?, 90)", [p2_items.to_string()]).unwrap();
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    let call = |name: &str, args: Value| -> Value {
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let (code, body) = listening_room_server::mcp::handle_payload(&st.eng, &payload);
+        assert_eq!(code, 200);
+        body.unwrap()
+    };
+
+    // 1. Playlist health audit distinguishes storedCount vs resolvableCount vs missingCount + pagination
+    let health = call("playlist_manage", json!({"action": "health"}))["result"]["structuredContent"].clone();
+    assert_eq!(health["totalPlaylists"], 2);
+    assert_eq!(health["brokenPlaylists"], 2);
+    let p1 = health["playlists"].as_array().unwrap().iter().find(|p| p["name"] == "P1").unwrap();
+    assert_eq!(p1["storedCount"], 7);
+    assert_eq!(p1["resolvableCount"], 2); // -100 + online 888001
+    assert_eq!(p1["missingCount"], 5);
+    assert_eq!(p1["status"], "degraded");
+    let p2 = health["playlists"].as_array().unwrap().iter().find(|p| p["name"] == "P2").unwrap();
+    assert_eq!(p2["storedCount"], 1);
+    assert_eq!(p2["resolvableCount"], 0);
+    assert_eq!(p2["missingCount"], 1);
+    assert_eq!(p2["status"], "broken");
+
+    // Paginated detail on P1
+    let det = call("playlist_manage", json!({"action": "detail", "name": "P1", "offset": 0, "limit": 1, "include_missing": true}))["result"]["structuredContent"].clone();
+    assert_eq!(det["storedCount"], 7);
+    assert_eq!(det["resolvableCount"], 2);
+    assert_eq!(det["missingCount"], 5);
+    assert_eq!(det["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(det["hasMore"], true);
+    assert_eq!(det["missingItems"].as_array().unwrap().len(), 5);
+
+    // 2. Scoped broken link repair preview & apply (only P1, leaving P2 untouched)
+    let prev = call("playlist_links", json!({"action": "preview", "name": "P1"}))["result"]["structuredContent"].clone();
+    assert_eq!(prev["applied"], false);
+    assert_eq!(prev["playlists"].as_array().unwrap().len(), 1);
+    assert_eq!(prev["missing"], 5);
+    assert_eq!(prev["recoverable"], 2); // -901 via snapshot -> -101, -902 via play_history -> -104
+    assert_eq!(prev["ambiguous"], 1);   // -903 -> multiple_candidates (-102, -103)
+    assert_eq!(prev["unmatched"], 2);   // -904 no_snapshot_or_history, -905 duration_mismatch
+    let p1_items = prev["playlists"][0]["items"].as_array().unwrap();
+    assert!(p1_items.iter().any(|it| it["fromId"] == -903 && it["reason"] == "multiple_candidates"));
+    assert!(p1_items.iter().any(|it| it["fromId"] == -904 && it["reason"] == "no_snapshot_or_history"));
+    assert!(p1_items.iter().any(|it| it["fromId"] == -905 && it["reason"] == "duration_mismatch"));
+
+    // Apply without confirm must fail with JSON-RPC -32602
+    let no_confirm = call("playlist_links", json!({"action": "apply", "name": "P1"}));
+    assert_eq!(no_confirm["error"]["code"], -32602);
+
+    // Apply with confirm=true on P1 only
+    let applied = call("playlist_links", json!({"action": "apply", "name": "P1", "confirm": true}))["result"]["structuredContent"].clone();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["relinked"], 2);
+    let repair_batch = applied["batchId"].as_str().unwrap().to_string();
+    assert!(!repair_batch.is_empty());
+
+    // Verify P1 now has 4 resolvable (2 repaired + 1 local + 1 online), 3 remaining broken, while P2 still has 1 broken!
+    let det_after = call("playlist_manage", json!({"action": "detail", "name": "P1"}))["result"]["structuredContent"].clone();
+    assert_eq!(det_after["resolvableCount"], 4);
+    assert_eq!(det_after["missingCount"], 3);
+    assert_eq!(det_after["storedCount"], 7);
+    let p2_after = call("playlist_manage", json!({"action": "detail", "name": "P2"}))["result"]["structuredContent"].clone();
+    assert_eq!(p2_after["missingCount"], 1);
+
+    // Rollback the repair batch -> P1 returns to 2 resolvable, 5 missing!
+    let rb_prev = call("backup_rollback", json!({"action": "rollback_preview", "batch_id": repair_batch}))["result"]["structuredContent"].clone();
+    assert_eq!(rb_prev["preview"], true);
+    assert_eq!(rb_prev["restored"], 1);
+    let rb = call("backup_rollback", json!({"action": "rollback", "batch_id": repair_batch, "confirm": true}))["result"]["structuredContent"].clone();
+    assert_eq!(rb["restored"], 1);
+    let det_rb = call("playlist_manage", json!({"action": "detail", "name": "P1"}))["result"]["structuredContent"].clone();
+    assert_eq!(det_rb["resolvableCount"], 2);
+    assert_eq!(det_rb["missingCount"], 5);
+
+    // 3. Playlist CRUD & batch ops: dedupe, order & online preservation, per-item results, rollback
+    let created = call("playlist_manage", json!({
+        "action": "create",
+        "name": "MyMix",
+        "description": "Initial",
+        "cover_url": "https://cov/mix.jpg",
+        "items": [
+            {"id": -100},
+            {"id": -100},
+            {"id": 999001, "kind": "qobuz", "source": "Qobuz", "title": "QTrack", "artist": "QA", "album": "QAlb", "duration": 220},
+            {"id": -777777}
+        ]
+    }))["result"]["structuredContent"].clone();
+    let cr0 = &created["results"][0];
+    assert_eq!(cr0["added"], 2);
+    assert_eq!(cr0["skipped"], 1); // duplicate -100
+    assert_eq!(cr0["failed"], 1);  // non-existent local -777777
+    assert_eq!(cr0["results"].as_array().unwrap().len(), 4);
+
+    // Rename & update meta preserves order & online track
+    let upd = call("playlist_manage", json!({
+        "action": "update_meta",
+        "name": "MyMix",
+        "new_name": "MyMixRenamed",
+        "description": "Updated Desc",
+        "cover_url": "https://cov/mix2.jpg"
+    }))["result"]["structuredContent"].clone();
+    assert_eq!(upd["results"][0]["ok"], true);
+    let det_mix = call("playlist_manage", json!({"action": "detail", "name": "MyMixRenamed"}))["result"]["structuredContent"].clone();
+    assert_eq!(det_mix["description"], "Updated Desc");
+    assert_eq!(det_mix["coverUrl"], "https://cov/mix2.jpg");
+    let mix_ids: Vec<i64> = det_mix["tracks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+    assert_eq!(mix_ids, vec![-100, 999001]);
+
+    // Multi-op batch with 1 failing item still reports per-op status clearly and rolls back cleanly
+    let batch_res = call("playlist_manage", json!({
+        "action": "batch",
+        "operations": [
+            {"action": "add_tracks", "name": "MyMixRenamed", "track_ids": [-101, -100]},
+            {"action": "remove_tracks", "name": "NonExistent", "track_ids": [-100]},
+            {"action": "remove_tracks", "name": "MyMixRenamed", "track_ids": [-100, -555]}
+        ]
+    }))["result"]["structuredContent"].clone();
+    assert_eq!(batch_res["total"], 3);
+    assert_eq!(batch_res["succeeded"], 2);
+    assert_eq!(batch_res["failed"], 1);
+    assert_eq!(batch_res["results"][1]["ok"], false);
+    let mix_after_batch = call("playlist_manage", json!({"action": "detail", "name": "MyMixRenamed"}))["result"]["structuredContent"].clone();
+    let mix_ids_after: Vec<i64> = mix_after_batch["tracks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+    // Online track 999001 preserved in original order before newly added -101!
+    assert_eq!(mix_ids_after, vec![999001, -101]);
+
+    // Roll back batch -> back to [-100, 999001]
+    let batch_bid = batch_res["batchId"].as_str().unwrap().to_string();
+    call("backup_rollback", json!({"action": "rollback", "batch_id": batch_bid, "confirm": true}));
+    let mix_restored = call("playlist_manage", json!({"action": "detail", "name": "MyMixRenamed"}))["result"]["structuredContent"].clone();
+    let mix_ids_rb: Vec<i64> = mix_restored["tracks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+    assert_eq!(mix_ids_rb, vec![-100, 999001]);
+}
+
+#[test]
+fn mcp_genre_organization_no_guessing_and_rollback() {
+    let tmp = TempDir::new("mcp-genre-ops");
+    let st = make_state(&tmp);
+    {
+        let db = st.eng.store.db();
+        db.execute("INSERT INTO sources (id, name, kind, config_json) VALUES ('s1', '测试源', 'local', '{}')", []).unwrap();
+        for (id, meta) in [
+            (-200i64, json!({"title": "T1", "artist": "A1", "album": "PostAlb", "genre": "Post-rock"})),
+            (-201, json!({"title": "T2", "artist": "A1", "album": "PostAlb", "genre": "后摇"})),
+            (-202, json!({"title": "T3", "artist": "A2", "album": "IndieAlb", "genre": "Alternatif et Indé"})),
+            (-203, json!({"title": "T4", "artist": "A3", "album": "UnknownAlb", "genre": ""})),
+            (-204, json!({"title": "T5", "artist": "A4", "album": "JazzAlb", "genre": "Jazz"})),
+        ] {
+            db.execute(
+                "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (?, 's1', ?, ?, ?)",
+                rusqlite::params![id, format!("{id}.flac"), format!("{id}.flac"), meta.to_string()],
+            ).unwrap();
+        }
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    let call = |name: &str, args: Value| -> Value {
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let (code, body) = listening_room_server::mcp::handle_payload(&st.eng, &payload);
+        assert_eq!(code, 200);
+        body.unwrap()["result"]["structuredContent"].clone()
+    };
+
+    // 1. List genres reports unknown count & raw variants
+    let list = call("genre_manage", json!({"action": "list"}));
+    assert_eq!(list["totalTracks"], 5);
+    assert_eq!(list["unknownCount"], 1);
+    let genres = list["genres"].as_array().unwrap();
+    assert!(genres.iter().any(|g| g["genre"] == "后摇" && g["trackCount"] == 2));
+    assert!(genres.iter().any(|g| g["genre"] == "未知" && g["isUnknown"] == true && g["trackCount"] == 1));
+
+    // 2. Preview synonyms merges deterministic synonyms only, never guesses unknown
+    let prev = call("genre_manage", json!({"action": "preview_synonyms"}));
+    assert_eq!(prev["totalAffectedTracks"], 2); // -200 (Post-rock -> 后摇) & -202 (Alternatif et Indé -> 另类与独立)
+    assert_eq!(prev["unknownPreservedCount"], 1);
+
+    // Attempting to map empty/unknown via synonym merge is rejected
+    let bad_prev = call("genre_manage", json!({"action": "preview_synonyms", "mappings": [{"from": "", "to": "流行"}]}));
+    assert_eq!(bad_prev["rejectedMappings"].as_array().unwrap().len(), 1);
+    assert_eq!(bad_prev["totalAffectedTracks"], 0);
+
+    // Apply synonyms with confirm=true
+    let app = call("genre_manage", json!({"action": "apply_synonyms", "confirm": true}));
+    assert_eq!(app["totalUpdated"], 2);
+    let syn_bid = app["batchId"].as_str().unwrap().to_string();
+    // Unknown track -203 MUST remain empty/unknown!
+    let t203 = st.eng.store.get_remote_track(-203).unwrap();
+    assert_eq!(t203["genre"].as_str().unwrap_or(""), "");
+
+    // 3. Preview & batch set genre on specific tracks & albums (including setting to "未知")
+    let set_prev = call("genre_manage", json!({
+        "action": "preview_set",
+        "albums": [{"album": "JazzAlb", "genre": "爵士"}],
+        "tracks": [{"id": -201, "genre": "未知"}, {"id": -9999, "genre": "摇滚"}]
+    }));
+    assert_eq!(set_prev["preview"], true);
+    assert_eq!(set_prev["totalUpdated"], 2);
+    assert!(set_prev["results"].as_array().unwrap().iter().any(|r| r["target"] == -9999 && r["status"] == "not_found"));
+
+    let set_app = call("genre_manage", json!({
+        "action": "set",
+        "albums": [{"album": "JazzAlb", "genre": "爵士"}],
+        "tracks": [{"id": -201, "genre": "未知"}],
+        "confirm": true
+    }));
+    assert_eq!(set_app["totalUpdated"], 2);
+    let set_bid = set_app["batchId"].as_str().unwrap().to_string();
+    assert_eq!(st.eng.store.get_remote_track(-204).unwrap()["genre"], "爵士");
+    assert_eq!(st.eng.store.get_remote_track(-201).unwrap()["genre"].as_str().unwrap_or(""), "");
+
+    // 4. Rollback set batch, then rollback synonym batch -> exact original genres restored
+    let rb1 = call("backup_rollback", json!({"action": "rollback", "batch_id": set_bid, "confirm": true}));
+    assert_eq!(rb1["restored"], 2);
+    assert_eq!(st.eng.store.get_remote_track(-204).unwrap()["genre"], "Jazz");
+    assert_eq!(st.eng.store.get_remote_track(-201).unwrap()["genre"], "后摇");
+
+    let rb2 = call("backup_rollback", json!({"action": "rollback", "batch_id": syn_bid, "confirm": true}));
+    assert_eq!(rb2["restored"], 2);
+    assert_eq!(st.eng.store.get_remote_track(-200).unwrap()["genre"], "Post-rock");
+    assert_eq!(st.eng.store.get_remote_track(-202).unwrap()["genre"], "Alternatif et Indé");
+}
+
+#[test]
+fn mcp_backup_export_and_credential_redaction() {
+    let tmp = TempDir::new("mcp-backup-redact");
+    let st = make_state(&tmp);
+
+    // Plant credentials into kv_store + one non-sensitive preference + one playlist with broken + online items
+    let mcp_tok = st.eng.mcp_token.lock().clone();
+    st.eng.store.set_kv("ai_config", r#"{"provider":"openai","endpoint":"https://api.example.com/v1","model":"gpt","apiKey":"sk-super-secret-12345"}"#);
+    st.eng.store.set_kv("tidal_session", r#"{"access_token":"tidal-secret-tok","refresh_token":"tidal-refresh-tok"}"#);
+    st.eng.store.set_kv("netease_session", r#"{"cookie":"MUSIC_U=secretcookie999"}"#);
+    st.eng.store.set_kv("central_relay_config", r#"{"token":"relay-secret-xyz","origin":"https://music.5ifly.art"}"#);
+    st.eng.store.set_kv("streaming_proxy", r#"{"enabled":true,"url":"http://proxyuser:proxypass@127.0.0.1:7890"}"#);
+    st.eng.store.set_kv("zh_display_mode", "bilingual");
+    {
+        let db = st.eng.store.db();
+        let items = json!([
+            {"id": -801, "kind": "local", "title": "Broken Song", "artist": "Art", "album": "Alb", "duration": 200},
+            {"id": 777001, "kind": "netease", "source": "网易云", "title": "Netease Song", "artist": "NArt", "album": "NAlb", "duration": 180}
+        ]);
+        db.execute("INSERT INTO playlists (name, ids_json, updated_at) VALUES ('ArchivePL', '[-801]', 100)", []).unwrap();
+        db.execute("INSERT INTO playlist_meta (name, description, cover_url, items_json, updated_at) VALUES ('ArchivePL', 'full backup desc', 'https://cov/arch.jpg', ?, 100)", [items.to_string()]).unwrap();
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    let call = |name: &str, args: Value| -> Value {
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let (code, body) = listening_room_server::mcp::handle_payload(&st.eng, &payload);
+        assert_eq!(code, 200);
+        body.unwrap()["result"]["structuredContent"].clone()
+    };
+
+    let secrets = [
+        mcp_tok.as_str(),
+        "sk-super-secret-12345",
+        "tidal-secret-tok",
+        "tidal-refresh-tok",
+        "secretcookie999",
+        "relay-secret-xyz",
+        "proxypass",
+    ];
+
+    // 1. Export complete playlist preserves broken ref, online track, order, description, coverUrl
+    let pl_exp = call("backup_rollback", json!({"action": "export_playlists", "name": "ArchivePL"}));
+    assert_eq!(pl_exp["containsCredentials"], false);
+    let exp_pl = &pl_exp["playlists"][0];
+    assert_eq!(exp_pl["name"], "ArchivePL");
+    assert_eq!(exp_pl["description"], "full backup desc");
+    assert_eq!(exp_pl["coverUrl"], "https://cov/arch.jpg");
+    assert_eq!(exp_pl["items"].as_array().unwrap().len(), 2);
+    assert_eq!(exp_pl["items"][0]["id"], -801);
+    assert_eq!(exp_pl["items"][1]["id"], 777001);
+
+    // 2. Sanitized backup export, overview, and logs MUST NOT leak any secrets
+    let bkp = call("backup_rollback", json!({"action": "export_backup"}));
+    assert_eq!(bkp["sanitized"], true);
+    assert_eq!(bkp["containsCredentials"], false);
+    assert!(bkp["redactedKvCount"].as_u64().unwrap() >= 6);
+    assert!(bkp["kv"].as_array().unwrap().iter().any(|k| k["key"] == "zh_display_mode"));
+    let ov = call("server_admin", json!({"action": "overview"}));
+    let logs = call("server_admin", json!({"action": "logs"}));
+
+    for (label, val) in [("backup", &bkp), ("overview", &ov), ("logs", &logs), ("playlists", &pl_exp)] {
+        let raw = serde_json::to_string(val).unwrap();
+        for s in secrets {
+            assert!(!raw.contains(s), "SECRET LEAKED in {label}: found {s}");
+        }
+    }
+
+    // 3. Delete playlist then restore from exported playlist backup -> exact contents restored
+    call("playlist_manage", json!({"action": "delete", "name": "ArchivePL", "confirm": true}));
+    let rprev = call("backup_rollback", json!({"action": "restore_playlists_preview", "backup_playlists": pl_exp["playlists"]}));
+    assert_eq!(rprev["preview"], true);
+    let rest = call("backup_rollback", json!({"action": "restore_playlists", "backup_playlists": pl_exp["playlists"], "confirm": true}));
+    assert!(rest["batchId"].as_str().is_some());
+    let pl_exp2 = call("backup_rollback", json!({"action": "export_playlists", "name": "ArchivePL"}));
+    assert_eq!(pl_exp2["playlists"][0]["description"], "full backup desc");
+    assert_eq!(pl_exp2["playlists"][0]["coverUrl"], "https://cov/arch.jpg");
+    assert_eq!(pl_exp2["playlists"][0]["items"], exp_pl["items"]);
+}
+
+#[test]
+fn mcp_p1_readonly_token_delete_auth_and_unified_metadata_rollback() {
+    let tmp = TempDir::new("mcp-p1-rbac-rb");
+    let st = make_state(&tmp);
+    {
+        let db = st.eng.store.db();
+        db.execute("INSERT INTO sources (id, name, kind, library_type, config_json) VALUES ('s1', '标准源', 'local', 'standard', '{}')", []).unwrap();
+        db.execute("INSERT INTO sources (id, name, kind, library_type, config_json) VALUES ('c1', '古典源', 'local', 'classical', '{\"path\":\"/music/music/Classical\"}')", []).unwrap();
+        db.execute(
+            "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (-300, 's1', 'a.flac', 'a.flac', ?)",
+            [json!({"title": "OrigTitle", "artist": "Jay Chou", "album": "Fantasy", "genre": "Pop", "country": "TW"}).to_string()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (-301, 'c1', 'b.flac', 'b.flac', ?)",
+            [json!({"title": "Mov 1", "artist": "Karajan", "album": "Beethoven 9", "composer": "Various Composers", "work": "Sym 9"}).to_string()],
+        ).unwrap();
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    let admin_tok = st.eng.mcp_token.lock().clone();
+    let ro_tok = st.eng.mcp_readonly_token.lock().clone();
+    assert!(ro_tok.starts_with("ro_"));
+    assert_ne!(admin_tok, ro_tok);
+
+    // 1. DELETE /mcp requires valid MCP token
+    let del_unauth = route(&st, req(Method::DELETE, "/mcp", &[], &[], b"", "127.0.0.1"));
+    assert_eq!(del_unauth.status, 401);
+    let del_auth = route(&st, req(Method::DELETE, "/mcp", &[], &[("authorization", &format!("Bearer {ro_tok}"))], b"", "127.0.0.1"));
+    assert_eq!(del_auth.status, 200);
+
+    // 2. GET /mcp reports access level and excludes pure-write tools for readonly token
+    let (gc, gbody) = reply_json(route(&st, req(Method::GET, "/mcp", &[], &[("authorization", &format!("Bearer {ro_tok}"))], b"", "127.0.0.1")));
+    assert_eq!(gc, 200);
+    assert_eq!(gbody["access"], "readonly");
+    let ro_names: Vec<&str> = gbody["tools"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!ro_names.contains(&"player_control"));
+    assert!(ro_names.contains(&"playlist_manage"));
+
+    // 3. POST /mcp with readonly token allows read/preview/export, rejects writes with -32003
+    let post_mcp = |tok: &str, payload: Value| -> Value {
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let (c, v) = reply_json(route(&st, req(Method::POST, "/mcp", &[], &[("authorization", &format!("Bearer {tok}"))], &raw, "127.0.0.1")));
+        assert_eq!(c, 200);
+        v
+    };
+    let ro_ok = post_mcp(&ro_tok, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "genre_manage", "arguments": {"action": "list"}}}));
+    assert!(ro_ok["result"]["structuredContent"]["ok"].as_bool().unwrap());
+    let ro_prev_ok = post_mcp(&ro_tok, json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "playlist_manage", "arguments": {"action": "create", "name": "TestPL", "preview": true}}}));
+    assert!(ro_prev_ok["result"]["structuredContent"]["ok"].as_bool().unwrap());
+    let ro_bkp = post_mcp(&ro_tok, json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "backup_rollback", "arguments": {"action": "export_backup"}}}));
+    // Ensure readonly token itself is never leaked in backup or overview
+    let bkp_str = serde_json::to_string(&ro_bkp).unwrap();
+    assert!(!bkp_str.contains(&ro_tok));
+    assert!(!bkp_str.contains(&admin_tok));
+
+    for forbidden in [
+        json!({"name": "playlist_manage", "arguments": {"action": "create", "name": "BlockedPL"}}),
+        json!({"name": "genre_manage", "arguments": {"action": "apply_synonyms", "confirm": true}}),
+        json!({"name": "library_tracks", "arguments": {"action": "edit", "track_id": -300, "title": "Hacked"}}),
+        json!({"name": "player_control", "arguments": {"action": "toggle"}}),
+        json!({"name": "users_manage", "arguments": {"action": "create", "username": "x", "password": "y"}}),
+    ] {
+        let rep = post_mcp(&ro_tok, json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": forbidden}));
+        assert_eq!(rep["error"]["code"], -32003, "expected -32003 for {rep}");
+    }
+
+    // 4. Unified metadata rollback for library_tracks(edit), artist_merge, classical_manage(batch_edit)
+    let edit_res = post_mcp(&admin_tok, json!({
+        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+        "params": {"name": "library_tracks", "arguments": {"action": "edit", "track_id": -300, "title": "NewTitle", "genre": "华语流行"}}
+    }))["result"]["structuredContent"].clone();
+    let edit_bid = edit_res["batchId"].as_str().unwrap().to_string();
+    assert_eq!(st.eng.store.get_remote_track(-300).unwrap()["title"], "NewTitle");
+
+    let merge_res = post_mcp(&admin_tok, json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {"name": "library_governance", "arguments": {"action": "artist_merge", "canonical_name": "周杰伦", "aliases": ["Jay Chou"]}}
+    }))["result"]["structuredContent"].clone();
+    let merge_bid = merge_res["batchId"].as_str().unwrap().to_string();
+    assert_eq!(st.eng.store.artist_merge_map().get("jay chou").map(String::as_str), Some("周杰伦"));
+
+    let cls_res = post_mcp(&admin_tok, json!({
+        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+        "params": {"name": "classical_manage", "arguments": {
+            "action": "batch_edit",
+            "items": [{"id": -301, "sourceId": "c1", "fields": {"composer": "Beethoven"}, "expected": {"composer": "Various Composers"}}]
+        }}
+    }))["result"]["structuredContent"].clone();
+    let cls_bid = cls_res["batchId"].as_str().unwrap().to_string();
+    assert_eq!(st.eng.store.get_remote_track(-301).unwrap()["composer"], "Beethoven");
+
+    // 5. Admin API lists, inspects, previews & rolls back all 3 batches
+    let batches = st.eng.handle_admin_action(&json!({"action": "mcp-batches-list", "status": "applied"}), "admin").unwrap();
+    assert!(batches["total"].as_u64().unwrap() >= 3);
+    let det = st.eng.handle_admin_action(&json!({"action": "mcp-batch-detail", "batchId": edit_bid}), "admin").unwrap();
+    assert_eq!(det["rollbackType"], "track_fields");
+
+    for bid in [&edit_bid, &merge_bid, &cls_bid] {
+        let prev = st.eng.handle_admin_action(&json!({"action": "mcp-batch-rollback", "batchId": bid, "preview": true}), "admin").unwrap();
+        assert_eq!(prev["restored"], 1);
+        let done = st.eng.handle_admin_action(&json!({"action": "mcp-batch-rollback", "batchId": bid, "preview": false}), "admin").unwrap();
+        assert_eq!(done["restored"], 1);
+    }
+    assert_eq!(st.eng.store.get_remote_track(-300).unwrap()["title"], "OrigTitle");
+    assert_eq!(st.eng.store.get_remote_track(-300).unwrap()["genre"], "Pop");
+    assert!(!st.eng.store.artist_merge_map().contains_key("jay chou"));
+    assert_eq!(st.eng.store.get_remote_track(-301).unwrap()["composer"], "Various Composers");
+}
+
+#[test]
+fn mcp_classical_hall_focus_suggest_apply_and_rollback() {
+    let tmp = TempDir::new("mcp-classical-opt");
+    let st = make_state(&tmp);
+    {
+        let db = st.eng.store.db();
+        // Use a WebDAV classical source to verify universal classical-governance-apply works beyond the 3 hardcoded local paths
+        db.execute(
+            "INSERT INTO sources (id, name, kind, library_type, config_json) VALUES ('cls_webdav', '115 古典馆', 'webdav', 'classical', '{}')",
+            [],
+        ).unwrap();
+        for (id, rel, meta) in [
+            (
+                -400i64,
+                "Beethoven/Sym5_Karajan/01.flac",
+                json!({"title": "Symphony No. 5 in C minor, Op. 67: I. Allegro con brio", "artist": "Herbert von Karajan", "album": "Beethoven: Symphonies 5 & 7", "composer": "Beethoven", "work": "Symphony No. 5 in C minor, Op. 67", "conductor": "Herbert von Karajan", "duration": 440, "sampleRate": 96000, "bitDepth": 24, "classical": 1}),
+            ),
+            (
+                -401,
+                "Beethoven/Sym5_Kleiber/01.flac",
+                json!({"title": "Symphony No. 5 in C minor, Op. 67: I. Allegro con brio", "artist": "Carlos Kleiber", "album": "Beethoven: Symphony No. 5 (Kleiber)", "composer": "Beethoven", "work": "Symphony No. 5 in C minor, Op. 67", "conductor": "Carlos Kleiber", "duration": 430, "sampleRate": 44100, "bitDepth": 16, "classical": 1}),
+            ),
+            (
+                -402,
+                "Haydn/Sonatas/01.flac",
+                json!({"title": "Piano Sonata in E-flat major, Hob. XVI:52: I. Allegro", "artist": "Alfred Brendel", "album": "Haydn Piano Sonatas", "composer": "", "work": "", "duration": 380, "classical": 1}),
+            ),
+            (
+                -403,
+                "Gala/01.flac",
+                json!({"title": "Mozart & Beethoven Gala Overture", "artist": "Various Artists", "album": "Mozart & Beethoven Favorites", "composer": "Various Composers", "work": "Gala", "duration": 300, "classical": 1}),
+            ),
+        ] {
+            db.execute(
+                "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (?, 'cls_webdav', ?, ?, ?)",
+                rusqlite::params![id, rel, format!("{id}.flac"), meta.to_string()],
+            ).unwrap();
+        }
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    let admin_tok = st.eng.mcp_token.lock().clone();
+    let ro_tok = st.eng.mcp_readonly_token.lock().clone();
+    let post_mcp = |tok: &str, name: &str, args: Value| -> Value {
+        let raw = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap();
+        let (c, v) = reply_json(route(&st, req(Method::POST, "/mcp", &[], &[("authorization", &format!("Bearer {tok}"))], &raw, "127.0.0.1")));
+        assert_eq!(c, 200);
+        v
+    };
+
+    // 1. Focus browse with multi_only + set_preferred (and ReadOnly restriction)
+    let multi = post_mcp(&ro_tok, "classical_hall_browse", json!({"tab": "works", "multi_only": true}))["result"]["structuredContent"].clone();
+    let works = multi["works"].as_array().unwrap();
+    assert_eq!(works.len(), 1);
+    assert_eq!(works[0]["versionCount"], 2);
+    let wk = works[0]["key"].as_str().unwrap().to_string();
+
+    let wdet = post_mcp(&ro_tok, "classical_hall_browse", json!({"work_key": wk}))["result"]["structuredContent"].clone();
+    assert_eq!(wdet["performances"].as_array().unwrap().len(), 2);
+    let second_rk = wdet["performances"][1]["recordingKey"].as_str().unwrap().to_string();
+
+    // ReadOnly token cannot set_preferred
+    let ro_pref = post_mcp(&ro_tok, "classical_hall_browse", json!({"action": "set_preferred", "work_key": wk, "recording_key": second_rk}));
+    assert_eq!(ro_pref["error"]["code"], -32003);
+
+    // Admin token sets preferred -> becomes first performance!
+    let pref_ok = post_mcp(&admin_tok, "classical_hall_browse", json!({"action": "set_preferred", "work_key": wk, "recording_key": second_rk}))["result"]["structuredContent"].clone();
+    assert_eq!(pref_ok["ok"], true);
+    let wdet2 = post_mcp(&ro_tok, "classical_hall_browse", json!({"work_key": wk}))["result"]["structuredContent"].clone();
+    assert_eq!(wdet2["performances"][0]["recordingKey"], second_rk);
+    assert_eq!(wdet2["performances"][0]["preferred"], true);
+
+    // 2. Deterministic classical suggestions: resolves Haydn (-402) with Hob. XVI:52, refuses to guess multi-composer (-403)
+    let sug = post_mcp(&ro_tok, "classical_manage", json!({"action": "suggest_fixes"}))["result"]["structuredContent"].clone();
+    assert_eq!(sug["ok"], true);
+    assert!(sug["ambiguousCount"].as_u64().unwrap() >= 1);
+    let props = sug["proposals"].as_array().unwrap();
+    let haydn = props.iter().find(|p| p["id"] == -402).expect("Haydn proposal");
+    assert!(haydn["fields"]["composer"].as_str().unwrap().contains("海顿") || haydn["fields"]["composer"].as_str().unwrap().to_lowercase().contains("haydn"));
+    assert!(haydn["fields"]["work"].as_str().unwrap().contains("Hob. XVI:52"));
+    assert!(!props.iter().any(|p| p["id"] == -403 && p["fields"]["composer"].is_string()));
+
+    // 3. Apply edits on WebDAV classical source requires confirm=true, succeeds & records batchId -> rollback restores!
+    let item = json!({
+        "id": haydn["id"],
+        "sourceId": haydn["sourceId"],
+        "fields": haydn["fields"],
+        "expected": haydn["expected"],
+    });
+    let no_conf = post_mcp(&admin_tok, "classical_manage", json!({"action": "apply_edits", "items": [item.clone()]}));
+    assert_eq!(no_conf["error"]["code"], -32602);
+
+    let applied = post_mcp(&admin_tok, "classical_manage", json!({"action": "apply_edits", "items": [item], "confirm": true}))["result"]["structuredContent"].clone();
+    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["updated"], 1);
+    let bid = applied["batchId"].as_str().unwrap().to_string();
+    assert!(st.eng.store.get_remote_track(-402).unwrap()["work"].as_str().unwrap().contains("Hob. XVI:52"));
+
+    // Rollback restores -402 composer & work to empty!
+    let rb = post_mcp(&admin_tok, "backup_rollback", json!({"action": "rollback", "batch_id": bid, "confirm": true}))["result"]["structuredContent"].clone();
+    assert_eq!(rb["restored"], 1);
+    assert_eq!(st.eng.store.get_remote_track(-402).unwrap()["composer"].as_str().unwrap_or(""), "");
+    assert_eq!(st.eng.store.get_remote_track(-402).unwrap()["work"].as_str().unwrap_or(""), "");
+}

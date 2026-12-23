@@ -183,6 +183,7 @@
       || (detail.tracks?.[0] ? (typeof getArtworkUrl === "function" ? getArtworkUrl(detail.tracks[0], 240) : detail.tracks[0].cover) : "");
     const localN = Number(detail.localCount ?? detail.tracks?.filter(t => Number(t.id) < 0).length ?? 0);
     const onlineN = Number(detail.onlineCount ?? detail.tracks?.filter(t => Number(t.id) > 0).length ?? 0);
+    const missingN = Number(detail.missingCount || 0);
 
     const covBox = document.createElement("div");
     covBox.className = "hybrid-pl-cover";
@@ -201,7 +202,8 @@
     h4.textContent = detail.name;
     const statTag = document.createElement("span");
     statTag.className = "badge";
-    statTag.textContent = onlineN > 0 ? `本地 ${localN} · 在线 ${onlineN}` : `${localN} 首本地无损`;
+    const countText = onlineN > 0 ? `本地 ${localN} · 在线 ${onlineN}` : `${localN} 首本地无损`;
+    statTag.textContent = missingN > 0 ? `${countText} · ${missingN} 首待恢复` : countText;
     h4.appendChild(statTag);
     const desc = document.createElement("p");
     desc.textContent = detail.description || "支持本地无损与网易云 / TIDAL / Qobuz 在线曲目混合收藏，拖拽列表行可调整顺序。";

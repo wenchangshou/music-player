@@ -4782,6 +4782,9 @@
       $("libraryCardsView").style.display = "";
       $("libraryCardsView").classList.remove("shelf-host");
     }
+    if (!(libraryTab === "local" && localSubCat === "songs" && currentPlaylist && cloudPlaylistScope())) {
+      document.getElementById?.("hybridPlaylistBanner")?.remove();
+    }
 
     const previousNext = libraryNext;
     libraryNext = -1;
@@ -5717,9 +5720,11 @@
       const coverUrl = typeof entry === "object" ? (entry.coverUrl || "") : "";
       const count = typeof entry === "object" && entry.count != null ? Number(entry.count) : null;
       const onlineN = typeof entry === "object" && entry.onlineCount != null ? Number(entry.onlineCount) : 0;
-      const subText = count != null
+      const missingN = typeof entry === "object" && entry.missingCount != null ? Number(entry.missingCount) : 0;
+      const countText = count != null
         ? (onlineN > 0 ? `${count} 首 · 含 ${onlineN} 首在线` : `${count} 首本地无损`)
         : (desc || "歌单");
+      const subText = missingN > 0 ? `${countText} · ${missingN} 首待恢复` : countText;
       const card = document.createElement("div");
       card.className = "card-item";
       card.innerHTML = `
@@ -27774,6 +27779,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
       || (detail.tracks?.[0] ? (typeof getArtworkUrl === "function" ? getArtworkUrl(detail.tracks[0], 240) : detail.tracks[0].cover) : "");
     const localN = Number(detail.localCount ?? detail.tracks?.filter(t => Number(t.id) < 0).length ?? 0);
     const onlineN = Number(detail.onlineCount ?? detail.tracks?.filter(t => Number(t.id) > 0).length ?? 0);
+    const missingN = Number(detail.missingCount || 0);
 
     const covBox = document.createElement("div");
     covBox.className = "hybrid-pl-cover";
@@ -27792,7 +27798,8 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
     h4.textContent = detail.name;
     const statTag = document.createElement("span");
     statTag.className = "badge";
-    statTag.textContent = onlineN > 0 ? `本地 ${localN} · 在线 ${onlineN}` : `${localN} 首本地无损`;
+    const countText = onlineN > 0 ? `本地 ${localN} · 在线 ${onlineN}` : `${localN} 首本地无损`;
+    statTag.textContent = missingN > 0 ? `${countText} · ${missingN} 首待恢复` : countText;
     h4.appendChild(statTag);
     const desc = document.createElement("p");
     desc.textContent = detail.description || "支持本地无损与网易云 / TIDAL / Qobuz 在线曲目混合收藏，拖拽列表行可调整顺序。";

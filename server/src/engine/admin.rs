@@ -105,6 +105,59 @@ fn patch_classical_batch(db: &mut rusqlite::Connection, body: &Value) -> ApiResu
     Ok(ids)
 }
 
+/// Reviewed atomic batch index editor for ANY enabled classical source (local / WebDAV / SMB).
+/// Enforces optimistic locking (`expected`) on every edited field and never touches source audio files.
+fn patch_classical_reviewed_batch(db: &mut rusqlite::Connection, body: &Value) -> ApiResult<Vec<i64>> {
+    const FIELDS: &[&str] = &["composer", "work", "part", "album", "albumArtist", "conductor", "ensemble"];
+    let items = body.get("items").and_then(Value::as_array).ok_or_else(|| ApiError::bad("items 必须是数组"))?;
+    if items.is_empty() || items.len() > 200 {
+        return util::fail(400, "请选择 1 到 200 条曲目");
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut ids = Vec::with_capacity(items.len());
+    let mut seen = HashSet::new();
+    for item in items {
+        let obj = item.as_object().ok_or_else(|| ApiError::bad("每个项目必须是对象"))?;
+        if obj.keys().any(|k| !["id", "sourceId", "fields", "expected"].contains(&k.as_str())) {
+            return util::fail(400, "项目包含不支持的参数");
+        }
+        let id = item.get("id").and_then(Value::as_i64).filter(|id| *id != 0).ok_or_else(|| ApiError::bad("曲目 ID 必须是非零整数"))?;
+        let source = item.get("sourceId").and_then(Value::as_str).filter(|s| !s.is_empty() && s.trim() == *s).ok_or_else(|| ApiError::bad("必须指定 sourceId"))?;
+        if !seen.insert(id) {
+            return util::fail(400, "批次包含重复曲目 ID");
+        }
+        let fields = item.get("fields").and_then(Value::as_object).filter(|m| !m.is_empty()).ok_or_else(|| ApiError::bad("fields 必须是非空对象"))?;
+        let expected = item.get("expected").and_then(Value::as_object).ok_or_else(|| ApiError::bad("expected 必须是对象"))?;
+        if fields.keys().any(|k| !FIELDS.contains(&k.as_str())) || expected.len() != fields.len() || expected.keys().any(|k| !fields.contains_key(k)) {
+            return util::fail(400, "字段或对应原值无效");
+        }
+        let found: Option<String> = tx.query_row(
+            "SELECT t.meta_json FROM source_tracks t JOIN sources s ON s.id=t.source_id WHERE t.id=?1 AND t.source_id=?2 AND s.enabled=1 AND s.library_type='classical'",
+            rusqlite::params![id, source],
+            |r| r.get(0),
+        ).optional()?;
+        let raw = found.ok_or_else(|| ApiError::not_found("找不到指定启用古典来源中的曲目"))?;
+        let value: Value = serde_json::from_str(&raw).map_err(|_| ApiError::internal("曲目元数据损坏，批次未保存"))?;
+        let mut meta = value.as_object().cloned().ok_or_else(|| ApiError::internal("曲目元数据格式无效，批次未保存"))?;
+        for (field, new_value) in fields {
+            let new_value = new_value.as_str().ok_or_else(|| ApiError::bad("字段新值必须是字符串"))?;
+            let old = expected.get(field).ok_or_else(|| ApiError::bad("缺少字段原值"))?;
+            let old = if old.is_null() { "" } else { old.as_str().ok_or_else(|| ApiError::bad("字段原值必须是字符串或 null"))? };
+            if util::st(&value, field) != old {
+                return Err(ApiError::new(409, format!("曲目 {id} 字段 {field} 已被修改，批次未保存")));
+            }
+            meta.insert(field.clone(), json!(new_value.trim()));
+        }
+        let encoded = serde_json::to_string(&meta).map_err(|e| ApiError::internal(e.to_string()))?;
+        if tx.execute("UPDATE source_tracks SET meta_json=?1, tags_enriched=1 WHERE id=?2 AND source_id=?3", rusqlite::params![encoded, id, source])? != 1 {
+            return util::fail(404, "找不到指定曲目，批次未保存");
+        }
+        ids.push(id);
+    }
+    tx.commit()?;
+    Ok(ids)
+}
+
 /// `_infer_region(meta)` for a raw `meta_json` dict.
 pub fn region_of_meta(meta: &Value) -> String {
     let explicit = util::or(util::s(meta, "country"), &util::s(meta, "region"));
@@ -369,6 +422,43 @@ impl Engine {
         // sync_mirror_from_db currently does not return errors; consumers must
         // separately verify the mirror rather than treating this as proof.
         Ok(json!({"ok": true, "ids": ids, "indexCommitted": true, "mirrorVerified": false}))
+    }
+
+    /// Reviewed atomic batch index edits for any enabled classical source, with automatic
+    /// rollback batch recording (`batchId`).
+    pub fn admin_classical_governance_apply(&self, body: &Value, actor: &str) -> ApiResult<Value> {
+        const CLS_FIELDS: &[&str] = &["composer", "work", "part", "album", "albumArtist", "conductor", "ensemble"];
+        let item_ids: Vec<i64> = util::as_arr(body.get("items"))
+            .iter()
+            .filter_map(|it| it.get("id").and_then(Value::as_i64))
+            .filter(|&i| i != 0)
+            .collect();
+        let before = self.store.snapshot_track_fields(&item_ids, CLS_FIELDS);
+        let ids = {
+            let _scan = self.store.try_index_edit_guard()
+                .ok_or_else(|| ApiError::new(409, "音源正在扫描或刷新，请稍后重试"))?;
+            let mut db = self.store.db();
+            patch_classical_reviewed_batch(&mut db, body)?
+        };
+        self.store.sync_mirror_from_db();
+        let batch_id = self
+            .store
+            .record_track_fields_batch("cls", "classical_batch_edit", "古典馆索引审核修订", actor, &before, CLS_FIELDS)
+            .ok()
+            .flatten();
+        self.logs.add(
+            "INFO",
+            "library",
+            &format!("古典馆审核修订索引 {} 条{}", ids.len(), batch_id.as_deref().map(|b| format!(" (batch={b})")).unwrap_or_default()),
+            actor,
+        );
+        Ok(json!({
+            "ok": true,
+            "ids": ids,
+            "updated": ids.len(),
+            "batchId": batch_id,
+            "indexCommitted": true,
+        }))
     }
 
     pub fn admin_batch_meta(&self, body: &Value, actor: &str) -> ApiResult<Value> {
@@ -1729,6 +1819,8 @@ impl Engine {
             .collect();
         players.sort_by(|a, b| util::b(b, "playing").cmp(&util::b(a, "playing")).then_with(|| util::i(b, "lastActive", 0).cmp(&util::i(a, "lastActive", 0))));
         let tools = crate::mcp::tools();
+        let resources = crate::mcp::resources();
+        let recent_batches = util::i(&self.store.mcp_batches_list("", "applied", 0, 1), "total", 0);
         let users_list = self.auth.list_users_detailed();
         let pending_count = users_list.iter().filter(|u| util::b(u, "pending")).count();
         json!({
@@ -1751,7 +1843,11 @@ impl Engine {
             "centralRelay": self.central.get().map(|c| c.status()).unwrap_or(Value::Null),
             "relayHub": self.relay.summary(), "aiConfig": self.ai.handle_config(&json!({})),
             "mcp": {
-                "token": *self.mcp_token.lock(), "toolsCount": tools.len(),
+                "token": *self.mcp_token.lock(),
+                "readonlyToken": *self.mcp_readonly_token.lock(),
+                "toolsCount": tools.len(),
+                "resourcesCount": resources.len(),
+                "appliedBatchesCount": recent_batches,
                 "tools": tools.iter().map(|t| json!({"name": t["name"], "description": t.get("description").cloned().unwrap_or(json!(""))})).collect::<Vec<_>>(),
             },
         })
@@ -2039,6 +2135,8 @@ impl Engine {
             "peq" => crate::services::peq_handle(&self.store, Some(&self.ai), body, current_user),
             "library-health-scan" => Ok(self.health.scan()),
             "classical-governance-audit" => self.health.classical_governance_audit(body),
+            "classical-governance-suggest" => self.health.classical_governance_suggest(body),
+            "classical-governance-apply" => self.admin_classical_governance_apply(body, current_user),
             "classical-directory-preview" => crate::classical_directory_preview::directory_preview(&self.store, body),
             #[cfg(target_os = "linux")]
             "classical-physical-manifest-sources" => Ok(crate::classical_physical_jobs::sources(&self.store)),
@@ -2158,6 +2256,28 @@ impl Engine {
                     }
                     _ => Ok(json!({"ok": true, "url": self.store.get_alert_webhook()})),
                 }
+            }
+            "mcp-batches-list" => Ok(self.store.mcp_batches_list(
+                &util::s(body, "kind"),
+                &util::s(body, "status"),
+                util::i(body, "offset", 0).max(0) as usize,
+                util::i(body, "limit", 50).clamp(1, 200) as usize,
+            )),
+            "mcp-batch-detail" => self.store.mcp_batch_detail(&util::s(body, "batchId")),
+            "mcp-batch-rollback" => {
+                let bid = util::st(body, "batchId");
+                let preview = util::b(body, "preview");
+                let force = util::b(body, "force");
+                let res = self.store.mcp_batch_rollback(&bid, preview, force)?;
+                if !preview {
+                    self.logs.add(
+                        "WARN",
+                        "rollback",
+                        &format!("管理后台回滚 MCP 变更批次 {bid}: 恢复 {} 项", util::i(&res, "restored", 0)),
+                        current_user,
+                    );
+                }
+                Ok(res)
             }
             "logs" => {
                 let limit = util::i(body, "limit", 150);

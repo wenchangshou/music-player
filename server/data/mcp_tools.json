@@ -19,7 +19,7 @@
  },
  {
   "name": "player_control",
-  "description": "控制播放器：播放/暂停切换、上下首、进度跳转、音量调节、随机/循环切换、切换无损音质档位或清空队列。",
+  "description": "控制播放器：播放/暂停切换、上下首、进度跳转、音量调节、随机/循环/Auto-DJ 切换、音质档位切换、队列移除/排序或清空队列。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -34,14 +34,25 @@
       "volume",
       "shuffle",
       "repeat",
+      "auto_dj",
       "quality",
+      "remove",
+      "move",
       "clear"
      ],
      "description": "控制动作"
     },
     "value": {
      "type": "integer",
-     "description": "参数值：play_index 为队列下标；seek 为毫秒位置；volume 为 0-100；quality 为 3(Hi-Res原盘)/0(48k稳流FLAC)/1(320k AAC)"
+     "description": "参数值：play_index / remove 为队列下标；seek 为毫秒位置；volume 为 0-100；quality 为 3(Hi-Res原盘)/0(48k稳流FLAC)/1(320k AAC)"
+    },
+    "from": {
+     "type": "integer",
+     "description": "action='move' 时的源队列下标"
+    },
+    "to": {
+     "type": "integer",
+     "description": "action='move' 时的目标队列下标"
     }
    },
    "additionalProperties": false,
@@ -132,6 +143,16 @@
      "type": "integer",
      "minimum": 0,
      "description": "分页偏移量，默认 0"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 100,
+     "description": "可选：返回结果条数上限（单平台默认 25，all 模式每平台默认 15）"
+    },
+    "include_classical": {
+     "type": "boolean",
+     "description": "local 搜索时是否包含古典音乐馆，默认 true"
     }
    },
    "additionalProperties": false,
@@ -148,7 +169,7 @@
  },
  {
   "name": "music_album_tracks",
-  "description": "读取指定专辑、歌单或艺人的曲目列表（兼容 local / tidal / qobuz / netease）。",
+  "description": "读取指定专辑、歌单或艺人的曲目列表，或查询在线艺人的专辑列表（兼容 local / tidal / qobuz / netease）。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -173,9 +194,21 @@
      "enum": [
       "ALBUM",
       "PLAYLIST",
-      "ARTIST"
+      "ARTIST",
+      "ARTIST_ALBUMS"
      ],
-     "description": "集合类型，默认 ALBUM"
+     "description": "集合类型：ALBUM / PLAYLIST / ARTIST / ARTIST_ALBUMS(获取在线艺人的专辑目录)，默认 ALBUM"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "分页偏移量，默认 0"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 500,
+     "description": "local 查询返回曲目上限，默认 500"
     }
    },
    "additionalProperties": false,
@@ -191,54 +224,155 @@
  },
  {
   "name": "classical_hall_browse",
-  "description": "检索与浏览 4D 古典音乐馆（作曲家、作品与多版本对比、指挥/乐团/独奏家、古典唱片）。",
+  "description": "检索、浏览与管理 4D 古典音乐馆：支持按作曲家/作品/演绎者/专辑/聆听洞察浏览，支持时期(era)、体裁(form)、厂牌(label)、仅 Hi-Res、仅多版本交叉筛选，支持读取作品多版本对照与专辑分乐章曲目，以及设置/清除作品的首选录音。",
   "inputSchema": {
    "type": "object",
    "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "browse",
+      "insights",
+      "set_preferred"
+     ],
+     "description": "操作类型，默认 browse；insights 查看古典聆听洞察；set_preferred 设置或清除作品首选录音（需管理员 Token）"
+    },
+    "tab": {
+     "type": "string",
+     "enum": [
+      "",
+      "composers",
+      "works",
+      "performers",
+      "albums"
+     ],
+     "description": "browse 时的视图分区（composers/works/performers/albums）"
+    },
     "query": {
      "type": "string",
-     "description": "可选过滤词（如 贝多芬、卡拉扬、BWV 988）"
+     "description": "可选过滤词（如 贝多芬、卡拉扬、BWV 988、Hob. XVI:52）"
+    },
+    "composer_key": {
+     "type": "string",
+     "description": "按作曲家 key 过滤（如 beethoven / bach / mozart），同时返回作曲家档案"
+    },
+    "performer_key": {
+     "type": "string",
+     "description": "按指挥/乐团/独奏家 key 过滤，同时返回演绎者档案"
+    },
+    "work_key": {
+     "type": "string",
+     "description": "传入具体作品 key 以读取多版本对比与完整乐章列表（set_preferred 时必填）"
     },
     "album_key": {
      "type": "string",
-     "description": "传入具体古典专辑 key 以读取完整分乐章曲目"
+     "description": "传入具体古典专辑 key 以读取完整分乐章曲目；set_preferred 时传入要设为首选的专辑/录音 key（留空清除首选）"
+    },
+    "recording_key": {
+     "type": "string",
+     "description": "set_preferred 时优先使用的精确 recordingKey（区分同专辑多版）"
+    },
+    "era": {
+     "type": "string",
+     "description": "按时期筛选（如 巴洛克 / 古典主义 / 浪漫主义 / 现代）"
+    },
+    "form": {
+     "type": "string",
+     "description": "按体裁筛选（如 交响曲 / 协奏曲 / 奏鸣曲 / 室内乐 / 独奏与组曲 / 管弦与芭蕾 / 声乐与歌剧 / 宗教与合唱）"
+    },
+    "label": {
+     "type": "string",
+     "description": "按唱片厂牌筛选（如 Deutsche Grammophon / Decca / Sony Classical）"
+    },
+    "hi_res": {
+     "type": "boolean",
+     "description": "是否仅返回 Hi-Res 录音"
+    },
+    "multi_only": {
+     "type": "boolean",
+     "description": "是否仅返回拥有 2 个以上版本可对比的作品"
+    },
+    "include_recordings": {
+     "type": "boolean",
+     "description": "传入 performer_key 时是否返回该演绎者署名的逐条录音列表"
+    },
+    "compact": {
+     "type": "boolean",
+     "description": "是否返回精简摘要（不含每个作品的完整音轨数组，默认 true 以节省上下文）"
     }
    },
    "additionalProperties": false
   },
   "annotations": {
-   "readOnlyHint": true,
+   "readOnlyHint": false,
    "destructiveHint": false
   }
  },
  {
   "name": "music_lyrics",
-  "description": "读取任意本地或在线曲目的 LRC 动态歌词或聆听指南。",
+  "description": "读取或管理曲目的 LRC 动态歌词、AI 双语翻译与导聆指南：支持读取歌词/导聆、发起 AI 导聆生成与轮询、搜索候选歌词、保存自定义 LRC 歌词以及查询缺歌词曲目列表。",
   "inputSchema": {
    "type": "object",
    "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "read",
+      "translate",
+      "save",
+      "candidates",
+      "generate_guide",
+      "guide_job",
+      "missing"
+     ],
+     "description": "操作类型，默认 read（兼容旧调用仅传 track_id 与 guide）"
+    },
     "track_id": {
      "type": "integer",
-     "description": "曲目 ID（本地为负数，在线为正数）"
+     "description": "曲目 ID（本地/云端为负数，在线为正数；action='missing' / 'guide_job' 可不传）"
     },
     "guide": {
      "type": "boolean",
-     "description": "是否读取 AI 导聆指南，默认 false"
+     "description": "action='read' 时是否读取 AI 导聆指南，默认 false"
+    },
+    "lyrics": {
+     "type": "string",
+     "description": "action='save' 时的 LRC/纯文本歌词内容，或 action='translate' 时可选覆盖源歌词"
+    },
+    "force": {
+     "type": "boolean",
+     "description": "action='translate' 时是否强制重新翻译"
+    },
+    "query": {
+     "type": "string",
+     "description": "action='candidates' 时的自定义搜索词，或 action='missing' 时的过滤词"
+    },
+    "job_id": {
+     "type": "string",
+     "description": "action='guide_job' 时要轮询的 AI 导聆任务 ID"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "action='missing' 分页偏移"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 200,
+     "description": "action='missing' 每页数量"
     }
    },
-   "additionalProperties": false,
-   "required": [
-    "track_id"
-   ]
+   "additionalProperties": false
   },
   "annotations": {
-   "readOnlyHint": true,
+   "readOnlyHint": false,
    "destructiveHint": false
   }
  },
  {
   "name": "music_download",
-  "description": "将 TIDAL / Qobuz / 网易云 的无损/Hi-Res 单曲、整张专辑或歌单加入后台归档下载队列，自动内嵌 1000x1000 封面与歌词，直接写入指定的本地文件夹、WebDAV（如 /115/音乐下载）或 Samba 存储源并秒级入库。",
+  "description": "将 TIDAL / Qobuz / 网易云 的无损/Hi-Res 单曲、整张专辑、多专辑批量或歌单加入后台归档下载队列（或先 preview 预览落盘路径与音质），自动内嵌 1000x1000 封面与歌词并写入指定存储源秒级入库。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -269,13 +403,36 @@
      "type": "string",
      "description": "整张专辑下载：传入专辑 ID（如 qobuz:xxx 或数字 ID）"
     },
+    "album_ids": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "多张专辑批量下载：传入专辑 ID 数组（不限数量，后台展开入队）"
+    },
     "playlist_id": {
      "type": "string",
      "description": "整个歌单下载：传入歌单 ID 或 UUID"
     },
+    "quality": {
+     "type": "string",
+     "enum": [
+      "BEST",
+      "HI_RES_LOSSLESS",
+      "QOBUZ_7",
+      "LOSSLESS",
+      "HIGH",
+      "LOW"
+     ],
+     "description": "请求音质档位，默认 BEST（最高可用 Hi-Res/FLAC）"
+    },
     "target_source_id": {
      "type": "string",
-     "description": "可选：指定落盘的目标存储源 ID（留空则使用当前默认目标源，如 src_115_music_dl 对应 /115/音乐下载）"
+     "description": "可选：指定落盘的目标存储源 ID（留空则使用当前默认目标源）"
+    },
+    "preview": {
+     "type": "boolean",
+     "description": "为 true 时仅预览音质与自动路由落盘目标，不实际加入下载队列"
     }
    },
    "additionalProperties": false,
@@ -290,7 +447,7 @@
  },
  {
   "name": "download_tasks",
-  "description": "查询和管理无损下载队列及默认落盘存储设置（查看进度、修改默认落盘目录/WebDAV/Samba、重试失败任务、取消、置顶、清理已完成记录）。",
+  "description": "查询和管理无损下载队列及默认落盘存储设置（按分组查看任务进度、查询已下载标记、修改默认落盘目录与防封策略、重试失败任务、取消、置顶、移除或清理已完成记录）。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -298,6 +455,7 @@
      "type": "string",
      "enum": [
       "list",
+      "marks",
       "settings",
       "set_target",
       "retry",
@@ -307,6 +465,16 @@
       "clear"
      ],
      "description": "操作类型"
+    },
+    "group": {
+     "type": "string",
+     "enum": [
+      "all",
+      "active",
+      "complete",
+      "failed"
+     ],
+     "description": "action='list' 时按状态分组过滤（推荐管理时优先传 active 或 failed 以节省上下文）"
     },
     "job_ids": {
      "type": "array",
@@ -357,7 +525,7 @@
  },
  {
   "name": "storage_sources",
-  "description": "管理听音室挂载的存储源（支持本地文件夹 local、WebDAV 网盘 webdav、局域网 Samba smb）：查看列表、新增/修改存储目录、测试连接、按更新的文件/目录精准刷新音乐信息（refresh_paths）或触发增量/全量扫描（scan）。",
+  "description": "管理听音室挂载的存储源（local / webdav / smb）、共享 WebDAV 连接、增量/全量扫描、按路径精准刷新、OpenList 缓存刷新以及定时自动扫描策略。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -367,45 +535,56 @@
       "list",
       "save",
       "test",
+      "enable",
+      "disable",
       "scan",
       "refresh_paths",
+      "refresh_openlist",
       "delete",
       "webdav_list",
       "webdav_save",
+      "webdav_test",
       "webdav_delete",
-      "webdav_browse"
+      "webdav_browse",
+      "auto_scan_get",
+      "auto_scan_save",
+      "auto_scan_run"
      ],
-     "description": "操作类型：webdav_list/webdav_save/webdav_delete/webdav_browse 管理共享 WebDAV 连接并浏览目录；save 挂载音乐目录（WebDAV 目录可在 config 中直接传 {connectionId, subpath} 引用连接）；refresh_paths 按更新路径精准刷新；scan 触发增量或全量扫描"
+     "description": "操作类型：list/save/test/enable/disable/scan/refresh_paths/refresh_openlist/delete 管理存储源；webdav_* 管理共享 WebDAV 连接；auto_scan_* 管理定时自动扫描与目录监听"
     },
     "id": {
      "type": "string",
-     "description": "存储源 ID（修改、扫描、refresh_paths 或删除时传入；新增可留空自动生成，仅传 track_ids 或只有单个源时也可留空）"
+     "description": "存储源或 WebDAV 连接 ID（修改、启停、扫描、refresh_paths、refresh_openlist、browse 或删除时传入）"
     },
     "paths": {
      "type": "array",
      "items": {
       "type": "string"
      },
-     "description": "action=refresh_paths 时传入更新后的文件或目录路径列表（相对存储源根路径或包含 subpath 前缀均可，如 ['Artist/Album/01.flac', 'Artist/Album2']）"
+     "description": "action=refresh_paths 时传入更新后的文件或目录路径列表"
     },
     "track_ids": {
      "type": "array",
      "items": {
       "type": "integer"
      },
-     "description": "action=refresh_paths 时可选：直接传入要重读标签/封面/歌词的曲目 ID 列表（负数本地/云端 ID）"
+     "description": "action=refresh_paths 时可选：直接传入要重读标签/封面/歌词的曲目 ID 列表（负数 ID）"
     },
     "probe_tags": {
      "type": "boolean",
-     "description": "action=refresh_paths 时是否强制按 Range 重读音频内嵌标签与码率（默认 true；适合原地修改标签/重压文件后刷新）"
+     "description": "action=refresh_paths 时是否强制按 Range 重读音频内嵌标签与码率（默认 true）"
     },
     "full": {
      "type": "boolean",
      "description": "action=scan 时是否强制全量遍历目录（默认 false 增量扫描）"
     },
+    "scan_now": {
+     "type": "boolean",
+     "description": "action=save 时保存后是否立即触发扫描（默认 true）"
+    },
     "name": {
      "type": "string",
-     "description": "save 时的显示名称（如 '115网盘 · 音乐下载' 或 'NAS 无损库'）"
+     "description": "save / webdav_save 时的显示名称"
     },
     "kind": {
      "type": "string",
@@ -430,7 +609,56 @@
     },
     "config": {
      "type": "object",
-     "description": "连接参数：local 传 {path}；webdav 传 {url, subpath, username, password}；smb 传 {host, port, share, subpath, username, password}"
+     "description": "连接参数：local 传 {path}；webdav 传 {url, subpath, username, password} 或 {connectionId, subpath}；smb 传 {host, port, share, subpath, username, password}"
+    },
+    "url": {
+     "type": "string",
+     "description": "webdav_save / webdav_test 时的 WebDAV 地址"
+    },
+    "username": {
+     "type": "string",
+     "description": "webdav_save / webdav_test 时的用户名"
+    },
+    "password": {
+     "type": "string",
+     "description": "webdav_save / webdav_test 时的密码"
+    },
+    "direct302": {
+     "type": "boolean",
+     "description": "webdav_save 时是否启用 302 直链（默认 true）"
+    },
+    "notes": {
+     "type": "string",
+     "description": "webdav_save 时的备注说明"
+    },
+    "path": {
+     "type": "string",
+     "description": "webdav_browse 时要浏览的远端路径"
+    },
+    "enabled": {
+     "type": "boolean",
+     "description": "auto_scan_save 时是否启用定时扫描"
+    },
+    "interval_minutes": {
+     "type": "integer",
+     "minimum": 10,
+     "maximum": 10080,
+     "description": "auto_scan_save 时的定时扫描间隔（分钟）"
+    },
+    "refresh_openlist": {
+     "type": "boolean",
+     "description": "auto_scan_save / auto_scan_run 时是否先刷新 OpenList 目录缓存"
+    },
+    "watch_enabled": {
+     "type": "boolean",
+     "description": "auto_scan_save 时是否启用本地目录实时监听"
+    },
+    "source_ids": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "auto_scan_save / auto_scan_run 时限定的存储源 ID 列表（留空表示全部启用源）"
     }
    },
    "additionalProperties": false,
@@ -445,7 +673,7 @@
  },
  {
   "name": "streaming_manage",
-  "description": "管理 TIDAL / Qobuz / 网易云 账号状态与海外代理（仅 TIDAL/Qobuz 走代理，网易云与国内网盘直连）。",
+  "description": "管理 TIDAL / Qobuz / 网易云 账号登录/登出/扫码授权与海外代理（可按 scopes 精细分流代理）。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -456,9 +684,17 @@
       "set_proxy",
       "test_proxy",
       "qobuz_login",
+      "qobuz_oauth_url",
       "qobuz_remove",
+      "qobuz_logout",
       "tidal_token",
-      "netease_cookie"
+      "tidal_device_start",
+      "tidal_device_poll",
+      "tidal_logout",
+      "netease_cookie",
+      "netease_qr_start",
+      "netease_qr_poll",
+      "netease_logout"
      ],
      "description": "操作类型"
     },
@@ -470,13 +706,29 @@
      "type": "string",
      "description": "set_proxy / test_proxy：代理地址，如 http://127.0.0.1:7890 或 socks5://192.168.11.210:1082"
     },
+    "scopes": {
+     "type": "object",
+     "description": "set_proxy / test_proxy 可选：按模块开关代理，如 {tidal: true, qobuz: true, lyrics: false, ai: false}"
+    },
     "credential": {
      "type": "string",
-     "description": "qobuz_login 传 localuser JSON 或 token；tidal_token 传 Access Token；netease_cookie 传 MUSIC_U"
+     "description": "qobuz_login 传 localuser JSON 或 token；qobuz_remove 传 accountId 或 '__dead__'；tidal_token 传 Access Token；netease_cookie 传 MUSIC_U"
     },
     "refresh_token": {
      "type": "string",
      "description": "tidal_token 可选传入 Refresh Token 以派生 24-bit Max 令牌"
+    },
+    "email": {
+     "type": "string",
+     "description": "qobuz_login 可选邮箱"
+    },
+    "password": {
+     "type": "string",
+     "description": "qobuz_login 可选密码"
+    },
+    "user_id": {
+     "type": "string",
+     "description": "qobuz_login 可选 userId"
     }
    },
    "additionalProperties": false,
@@ -533,7 +785,7 @@
  },
  {
   "name": "library_zh_names",
-  "description": "线上曲库名称中文化（不改音频文件、文件名和内嵌标签）。支持不传 artist_id 的全库流程（曲名/艺人/专辑艺人/专辑），以及传入 artist_id 的单艺人隔离流程（仅处理该规范艺人的曲目名 title，使用按艺人隔离词典并仅写入展示覆盖，不改源曲目名，也不影响其他艺人的同名曲目）。外部翻译流程：preview 看范围统计与样例 → claim 领取待翻译名称（带 artist_id 时返回并锁定 job_id 与艺人范围）→ 按 rules 翻译 → submit 交回（带范围校验，拒绝越界条目）→ 反复 claim/submit 直到 remaining 为 0 → apply 写回（需 confirm=true）→ status/issues 查看进度与待复核；cancel 取消未完成任务；rollback 按任务回滚（需 confirm=true）。",
+  "description": "线上曲库名称中文化（不改音频文件、文件名和内嵌标签）。支持全库流程与按 artist_id 单艺人隔离流程：preview → claim → submit → apply (confirm=true) → status/issues/jobs/resolve/display_mode/pause/cancel/rollback (confirm=true)。",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -547,14 +799,17 @@
       "pause",
       "cancel",
       "status",
+      "jobs",
       "issues",
+      "resolve",
+      "display_mode",
       "rollback"
      ],
-     "description": "操作类型"
+     "description": "操作类型（新增 jobs 查看历史任务、resolve 人工确认待复核词条、display_mode 查看或切换展示模式）"
     },
     "artist_id": {
      "type": "string",
-     "description": "可选：规范艺人 ID、合并后艺人名、合并前别名或曲库艺人组 ID。传入后仅限定该艺人的曲目名（title）范围，按艺人隔离词典并以仅覆盖展示名的方式写回；不传则保持全库流程。"
+     "description": "可选：规范艺人 ID、合并后艺人名、合并前别名或曲库艺人组 ID。传入后仅限定该艺人的曲目名（title）范围"
     },
     "limit": {
      "type": "integer",
@@ -567,7 +822,7 @@
       "album",
       "title"
      ],
-     "description": "claim 时只领取某一类（带 artist_id 时仅支持 title）"
+     "description": "claim / resolve 的名称类别（带 artist_id 时仅支持 title）"
     },
     "items": {
      "type": "array",
@@ -595,6 +850,27 @@
       ]
      }
     },
+    "original": {
+     "type": "string",
+     "description": "action='resolve' 时的原文名称"
+    },
+    "value": {
+     "type": "string",
+     "description": "action='resolve' 时确认的中文名称（keep=true 时可留空）"
+    },
+    "keep": {
+     "type": "boolean",
+     "description": "action='resolve' 时保留原文不翻译"
+    },
+    "mode": {
+     "type": "string",
+     "enum": [
+      "original",
+      "zh",
+      "bilingual"
+     ],
+     "description": "action='display_mode' 时要切换的展示模式（留空仅查询当前模式）"
+    },
     "status": {
      "type": "string",
      "enum": [
@@ -606,7 +882,7 @@
     },
     "job_id": {
      "type": "string",
-     "description": "任务 ID：可用于 claim（续领已锁定范围的任务）、submit、apply、cancel、status、issues、rollback"
+     "description": "任务 ID：可用于 claim、submit、apply、cancel、status、issues、rollback"
     },
     "confirm": {
      "type": "boolean",
@@ -615,6 +891,1354 @@
     "fresh": {
      "type": "boolean",
      "description": "claim / apply 时忽略旧的未完成任务并新建任务"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "playlist_links",
+  "description": "盘点并修复云端歌单失效引用：支持全部歌单、单个歌单(name)或指定多个歌单(playlists)，提供 preview 与 apply/repair。依据保存的曲目快照或播放历史匹配现有索引；仅自动修复唯一确认的匹配，歧义与无法匹配的引用保留原位并返回详细原因；执行后记录变更批次(batchId)支持回滚。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "preview",
+      "apply",
+      "repair"
+     ],
+     "description": "preview=预览诊断（不修改数据）；apply/repair=执行修复（需 confirm=true）"
+    },
+    "name": {
+     "type": "string",
+     "description": "可选：仅针对单个指定歌单检查或修复"
+    },
+    "playlists": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "可选：指定多个歌单名称列表；与 name 均留空则检查全部歌单"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "apply / repair 时必须为 true"
+    }
+   },
+   "required": [
+    "action"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "server_admin",
+  "description": "云端服务器系统运维与总览：查看系统总览（版本/运行时间/曲库/活跃播放端/存储分布）、运维审计与服务日志、音频缓存清理与缓存锁定保护、存储源异常 Webhook 告警、用户资产备份导出/恢复以及云端 AI 大模型配置。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "overview",
+      "storage",
+      "runtime",
+      "logs",
+      "cache_clear",
+      "cache_pins",
+      "alert_webhook",
+      "backup_export",
+      "backup_restore",
+      "ai_config_get",
+      "ai_config_save"
+     ],
+     "description": "运维操作类型"
+    },
+    "level": {
+     "type": "string",
+     "enum": [
+      "",
+      "INFO",
+      "WARN",
+      "ERROR"
+     ],
+     "description": "action='logs' 时的日志级别过滤"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 500,
+     "description": "action='logs' 时返回的日志条数上限（默认 100）"
+    },
+    "target": {
+     "type": "string",
+     "enum": [
+      "audio",
+      "ext_art",
+      "all"
+     ],
+     "description": "action='cache_clear' 时的清理范围，默认 audio"
+    },
+    "op": {
+     "type": "string",
+     "description": "子操作：cache_pins 支持 list/pin/unpin；alert_webhook 支持 get/save/test"
+    },
+    "track_id": {
+     "type": "integer",
+     "description": "action='cache_pins' 且 op=pin/unpin 时的曲目 ID"
+    },
+    "url": {
+     "type": "string",
+     "description": "action='alert_webhook' 且 op=save/test 时的 Webhook 地址"
+    },
+    "backup_data": {
+     "type": "object",
+     "description": "action='backup_restore' 时要恢复的 JSON 备份数据"
+    },
+    "provider": {
+     "type": "string",
+     "description": "action='ai_config_save' 时的服务商名称（如 deepseek / openai / custom）"
+    },
+    "endpoint": {
+     "type": "string",
+     "description": "action='ai_config_save' 时的 OpenAI 兼容 API 地址"
+    },
+    "model": {
+     "type": "string",
+     "description": "action='ai_config_save' 时的模型名称"
+    },
+    "api_key": {
+     "type": "string",
+     "description": "action='ai_config_save' 时的 API Key（留空保持原密钥）"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "危险操作确认（backup_restore 必须为 true）"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "library_tracks",
+  "description": "曲库精细查询与曲目元数据管理：查看曲库统计分布、按多条件分页检索曲目（含路径/码率/流派/地区/古典字段/真无损校验状态）、编辑单曲元数据（支持 expected 乐观锁）、批量更新流派/地区、真无损频谱验真、查看/设置专辑主版本、管理自定义标签、收藏以及安全删除曲目。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "stats",
+      "list",
+      "edit",
+      "batch_meta",
+      "delete",
+      "verify_lossless",
+      "album_versions",
+      "set_primary_album",
+      "tags",
+      "favorite"
+     ],
+     "description": "曲目管理操作"
+    },
+    "query": {
+     "type": "string",
+     "description": "list 时的关键词（匹配曲名/艺人/专辑/路径/原名/作曲家）"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "list 时按存储源 ID 过滤"
+    },
+    "library_type": {
+     "type": "string",
+     "enum": [
+      "",
+      "standard",
+      "classical"
+     ],
+     "description": "list 时按标准库/古典馆过滤"
+    },
+    "format": {
+     "type": "string",
+     "description": "list 时按音频格式过滤（如 FLAC / DSD / WAV / MP3）"
+    },
+    "genre": {
+     "type": "string",
+     "description": "list 时按流派过滤（传 '__empty__' 查空流派），或 edit / batch_meta 时写入的新流派"
+    },
+    "country": {
+     "type": "string",
+     "description": "list 时按国家/地区过滤，或 edit / batch_meta 时写入的新国家/地区"
+    },
+    "missing_lyrics": {
+     "type": "boolean",
+     "description": "list 时仅返回缺失歌词的曲目"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "list 分页偏移，默认 0"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 200,
+     "description": "list 每页数量，默认 50"
+    },
+    "track_id": {
+     "type": "integer",
+     "description": "edit / favorite 时的单曲 ID（负数）"
+    },
+    "track_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "batch_meta / delete / verify_lossless 时的曲目 ID 数组"
+    },
+    "title": {
+     "type": "string",
+     "description": "edit 时的曲名"
+    },
+    "artist": {
+     "type": "string",
+     "description": "edit 或 album_versions 时的艺人名"
+    },
+    "album": {
+     "type": "string",
+     "description": "edit 或 album_versions 时的专辑名"
+    },
+    "album_artist": {
+     "type": "string",
+     "description": "edit 时的专辑艺人"
+    },
+    "year": {
+     "type": "string",
+     "description": "edit 时的发行年份"
+    },
+    "composer": {
+     "type": "string",
+     "description": "edit 时的作曲家"
+    },
+    "work": {
+     "type": "string",
+     "description": "edit 时的古典作品名"
+    },
+    "part": {
+     "type": "string",
+     "description": "edit 时的乐章名"
+    },
+    "conductor": {
+     "type": "string",
+     "description": "edit 时的指挥"
+    },
+    "ensemble": {
+     "type": "string",
+     "description": "edit 时的乐团/独奏家"
+    },
+    "expected": {
+     "type": "object",
+     "description": "edit 时可选乐观锁：待修改字段的预期原值映射"
+    },
+    "delete_files": {
+     "type": "boolean",
+     "description": "delete 时是否同时删除存储源物理文件（默认 false 仅移出索引）"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "delete 时必须为 true"
+    },
+    "group": {
+     "type": "string",
+     "description": "album_versions 时的当前专辑 group ID，或 set_primary_album 时的目标 groupId"
+    },
+    "norm_key": {
+     "type": "string",
+     "description": "set_primary_album 时的规范化专辑 key（album_versions 返回的 normKey）"
+    },
+    "sub_op": {
+     "type": "string",
+     "enum": [
+      "all",
+      "get",
+      "add",
+      "remove"
+     ],
+     "description": "action='tags' 时的子操作"
+    },
+    "entity_key": {
+     "type": "string",
+     "description": "action='tags' 时的实体 key（如 'album:<groupId>' 或 'track:<id>'）"
+    },
+    "tag": {
+     "type": "string",
+     "description": "action='tags' 时添加或移除的标签名"
+    },
+    "favorite": {
+     "type": "boolean",
+     "description": "action='favorite' 时显式设置收藏状态（留空则切换）"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "library_governance",
+  "description": "曲库健康体检与自动化治理：全库健康扫描（重复曲目/缺封面/缺歌词/残缺专辑）、安全去重删除、专辑治理审计、高清封面搜索与批量补齐、歌手别名合并/撤销/AI建议、入库自动治理规则、AI 元数据诊断与补全，以及后台批量歌词/标签补齐任务。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "health_scan",
+      "dedupe_delete",
+      "albums_audit",
+      "cover_search",
+      "cover_apply",
+      "cover_batch_fill",
+      "artist_merges",
+      "artist_merge",
+      "artist_merge_batch",
+      "artist_unmerge",
+      "artist_merge_ignore",
+      "artist_ai_suggest",
+      "ai_diagnose",
+      "apply_tag_mappings",
+      "ai_enrich_preview",
+      "ai_enrich_apply",
+      "rules_get",
+      "rules_save",
+      "rules_apply",
+      "batch_enrich_start",
+      "batch_enrich_status",
+      "batch_enrich_stop"
+     ],
+     "description": "曲库治理操作"
+    },
+    "track_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "dedupe_delete / cover_apply / ai_enrich_preview 时的曲目 ID 列表"
+    },
+    "delete_files": {
+     "type": "boolean",
+     "description": "dedupe_delete 时是否同时删除物理源文件（默认 false）"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "dedupe_delete 时必须为 true"
+    },
+    "filter": {
+     "type": "string",
+     "description": "albums_audit 时的筛选类型（如 missingCover / missingGenre / missingYear / all）"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "albums_audit 时限定存储源 ID"
+    },
+    "query": {
+     "type": "string",
+     "description": "albums_audit 或 cover_search 时的搜索词"
+    },
+    "album": {
+     "type": "string",
+     "description": "cover_search 时的专辑名"
+    },
+    "artist": {
+     "type": "string",
+     "description": "cover_search 时的艺人名"
+    },
+    "title": {
+     "type": "string",
+     "description": "cover_apply 时的专辑标题（用于日志记录）"
+    },
+    "cover_url": {
+     "type": "string",
+     "description": "cover_apply 时的 HTTP/HTTPS 封面图地址"
+    },
+    "albums": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "cover_batch_fill 时的专辑数组，每项 {title, artist, trackIds}（最多 25 张）"
+    },
+    "canonical_name": {
+     "type": "string",
+     "description": "artist_merge / artist_unmerge 时的规范歌手名"
+    },
+    "aliases": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "artist_merge 时要合并的别名列表"
+    },
+    "alias_key": {
+     "type": "string",
+     "description": "artist_unmerge 时按单条 aliasKey 撤销"
+    },
+    "groups": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "artist_merge_batch 时的分组数组，每项 {canonicalName, aliases}"
+    },
+    "sigs": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "artist_merge_ignore 时忽略的候选签名数组"
+    },
+    "restore_all": {
+     "type": "boolean",
+     "description": "artist_merge_ignore 时为 true 则清空全部忽略列表"
+    },
+    "genre_mappings": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "apply_tag_mappings 时的流派映射数组 [{from, to}]"
+    },
+    "country_mappings": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "apply_tag_mappings 时的地区映射数组 [{from, to}]"
+    },
+    "persist_rules": {
+     "type": "boolean",
+     "description": "apply_tag_mappings 时是否同步持久化为入库治理规则（默认 true）"
+    },
+    "items": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "ai_enrich_apply 时的修订数组 [{id, fields: {genre, country, year, composer, work, part, conductor, ensemble}}]"
+    },
+    "auto_apply_on_ingest": {
+     "type": "boolean",
+     "description": "rules_save 时是否入库自动应用治理规则"
+    },
+    "genre_rules": {
+     "type": "object",
+     "description": "rules_save 时的流派映射字典 {旧值: 规范值}"
+    },
+    "country_rules": {
+     "type": "object",
+     "description": "rules_save 时的地区映射字典 {旧值: 规范值}"
+    },
+    "merge": {
+     "type": "boolean",
+     "description": "rules_save 时是否增量合并到现有规则（默认 false 覆盖）"
+    },
+    "apply_now": {
+     "type": "boolean",
+     "description": "rules_save 后是否立即全库重跑规则"
+    },
+    "mode": {
+     "type": "string",
+     "enum": [
+      "lyrics",
+      "classical",
+      "genre_country",
+      "all"
+     ],
+     "description": "batch_enrich_start 时的后台补全模式，默认 lyrics"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "albums_audit 分页偏移"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 500,
+     "description": "albums_audit 每页条数或 batch_enrich_start 处理上限"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "classical_manage",
+  "description": "古典音乐馆专项治理工具：只读索引问题审计（audit）、基于确定性规则的修复草案预览（suggest_fixes，多作曲家不自动猜测）、适用任意启用古典源的带乐观锁原子批量修订（apply_edits，需 confirm=true，自动记录可回滚 batchId）、受限目录批量修订（batch_edit）、只读目录结构复核（directory_preview），以及授权本地古典源物理清单盘点。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "audit",
+      "suggest_fixes",
+      "apply_edits",
+      "batch_edit",
+      "directory_preview",
+      "physical_sources",
+      "physical_start",
+      "physical_status",
+      "physical_cancel"
+     ],
+     "description": "古典馆治理操作"
+    },
+    "issue": {
+     "type": "string",
+     "description": "audit 支持 all/allTracks/missingComposer/genericComposer/missingWork/missingAlbum；suggest_fixes 支持 all/missingComposer/genericComposer/missingWork；directory_preview 支持 all/mixedAlbums/mixedComposers/missingComposer/genericComposer/cue/root"
+    },
+    "query": {
+     "type": "string",
+     "description": "audit / suggest_fixes / directory_preview 过滤关键词"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "suggest_fixes / directory_preview / physical_* 时的古典存储源 ID"
+    },
+    "collection": {
+     "type": "string",
+     "enum": [
+      "summary",
+      "files",
+      "directories",
+      "errors"
+     ],
+     "description": "physical_status 时分页读取的清单集合，默认 summary"
+    },
+    "items": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "apply_edits / batch_edit 时的审核修订列表（1-200 条），每项 {id, sourceId, fields: {...}, expected: {...}}"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "apply_edits 执行写入时必须为 true"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "分页偏移，默认 0"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 200,
+     "description": "每页数量（physical_status 最大 100）"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "playlist_manage",
+  "description": "云端歌单全生命周期管理与体检：1) health/list 列出所有歌单并返回保存条目数(storedCount)、当前可解析曲目数(resolvableCount)、失效引用数(missingCount)与健康状态，支持分页；2) detail 查看单个歌单及分页和失效条目清单；3) links_preview/links_apply 按单个/多个/全部歌单预览并修复失效引用；4) create/update_meta/delete/add_tracks/remove_tracks/reorder/batch 支持单条与批量操作（返回每项结果，添加自动去重，保留原顺序和在线曲目，支持 preview 预演并记录可回滚 batchId）；5) export/restore_preview/restore 导出和恢复完整歌单（含失效引用、在线曲目、顺序、描述与封面）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "health",
+      "list",
+      "detail",
+      "create",
+      "update_meta",
+      "delete",
+      "add_tracks",
+      "remove_tracks",
+      "reorder",
+      "batch",
+      "links_preview",
+      "links_apply",
+      "links_repair",
+      "export",
+      "restore_preview",
+      "restore",
+      "mood_generate"
+     ],
+     "description": "歌单操作类型"
+    },
+    "name": {
+     "type": "string",
+     "description": "歌单名称"
+    },
+    "playlists": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "links_preview / links_apply / export 时指定多个歌单名称"
+    },
+    "only_broken": {
+     "type": "boolean",
+     "description": "health / list 时是否仅返回存在失效引用的歌单"
+    },
+    "query": {
+     "type": "string",
+     "description": "health / list 时的歌单名或简介过滤词"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "health / list / detail 分页偏移，默认 0"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 500,
+     "description": "health / list / detail 每页数量"
+    },
+    "include_missing": {
+     "type": "boolean",
+     "description": "detail 时是否同时返回失效引用明细(missingItems)，默认 true"
+    },
+    "new_name": {
+     "type": "string",
+     "description": "update_meta 时的新歌单名"
+    },
+    "description": {
+     "type": "string",
+     "description": "歌单简介"
+    },
+    "cover_url": {
+     "type": "string",
+     "description": "歌单封面地址"
+    },
+    "track_id": {
+     "type": "integer",
+     "description": "单曲添加/移除时的曲目 ID"
+    },
+    "track": {
+     "type": "object",
+     "description": "单曲添加/移除时的完整曲目对象（在线曲目推荐传完整对象）"
+    },
+    "track_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "批量添加/移除/排序时的曲目 ID 数组"
+    },
+    "items": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "批量添加/移除时的完整混合曲目对象数组（支持在线与本地曲目）"
+    },
+    "create_if_missing": {
+     "type": "boolean",
+     "description": "add_tracks 时若歌单不存在是否自动创建，默认 false"
+    },
+    "operations": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "action='batch' 时的批量操作数组（每项支持 create/update_meta/delete/add_tracks/remove_tracks/reorder），逐项返回结果并记录同一可回滚 batchId"
+    },
+    "backup_playlists": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "restore_preview / restore 时传入由 export 导出的完整歌单数组"
+    },
+    "preview": {
+     "type": "boolean",
+     "description": "是否仅预览变更不落盘（create/update_meta/add_tracks/remove_tracks/reorder/batch 支持）"
+    },
+    "prompt": {
+     "type": "string",
+     "description": "mood_generate 时的心情/场景/风格描述"
+    },
+    "scope": {
+     "type": "string",
+     "enum": [
+      "local",
+      "hybrid",
+      "online"
+     ],
+     "description": "mood_generate 选曲范围，默认 hybrid"
+    },
+    "count": {
+     "type": "integer",
+     "minimum": 6,
+     "maximum": 40,
+     "description": "mood_generate 生成曲目数量，默认 18"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "delete / links_apply / links_repair / restore 以及包含 delete 的 batch 执行时必须为 true"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "genre_manage",
+  "description": "流派展示分类整理（先检查与预览，再按单个或批量执行，绝不自动猜测未知流派）：1) list 列出所有展示流派、原始变体、曲目数/专辑数及“未知”统计；2) preview_synonyms 预览确定性同义名称合并（未知流派保持原样）；3) apply_synonyms 执行同义合并并记录可回滚 batchId；4) preview_set / set 针对指定曲目或专辑批量修改展示分类（返回每项结果，无法判断可传空或“未知”保持未知，写入后记录可回滚 batchId）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "list",
+      "preview_synonyms",
+      "apply_synonyms",
+      "preview_set",
+      "set"
+     ],
+     "description": "流派整理操作类型"
+    },
+    "query": {
+     "type": "string",
+     "description": "list 时的流派关键词过滤"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "list 时按存储源 ID 过滤"
+    },
+    "library_type": {
+     "type": "string",
+     "enum": [
+      "",
+      "standard",
+      "classical"
+     ],
+     "description": "list 时按标准库/古典馆过滤"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "list 分页偏移，默认 0"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 300,
+     "description": "list 每页数量，默认 100"
+    },
+    "mappings": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "from": {
+        "type": "string"
+       },
+       "to": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "from",
+       "to"
+      ]
+     },
+     "description": "preview_synonyms / apply_synonyms 可选：自定义确定性同义映射 [{from, to}]（留空则使用内置规范同义表与已保存治理规则；禁止映射未知/空流派）"
+    },
+    "persist_rules": {
+     "type": "boolean",
+     "description": "apply_synonyms 时是否同步保存到入库治理规则，默认 false"
+    },
+    "genre": {
+     "type": "string",
+     "description": "preview_set / set 时的目标展示分类（传 '' 或 '未知' 则保持/设为未知）"
+    },
+    "track_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "preview_set / set 时要统一设置流派的曲目 ID 数组"
+    },
+    "tracks": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "integer"
+       },
+       "genre": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id"
+      ]
+     },
+     "description": "preview_set / set 时逐首指定流派的数组 [{id, genre?}]"
+    },
+    "albums": {
+     "type": "array",
+     "items": {
+      "oneOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "object",
+        "properties": {
+         "album": {
+          "type": "string"
+         },
+         "artist": {
+          "type": "string"
+         },
+         "genre": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "album"
+        ]
+       }
+      ]
+     },
+     "description": "preview_set / set 时按专辑批量设置流派（支持专辑名字符串或 {album, artist?, genre?} 对象）"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "apply_synonyms / set 执行写入时必须为 true"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "backup_rollback",
+  "description": "备份导出、变更清单审计与按批次回滚：1) export_playlists 导出完整歌单（包含失效引用、在线曲目、原顺序、描述与封面，不含任何凭据）；2) restore_playlists_preview / restore_playlists 预览或恢复歌单备份（写入前自动记录可回滚批次）；3) export_backup / restore_backup 导出或恢复已脱敏的用户资产备份（自动剔除所有令牌/密码/Cookie/API Key）；4) batches_list / batch_detail 查看所有批量修改记录与变更清单；5) rollback_preview / rollback 按 batch_id 预览或执行回滚。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "export_playlists",
+      "restore_playlists_preview",
+      "restore_playlists",
+      "export_backup",
+      "restore_backup",
+      "batches_list",
+      "batch_detail",
+      "rollback_preview",
+      "rollback"
+     ],
+     "description": "备份与回滚操作类型"
+    },
+    "name": {
+     "type": "string",
+     "description": "export_playlists 时可选：导出单个指定歌单"
+    },
+    "playlists": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "export_playlists 时可选：导出指定多个歌单名列表（留空导出全部）"
+    },
+    "backup_playlists": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     },
+     "description": "restore_playlists_preview / restore_playlists 时传入导出的完整歌单数组"
+    },
+    "backup_data": {
+     "type": "object",
+     "description": "restore_backup 时传入导出的脱敏用户资产备份对象"
+    },
+    "batch_id": {
+     "type": "string",
+     "description": "batch_detail / rollback_preview / rollback 时的变更批次 ID"
+    },
+    "kind": {
+     "type": "string",
+     "description": "batches_list 时按批次类型过滤（如 playlist_links_repair / playlist_manage / genre_synonyms / genre_batch_set / playlist_restore）"
+    },
+    "status": {
+     "type": "string",
+     "enum": [
+      "",
+      "applied",
+      "rolled_back"
+     ],
+     "description": "batches_list 时按批次状态过滤"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "batches_list 分页偏移"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 200,
+     "description": "batches_list 每页条数，默认 50"
+    },
+    "force": {
+     "type": "boolean",
+     "description": "rollback 时若目标曲目在批次后又被修改，是否强制覆盖回滚，默认 false"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "restore_playlists / restore_backup / rollback 执行写入时必须为 true"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "files_manage",
+  "description": "存储源文件系统浏览与整理（支持本地、WebDAV、Samba）：列出可浏览根目录、浏览目录内容、列出子目录、新建文件夹、重命名/移动文件或目录（自动同步改写索引路径），以及确认后删除文件/目录。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "roots",
+      "browse",
+      "list_dirs",
+      "mkdir",
+      "rename",
+      "move",
+      "delete"
+     ],
+     "description": "文件管理操作类型"
+    },
+    "root": {
+     "type": "string",
+     "description": "存储源 ID（除 roots 外必填）"
+    },
+    "path": {
+     "type": "string",
+     "description": "相对目录路径（browse / list_dirs / mkdir）"
+    },
+    "name": {
+     "type": "string",
+     "description": "mkdir 时的新目录名"
+    },
+    "from": {
+     "type": "string",
+     "description": "rename 时的原相对路径"
+    },
+    "new_name": {
+     "type": "string",
+     "description": "rename 时的目标文件名/目录名"
+    },
+    "is_dir": {
+     "type": "boolean",
+     "description": "rename 时标识目标是否为目录"
+    },
+    "target_dir": {
+     "type": "string",
+     "description": "move 时的目标相对目录路径"
+    },
+    "items": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "relPath": {
+        "type": "string"
+       },
+       "isDir": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "relPath"
+      ]
+     },
+     "description": "move / delete 时的条目数组 [{relPath, isDir}]"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "delete 时必须为 true"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "users_manage",
+  "description": "多用户账号、审核、权限、会话与注册邀请码管理：查看用户/会话/邀请码、创建账号、修改角色与细粒度功能权限、启停账号、审核通过/拒绝新用户、撤销会话、配置自助注册策略及生成/作废/删除邀请码。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "list",
+      "create",
+      "set_role",
+      "set_disabled",
+      "set_permissions",
+      "approve",
+      "reject",
+      "delete",
+      "revoke_session",
+      "registration_config",
+      "invite_create",
+      "invite_revoke",
+      "invite_delete"
+     ],
+     "description": "用户管理操作类型"
+    },
+    "username": {
+     "type": "string",
+     "description": "目标用户名"
+    },
+    "password": {
+     "type": "string",
+     "description": "create 时的登录密码"
+    },
+    "role": {
+     "type": "string",
+     "enum": [
+      "admin",
+      "user"
+     ],
+     "description": "create / set_role 时的角色"
+    },
+    "disabled": {
+     "type": "boolean",
+     "description": "set_disabled 时是否停用账号"
+    },
+    "permissions": {
+     "type": "object",
+     "description": "细粒度权限对象，如 {allowCloudLibrary, allowDownload, allowTidal, allowQobuz, allowNetease, allowAi}"
+    },
+    "session_id": {
+     "type": "string",
+     "description": "revoke_session 时的会话 ID"
+    },
+    "code": {
+     "type": "string",
+     "description": "invite_revoke / invite_delete 时的邀请码"
+    },
+    "note": {
+     "type": "string",
+     "description": "invite_create 时的备注"
+    },
+    "max_uses": {
+     "type": "integer",
+     "minimum": 1,
+     "description": "invite_create 时的最大使用次数，默认 1"
+    },
+    "expires_days": {
+     "type": "integer",
+     "minimum": 1,
+     "description": "invite_create 时的有效天数，默认 7"
+    },
+    "auto_approve": {
+     "type": "boolean",
+     "description": "invite_create 时是否免审核自动通过，默认 true"
+    },
+    "registration": {
+     "type": "object",
+     "description": "registration_config 时要更新的注册策略字段（如 enabled, mode, requireApproval, defaultPermissions）"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "delete / reject 时必须为 true"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true
+  }
+ },
+ {
+  "name": "archive_manage",
+  "description": "本地到网盘/远端存储源的错峰归档管理：查看待归档专辑与任务进度、配置错峰自动归档计划与限速、手动启动归档或取消进行中的任务。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "status",
+      "config",
+      "start",
+      "cancel"
+     ],
+     "description": "归档管理操作"
+    },
+    "source_id": {
+     "type": "string",
+     "description": "来源本地存储源 ID"
+    },
+    "target_source_id": {
+     "type": "string",
+     "description": "目标存储源 ID（如 115/WebDAV/NAS）"
+    },
+    "enabled": {
+     "type": "boolean",
+     "description": "config 时是否启用夜间错峰自动归档"
+    },
+    "start_hour": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 23,
+     "description": "config 时自动归档开始小时 (0-23)"
+    },
+    "end_hour": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 23,
+     "description": "config 时自动归档结束小时 (0-23)"
+    },
+    "max_mbps": {
+     "type": "number",
+     "minimum": 0,
+     "maximum": 200,
+     "description": "上传限速（MB/s，0 为不限速）"
+    },
+    "delete_local": {
+     "type": "boolean",
+     "description": "上传校验成功后是否删除本地源文件（start 时若为 true 必须同时传 confirm=true）"
+    },
+    "folders": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "start 时指定要归档的专辑目录列表"
+    },
+    "track_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "start 时可选按曲目 ID 指定归档范围"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "当 start 且 delete_local=true 时必须为 true"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
+ },
+ {
+  "name": "playback_devices",
+  "description": "多端播放区（Zones）、局域网 DLNA 音响投射、私密试听分享链、听歌统计与新专追踪雷达（Release Radar）。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "zones_list",
+      "zone_control",
+      "zone_transfer",
+      "dlna_discover",
+      "dlna_cast",
+      "dlna_control",
+      "dlna_status",
+      "share_create",
+      "share_list",
+      "share_revoke",
+      "listening_stats",
+      "listening_history",
+      "release_radar",
+      "release_radar_scan",
+      "release_radar_config"
+     ],
+     "description": "多端与扩展服务操作"
+    },
+    "username": {
+     "type": "string",
+     "description": "可选：指定用户（zones / share / listening_stats / listening_history）"
+    },
+    "target": {
+     "type": "string",
+     "description": "zone_control 时的目标播放区 ID（'browser' 或设备 ID）"
+    },
+    "cmd": {
+     "type": "string",
+     "description": "zone_control 支持 play/pause/toggle/stop/next/prev/seek/volume/shuffle/repeat/quality/jump；dlna_control 支持 play/pause/stop/seek/volume"
+    },
+    "value": {
+     "type": "integer",
+     "description": "zone_control / dlna_control 时的数值参数（如音量 0-100、seek 秒/毫秒）"
+    },
+    "from": {
+     "type": "string",
+     "description": "zone_transfer 时的源播放区 ID"
+    },
+    "to": {
+     "type": "string",
+     "description": "zone_transfer 时的目标播放区 ID"
+    },
+    "av_transport_url": {
+     "type": "string",
+     "description": "DLNA 设备的 avTransportUrl（由 dlna_discover 返回）"
+    },
+    "rendering_control_url": {
+     "type": "string",
+     "description": "DLNA 设备的 renderingControlUrl（音量控制时必填）"
+    },
+    "origin": {
+     "type": "string",
+     "description": "dlna_cast 时可选的局域网服务根地址（留空自动探测局域网 IP）"
+    },
+    "track_id": {
+     "type": "integer",
+     "description": "dlna_cast 时要投射的曲目 ID"
+    },
+    "track_ids": {
+     "type": "array",
+     "items": {
+      "type": "integer"
+     },
+     "description": "share_create 时要分享的曲目 ID 列表（最多 120 首）"
+    },
+    "title": {
+     "type": "string",
+     "description": "share_create 时的分享标题"
+    },
+    "subtitle": {
+     "type": "string",
+     "description": "share_create 时的副标题"
+    },
+    "ttl_hours": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 720,
+     "description": "share_create 时的有效期（小时），默认 24"
+    },
+    "token": {
+     "type": "string",
+     "description": "share_revoke 时的分享 token"
+    },
+    "days": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 365,
+     "description": "listening_stats / listening_history 统计天数，默认 30"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "listening_history 分页偏移"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 200,
+     "description": "listening_history 返回条数"
+    },
+    "watchlist": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "release_radar_config 时的关注艺人列表，或 release_radar_scan 时自定义扫描艺人"
+    },
+    "auto_scan_hours": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "release_radar_config 时的自动扫描间隔小时数"
+    },
+    "sync": {
+     "type": "boolean",
+     "description": "release_radar_scan 时是否同步等待扫描结果（默认 false 异步执行）"
     }
    },
    "additionalProperties": false,

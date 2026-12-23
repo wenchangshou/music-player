@@ -84,7 +84,7 @@ pub fn classical_streaming_query(comp_key: &str, comp_name: &str, work_title: &s
         return eng_comp;
     }
     static CAT_RE: LazyLock<Regex> = LazyLock::new(|| {
-        rx(r"(?i)\b((?:BWV|HWV|RV|WoO|KV|K|Op|Hob|D|S|TrV|TWV|Wq|Anh|SZ|BB|MWV|WWV)\s*\.?\s*\d+[a-z]?)\b")
+        rx(r"(?i)\b((?:Hob\.?\s*[IVX]+[a-z]?\s*:\s*\d+[a-z]?|(?:BWV|HWV|RV|WoO|KV|K|Op|D|S|L|M|CD|WAB|JB|TrV|TWV|Wq|Anh|SZ|BB|MWV|WWV|Kk)\s*\.?\s*\d+(?::\d+)?[a-z]?))\b")
     });
     if let Some(m) = CAT_RE.find(work_title) {
         let code = m.as_str().trim();
@@ -247,7 +247,6 @@ re!(
 );
 re!(POP_ROCK_FOLK, r"(?i)pop|rock|hip-hop|jazz|folk");
 re!(POP_ROCK, r"(?i)pop|rock|hip-hop|jazz");
-re!(WORK_COLON, r"^(.+?)\s*[:：]\s*(.+)$");
 re!(
     WORK_ROMAN,
     r"(?i)^(.+?)\s*[-–—]\s*((?:[IVX]+\.|No\.\s*\d+|Mov\.|Allegro|Adagio|Andante|Presto|Largo|Lento|Scherzo|Finale|Moderato|Vivace|Menuetto|Minuet|Rondo|Grave|Maestoso).*)$"
@@ -273,7 +272,7 @@ re!(
 re!(GENERIC_DISC, r"(?i)^(cd|disc|disk)\s*\d+$|^第?\s*\d+\s*碟$");
 re!(
     CATALOGUE_CODE,
-    r"(?i)\b(Op(?:us|\.)?\s*\d+[a-z]?(?:\s*,?\s*No\.?\s*\d+)?|BWV\s*\d+[a-z]?|KV?\.?\s*\d+[a-z]?|RV\s*\d+[a-z]?|HWV\s*\d+[a-z]?|WWV\s*\d+[a-z]?|WoO\s*\d+[a-z]?|H\.\s*\d+|S\.\s*\d{2,4}|D\.\s*\d{2,4}|[LM]\.\s*\d+|JB\s*\d+|TrV\s*\d+)\b"
+    r"(?i)\b(Hob\.?\s*[IVX]+[a-z]?\s*:\s*\d+[a-z]?|Op(?:us|\.)?\s*\d+[a-z]?(?:\s*,?\s*(?:No\.?|Nr\.?)\s*\d+|\s*/\s*\d+)?|BWV\s*\d+[a-z]?|KV?\.?\s*\d+[a-z]?|RV\s*\d+[a-z]?|HWV\s*\d+[a-z]?|WWV\s*\d+[a-z]?|WAB\s*\d+[a-z]?|WoO\s*\d+[a-z]?|TWV\s*\d+(?:\s*:\s*[A-Za-z0-9]+)?|MWV\s*[A-Z]\s*\d+|Sz\.?\s*\d+[a-z]?|Wq\.?\s*\d+[a-z]?|Kk\.?\s*\d+|CD\s*\d+[a-z]?|H\.\s*\d+|S\.\s*\d{2,4}|D\.\s*\d{2,4}|[LM]\.\s*\d+|JB\s*\d+(?:\s*:\s*\d+)?|TrV\s*\d+)\b"
 );
 re!(NO_BEFORE, r"(?i)\bno\.?\s*(\d+)\b");
 re!(LARGE_FORM, r"(?i)symphon|concerto|交响|协奏");
@@ -648,6 +647,26 @@ fn adopt_album_catalogue(work: &str, movement: &str, album: &str) -> (String, St
     (without_act(&cleaned), section)
 }
 
+/// Split `text` at the first `:` / `：` that does NOT fall inside a catalogue number
+/// (e.g. `Hob. XVI:52`, `JB 1:105`, `TWV 51:D7`).
+fn split_work_colon(text: &str) -> Option<(String, String)> {
+    let spans: Vec<(usize, usize)> = CATALOGUE_CODE.find_iter(text).map(|m| (m.start(), m.end())).collect();
+    for (idx, ch) in text.char_indices() {
+        if ch != ':' && ch != '：' {
+            continue;
+        }
+        if spans.iter().any(|&(s, e)| idx >= s && idx < e) {
+            continue;
+        }
+        let left = text[..idx].trim();
+        let right = text[idx + ch.len_utf8()..].trim();
+        if !left.is_empty() && !right.is_empty() {
+            return Some((left.to_string(), right.to_string()));
+        }
+    }
+    None
+}
+
 pub fn parse_work_movement(title: &str, album: &str, work_tag: &str, part_tag: &str, names: &str) -> (String, String) {
     let tagged = work_tag.trim();
     if !tagged.is_empty() && movement_head(tagged).is_none() {
@@ -669,10 +688,8 @@ pub fn parse_work_movement(title: &str, album: &str, work_tag: &str, part_tag: &
     if movement_head(&t).is_some() {
         return (t.clone(), t);
     }
-    if let Some(m) = re_match(&WORK_COLON, &t) {
-        if clen(grp(&m, 1).trim()) >= 3 {
-            let left = grp(&m, 1).trim().to_string();
-            let right = grp(&m, 2).trim().to_string();
+    if let Some((left, right)) = split_work_colon(&t) {
+        if clen(&left) >= 3 {
             // "Nocturnes, Op. 27: No. 1" is one piece. "Book 1: Prelude … BWV 846" is that prelude.
             if PIECE_SIDE.is_match(&right) && !CATALOGUE_CODE.is_match(&right) {
                 let head = movement_head(&right);
@@ -1635,6 +1652,26 @@ pub fn split_artists(credit: &str) -> Vec<String> {
 
 pub type Group = (String, String, String);
 
+/// Display equivalent catalogue spellings together without modifying source tags.
+pub(crate) fn canonical_genre(raw: &str) -> String {
+    let value = raw.trim();
+    let label = match value.to_lowercase().as_str() {
+        "alternatif et indé" | "alternative & indie" | "另类与独立" => "另类与独立",
+        "asie" | "asia" | "亚洲音乐" => "亚洲音乐",
+        "classique" | "classical" | "古典" => "古典",
+        "bandes originales de films" | "film soundtracks" | "电影原声" => "电影原声",
+        "électronique" | "electronic" | "电子" => "电子",
+        "post-rock" | "post rock" | "后摇" => "后摇",
+        "rock progressif" | "progressive rock" | "前卫摇滚" => "前卫摇滚",
+        "musiques du monde" | "world" | "世界音乐" => "世界音乐",
+        "new age" | "新世纪" => "新世纪",
+        "folk" | "民谣" => "民谣",
+        "divers" | "miscellaneous" | "杂项" => "杂项",
+        _ => value,
+    };
+    label.to_string()
+}
+
 pub fn group_for(t: &MTrack, category: i64) -> Group {
     if category == 3 || category == 4 {
         return groups_for(t, category).remove(0);
@@ -1651,7 +1688,7 @@ pub fn group_for(t: &MTrack, category: i64) -> Group {
         return (format!("{label}\0{detail}").to_lowercase(), label.to_string(), detail);
     }
     let label = if category == 5 {
-        if t.genre.is_empty() { "未知流派".to_string() } else { t.genre.clone() }
+        if t.genre.trim().is_empty() { "未知流派".to_string() } else { canonical_genre(&t.genre) }
     } else if t.year.is_empty() {
         "未知年份".to_string()
     } else {
@@ -1800,6 +1837,7 @@ pub(super) struct TrackFacets {
     pub standard: bool,
     pub hi_res: bool,
     genre: String,
+    genre_label: String,
     country: String,
     artists: Vec<ArtistFacet>,
     decade: String,
@@ -1819,6 +1857,7 @@ impl TrackFacets {
             standard: !is_classical(t),
             hi_res: false,
             genre: String::new(),
+            genre_label: String::new(),
             country: String::new(),
             artists: Vec::new(),
             decade: String::new(),
@@ -1827,7 +1866,8 @@ impl TrackFacets {
             return row;
         }
         row.hi_res = super::is_hi_res(t);
-        row.genre = t.genre.trim().to_lowercase();
+        row.genre_label = canonical_genre(&t.genre);
+        row.genre = row.genre_label.to_lowercase();
         row.country = t.country.trim().to_lowercase();
         row.decade = decade_of_year(&t.year);
         let credit = if !t.album_artist.is_empty() { t.album_artist.trim() } else { t.artist.trim() };
@@ -1888,7 +1928,7 @@ pub(super) fn aggregate_facets<'a>(rows: impl Iterator<Item = (&'a MTrack, &'a T
         if row.genre.is_empty() {
             empty_genre += 1;
         } else {
-            genres.add(&row.genre, t.genre.trim(), &row.album);
+            genres.add(&row.genre, &row.genre_label, &row.album);
         }
         if !row.country.is_empty() {
             countries.add(&row.country, t.country.trim(), &row.album);

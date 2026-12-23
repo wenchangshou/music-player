@@ -19,7 +19,7 @@ TS-551 选 listening-room-amd64.tar。ARM 64 位机型选 listening-room-arm64.t
 ```sh
 for arch in amd64 arm64; do
   docker buildx build --platform "linux/$arch" -f deploy/qnap/Dockerfile \
-    --provenance=false -t "listening-room:qnap-$arch" \
-    --output "type=docker,dest=listening-room-$arch.tar" .
+    --provenance=false -t "listening-room:qnap-$arch" --load .
+  docker save "listening-room:qnap-$arch" | gzip -9 > "listening-room-$arch.tar.gz"
 done
 ```

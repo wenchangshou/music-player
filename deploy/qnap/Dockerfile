@@ -22,8 +22,56 @@ COPY android/app/build.gradle /android/app/build.gradle
 COPY android/app/src/main/assets/classical/releases.json /android/app/src/main/assets/classical/releases.json
 RUN cargo build --release --locked --bin listening-room
 
+# Minimal audio-only FFmpeg/FFprobe (with libsoxr + OpenSSL HTTPS), avoiding ~450MB of
+# Debian desktop/video/X11/Mesa/Vulkan/x264/x265 dependencies in the runtime image.
+FROM debian:bookworm-slim AS ffmpeg
+ARG FFMPEG_VERSION=7.1.1
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates curl nasm yasm pkg-config xz-utils \
+      libsoxr-dev libssl-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /tmp/ffmpeg
+RUN curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o ffmpeg.tar.xz \
+    && tar -xf ffmpeg.tar.xz --strip-components=1 \
+    && ./configure \
+      --prefix=/opt/ffmpeg \
+      --disable-everything \
+      --disable-doc \
+      --disable-debug \
+      --disable-avdevice \
+      --disable-swscale \
+      --disable-postproc \
+      --disable-ffplay \
+      --disable-autodetect \
+      --enable-static \
+      --disable-shared \
+      --enable-gpl \
+      --enable-version3 \
+      --enable-nonfree \
+      --enable-openssl \
+      --enable-libsoxr \
+      --enable-zlib \
+      --enable-network \
+      --enable-ffmpeg \
+      --enable-ffprobe \
+      --enable-protocol=file,pipe,http,https,tcp,tls,crypto,data,cache \
+      --enable-demuxer=flac,wav,aiff,mp3,mov,ogg,matroska,aac,dsf,iff,ape,wv,tta,tak,caf,asf,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,image2,mjpeg,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,hls,mpegts \
+      --enable-muxer=flac,adts,mp4,ipod,wav,pcm_s16le,pcm_s24le,pcm_f32le,null,ogg,matroska,mp3 \
+      --enable-parser=flac,aac,aac_latm,mpegaudio,opus,vorbis,tak,mjpeg,png,bmp,webp \
+      --enable-decoder=flac,aac,aac_fixed,aac_latm,alac,mp3,mp3float,mp2,mp1,opus,vorbis,ape,wavpack,tta,tak,wmav1,wmav2,wmalossless,wmapro,ac3,eac3,dts,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_u8,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_s16le_planar,pcm_s24le_planar,pcm_s32le_planar,pcm_alaw,pcm_mulaw,mjpeg,png,bmp,webp \
+      --enable-encoder=flac,aac,alac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le \
+      --enable-filter=aresample,volume,aformat,anull,anullsrc,anullsink,abuffer,abuffersink,atrim,asetpts,afifo,ebur128,astats,firequalizer,loudnorm,volumedetect,channelmap,channelsplit,pan,amerge,join,acopy,ashowinfo \
+      --enable-bsf=aac_adtstoasc,extract_extradata \
+    && make -j"$(nproc)" \
+    && make install \
+    && strip /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe \
+    && rm -rf /tmp/ffmpeg
+
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg libsmbclient && rm -rf /var/lib/apt/lists/* && mkdir /data /music
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates libsoxr0 libsmbclient \
+    && rm -rf /var/lib/apt/lists/* && mkdir /data /music
+COPY --from=ffmpeg /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /usr/local/bin/
 COPY --from=rust /build/target/release/listening-room /usr/local/bin/listening-room
 COPY --from=web /build/backend/admin_ui/dist /app/admin/dist
 COPY --from=web /build/remote/index.html /build/remote/app.js /build/remote/room.webp /app/assets/

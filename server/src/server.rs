@@ -519,13 +519,22 @@ fn serve_cached_js(r: &Req, path: &Path, head: bool) -> Reply {
         .header("Vary", "Accept-Encoding")
 }
 
-fn check_mcp(st: &AppState, r: &Req) -> bool {
+fn check_mcp(st: &AppState, r: &Req) -> Option<crate::mcp::McpAccess> {
     let a = r.h("authorization").trim();
     let mut tok = if a.len() > 7 && a[..7].eq_ignore_ascii_case("bearer ") { a[7..].trim().to_string() } else { String::new() };
     if tok.is_empty() {
         tok = r.q("token").trim().to_string();
     }
-    !tok.is_empty() && (util::ct_eq(&tok, &st.eng.mcp_token.lock()) || util::ct_eq(&tok, &st.eng.pair_token))
+    if tok.is_empty() {
+        return None;
+    }
+    if util::ct_eq(&tok, &st.eng.mcp_token.lock()) || util::ct_eq(&tok, &st.eng.pair_token) {
+        return Some(crate::mcp::McpAccess::Admin);
+    }
+    if util::ct_eq(&tok, &st.eng.mcp_readonly_token.lock()) {
+        return Some(crate::mcp::McpAccess::ReadOnly);
+    }
+    None
 }
 
 pub fn route(st: &AppState, r: Req) -> Reply {
@@ -540,7 +549,11 @@ pub fn route(st: &AppState, r: Req) -> Reply {
         }
         Method::DELETE => {
             if r.path == "/mcp" || r.path == "/mcp/" {
-                mcp_reply(200, Some(&json!({"ok": true})))
+                if check_mcp(st, &r).is_none() {
+                    mcp_reply(401, Some(&json!({"error": "Unauthorized: invalid or missing MCP token"})))
+                } else {
+                    mcp_reply(200, Some(&json!({"ok": true})))
+                }
             } else {
                 r.json(404, &json!({"error": "Not found"}))
             }
@@ -665,16 +678,23 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
     let eng = &st.eng;
     let path = r.path.as_str();
     if path == "/mcp" || path == "/mcp/" {
-        if !check_mcp(st, r) {
+        let Some(access) = check_mcp(st, r) else {
             return mcp_reply(401, Some(&json!({"error": "Unauthorized: pass Authorization: Bearer <token> or ?token=<token>"})));
-        }
+        };
         if r.h("accept").contains("text/event-stream") {
             return Reply::new(405).header("Allow", "POST, DELETE, OPTIONS").header("Access-Control-Allow-Origin", "*").header("Content-Length", "0");
         }
-        let tools = crate::mcp::tools();
+        let tools = crate::mcp::tools_for_access(access);
+        let resources = crate::mcp::resources();
         return mcp_reply(200, Some(&json!({
-            "name": "listening-room-web", "protocol": "MCP Streamable HTTP (JSON-RPC 2.0)", "toolsCount": tools.len(),
+            "name": "listening-room-web",
+            "version": crate::BUILD_VERSION,
+            "access": access.as_str(),
+            "protocol": "MCP Streamable HTTP (JSON-RPC 2.0)",
+            "toolsCount": tools.len(),
+            "resourcesCount": resources.len(),
             "tools": tools.iter().map(|t| t["name"].clone()).collect::<Vec<_>>(),
+            "resources": resources.iter().map(|res| res["uri"].clone()).collect::<Vec<_>>(),
         })));
     }
     match path {
@@ -1335,10 +1355,10 @@ fn post(st: &AppState, r: &Req) -> Reply {
     };
     match path {
         "/mcp" | "/mcp/" => {
-            if !check_mcp(st, r) {
+            let Some(access) = check_mcp(st, r) else {
                 return mcp_reply(401, Some(&json!({"jsonrpc": "2.0", "id": body.get("id").cloned().unwrap_or(Value::Null), "error": {"code": -32001, "message": "Unauthorized: invalid or missing MCP token"}})));
-            }
-            let (code, reply) = crate::mcp::handle_payload(eng, &body);
+            };
+            let (code, reply) = crate::mcp::handle_payload_with_access(eng, &body, access);
             return mcp_reply(code, reply.as_ref());
         }
         "/account/setup" | "/account/login" => {

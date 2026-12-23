@@ -599,6 +599,9 @@
       $("libraryCardsView").style.display = "";
       $("libraryCardsView").classList.remove("shelf-host");
     }
+    if (!(libraryTab === "local" && localSubCat === "songs" && currentPlaylist && cloudPlaylistScope())) {
+      document.getElementById?.("hybridPlaylistBanner")?.remove();
+    }
 
     const previousNext = libraryNext;
     libraryNext = -1;
@@ -1534,9 +1537,11 @@
       const coverUrl = typeof entry === "object" ? (entry.coverUrl || "") : "";
       const count = typeof entry === "object" && entry.count != null ? Number(entry.count) : null;
       const onlineN = typeof entry === "object" && entry.onlineCount != null ? Number(entry.onlineCount) : 0;
-      const subText = count != null
+      const missingN = typeof entry === "object" && entry.missingCount != null ? Number(entry.missingCount) : 0;
+      const countText = count != null
         ? (onlineN > 0 ? `${count} 首 · 含 ${onlineN} 首在线` : `${count} 首本地无损`)
         : (desc || "歌单");
+      const subText = missingN > 0 ? `${countText} · ${missingN} 首待恢复` : countText;
       const card = document.createElement("div");
       card.className = "card-item";
       card.innerHTML = `

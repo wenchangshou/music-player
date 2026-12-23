@@ -1202,12 +1202,13 @@ impl LibraryMirror {
 
 fn standard_hay(t: &MTrack) -> String {
     let raw = format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         t.title,
         t.artist,
         t.album,
         t.album_artist,
         t.genre,
+        canonical_genre(&t.genre),
         t.country,
         t.year,
         decade_of_year(&t.year),
@@ -1266,7 +1267,10 @@ fn normalize_group_key(group_key: &str, category: i64) -> Option<String> {
     if group_key.trim().is_empty() {
         return None;
     }
-    let norm = if category == 5 || category == 6 {
+    let norm = if category == 5 {
+        let stem = group_key.strip_suffix('\0').unwrap_or(group_key);
+        format!("{}\0", canonical_genre(stem).to_lowercase())
+    } else if category == 6 {
         if !group_key.contains('\0') {
             format!("{}\0", group_key.trim().to_lowercase())
         } else {
@@ -1377,9 +1381,9 @@ pub fn query_local_entry_with_fts<'a>(
             if genre_filter == "__empty__" {
                 list.retain(|t| t.genre.trim().is_empty());
             } else {
-                let g = genre_filter.to_lowercase();
-                let exact: Vec<_> = list.iter().filter(|t| t.genre.trim().to_lowercase() == g).cloned().collect();
-                list = if !exact.is_empty() { exact } else { list.into_iter().filter(|t| t.genre.trim().to_lowercase().contains(&g)).collect() };
+                let g = canonical_genre(&genre_filter).to_lowercase();
+                let exact: Vec<_> = list.iter().filter(|t| canonical_genre(&t.genre).to_lowercase() == g).cloned().collect();
+                list = if !exact.is_empty() { exact } else { list.into_iter().filter(|t| canonical_genre(&t.genre).to_lowercase().contains(&g)).collect() };
             }
         }
         if !country_filter.is_empty() {
@@ -1402,8 +1406,8 @@ pub fn query_local_entry_with_fts<'a>(
             if ex_genre == "__empty__" {
                 list.retain(|t| !t.genre.trim().is_empty());
             } else {
-                let g = ex_genre.to_lowercase();
-                list.retain(|t| !t.genre.trim().to_lowercase().contains(&g));
+                let g = canonical_genre(&ex_genre).to_lowercase();
+                list.retain(|t| !canonical_genre(&t.genre).to_lowercase().contains(&g));
             }
         }
         if !ex_country.is_empty() {
@@ -3554,6 +3558,32 @@ mod roon_classical_tests {
         let new_tok = album_artwork_token(&entry2.art_secret, entry2.track(-103).unwrap());
         assert_ne!(old_tok, new_tok);
         assert!(matches!(mirror.lookup_artwork(&new_tok), ArtLookup::Hit(_)));
+    }
+
+    #[test]
+    fn genre_aliases_group_filter_and_open_consistently() {
+        let mirror = LibraryMirror::open(Path::new(":memory:")).unwrap();
+        let tracks = json!([
+            {"id": 10, "title":"A", "artist":"Artist", "album":"One", "genre":"Post-rock", "classical":0},
+            {"id": 11, "title":"B", "artist":"Artist", "album":"One", "genre":"后摇", "classical":0},
+            {"id": 12, "title":"C", "artist":"Artist", "album":"Two", "genre":"Alternatif et Indé", "classical":0},
+            {"id": 13, "title":"D", "artist":"Artist", "album":"Two", "genre":"Alternative & Indie", "classical":0},
+            {"id": 14, "title":"E", "artist":"Artist", "album":"Three", "genre":"", "classical":0}
+        ]);
+        mirror.sync("genres", &json!("r1"), &tracks, None, true).unwrap();
+        let groups = mirror.query_local("genres", &json!({"category":5})).unwrap();
+        let groups = util::as_arr(groups.get("groups"));
+        assert_eq!(groups.iter().find(|g| g["title"] == "后摇").unwrap()["count"], 2);
+        assert_eq!(groups.iter().find(|g| g["title"] == "另类与独立").unwrap()["count"], 2);
+        let opened = mirror.query_local("genres", &json!({"category":5, "group":"post-rock\0"})).unwrap();
+        assert_eq!(opened["total"], 2);
+        let filtered = mirror.query_local("genres", &json!({"genre":"Post-rock"})).unwrap();
+        assert_eq!(filtered["total"], 2);
+        let searched = mirror.query_local("genres", &json!({"query":"后摇"})).unwrap();
+        assert_eq!(searched["total"], 2);
+        let facets = mirror.query_local("genres", &json!({})).unwrap();
+        let genres = util::as_arr(facets["facets"].get("genres"));
+        assert_eq!(genres.iter().find(|g| g["value"] == "后摇").unwrap()["count"], 2);
     }
 
     #[test]

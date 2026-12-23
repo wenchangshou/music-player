@@ -201,6 +201,179 @@ impl Health {
         Ok(classical_audit_rows(rows, body))
     }
 
+    /// Deterministic, read-only suggestions for classical tracks with missing/generic composer
+    /// or missing work metadata. Never guesses when multiple composers are present.
+    pub fn classical_governance_suggest(&self, body: &Value) -> ApiResult<Value> {
+        let issue_filter = util::st(body, "issue");
+        if !["", "all", "missingComposer", "genericComposer", "missingWork"].contains(&issue_filter.as_str()) {
+            return util::fail(400, "未知的古典修复建议筛选类型");
+        }
+        let query = util::st(body, "query").to_lowercase();
+        let source_filter = util::st(body, "sourceId");
+        let offset = util::i(body, "offset", 0).max(0) as usize;
+        let limit = util::i(body, "limit", 50).clamp(1, 200) as usize;
+
+        let rows: Vec<(i64, String, String, String, String, String)> = {
+            let db = self.store.read_db();
+            let mut stmt = db.prepare(
+                "SELECT t.id, t.source_id, s.name, t.rel_path, t.file_name, t.meta_json
+                 FROM source_tracks t JOIN sources s ON s.id = t.source_id
+                 WHERE s.enabled = 1 AND s.library_type = 'classical'
+                 ORDER BY s.name ASC, t.rel_path ASC, t.id ASC",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut proposals: Vec<Value> = Vec::new();
+        let mut ambiguous_count = 0usize;
+        let mut scanned_issues = 0usize;
+
+        for (id, source_id, source_name, rel_path, file_name, meta_json) in rows {
+            if !source_filter.is_empty() && source_id != source_filter {
+                continue;
+            }
+            let meta = util::parse_json_or(&meta_json, json!({}));
+            let title = util::or(util::st(&meta, "title"), &file_name);
+            let artist = util::st(&meta, "artist");
+            let album = util::st(&meta, "album");
+            let album_artist = util::st(&meta, "albumArtist");
+            let composer = util::st(&meta, "composer");
+            let work = util::st(&meta, "work");
+            let part = util::st(&meta, "part");
+
+            let mut flags: Vec<&str> = Vec::new();
+            if composer.is_empty() {
+                flags.push("missingComposer");
+            } else if generic_composer(&composer) {
+                flags.push("genericComposer");
+            }
+            if work.is_empty() {
+                flags.push("missingWork");
+            }
+            if flags.is_empty() {
+                continue;
+            }
+            if !issue_filter.is_empty() && issue_filter != "all" && !flags.contains(&issue_filter.as_str()) {
+                continue;
+            }
+            if !query.is_empty() {
+                let hay = format!("{title} {artist} {album} {album_artist} {composer} {work} {rel_path} {source_name}").to_lowercase();
+                if !hay.contains(&query) {
+                    continue;
+                }
+            }
+            scanned_issues += 1;
+
+            let mut suggested_fields = Map::new();
+            let mut expected_fields = Map::new();
+            let mut reasons: Vec<String> = Vec::new();
+            let mut ambiguous_note = String::new();
+
+            // 1. Deterministic composer resolution (priority: title -> artist/albumArtist -> album/path)
+            if composer.is_empty() || generic_composer(&composer) {
+                let tiers: [(&str, String); 3] = [
+                    ("曲名", title.clone()),
+                    ("艺人/专辑艺人", format!("{artist} {album_artist}")),
+                    ("专辑/目录路径", format!("{album} {rel_path}")),
+                ];
+                let mut resolved_comp: Option<(String, &str)> = None;
+                let mut multi_cands: Vec<String> = Vec::new();
+                for (tier_name, text) in &tiers {
+                    let named = crate::mirror::heur::composers_named(text);
+                    if named.is_empty() {
+                        continue;
+                    }
+                    if named.len() == 1 {
+                        resolved_comp = Some((named[0].1.clone(), *tier_name));
+                    } else {
+                        multi_cands = named.into_iter().map(|(_, label)| label).collect();
+                    }
+                    break;
+                }
+                if let Some((comp_label, tier_name)) = resolved_comp {
+                    suggested_fields.insert("composer".into(), json!(comp_label));
+                    expected_fields.insert("composer".into(), json!(composer));
+                    reasons.push(format!("从{tier_name}唯一识别作曲家"));
+                } else if !multi_cands.is_empty() {
+                    ambiguous_count += 1;
+                    ambiguous_note = format!("检测到多位作曲家（{}），未自动猜测", multi_cands.join(" / "));
+                }
+            }
+
+            // 2. Deterministic work/part resolution
+            if work.is_empty() {
+                let (parsed_work, parsed_part) = crate::mirror::heur::parse_work_movement(&title, &album, "", &part, "");
+                let pw = parsed_work.trim();
+                let pp = parsed_part.trim();
+                let has_code = crate::catalogue::code(pw).is_some();
+                let has_form = !crate::mirror::heur::classify_work_form(pw).is_empty();
+                let has_split = !pp.is_empty() && pw != title.trim();
+                if !pw.is_empty() && (has_code || has_form || has_split) {
+                    suggested_fields.insert("work".into(), json!(pw));
+                    expected_fields.insert("work".into(), json!(""));
+                    reasons.push(if has_code {
+                        "从曲目/专辑解析出标准作品编号与作品名".into()
+                    } else if has_split {
+                        "从乐章分隔结构提取规范作品名".into()
+                    } else {
+                        "从曲目/专辑提取规范古典体裁作品名".into()
+                    });
+                    if part.is_empty() && !pp.is_empty() && pp != pw {
+                        suggested_fields.insert("part".into(), json!(pp));
+                        expected_fields.insert("part".into(), json!(""));
+                    }
+                }
+            }
+
+            if !suggested_fields.is_empty() {
+                proposals.push(json!({
+                    "id": id,
+                    "sourceId": source_id,
+                    "sourceName": source_name,
+                    "title": title,
+                    "artist": artist,
+                    "album": album,
+                    "relPath": rel_path,
+                    "issues": flags,
+                    "current": {
+                        "composer": composer,
+                        "work": work,
+                        "part": part,
+                    },
+                    "fields": suggested_fields,
+                    "expected": expected_fields,
+                    "reasons": reasons,
+                    "ambiguousNote": ambiguous_note,
+                    "confidence": "deterministic",
+                }));
+            }
+        }
+
+        let total = proposals.len();
+        let page: Vec<Value> = proposals.into_iter().skip(offset).take(limit).collect();
+        Ok(json!({
+            "ok": true,
+            "preview": true,
+            "scannedIssues": scanned_issues,
+            "total": total,
+            "ambiguousCount": ambiguous_count,
+            "offset": offset,
+            "limit": limit,
+            "hasMore": offset + page.len() < total,
+            "proposals": page,
+        }))
+    }
+
     fn bump(&self, k: &str, by: i64) {
         let mut s = self.state.lock();
         let cur = s.get(k).and_then(Value::as_i64).unwrap_or(0);

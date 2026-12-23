@@ -320,8 +320,27 @@ export interface AiConfigStatus {
 
 export interface McpInfo {
   token: string;
+  readonlyToken?: string;
   toolsCount: number;
+  resourcesCount?: number;
+  appliedBatchesCount?: number;
   tools: Array<{ name: string; description: string }>;
+}
+
+export interface McpBatchItem {
+  batchId: string;
+  kind: string;
+  summary: string;
+  actor: string;
+  status: "applied" | "rolled_back" | string;
+  createdAt: number;
+  rolledBackAt: number;
+}
+
+export interface McpBatchDetail extends McpBatchItem {
+  rollbackType: string;
+  rollbackTargetCount: number;
+  manifest: Record<string, unknown>;
 }
 
 export interface AdminOverview {

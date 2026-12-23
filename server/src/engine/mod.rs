@@ -144,6 +144,7 @@ pub struct Engine {
     pub relay: Arc<RelayHub>,
     pub pair_token: String,
     pub mcp_token: Mutex<String>,
+    pub mcp_readonly_token: Mutex<String>,
     pub central: OnceLock<Arc<crate::central::Central>>,
     sessions: Mutex<HashMap<String, PlayerSession>>,
     queue_persist_seq: Mutex<HashMap<String, u64>>,
@@ -179,6 +180,15 @@ impl Engine {
         store.set_kv("lan_pair_token", &pair_token);
         let mcp_token = { let t = store.get_kv("mcp_api_token", ""); if t.is_empty() { pair_token.clone() } else { t } };
         store.set_kv("mcp_api_token", &mcp_token);
+        let mcp_readonly_token = {
+            let t = store.get_kv("mcp_readonly_api_token", "");
+            if t.is_empty() || t == mcp_token {
+                format!("ro_{}", util::token_urlsafe(24))
+            } else {
+                t
+            }
+        };
+        store.set_kv("mcp_readonly_api_token", &mcp_readonly_token);
         let ai = Ai::new(store.clone(), &cfg.ai_managed)?;
         let health = Health::new(store.clone(), logs.clone(), ai.clone());
         let zh_names = crate::zh_names::ZhNames::new(store.clone(), logs.clone(), ai.clone());
@@ -205,6 +215,7 @@ impl Engine {
             relay,
             pair_token,
             mcp_token: Mutex::new(mcp_token),
+            mcp_readonly_token: Mutex::new(mcp_readonly_token),
             central: OnceLock::new(),
             sessions: Mutex::new(HashMap::new()),
             queue_persist_seq: Mutex::new(HashMap::new()),
@@ -834,9 +845,18 @@ impl Engine {
                     self.store.set_kv("mcp_api_token", &t);
                     *self.mcp_token.lock() = t;
                 }
+                if util::b(body, "rotateReadonly") {
+                    let rt = format!("ro_{}", util::token_urlsafe(24));
+                    self.store.set_kv("mcp_readonly_api_token", &rt);
+                    *self.mcp_readonly_token.lock() = rt;
+                }
                 let tools = crate::mcp::tools();
+                let resources = crate::mcp::resources();
                 return Ok(json!({
-                    "token": *self.mcp_token.lock(), "toolsCount": tools.len(),
+                    "token": *self.mcp_token.lock(),
+                    "readonlyToken": *self.mcp_readonly_token.lock(),
+                    "toolsCount": tools.len(),
+                    "resourcesCount": resources.len(),
                     "tools": tools.iter().map(|t| t["name"].clone()).collect::<Vec<_>>(),
                 }));
             }

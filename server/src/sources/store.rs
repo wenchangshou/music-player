@@ -20,6 +20,8 @@ use std::time::Duration;
 
 mod ingest;
 pub use ingest::DownloadIngest;
+mod mcp_ops;
+pub use mcp_ops::redact_json_secrets;
 mod watch;
 pub use watch::WatchState;
 
@@ -462,6 +464,11 @@ CREATE TABLE IF NOT EXISTS webdav_connections (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, username TEXT NOT NULL DEFAULT '',
     password TEXT NOT NULL DEFAULT '', direct302 INTEGER NOT NULL DEFAULT 1, rate_limited INTEGER NOT NULL DEFAULT 1,
     notes TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS mcp_change_batches (
+    batch_id TEXT PRIMARY KEY, kind TEXT NOT NULL, summary TEXT NOT NULL, actor TEXT NOT NULL DEFAULT 'MCP',
+    status TEXT NOT NULL DEFAULT 'applied', manifest_json TEXT NOT NULL, rollback_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL, rolled_back_at INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_mcp_change_batches_time ON mcp_change_batches(created_at DESC);
 ";
 
 /// A driver's mtime as Unix seconds: the local driver gives seconds, WebDAV an HTTP date.
@@ -781,6 +788,16 @@ impl Store {
                     .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
+        let playlists: Vec<Value> = playlists.into_iter().map(|mut p| {
+            let name = util::st(&p, "name");
+            let (description, cover_url, items) = Self::load_hybrid_items_locked(&db, &name);
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert("description".into(), json!(description));
+                obj.insert("coverUrl".into(), json!(cover_url));
+                obj.insert("items".into(), json!(items));
+            }
+            p
+        }).collect();
         let user_tags: Vec<Value> = db
             .prepare("SELECT entity_key, tag, created_at FROM user_tags ORDER BY created_at DESC")
             .and_then(|mut s| {
@@ -881,6 +898,16 @@ impl Store {
                     .is_ok()
                 {
                     pl_n += 1;
+                    if let Some(Value::Array(raw_items)) = p.get("items") {
+                        let mut items: Vec<Value> = raw_items.iter().filter_map(Self::normalize_hybrid_item).collect();
+                        let mut seen: HashSet<i64> = items.iter().map(|v| util::i(v, "id", 0)).collect();
+                        for &id in &ids {
+                            if id < 0 && seen.insert(id) { items.push(json!({"id":id, "kind":"local"})); }
+                        }
+                        let description = util::clip(&util::st(p, "description"), 300);
+                        let cover = util::clip(&util::st(p, "coverUrl"), 500);
+                        let _ = Self::save_hybrid_playlist_locked(&db, &name, &description, &cover, &items);
+                    }
                 }
             }
             for t in util::as_arr(data.get("userTags")) {
@@ -5404,7 +5431,13 @@ impl Store {
             return None;
         }
         if id < 0 {
-            return Some(json!({"id": id, "kind": "local"}));
+            return Some(json!({
+                "id": id, "kind": "local",
+                "title": util::clip(&util::st(raw, "title"), 160),
+                "artist": util::clip(&util::st(raw, "artist"), 160),
+                "album": util::clip(&util::st(raw, "album"), 160),
+                "duration": util::i(raw, "duration", 0).max(0),
+            }));
         }
         let plat = {
             let k = util::st(raw, "kind").to_lowercase();
@@ -5506,6 +5539,17 @@ impl Store {
         if clean.is_empty() {
             return util::fail(400, "歌单名称不能为空");
         }
+        // Capture identity while the local ID is resolvable, so it can be
+        // re-linked conservatively if a source is later moved or re-created.
+        let prepared: Vec<Value> = raw_items.iter().filter_map(|raw| {
+            let id = util::i(raw, "id", 0);
+            if add && id < 0 {
+                if let Some(track) = self.get_remote_track(id) {
+                    return Self::normalize_hybrid_item(&track);
+                }
+            }
+            Self::normalize_hybrid_item(raw)
+        }).collect();
         let (total, local_count, online_count);
         {
             let db = self.db();
@@ -5518,12 +5562,10 @@ impl Store {
             }
             if add {
                 let mut seen: HashSet<i64> = cur.iter().map(|v| util::i(v, "id", 0)).collect();
-                for raw in raw_items {
-                    if let Some(item) = Self::normalize_hybrid_item(raw) {
-                        let id = util::i(&item, "id", 0);
-                        if id != 0 && seen.insert(id) {
-                            cur.push(item);
-                        }
+                for item in &prepared {
+                    let id = util::i(item, "id", 0);
+                    if id != 0 && seen.insert(id) {
+                        cur.push(item.clone());
                     }
                 }
             } else {
@@ -5558,16 +5600,25 @@ impl Store {
         {
             let db = self.db();
             let (desc, cov, cur) = Self::load_hybrid_items_locked(&db, &clean);
-            let mut by_id: HashMap<i64, Value> = cur.into_iter().map(|v| (util::i(&v, "id", 0), v)).collect();
+            let mut order_pos: HashMap<i64, usize> = HashMap::with_capacity(cur.len());
+            let mut by_id: HashMap<i64, Value> = HashMap::with_capacity(cur.len());
+            for (idx, v) in cur.into_iter().enumerate() {
+                let id = util::i(&v, "id", 0);
+                order_pos.entry(id).or_insert(idx);
+                by_id.insert(id, v);
+            }
             let mut next = Vec::with_capacity(by_id.len());
             for &id in ordered_ids {
                 if let Some(v) = by_id.remove(&id) {
                     next.push(v);
                 }
             }
-            // Append any remaining items not mentioned in ordered_ids
-            let mut rest: Vec<(i64, Value)> = by_id.into_iter().collect();
-            rest.sort_by_key(|(k, _)| *k);
+            // Append any remaining items in their original relative order
+            let mut rest: Vec<(usize, Value)> = by_id
+                .into_iter()
+                .map(|(k, v)| (order_pos.get(&k).copied().unwrap_or(usize::MAX), v))
+                .collect();
+            rest.sort_by_key(|(pos, _)| *pos);
             for (_, v) in rest {
                 next.push(v);
             }
@@ -5654,12 +5705,17 @@ impl Store {
         let mut tracks = Vec::with_capacity(items.len());
         let mut local_count = 0usize;
         let mut online_count = 0usize;
+        let mut missing_count = 0usize;
         for item in items {
             let id = util::i(&item, "id", 0);
             if id < 0 {
                 if let Some(tr) = self.get_remote_track(id) {
                     tracks.push(tr);
                     local_count += 1;
+                } else {
+                    // Keep the saved ID intact. An unavailable source or a changed
+                    // file identity must not silently erase a playlist entry.
+                    missing_count += 1;
                 }
             } else if id > 0 {
                 let mut tr = item.clone();
@@ -5688,11 +5744,14 @@ impl Store {
             "total": tracks.len(),
             "localCount": local_count,
             "onlineCount": online_count,
+            "missingCount": missing_count,
+            "storedCount": tracks.len() + missing_count,
             "tracks": tracks,
         }))
     }
 
     pub fn list_playlists_summary(&self) -> Vec<Value> {
+        let mirror = self.mirror_entry();
         let db = self.read_db();
         let names: Vec<String> = db
             .prepare("SELECT name FROM playlists ORDER BY updated_at DESC, name ASC")
@@ -5712,8 +5771,12 @@ impl Store {
         }
         for name in names {
             let (desc, cov, items) = Self::load_hybrid_items_locked(&db, &name);
-            let local_n = items.iter().filter(|v| util::i(v, "id", 0) < 0).count();
-            let online_n = items.len().saturating_sub(local_n);
+            let local_n = items.iter().filter(|v| {
+                let id = util::i(v, "id", 0);
+                id < 0 && mirror.as_ref().and_then(|entry| entry.track(id)).is_some()
+            }).count();
+            let online_n = items.iter().filter(|v| util::i(v, "id", 0) > 0).count();
+            let missing_n = items.len().saturating_sub(local_n + online_n);
             let resolved_cover = if !cov.is_empty() {
                 cov
             } else {
@@ -5721,11 +5784,13 @@ impl Store {
                     .iter()
                     .find_map(|v| {
                         let id = util::i(v, "id", 0);
-                        if id < 0 {
+                        if id < 0 && mirror.as_ref().and_then(|entry| entry.track(id)).is_some() {
                             Some(format!("/api/artwork/{id}"))
-                        } else {
+                        } else if id > 0 {
                             let c = util::st(v, "cover");
                             (!c.is_empty()).then_some(c)
+                        } else {
+                            None
                         }
                     })
                     .unwrap_or_default()
@@ -5734,12 +5799,124 @@ impl Store {
                 "name": name,
                 "description": desc,
                 "coverUrl": resolved_cover,
-                "count": items.len(),
+                "count": local_n + online_n,
                 "localCount": local_n,
                 "onlineCount": online_n,
+                "missingCount": missing_n,
+                "storedCount": items.len(),
             }));
         }
         out
+    }
+
+    /// Relink only an unambiguous recording supported by a saved snapshot or
+    /// listening history. Unmatched IDs remain in place, in their original order.
+    pub fn repair_playlist_links(&self, apply: bool) -> ApiResult<Value> {
+        fn key(title: &str, artist: &str, album: &str) -> Option<(String, String, String)> {
+            let norm = |s: &str| crate::text::to_simplified(s.trim()).to_lowercase();
+            let k = (norm(title), norm(artist), norm(album));
+            (!k.0.is_empty() && !k.1.is_empty() && !k.2.is_empty()).then_some(k)
+        }
+        let entry = self.mirror_entry().ok_or_else(|| ApiError::new(503, "曲库索引尚未就绪"))?;
+        let mut candidates: HashMap<(String, String, String), Vec<(i64, i64)>> = HashMap::new();
+        for t in &entry.tracks {
+            if t.duration > 0 {
+                if let Some(k) = key(&t.title, &t.artist, &t.album) {
+                    candidates.entry(k).or_default().push((t.id, t.duration));
+                }
+            }
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        // Original tags may differ from the display-name overlay. Index both
+        // representations without consulting any music files or cloud mounts.
+        {
+            let mut st = tx.prepare("SELECT id, meta_json FROM source_tracks")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, raw) = row?;
+                if entry.track(id).is_none() { continue; }
+                let meta = util::parse_json_or(&raw, json!({}));
+                let duration = util::i(&meta, "duration", 0);
+                if duration <= 0 { continue; }
+                if let Some(k) = key(&util::st(&meta, "title"), &util::st(&meta, "artist"), &util::st(&meta, "album")) {
+                    candidates.entry(k).or_default().push((id, duration));
+                }
+            }
+        }
+        let mut history: HashMap<i64, (String, String, String, i64)> = HashMap::new();
+        {
+            let mut st = tx.prepare("SELECT track_id, title, artist, album, duration_ms FROM play_events ORDER BY played_at DESC, id DESC")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?;
+            for row in rows {
+                let (id, title, artist, album, duration_ms) = row?;
+                if id < 0 && duration_ms >= 1000 && key(&title, &artist, &album).is_some() {
+                    history.entry(id).or_insert((title, artist, album, duration_ms / 1000));
+                }
+            }
+        }
+        let names: Vec<String> = {
+            let mut st = tx.prepare("SELECT name FROM playlists ORDER BY name")?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut report = Vec::new();
+        let mut total_missing = 0usize;
+        let mut total_relinked = 0usize;
+        let mut total_ambiguous = 0usize;
+        for name in names {
+            let (desc, cover, mut items) = Self::load_hybrid_items_locked(&tx, &name);
+            let mut present: HashSet<i64> = items.iter().map(|v| util::i(v, "id", 0)).collect();
+            let mut missing = 0usize;
+            let mut relinked = 0usize;
+            let mut ambiguous = 0usize;
+            let mut samples = Vec::new();
+            for item in &mut items {
+                let id = util::i(item, "id", 0);
+                if id >= 0 { continue; }
+                if let Some(t) = entry.track(id) {
+                    if apply {
+                        *item = json!({"id":id, "kind":"local", "title":t.title, "artist":t.artist, "album":t.album, "duration":t.duration});
+                    }
+                    continue;
+                }
+                missing += 1;
+                let title = util::st(item, "title");
+                let artist = util::st(item, "artist");
+                let album = util::st(item, "album");
+                let duration = util::i(item, "duration", 0);
+                let snapshot = if duration > 0 && key(&title, &artist, &album).is_some() {
+                    Some((title, artist, album, duration))
+                } else {
+                    history.get(&id).cloned()
+                };
+                let Some((title, artist, album, duration)) = snapshot else { continue };
+                let Some(k) = key(&title, &artist, &album) else { continue };
+                let found: HashSet<i64> = candidates.get(&k).into_iter().flatten()
+                    .filter(|(_, seconds)| (*seconds - duration).abs() <= 3)
+                    .map(|(id, _)| *id).collect();
+                if found.len() > 1 { ambiguous += 1; continue; }
+                let Some(&new_id) = found.iter().next() else { continue };
+                if present.contains(&new_id) { ambiguous += 1; continue; }
+                let Some(t) = entry.track(new_id) else { continue };
+                if samples.len() < 5 { samples.push(json!({"title":title, "artist":artist, "album":album})); }
+                present.insert(new_id);
+                relinked += 1;
+                if apply {
+                    *item = json!({"id":new_id, "kind":"local", "title":t.title, "artist":t.artist, "album":t.album, "duration":t.duration});
+                }
+            }
+            if apply { Self::save_hybrid_playlist_locked(&tx, &name, &desc, &cover, &items)?; }
+            total_missing += missing;
+            total_relinked += relinked;
+            total_ambiguous += ambiguous;
+            report.push(json!({"name":name, "missing":missing, "recoverable":relinked, "ambiguous":ambiguous, "samples":samples}));
+        }
+        tx.commit()?;
+        drop(db);
+        if apply { self.sync_mirror_from_db(); }
+        Ok(json!({"ok":true, "applied":apply, "missing":total_missing, "recoverable":total_relinked,
+            "ambiguous":total_ambiguous, "remaining":total_missing.saturating_sub(total_relinked), "playlists":report}))
     }
 
     pub fn update_genres(&self, album_genres: Option<&Value>, track_genres: Option<&Value>) -> Value {
@@ -6600,6 +6777,91 @@ fn post_alert_webhook(url: &str, title: &str, text: &str) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::sources::drivers::LocalDriver;
+
+    #[test]
+    fn playlist_counts_show_unresolved_entries_without_deleting_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("data")).unwrap();
+        store.save_source(&json!({
+            "id": "src", "name": "Test", "kind": "local",
+            "config": {"path": tmp.path().join("music")}
+        })).unwrap();
+        let meta = json!({"title":"A", "artist":"Artist", "album":"Album"});
+        let track_id = store.ingest_downloaded_track("src", "Artist/Album/a.flac", 100, "", "", meta.as_object().unwrap()).unwrap();
+        let missing_id = -123456789i64;
+        store.playlist_modify_hybrid("Example", &[
+            json!({"id": missing_id}),
+            json!({"id": track_id}),
+            json!({"id": 12345, "kind": "tidal", "title": "Online"}),
+        ], true, None, None).unwrap();
+
+        let detail = store.playlist_detail("Example").unwrap();
+        assert_eq!(util::i(&detail, "total", 0), 2);
+        assert_eq!(util::i(&detail, "missingCount", 0), 1);
+        assert_eq!(util::i(&detail, "storedCount", 0), 3);
+        let summaries = store.list_playlists_summary();
+        let summary = summaries.iter().find(|p| util::s(p, "name") == "Example").unwrap();
+        assert_eq!(util::i(summary, "count", 0), 2);
+        assert_eq!(util::i(summary, "missingCount", 0), 1);
+        assert_eq!(util::i(summary, "storedCount", 0), 3);
+        let db = store.read_db();
+        let (_, _, items) = Store::load_hybrid_items_locked(&db, "Example");
+        assert!(items.iter().any(|item| util::i(item, "id", 0) == missing_id));
+    }
+
+    #[test]
+    fn playlist_repair_requires_a_unique_complete_history_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("data")).unwrap();
+        store.save_source(&json!({"id":"src", "name":"Test", "kind":"local", "config":{"path":tmp.path().join("music")}})).unwrap();
+        let first = json!({"title":"Unique", "artist":"Artist", "album":"Album", "duration":210});
+        let duplicate = json!({"title":"Ambiguous", "artist":"Artist", "album":"Album", "duration":220});
+        let current = store.ingest_downloaded_track("src", "a.flac", 100, "", "", first.as_object().unwrap()).unwrap();
+        store.ingest_downloaded_track("src", "b.flac", 100, "", "", duplicate.as_object().unwrap()).unwrap();
+        store.ingest_downloaded_track("src", "c.flac", 100, "", "", duplicate.as_object().unwrap()).unwrap();
+        let (old, uncertain, unknown) = (-800001i64, -800002i64, -800003i64);
+        store.playlist_modify_hybrid("Example", &[json!({"id":old}), json!({"id":uncertain}), json!({"id":unknown})], true, None, None).unwrap();
+        {
+            let db = store.db();
+            db.execute("INSERT INTO play_events (track_id,title,artist,album,duration_ms,played_at) VALUES (?1,'Unique','Artist','Album',210000,1)", [old]).unwrap();
+            db.execute("INSERT INTO play_events (track_id,title,artist,album,duration_ms,played_at) VALUES (?1,'Ambiguous','Artist','Album',220000,1)", [uncertain]).unwrap();
+        }
+        let preview = store.repair_playlist_links(false).unwrap();
+        assert_eq!(util::i(&preview, "missing", 0), 3);
+        assert_eq!(util::i(&preview, "recoverable", 0), 1);
+        assert_eq!(util::i(&preview, "ambiguous", 0), 1);
+        assert_eq!(util::i(&store.playlist_detail("Example").unwrap(), "total", 0), 0);
+        let applied = store.repair_playlist_links(true).unwrap();
+        assert_eq!(util::i(&applied, "recoverable", 0), 1);
+        let detail = store.playlist_detail("Example").unwrap();
+        assert_eq!(util::i(&detail, "total", 0), 1);
+        assert_eq!(util::i(&detail, "missingCount", 0), 2);
+        assert_eq!(util::i(&detail["tracks"][0], "id", 0), current);
+        let db = store.read_db();
+        let (_, _, items) = Store::load_hybrid_items_locked(&db, "Example");
+        assert_eq!(items.iter().map(|x| util::i(x, "id", 0)).collect::<Vec<_>>(), vec![current, uncertain, unknown]);
+    }
+
+    #[test]
+    fn playlist_backup_keeps_online_items_and_local_identity_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("source")).unwrap();
+        store.save_source(&json!({"id":"src", "name":"Test", "kind":"local", "config":{"path":tmp.path().join("music")}})).unwrap();
+        let meta = json!({"title":"Track", "artist":"Artist", "album":"Album", "duration":200});
+        let track = store.ingest_downloaded_track("src", "a.flac", 100, "", "", meta.as_object().unwrap()).unwrap();
+        store.playlist_modify_hybrid("Mix", &[json!({"id":track}), json!({"id":12345,"kind":"tidal","title":"Online"})], true, Some("description"), Some("cover")).unwrap();
+        let backup = store.export_user_backup();
+        let copy = Store::open(&tmp.path().join("destination")).unwrap();
+        copy.import_user_backup(&backup);
+        let db = copy.read_db();
+        let (desc, cover, items) = Store::load_hybrid_items_locked(&db, "Mix");
+        assert_eq!(desc, "description");
+        assert_eq!(cover, "cover");
+        assert_eq!(items.len(), 2);
+        assert_eq!(util::st(&items[0], "title"), "Track");
+        assert_eq!(util::i(&items[0], "duration", 0), 200);
+        assert_eq!(util::st(&items[1], "title"), "Online");
+    }
 
     #[test]
     fn index_edits_and_public_scans_use_the_same_guard() {

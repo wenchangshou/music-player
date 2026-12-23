@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 pub static CATALOGUE: LazyLock<Regex> = LazyLock::new(|| {
-    rx(r"(?i)\b(Op(?:us|\.)?\s*\d+[a-z]?(?:\s*,?\s*No\.?\s*\d+)?|BWV\s*\d+[a-z]?|KV?\.?\s*\d+[a-z]?|RV\s*\d+[a-z]?|HWV\s*\d+[a-z]?|WWV\s*\d+[a-z]?|WoO\s*\d+[a-z]?|H\.\s*\d+|S\.\s*\d{2,4}|D\.\s*\d{2,4}|[LM]\.\s*\d+|JB\s*\d+|TrV\s*\d+)\b")
+    rx(r"(?i)\b(Hob\.?\s*[IVX]+[a-z]?\s*:\s*\d+[a-z]?|Op(?:us|\.)?\s*\d+[a-z]?(?:\s*,?\s*(?:No\.?|Nr\.?)\s*\d+|\s*/\s*\d+)?|BWV\s*\d+[a-z]?|KV?\.?\s*\d+[a-z]?|RV\s*\d+[a-z]?|HWV\s*\d+[a-z]?|WWV\s*\d+[a-z]?|WAB\s*\d+[a-z]?|WoO\s*\d+[a-z]?|TWV\s*\d+(?:\s*:\s*[A-Za-z0-9]+)?|MWV\s*[A-Z]\s*\d+|Sz\.?\s*\d+[a-z]?|Wq\.?\s*\d+[a-z]?|Kk\.?\s*\d+|CD\s*\d+[a-z]?|H\.\s*\d+|S\.\s*\d{2,4}|D\.\s*\d{2,4}|[LM]\.\s*\d+|JB\s*\d+(?:\s*:\s*\d+)?|TrV\s*\d+)\b")
 });
 static KEY: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\b([A-G])(?:\s*-\s*|\s+)?(flat|sharp)?\s*(major|minor)\b"));
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)\b(?:no\.?|nr\.?)\s*(\d+)\b"));
@@ -36,6 +36,7 @@ static MOLTO_W: LazyLock<Regex> = LazyLock::new(|| rx(r"\bmolto\b"));
 
 static PRETTY: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
+        (rx(r"(?i)^hob\.?\s*"), "Hob. "),
         (rx(r"(?i)^bwv\s*"), "BWV "),
         (rx(r"(?i)^hwv\s*"), "HWV "),
         (rx(r"(?i)^rv\s*"), "RV "),
@@ -44,10 +45,19 @@ static PRETTY: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (rx(r"(?i)^k\.?\s*"), "K. "),
         (rx(r"(?i)^op\.?\s*"), "Op. "),
         (rx(r"(?i)^wwv\s*"), "WWV "),
+        (rx(r"(?i)^wab\s*"), "WAB "),
+        (rx(r"(?i)^twv\s*"), "TWV "),
+        (rx(r"(?i)^mwv\s*"), "MWV "),
+        (rx(r"(?i)^sz\.?\s*"), "Sz. "),
+        (rx(r"(?i)^wq\.?\s*"), "Wq. "),
+        (rx(r"(?i)^kk\.?\s*"), "Kk. "),
+        (rx(r"(?i)^cd\s*"), "CD "),
         (rx(r"(?i)^jb\s*"), "JB "),
         (rx(r"(?i)^trv\s*"), "TrV "),
     ]
 });
+static OP_NR: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)(?:,?\s*nr\.?\s*|/\s*)(\d+)$"));
+static COLON_WS: LazyLock<Regex> = LazyLock::new(|| rx(r"\s*:\s*"));
 static PRETTY_LETTER: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)^([sdlmh])\.\s*"));
 
 #[derive(Deserialize)]
@@ -170,6 +180,10 @@ pub fn display_movement(label: &str) -> String {
 pub fn code(title: &str) -> Option<(String, String)> {
     let m = CATALOGUE.captures(title)?;
     let mut display = SPACES.replace_all(m[1].trim(), " ").into_owned();
+    display = COLON_WS.replace_all(&display, ":").into_owned();
+    if display.to_lowercase().starts_with("op") && OP_NR.is_match(&display) {
+        display = OP_NR.replace(&display, " No. $1").into_owned();
+    }
     let mut norm = WS_DOT.replace_all(&display.to_lowercase(), "").replace(',', "");
     let third_digit = |s: &str, i: usize| s.chars().nth(i).map(|c| c.is_ascii_digit()).unwrap_or(false);
     if norm.starts_with("kv") && norm.chars().count() > 2 && third_digit(&norm, 2) {
@@ -369,5 +383,11 @@ mod tests {
         assert_eq!(display_movement("I. Allegro con brio"), "有活力的快板");
         assert_eq!(display_movement("Menuets I & II"), "小步舞曲 I 与 II");
         assert_eq!(display_work("beethoven", "Symphony No. 5 in C minor, Op. 67"), "《交响曲》第5首 c小调 Op. 67");
+        assert_eq!(code("Haydn: Piano Sonata in E-flat major, Hob. XVI:52").unwrap(), ("hobxvi:52".into(), "Hob. XVI:52".into()));
+        assert_eq!(code("Bruckner: Symphony No. 7, WAB 107").unwrap(), ("wab107".into(), "WAB 107".into()));
+        assert_eq!(code("Debussy: La Mer, CD 109").unwrap(), ("cd109".into(), "CD 109".into()));
+        assert_eq!(code("Smetana: String Quartet No. 1, JB 1:105").unwrap(), ("jb1:105".into(), "JB 1:105".into()));
+        assert_eq!(code("Beethoven: Piano Sonata Op. 27, Nr. 2").unwrap().0, "op27no2");
+        assert_eq!(code("Beethoven: Piano Sonata Op. 27/2").unwrap().0, "op27no2");
     }
 }
