@@ -1150,6 +1150,11 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
     };
     match path {
         "/api/devices" => return r.json(200, &eng.relay.list_devices(&s.username, &s.id)),
+        "/api/classical/guide-introductions" => {
+            return r
+                .json(200, &eng.store.classical_guide_introductions_payload())
+                .header("Cache-Control", "no-store, no-cache, must-revalidate");
+        }
         "/api/receipt" => {
             return res(eng.relay.target_device_for_user(&s.username, r.q("device").trim()).and_then(|d| eng.relay.receipt(&d, r.q("command"), r.q("wait") == "1")))
         }

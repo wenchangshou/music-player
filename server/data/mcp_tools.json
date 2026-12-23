@@ -2250,5 +2250,132 @@
    "readOnlyHint": false,
    "destructiveHint": false
   }
+ },
+ {
+  "name": "classical_guide_manage",
+  "description": "在线维护古典导览作品介绍（按 composerKey + code 唯一标识，不覆盖原有 note/聆听提示，也不修改曲库 work/part 等音轨元数据）：1) list/get 按 composerKey、code 或关键词查询介绍与 revision（支持分页）；2) preview 预览单条或批量变更（返回新增、修改、无变化、重复键、无匹配作品与版本冲突）；3) apply 原子写入单条或批量介绍（每批最多 200 条，必须传 confirm=true，支持 expected_revision 及逐条 expectedRevision 乐观锁，自动返回可回滚 batchId，保存后网页与手机端刷新即生效）；4) rollback 按 batchId 回滚指定或最近一次介绍修改。",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "list",
+      "get",
+      "preview",
+      "apply",
+      "rollback"
+     ],
+     "description": "操作类型：list/get 查询，preview 预览，apply 原子写入（需 confirm=true），rollback 回滚"
+    },
+    "composer_key": {
+     "type": "string",
+     "description": "作曲家 key（如 vivaldi / beethoven / bach）；list 时可选过滤，get 必填，单条 preview/apply 时可与 code、introduction 配合使用"
+    },
+    "code": {
+     "type": "string",
+     "description": "作品编号（如 RV 269 / Op. 67 / BWV 988）；list 时可选过滤，get 必填，单条 preview/apply 时可与 composer_key、introduction 配合使用"
+    },
+    "introduction": {
+     "type": "string",
+     "description": "单条 preview / apply 时的作品介绍文案（不传 items 时使用；原 note 聆听提示自动保留不被覆盖）"
+    },
+    "items": {
+     "type": "array",
+     "maxItems": 200,
+     "description": "批量 preview / apply 时的作品介绍数组（1–200 条），每项 {composerKey, code, introduction, expectedRevision?}",
+     "items": {
+      "type": "object",
+      "properties": {
+       "composerKey": {
+        "type": "string"
+       },
+       "composer_key": {
+        "type": "string"
+       },
+       "code": {
+        "type": "string"
+       },
+       "introduction": {
+        "type": "string"
+       },
+       "expectedRevision": {
+        "type": "integer",
+        "minimum": 0
+       },
+       "expected_revision": {
+        "type": "integer",
+        "minimum": 0
+       }
+      },
+      "required": [
+       "code",
+       "introduction"
+      ]
+     }
+    },
+    "expected_revision": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "可选：全局乐观锁（预期当前 guideRevision），不匹配时整批拒绝不写入"
+    },
+    "expected_item_revision": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "可选：单条简写 preview/apply 时的单作品乐观锁（预期该作品当前 revision，未持久化前为 0）"
+    },
+    "query": {
+     "type": "string",
+     "description": "list 时的关键词过滤（匹配作曲家、编号、标题、体裁或介绍）"
+    },
+    "only_persisted": {
+     "type": "boolean",
+     "description": "list 时仅返回已持久化到服务端的条目"
+    },
+    "only_missing": {
+     "type": "boolean",
+     "description": "list 时仅返回尚未持久化到服务端的条目"
+    },
+    "offset": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "list 分页偏移，默认 0"
+    },
+    "limit": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 200,
+     "description": "list 每页数量，默认 50，最大 200"
+    },
+    "batch_id": {
+     "type": "string",
+     "description": "rollback 时要回滚的批次 ID（留空则自动定位最近一次已生效的古典作品介绍修改批次）"
+    },
+    "preview": {
+     "type": "boolean",
+     "description": "rollback 时为 true 则仅预览回滚影响，不执行写入"
+    },
+    "force": {
+     "type": "boolean",
+     "description": "rollback 时若目标介绍在批次后又被修改，是否强制覆盖回滚，默认 false"
+    },
+    "operator": {
+     "type": "string",
+     "description": "可选：记录在审计日志中的操作者标识，默认 MCP"
+    },
+    "confirm": {
+     "type": "boolean",
+     "description": "apply 以及正式 rollback 时必须为 true"
+    }
+   },
+   "additionalProperties": false,
+   "required": [
+    "action"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false
+  }
  }
 ]

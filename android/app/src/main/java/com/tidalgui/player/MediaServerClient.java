@@ -2579,6 +2579,26 @@ final class MediaServerClient {
         }
     }
 
+    /** Fetch latest persisted classical work introductions keyed by "composerKey::code". */
+    static Map<String, String> fetchClassicalGuideIntroductions(Context context) throws IOException {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (context == null || !isLoggedIn(context)) return out;
+        try {
+            JSONObject res = library(context, new JSONObject().put("action", "classical-guide-introductions"));
+            JSONObject map = res.optJSONObject("introductions");
+            if (map != null) {
+                java.util.Iterator<String> keys = map.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    String v = map.optString(k, "");
+                    if (!k.isEmpty()) out.put(k, v);
+                }
+            }
+        } catch (org.json.JSONException ignored) {
+        }
+        return out;
+    }
+
     /** Instant cross-category search supporting pinyin initials and full-text lyrics FTS. */
     static JSONObject quickSearch(Context context, String query) throws IOException {
         if (context == null || query == null || query.trim().isEmpty() || !isLoggedIn(context)) return new JSONObject();

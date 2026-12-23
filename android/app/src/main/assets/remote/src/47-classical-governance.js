@@ -37,21 +37,20 @@
       if (text != null) node.textContent = text;
       return node;
     };
-    const button = (label, click) => {
-      const b = el("button", label, "subtle");
+    const button = (label, click, cls = "subtle") => {
+      const b = el("button", label, cls);
       b.type = "button";
       b.onclick = click;
       return b;
     };
-    const overlay = el("div", null, "output-overlay");
+    const overlay = el("div", null, "cg-overlay");
     overlay.id = "classicalGovernanceOverlay";
-    const sheet = el("section", null, "output-sheet");
-    sheet.style.cssText = "max-width:960px;max-height:92dvh;overflow-y:auto";
+    const sheet = el("section", null, "cg-sheet");
     sheet.setAttribute("role", "dialog");
     sheet.setAttribute("aria-modal", "true");
     sheet.setAttribute("aria-label", "古典库管理");
-    const header = el("div", null, "output-head");
-    const title = el("strong", "古典库管理");
+    const header = el("div", null, "cg-head");
+    const title = el("strong", "古典库管理", "cg-title");
     let closed = false;
     let request = 0;
     const previousFocus = document.activeElement;
@@ -65,23 +64,22 @@
     const onKey = e => { if (e.key === "Escape") close(); };
     const closeButton = button("关闭", close);
     header.append(title, closeButton);
-    const explanation = el("p", classicalTrackExplanation);
-    const modebar = el("div");
-    modebar.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
+    const modebar = el("div", null, "cg-tabs");
     let mode = "tracks";
-    const tracksView = button("曲目索引", () => switchMode("tracks"));
-    const directoriesView = button("目录复核", () => switchMode("directories"));
-    const physicalView = button("实际文件清单", () => switchMode("physical"));
+    const tracksView = button("曲目索引", () => switchMode("tracks"), "subtle cg-tab");
+    const directoriesView = button("目录复核", () => switchMode("directories"), "subtle cg-tab");
+    const physicalView = button("实际文件清单", () => switchMode("physical"), "subtle cg-tab");
     modebar.append(tracksView, directoriesView, physicalView);
-    const summary = el("p", "正在加载…");
+    const body = el("div", null, "cg-body");
+    const explanation = el("p", classicalTrackExplanation, "cg-note");
+    const summary = el("p", "正在加载…", "cg-summary");
     summary.setAttribute("aria-live", "polite");
-    const filters = el("div");
-    filters.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;align-items:center";
-    const search = el("input");
+    const filters = el("div", null, "cg-filters");
+    const search = el("input", null, "cg-search");
     search.type = "search";
     search.placeholder = "搜索曲目、作曲家、作品或专辑";
     search.setAttribute("aria-label", "搜索古典曲库问题");
-    const select = el("select");
+    const select = el("select", null, "cg-select");
     select.setAttribute("aria-label", "筛选索引问题");
     function setOptions() {
       const options = mode === "tracks"
@@ -98,12 +96,13 @@
     let offset = 0;
     const limit = 30;
     let total = 0;
-    const status = el("p", "");
+    const toolbar = el("div", null, "cg-toolbar");
+    const status = el("p", "", "cg-status");
     status.setAttribute("role", "status");
-    const results = el("div");
-    const page = el("span", "");
+    const results = el("div", null, "cg-results");
+    const page = el("span", "", "cg-page-info");
     let selectedRows = [];
-    const batchStatus = el("span", "");
+    const batchStatus = el("span", "", "cg-batch-status");
     batchStatus.setAttribute("role", "status");
     const batchSave = button("保存所选索引", async () => {
       const items = [];
@@ -123,26 +122,27 @@
       } catch (err) {
         batchStatus.textContent = err.status === 409 ? "存在并发修改或扫描，批次未保存；请保留输入并稍后重新查询。" : (err.message || "批次保存失败");
       } finally { batchSave.disabled = false; }
-    });
+    }, "primary");
     const prev = button("上一页", () => { offset = Math.max(0, offset - limit); void load(); });
     const next = button("下一页", () => { if (offset + limit < total) { offset += limit; void load(); } });
-    const pagebar = el("div");
-    pagebar.style.cssText = "display:flex;gap:12px;align-items:center;margin-top:12px";
+    const pagebar = el("div", null, "cg-pager");
     pagebar.append(prev, page, next);
-    const submit = button("查询", () => { offset = 0; void load(); });
+    const submit = button("查询", () => { offset = 0; void load(); }, "primary");
     search.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); offset = 0; void load(); } });
     select.onchange = () => { offset = 0; void load(); };
     filters.append(search, select, submit);
-    const physicalPanel = el("div");
+    const physicalPanel = el("div", null, "cg-physical");
     physicalPanel.hidden = true;
-    const physicalHelp = el("p", "只读盘点指定的三个本地古典音源，检查实际路径和 CUE 引用；不会移动文件或修改标签。取消需要等待当前文件操作返回。清单不等于备份，也不能据此自动删除重复项。");
-    const physicalSource = el("select");
+    const physicalHelp = el("p", "只读盘点指定的三个本地古典音源，检查实际路径和 CUE 引用；不会移动文件或修改标签。取消需要等待当前文件操作返回。清单不等于备份，也不能据此自动删除重复项。", "cg-note");
+    const physicalControls = el("div", null, "cg-physical-controls");
+    const physicalSource = el("select", null, "cg-physical-source");
     physicalSource.setAttribute("aria-label", "选择盘点音源");
-    const physicalStatus = el("p", "请选择音源后开始盘点。");
+    const physicalStatus = el("p", "请选择音源后开始盘点。", "cg-summary");
     physicalStatus.setAttribute("role", "status");
-    const physicalResults = el("div");
-    const physicalPage = el("span", "");
-    const physicalCollection = el("select");
+    const physicalResults = el("div", null, "cg-physical-list");
+    const physicalPage = el("span", "", "cg-page-info");
+    const physicalCollectionRow = el("div", null, "cg-physical-controls");
+    const physicalCollection = el("select", null, "cg-select");
     physicalCollection.setAttribute("aria-label", "清单内容");
     for (const [value, label] of [["errors", "问题"], ["files", "文件"], ["directories", "目录"]]) {
       const option = el("option", label); option.value = value; physicalCollection.appendChild(option);
@@ -159,7 +159,7 @@
         physicalResults.replaceChildren(); physicalPage.textContent = ""; physicalOffset = 0; physicalNext = null; physicalHistory = [];
       } catch (err) { physicalStatus.textContent = err.message || "无法启动盘点"; }
       finally { physicalStart.disabled = false; }
-    });
+    }, "primary");
     const physicalStop = button("取消盘点", async () => {
       if (!physicalSource.value) return;
       try {
@@ -184,7 +184,7 @@
         if (data.status === "failed") { physicalStatus.textContent = data.error || "盘点失败"; return; }
         const info = data.summary || {};
         physicalStatus.textContent = `${data.status === "cancelled" ? "已取消" : "盘点结束"} · ${info.complete ? "未报告盘点错误" : "清单不完整"} · 文件 ${info.fileCount || 0} · 目录 ${info.directoryCount || 0} · 问题 ${info.errorCount || 0}。未计算文件校验值。`;
-        physicalResults.replaceChildren(...(data.items || []).map(item => el("p", typeof item === "string" ? item : [item.path, item.kind, item.error].filter(Boolean).join(" · "))));
+        physicalResults.replaceChildren(...(data.items || []).map(item => el("p", typeof item === "string" ? item : [item.path, item.kind, item.error].filter(Boolean).join(" · "), "cg-physical-item")));
         physicalNext = data.nextOffset == null ? null : Number(data.nextOffset);
         physicalPrev.disabled = physicalHistory.length === 0; physicalNextButton.disabled = physicalNext == null;
         physicalPage.textContent = `${(data.items || []).length ? physicalOffset + 1 : 0}–${physicalOffset + (data.items || []).length} / ${Number(data.total) || 0}`;
@@ -200,9 +200,16 @@
         physicalStatus.textContent = physicalSource.value ? "请选择音源后开始盘点。" : "没有符合范围的启用音源。";
       } catch (err) { if (!closed && mode === "physical") physicalStatus.textContent = err.message || "无法读取音源"; }
     }
-    physicalPanel.append(physicalHelp, physicalSource, physicalStart, physicalStop, physicalRefreshButton, physicalStatus, physicalCollection, physicalResults, physicalPrev, physicalPage, physicalNextButton);
-    const batchBar = el("div"); batchBar.append(batchSave, batchStatus);
-    sheet.append(header, modebar, explanation, summary, filters, status, batchBar, results, pagebar, physicalPanel);
+    const physicalPager = el("div", null, "cg-pager");
+    physicalPager.append(physicalPrev, physicalPage, physicalNextButton);
+    physicalControls.append(physicalSource, physicalStart, physicalStop, physicalRefreshButton);
+    physicalCollectionRow.append(physicalCollection);
+    physicalPanel.append(physicalHelp, physicalControls, physicalStatus, physicalCollectionRow, physicalResults, physicalPager);
+    const batchBar = el("div", null, "cg-batch-bar");
+    batchBar.append(batchSave, batchStatus);
+    toolbar.append(status, batchBar);
+    body.append(explanation, summary, filters, toolbar, results, pagebar, physicalPanel);
+    sheet.append(header, modebar, body);
     overlay.appendChild(sheet);
     overlay.addEventListener("click", e => { if (e.target === overlay) close(); });
     document.addEventListener("keydown", onKey);
@@ -214,7 +221,7 @@
       request++;
       const physical = mode === "physical";
       physicalPanel.hidden = !physical;
-      for (const node of [explanation, summary, filters, status, results, pagebar]) node.hidden = physical;
+      for (const node of [explanation, summary, filters, toolbar, results, pagebar]) node.hidden = physical;
       batchBar.hidden = mode !== "tracks";
       tracksView.setAttribute("aria-pressed", String(mode === "tracks"));
       directoriesView.setAttribute("aria-pressed", String(mode === "directories"));
@@ -237,34 +244,41 @@
     physicalView.setAttribute("aria-pressed", "false");
 
     function renderDirectory(row) {
-      const card = el("article");
-      card.style.cssText = "padding:12px 0;border-bottom:1px solid var(--border)";
-      const name = el("strong", row.relDir || "源根目录");
-      const source = el("p", row.sourceName || row.sourceId || "未知音源");
-      const counts = el("p", `索引曲目 ${row.trackCount || 0} · 独立音频路径 ${row.fileCount || 0}`);
-      const labels = el("p", (row.flags || []).map(k => classicalDirectoryIssues[k] || k).join(" · ") || "暂无索引标记");
+      const card = el("article", null, "cg-card");
+      const head = el("div", null, "cg-card-head");
+      const name = el("strong", row.relDir || "源根目录", "cg-card-title");
+      const flagList = (row.flags || []).map(k => classicalDirectoryIssues[k] || k);
+      const labels = el("p", flagList.join(" · ") || "暂无索引标记", flagList.length ? "cg-flags" : "cg-flags cg-flags-ok");
+      head.append(name, labels);
+      const source = el("p", row.sourceName || row.sourceId || "未知音源", "cg-card-meta");
+      const counts = el("p", `索引曲目 ${row.trackCount || 0} · 独立音频路径 ${row.fileCount || 0}`, "cg-card-meta");
+      const tagsBox = el("div", null, "cg-dir-tags");
       const albums = el("p", "专辑标签：" + ((row.albums || []).join("、") || "未填写"));
       const composers = el("p", "作曲家标签：" + ((row.composers || []).join("、") || "未填写"));
-      card.append(name, source, counts, labels, albums, composers);
+      tagsBox.append(albums, composers);
+      card.append(head, source, counts, tagsBox);
       return card;
     }
 
     function renderRow(row) {
-      const card = el("article");
-      card.style.cssText = "padding:12px 0;border-bottom:1px solid var(--border)";
-      const selectLabel = el("label", "选择此曲目 ");
+      const card = el("article", null, "cg-card");
+      const head = el("div", null, "cg-card-head");
+      const titleRow = el("div", null, "cg-card-title-row");
+      const selectLabel = el("label", "选择此曲目 ", "cg-check");
       const checkbox = el("input"); checkbox.type = "checkbox";
       checkbox.setAttribute("aria-label", "批量选择：" + (row.title || "未命名曲目"));
-      selectLabel.appendChild(checkbox); card.appendChild(selectLabel);
-      const name = el("strong", row.title || "未命名曲目");
-      const context = el("p", [row.artist, row.album, row.sourceName].filter(Boolean).join(" · "));
-      const flags = el("p", (row.issues || []).map(k => classicalGovernanceIssues[k] || k).join(" · ") || "字段已填写");
-      card.append(name, context, flags);
-      const form = el("div");
-      form.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;align-items:end";
+      selectLabel.appendChild(checkbox);
+      const name = el("strong", row.title || "未命名曲目", "cg-card-title");
+      titleRow.append(selectLabel, name);
+      const issueLabels = (row.issues || []).map(k => classicalGovernanceIssues[k] || k);
+      const flags = el("p", issueLabels.join(" · ") || "字段已填写", issueLabels.length ? "cg-flags" : "cg-flags cg-flags-ok");
+      head.append(titleRow, flags);
+      const context = el("p", [row.artist, row.album, row.sourceName].filter(Boolean).join(" · "), "cg-card-meta");
+      card.append(head, context);
+      const form = el("div", null, "cg-fields");
       const inputs = {};
       for (const [key, label] of [["composer", "作曲家"], ["work", "作品名"], ["part", "乐章"], ["album", "专辑名"], ["albumArtist", "专辑艺人"], ["conductor", "指挥"], ["ensemble", "乐团／演奏团"]]) {
-        const wrapper = el("label", label + " ");
+        const wrapper = el("label", label + " ", "cg-field");
         const input = el("input");
         input.type = "text";
         input.value = row[key] || "";
@@ -274,7 +288,8 @@
         form.appendChild(wrapper);
       }
       selectedRows.push({ row, checkbox, inputs });
-      const result = el("span", "");
+      const foot = el("div", null, "cg-card-foot");
+      const result = el("span", "", "cg-row-status");
       result.setAttribute("role", "status");
       const save = button("保存索引", async () => {
         if (!webPlayerMode || !webAuthIsAdmin) { result.textContent = "需要管理员权限"; return; }
@@ -290,9 +305,9 @@
             ? "索引已被其他操作修改，本次未保存。请先保留输入内容，再重新查询后重试。"
             : (err.message || "保存失败");
         } finally { save.disabled = false; }
-      });
-      form.append(save, result);
-      card.appendChild(form);
+      }, "subtle");
+      foot.append(result, save);
+      card.append(form, foot);
       return card;
     }
 

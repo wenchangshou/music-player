@@ -154,6 +154,7 @@ final class ClassicalScreens {
         });
 
         boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
+        if (cloudMode) guide.refreshRemoteAsync(false);
         if (cloudMode && !hasSearch()) {
             ui.content.addView(ui.toolbar(
                     ui.secondary("云端歌单", () -> CloudPlaylists.open(ui)),

@@ -16,6 +16,10 @@ fn new_batch_id(prefix: &str) -> String {
     format!("{prefix}_{ts}_{}", util::token_hex(4))
 }
 
+pub(super) fn next_batch_id_pub(prefix: &str) -> String {
+    new_batch_id(prefix)
+}
+
 pub fn is_unknown_genre(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2343,6 +2347,74 @@ impl Store {
                     }));
                 }
             }
+            "classical_guide_introductions" => {
+                for ch in util::as_arr(rollback.get("items")) {
+                    let ck = util::st(ch, "composerKey");
+                    let code = util::st(ch, "code");
+                    if ck.is_empty() || code.is_empty() {
+                        continue;
+                    }
+                    let target = format!("{ck}::{code}");
+                    let after_rev = util::i(ch, "afterRevision", 0);
+                    let cur_rev: i64 = tx
+                        .query_row(
+                            "SELECT revision FROM classical_guide_introductions WHERE composer_key = ? AND code = ?",
+                            params![ck, code],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0);
+                    if cur_rev != after_rev && !force {
+                        conflicts += 1;
+                        results.push(json!({
+                            "target": target,
+                            "composerKey": ck,
+                            "code": code,
+                            "status": "conflict",
+                            "reason": format!("该作品介绍在批次后已被再次修改（当前 revision={cur_rev}，批次后为 {after_rev}），未覆盖（可传 force=true 强制回滚）"),
+                        }));
+                        continue;
+                    }
+                    let before_exists = util::b(ch, "beforeExists");
+                    if !preview {
+                        if before_exists {
+                            tx.execute(
+                                "INSERT INTO classical_guide_introductions (composer_key, code, introduction, revision, updated_at, updated_by)
+                                 VALUES (?, ?, ?, ?, ?, ?)
+                                 ON CONFLICT(composer_key, code) DO UPDATE SET
+                                   introduction=excluded.introduction,
+                                   revision=excluded.revision,
+                                   updated_at=excluded.updated_at,
+                                   updated_by=excluded.updated_by",
+                                params![
+                                    ck,
+                                    code,
+                                    util::s(ch, "beforeIntroduction"),
+                                    util::i(ch, "beforeRevision", 1),
+                                    util::i(ch, "beforeUpdatedAt", util::now_secs()),
+                                    util::s(ch, "beforeUpdatedBy"),
+                                ],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "DELETE FROM classical_guide_introductions WHERE composer_key = ? AND code = ?",
+                                params![ck, code],
+                            )?;
+                        }
+                    }
+                    restored += 1;
+                    results.push(json!({
+                        "target": target,
+                        "composerKey": ck,
+                        "code": code,
+                        "action": if before_exists { "restore_introduction" } else { "delete_added_introduction" },
+                        "status": if preview { "will_restore" } else { "restored" },
+                    }));
+                }
+                if !preview && restored > 0 {
+                    super::classical_guide::bump_guide_revision_tx(&tx)?;
+                }
+            }
             _ => return util::fail(400, format!("不支持回滚的批次类型: {rtype}")),
         }
 
@@ -2354,7 +2426,7 @@ impl Store {
         }
         tx.commit()?;
         drop(db);
-        if !preview && restored > 0 {
+        if !preview && restored > 0 && rtype != "classical_guide_introductions" {
             self.sync_mirror_from_db();
         }
         Ok(json!({

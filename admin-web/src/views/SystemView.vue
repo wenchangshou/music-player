@@ -188,6 +188,7 @@
         v-if="mcpBatches.length"
         :columns="batchColumns"
         :data="mcpBatches"
+        :scroll-x="780"
         size="small"
         :bordered="false"
         :pagination="{ pageSize: 8 }"
@@ -432,6 +433,7 @@ const BATCH_KIND_LABELS: Record<string, string> = {
   tag_mappings: "标签规范化",
   ai_enrich_apply: "AI 元数据补全",
   classical_batch_edit: "古典索引修订",
+  classical_guide_introductions: "古典作品介绍",
 };
 
 function batchKindLabel(kind: string): string {

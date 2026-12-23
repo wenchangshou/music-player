@@ -49,6 +49,57 @@
 
   const classicalGuide = compileGuide(composerGuide);
 
+  let classicalGuideIntroRev = -1;
+  let classicalGuideIntroInflight = null;
+
+  function applyClassicalGuideIntroductions(payload) {
+    const map = payload && typeof payload.introductions === "object" && payload.introductions
+      ? payload.introductions
+      : null;
+    if (!map) return false;
+    let changed = false;
+    for (const entry of classicalGuide.entries) {
+      const k = entry.composer.key + "::" + entry.work.code;
+      if (!Object.prototype.hasOwnProperty.call(map, k)) continue;
+      const next = typeof map[k] === "string" ? map[k] : "";
+      if (String(entry.work.introduction || "") !== next) {
+        entry.work.introduction = next;
+        changed = true;
+      }
+    }
+    const rev = Number(payload.guideRevision);
+    if (Number.isFinite(rev)) {
+      if (classicalGuideIntroRev !== rev) changed = true;
+      classicalGuideIntroRev = rev;
+    }
+    return changed;
+  }
+
+  function refreshClassicalGuideIntroductions() {
+    if (classicalGuideIntroInflight) return classicalGuideIntroInflight;
+    const req = (async () => {
+      try {
+        let data = null;
+        if (typeof callCloud === "function" && (webPlayerMode || (typeof cloudScopeActive === "function" && cloudScopeActive()))) {
+          data = await callCloud("library", { action: "classical-guide-introductions" });
+        } else if (typeof fetch === "function") {
+          const headers = {};
+          const tok = typeof key === "string" ? key : "";
+          if (tok) headers["Authorization"] = "Bearer " + tok;
+          const resp = await fetch("/api/classical/guide-introductions", { cache: "no-store", headers });
+          if (resp.ok) data = await resp.json();
+        }
+        return data ? applyClassicalGuideIntroductions(data) : false;
+      } catch (_) {
+        return false;
+      } finally {
+        classicalGuideIntroInflight = null;
+      }
+    })();
+    classicalGuideIntroInflight = req;
+    return req;
+  }
+
   const guideCodePattern = /\b(?:Hob\.?\s*[IVX]+[a-z]?\s*[:.]?\s*\d+|(?:BWV|KV?|Op(?:us)?|WoO|RV|HWV|WWV|D|S|L|CD|M|H|R|WAB)\.?\s*\d+[a-z]?(?:\s*,?\s*No\.?\s*\d+)?)\b/i;
 
   function guideRecordingReference(summary, guide = classicalGuide) {
@@ -308,6 +359,17 @@
     return box;
   }
 
+  function guideWorkDescription(w) {
+    const description = guideEl("p", "guide-description");
+    if (w.introduction) description.appendChild(guideEl("span", "guide-introduction", w.introduction));
+    if (w.note) {
+      const tip = guideEl("span", "guide-listening-tip");
+      tip.append(guideEl("strong", "", "聆听提示："), document.createTextNode(w.note));
+      description.appendChild(tip);
+    }
+    return description;
+  }
+
   function appendGuidePicks(host, c, links, nav) {
     const head = guideEl("div", "classical-section-head guide-section");
     head.append(guideEl("h3", "", "从这里听起"),
@@ -317,7 +379,7 @@
       const card = guideEl("article", "guide-pick");
       const top = guideEl("div", "guide-pick-head");
       top.append(guideEl("span", "", i ? w.form : "入门推荐"), guideEl("span", "", w.code));
-      card.append(top, guideEl("h4", "", w.title), guideEl("p", "", w.note), guideWorkAction(c, w, links.get(w) || [], true));
+      card.append(top, guideEl("h4", "", w.title), guideWorkDescription(w), guideWorkAction(c, w, links.get(w) || [], true));
       picks.appendChild(card);
     });
     host.append(head, picks);
@@ -378,7 +440,7 @@
       for (const alias of w.aliases || []) {
         if (guideNumber(alias)) code.append(guideEl("small", "", alias));
       }
-      row.append(code, copy, guideEl("p", "", w.note),
+      row.append(code, copy, guideWorkDescription(w),
         guideWorkAction(c, w, links.get(w) || []));
       group.appendChild(row);
     }

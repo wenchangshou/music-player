@@ -3169,11 +3169,16 @@
       $("librarySearchInput").value = "";
       loadLibrary();
     };
+    const introSync = typeof refreshClassicalGuideIntroductions === "function"
+      ? refreshClassicalGuideIntroductions()
+      : Promise.resolve(false);
 
     // 1. Work Multi-Recording Comparison View (Roon Compositions / Versions Style)
     if (classicalWebState.workKey) {
-      const { primary: work, versions: perfs, joined, partial } = await classicalWorkView(
-        classicalWebState.workKey, () => rev === libraryRevision);
+      const [{ primary: work, versions: perfs, joined, partial }] = await Promise.all([
+        classicalWorkView(classicalWebState.workKey, () => rev === libraryRevision),
+        introSync
+      ]);
       if (rev !== libraryRevision) return;
       container.replaceChildren();
       prioritizeRecording(perfs, classicalWebState);
@@ -3277,8 +3282,10 @@
       }
       if (article) {
         const note = guideEl("div", "guide-note");
-        note.append(guideButton("guide-link", "作品图鉴", () => navToClassical({ tab: "guide", composerKey: guideMatch.composer.key })),
-          guideEl("span", "", article.note));
+        note.append(
+          guideButton("guide-link", "作品图鉴", () => navToClassical({ tab: "guide", composerKey: guideMatch.composer.key })),
+          guideWorkDescription(article)
+        );
         workHead.appendChild(note);
       }
       container.appendChild(workHead);
@@ -3649,7 +3656,8 @@
         : inGuide ? call("library", allWorks).catch(() => ({ unavailable: true }))
         : call("library", catalogueRequest),
       filteredProfile ? call("library", { ...allWorks, composerKey: person.key }) : null,
-      aliases.length ? call("library", { ...catalogueRequest, query: "" }).catch(() => null) : null
+      aliases.length ? call("library", { ...catalogueRequest, query: "" }).catch(() => null) : null,
+      introSync
     ]);
     if (rev !== libraryRevision) return;
     container.replaceChildren();

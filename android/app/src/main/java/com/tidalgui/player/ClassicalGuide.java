@@ -42,6 +42,18 @@ final class ClassicalGuide {
         return guide;
     }
 
+    boolean applyIntroductions(Map<String, String> overrides) {
+        if (overrides == null || overrides.isEmpty()) return false;
+        boolean changed = false;
+        for (Work work : works) {
+            String key = work.composer.key + "::" + work.code;
+            if (!overrides.containsKey(key)) continue;
+            String next = overrides.get(key);
+            if (work.setIntroduction(next == null ? "" : next)) changed = true;
+        }
+        return changed;
+    }
+
     static final class Composer {
         final String key, name, fullName, latin, origin, era, years, bio;
         final String source, imageSource, imageCredit, imageLicense, licenseUrl;
@@ -82,7 +94,9 @@ final class ClassicalGuide {
 
     static final class Work {
         final Composer composer;
-        final String title, english, code, form, note, searchText, movementSource;
+        final String title, english, code, form, note, movementSource;
+        private final String baseSearchText;
+        volatile String introduction, searchText;
         final int movements;
         final Set<String> codes = new LinkedHashSet<>();
         final Set<String> titles = new LinkedHashSet<>();
@@ -93,6 +107,7 @@ final class ClassicalGuide {
             english = json.optString("english");
             code = json.optString("code");
             form = json.optString("form");
+            introduction = json.optString("introduction");
             note = json.optString("note");
             movements = json.optInt("movements");
             movementSource = ClassicalArtist.webLink(json.optString("movementSource"));
@@ -102,7 +117,7 @@ final class ClassicalGuide {
                     if (!name.isEmpty()) titles.add(normalized(name));
                 }
             }
-            StringBuilder text = new StringBuilder(composer.searchText).append(normalized(form + code + title + english));
+            StringBuilder text = new StringBuilder(composer.searchText).append(normalized(form + code + title + english + note));
             JSONArray aliases = json.optJSONArray("aliases");
             for (int i = 0; aliases != null && i < aliases.length(); i++) {
                 String alias = aliases.getString(i).trim();
@@ -111,7 +126,16 @@ final class ClassicalGuide {
                 if (CODE.matcher(alias).matches() || SYMPHONY.matcher(alias).matches()) codes.addAll(catalogueCodes(alias));
             }
             for (String value : codes) text.append(value);
-            searchText = text.toString();
+            baseSearchText = text.toString();
+            searchText = introduction.isEmpty() ? baseSearchText : baseSearchText + normalized(introduction);
+        }
+
+        boolean setIntroduction(String next) {
+            String value = next == null ? "" : next;
+            if (value.equals(introduction)) return false;
+            introduction = value;
+            searchText = value.isEmpty() ? baseSearchText : baseSearchText + normalized(value);
+            return true;
         }
 
         boolean matchesQuery(String input) {

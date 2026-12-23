@@ -2014,3 +2014,214 @@ fn mcp_classical_hall_focus_suggest_apply_and_rollback() {
     assert_eq!(st.eng.store.get_remote_track(-402).unwrap()["composer"].as_str().unwrap_or(""), "");
     assert_eq!(st.eng.store.get_remote_track(-402).unwrap()["work"].as_str().unwrap_or(""), "");
 }
+
+#[test]
+fn classical_guide_manage_preview_apply_conflicts_and_rollback() {
+    let tmp = TempDir::new("mcp-classical-guide");
+    let st = make_state(&tmp);
+    let admin_tok = st.eng.mcp_token.lock().clone();
+    let ro_tok = st.eng.mcp_readonly_token.lock().clone();
+
+    // Seed a classical track to prove guide edits NEVER touch library track metadata
+    {
+        let db = st.eng.store.db();
+        db.execute(
+            "INSERT INTO sources (id, name, kind, library_type, enabled, config_json) VALUES ('cls1', '古典库', 'local', 'classical', 1, '{}')",
+            [],
+        ).unwrap();
+        let meta = json!({
+            "title": "I. Allegro",
+            "artist": "Vivaldi",
+            "album": "The Four Seasons",
+            "composer": "Vivaldi",
+            "work": "RV 269",
+            "part": "I. Allegro",
+            "classical": true
+        });
+        db.execute(
+            "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (-501, 'cls1', 'v/1.flac', '1.flac', ?)",
+            [meta.to_string()],
+        ).unwrap();
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    let post_mcp = |tok: &str, tool: &str, args: Value| -> Value {
+        let payload = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+        let body = serde_json::to_vec(&payload).unwrap();
+        let auth = format!("Bearer {tok}");
+        let (code, v) = reply_json(route(&st, req(Method::POST, "/mcp", &[], &[("authorization", &auth), ("content-type", "application/json")], &body, "127.0.0.1")));
+        assert_eq!(code, 200);
+        v
+    };
+
+    // Load all 146 introductions from guide.json
+    let guide_raw: Value = serde_json::from_str(include_str!("../../android/app/src/main/assets/classical/guide.json")).unwrap();
+    let mut all_146: Vec<Value> = Vec::new();
+    for c in guide_raw["composers"].as_array().unwrap() {
+        let ck = c["key"].as_str().unwrap();
+        for w in c["works"].as_array().unwrap() {
+            all_146.push(json!({
+                "composerKey": ck,
+                "code": w["code"].as_str().unwrap(),
+                "introduction": w["introduction"].as_str().unwrap(),
+            }));
+        }
+    }
+    assert_eq!(all_146.len(), 146);
+
+    // 1. Read-only token can list, get, preview; denied on apply
+    let list = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "list", "composer_key": "vivaldi", "limit": 20}))["result"]["structuredContent"].clone();
+    assert_eq!(list["ok"], true);
+    assert_eq!(list["catalogCount"], 146);
+    assert_eq!(list["persistedCount"], 0);
+    assert_eq!(list["guideRevision"], 0);
+
+    let prev146 = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "preview", "items": all_146.clone()}))["result"]["structuredContent"].clone();
+    assert_eq!(prev146["canApply"], true);
+    assert_eq!(prev146["counts"]["added"], 146);
+    assert_eq!(prev146["counts"]["updated"], 0);
+    assert_eq!(prev146["counts"]["duplicate"], 0);
+    assert_eq!(prev146["counts"]["unmatched"], 0);
+
+    let ro_apply = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "apply", "items": all_146.clone(), "confirm": true}));
+    assert_eq!(ro_apply["error"]["code"], -32003);
+
+    // Apply requires confirm=true
+    let no_conf = post_mcp(&admin_tok, "classical_guide_manage", json!({"action": "apply", "items": all_146.clone()}));
+    assert_eq!(no_conf["error"]["code"], -32602);
+
+    // 2. Batch apply all 146 introductions -> persisted & returns batchId
+    let app146 = post_mcp(&admin_tok, "classical_guide_manage", json!({
+        "action": "apply",
+        "items": all_146.clone(),
+        "expected_revision": 0,
+        "operator": "editor-test",
+        "confirm": true
+    }))["result"]["structuredContent"].clone();
+    assert_eq!(app146["ok"], true);
+    assert_eq!(app146["applied"], true);
+    assert_eq!(app146["added"], 146);
+    assert_eq!(app146["updated"], 0);
+    assert_eq!(app146["guideRevision"], 1);
+    let batch1 = app146["batchId"].as_str().unwrap().to_string();
+
+    // Re-previewing identical 146 items reports all unchanged
+    let prev_same = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "preview", "items": all_146.clone()}))["result"]["structuredContent"].clone();
+    assert_eq!(prev_same["counts"]["unchanged"], 146);
+    assert_eq!(prev_same["canApply"], false);
+
+    // 3. Single-item edit preserves original note & immediately reflects in HTTP GET + control API
+    let orig_item = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "get", "composer_key": "vivaldi", "code": "RV 269"}))["result"]["structuredContent"]["item"].clone();
+    let orig_note = orig_item["note"].as_str().unwrap().to_string();
+    let orig_intro = orig_item["introduction"].as_str().unwrap().to_string();
+    assert!(!orig_note.is_empty());
+
+    let new_intro = "新版《四季·春》作品介绍：以独奏小提琴模拟鸟鸣、溪流与雷阵雨，展现巴洛克标题音乐的鲜明画面感。";
+    let app_single = post_mcp(&admin_tok, "classical_guide_manage", json!({
+        "action": "apply",
+        "composer_key": "vivaldi",
+        "code": "RV 269",
+        "introduction": new_intro,
+        "expected_revision": 1,
+        "expected_item_revision": 1,
+        "confirm": true
+    }))["result"]["structuredContent"].clone();
+    assert_eq!(app_single["ok"], true);
+    assert_eq!(app_single["updated"], 1);
+    assert_eq!(app_single["guideRevision"], 2);
+    let batch2 = app_single["batchId"].as_str().unwrap().to_string();
+
+    // Verify note preserved
+    let after_item = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "get", "composer_key": "vivaldi", "code": "RV 269"}))["result"]["structuredContent"]["item"].clone();
+    assert_eq!(after_item["introduction"], new_intro);
+    assert_eq!(after_item["note"], orig_note);
+    assert_eq!(after_item["revision"], 2);
+
+    // Verify public client endpoint returns fresh introduction with Cache-Control: no-store
+    let setup = serde_json::to_vec(&json!({"username": "admin", "password": "test-password-123", "name": "GuideTest"})).unwrap();
+    let (_, setup_body) = reply_json(route(&st, req(Method::POST, "/account/setup", &[], &[], &setup, "127.0.0.1")));
+    let auth_hdr = format!("Bearer {}", setup_body["key"].as_str().unwrap());
+
+    let api_rep = route(&st, req(Method::GET, "/api/classical/guide-introductions", &[], &[("authorization", &auth_hdr)], &[], "127.0.0.1"));
+    let cc = hdr(&api_rep, "cache-control").to_string();
+    assert!(cc.contains("no-store"), "expected no-store cache-control, got {cc}");
+    let (api_code, api_json) = reply_json(api_rep);
+    assert_eq!(api_code, 200);
+    assert_eq!(api_json["guideRevision"], 2);
+    assert_eq!(api_json["introductions"]["vivaldi::RV 269"], new_intro);
+
+    // Verify /api/control library action classical-guide-introductions also returns fresh data
+    let ctl_body = serde_json::to_vec(&json!({"op": "library", "action": "classical-guide-introductions"})).unwrap();
+    let (ctl_code, ctl_json) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &auth_hdr), ("content-type", "application/json")], &ctl_body, "127.0.0.1")));
+    assert_eq!(ctl_code, 200);
+    assert_eq!(ctl_json["guideRevision"], 2);
+    assert_eq!(ctl_json["introductions"]["vivaldi::RV 269"], new_intro);
+
+    // 4. Reject invalid key, duplicate key, stale global revision, stale item revision atomically (zero partial writes!)
+    let bad_unknown = post_mcp(&admin_tok, "classical_guide_manage", json!({
+        "action": "apply",
+        "items": [
+            {"composerKey": "vivaldi", "code": "RV 315", "introduction": "不应落盘的同批合法项"},
+            {"composerKey": "nonexistent", "code": "XX 999", "introduction": "无效作品"}
+        ],
+        "confirm": true
+    }));
+    assert_eq!(bad_unknown["result"]["isError"], true);
+    // RV 315 MUST remain unchanged (atomic rollback of whole batch)
+    let rv315 = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "get", "composer_key": "vivaldi", "code": "RV 315"}))["result"]["structuredContent"]["item"].clone();
+    assert_ne!(rv315["introduction"], "不应落盘的同批合法项");
+
+    let bad_dup = post_mcp(&admin_tok, "classical_guide_manage", json!({
+        "action": "apply",
+        "items": [
+            {"composerKey": "vivaldi", "code": "RV 269", "introduction": "重复1"},
+            {"composerKey": "vivaldi", "code": "RV 269", "introduction": "重复2"}
+        ],
+        "confirm": true
+    }));
+    assert_eq!(bad_dup["result"]["isError"], true);
+
+    let bad_stale_global = post_mcp(&admin_tok, "classical_guide_manage", json!({
+        "action": "apply",
+        "composer_key": "vivaldi",
+        "code": "RV 269",
+        "introduction": "过期全局版本",
+        "expected_revision": 1,
+        "confirm": true
+    }));
+    assert_eq!(bad_stale_global["result"]["isError"], true);
+
+    let bad_stale_item = post_mcp(&admin_tok, "classical_guide_manage", json!({
+        "action": "apply",
+        "items": [{"composerKey": "vivaldi", "code": "RV 269", "introduction": "过期单条版本", "expectedRevision": 1}],
+        "confirm": true
+    }));
+    assert_eq!(bad_stale_item["result"]["isError"], true);
+
+    // Track metadata in source_tracks is 100% untouched!
+    let track = st.eng.store.get_remote_track(-501).unwrap();
+    assert_eq!(track["title"], "I. Allegro");
+    assert_eq!(track["work"], "RV 269");
+    assert_eq!(track["part"], "I. Allegro");
+    assert_eq!(track["composer"], "Vivaldi");
+
+    // 5. Audit batch detail & rollback (omitting batch_id rolls back latest batch2, then explicit batch1)
+    let detail = post_mcp(&ro_tok, "backup_rollback", json!({"action": "batch_detail", "batch_id": batch2}))["result"]["structuredContent"].clone();
+    assert_eq!(detail["kind"], "classical_guide_introductions");
+    assert_eq!(detail["manifest"]["changes"][0]["before"], orig_intro);
+    assert_eq!(detail["manifest"]["changes"][0]["after"], new_intro);
+
+    let rb_latest = post_mcp(&admin_tok, "classical_guide_manage", json!({"action": "rollback", "confirm": true}))["result"]["structuredContent"].clone();
+    assert_eq!(rb_latest["batchId"], batch2);
+    assert_eq!(rb_latest["restored"], 1);
+
+    let after_rb = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "get", "composer_key": "vivaldi", "code": "RV 269"}))["result"]["structuredContent"]["item"].clone();
+    assert_eq!(after_rb["introduction"], orig_intro);
+    assert_eq!(after_rb["note"], orig_note);
+
+    // Rollback initial 146-item import batch by explicit batch_id -> persistedCount back to 0
+    let rb_init = post_mcp(&admin_tok, "classical_guide_manage", json!({"action": "rollback", "batch_id": batch1, "confirm": true}))["result"]["structuredContent"].clone();
+    assert_eq!(rb_init["restored"], 146);
+    let list_after = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "list", "limit": 5}))["result"]["structuredContent"].clone();
+    assert_eq!(list_after["persistedCount"], 0);
+}

@@ -35,7 +35,7 @@
 | `listening-room://downloads` | 下载配置与进行中/失败任务摘要 |
 | `listening-room://streaming` | TIDAL / Qobuz / 网易云登录状态与海外代理状态（已脱敏） |
 
-### 云端暴露的 25 个 MCP 工具
+### 云端暴露的 26 个 MCP 工具
 
 #### 一、歌单体检、失效引用修复、管理与备份回滚（推荐工作流）
 1. **体检**：`playlist_manage(action="health")` 查看全部歌单的 `storedCount`（保存条目数）、`resolvableCount`（当前可解析曲目数）、`missingCount`（失效引用数）与 `status`（`healthy` / `degraded` / `broken` / `empty`）；`playlist_manage(action="detail", name=..., offset=0, limit=100)` 分页查看单个歌单与 `missingItems`。
@@ -60,7 +60,8 @@
 | `server_admin` | 服务器总览（脱敏）、存储分布、运行时指标、运维审计与服务日志（脱敏）、缓存清理与缓存锁定保护、异常 Webhook 告警、脱敏用户资产备份与恢复、AI 大模型配置 |
 | `library_tracks` | 曲库统计、多条件分页检索曲目、单曲元数据编辑（支持 `expected` 乐观锁）、批量流派/地区、真无损频谱验真、专辑主版本管理、用户标签、收藏与确认删除 |
 | `library_governance` | 全库健康体检扫描、安全去重删除、专辑治理审计、高清封面搜索/应用/批量补齐、歌手别名合并/撤销/AI建议、入库治理规则管理、AI 诊断与补全、后台批量歌词/标签补齐 |
-| `classical_manage` | 古典馆索引问题审计、带乐观锁的原子批量索引修订、只读目录结构复核、授权本地古典源物理清单盘点 |
+| `classical_manage` | 古典馆索引问题审计、确定性修复草案、带乐观锁的原子批量索引修订、只读目录结构复核、授权本地古典源物理清单盘点 |
+| `classical_guide_manage` | 在线维护古典导览作品介绍（按 `composerKey` + `code` 唯一匹配，不覆盖原有 `note`/聆听提示，也不改曲库音轨元数据）：`list`/`get` 分页查询、`preview` 预览（新增/修改/无变化/重复键/无匹配/版本冲突）、`apply` 原子批量写入（最多 200 条，`confirm=true`，支持 `expected_revision` 乐观锁与 `batchId`）、`rollback` 按批次或最近一次回滚；保存后网页与手机端刷新即时生效 |
 | `library_zh_names` | 线上曲库名称中文化（全库与按 `artist_id` 单艺人隔离）：`preview`/`claim`/`submit`/`apply`/`pause`/`cancel`/`status`/`jobs`/`issues`/`resolve`/`display_mode`/`rollback` |
 | `files_manage` | 存储源文件系统浏览、子目录列举、新建目录、重命名/移动（自动改写索引路径）及确认删除 |
 | `users_manage` | 多用户账号列表/创建/改角色/启停/细粒度权限/待审核通过拒绝/删除、会话撤销、自助注册策略及邀请码管理 |

@@ -405,6 +405,7 @@
   const CLOUD_READ_LIBRARY_ACTIONS = new Set([
     "local", "classical", "lyrics", "album-notes",
     "classical-insights", "classical-bookmarks", "classical-prefer",
+    "classical-guide-introductions",
     "classical-compare-ai", "classical-radio", "local-bookmarks",
     "home-discover", "smart-playlists", "smart-playlist-tracks",
     "quick-search", "history-insights", "local-tags",
@@ -412,6 +413,7 @@
   ]);
   const SERVER_ONLY_LIBRARY_ACTIONS = new Set([
     "classical-insights", "classical-bookmarks", "classical-prefer",
+    "classical-guide-introductions",
     "classical-compare-ai", "classical-radio", "local-bookmarks",
     "home-discover", "smart-playlists", "smart-playlist-tracks",
     "quick-search", "history-insights", "local-tags",

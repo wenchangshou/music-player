@@ -157,6 +157,11 @@ pub fn is_readonly_call(name: &str, a: &Value) -> bool {
             act.as_str(),
             "" | "audit" | "suggest_fixes" | "directory_preview" | "physical_sources" | "physical_status"
         ),
+        "classical_guide_manage" => match act.as_str() {
+            "" | "list" | "get" | "preview" => true,
+            "rollback" => util::b(a, "preview"),
+            _ => false,
+        },
         "files_manage" => matches!(act.as_str(), "" | "roots" | "browse" | "list_dirs"),
         "users_manage" => matches!(act.as_str(), "" | "list"),
         "archive_manage" => matches!(act.as_str(), "" | "status"),
@@ -1516,6 +1521,127 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
                     "sourceId": util::s(a, "source_id"),
                 })),
                 other => Err(inv(format!("未知 classical_manage action: {other}"))),
+            }
+        }
+        "classical_guide_manage" => {
+            let act = util::or(util::st(a, "action"), "list").to_lowercase();
+            let collect_items = || -> Result<Vec<Value>, ToolErr> {
+                if let Some(arr) = a.get("items").and_then(Value::as_array) {
+                    return Ok(arr.clone());
+                }
+                let ck = util::st(a, "composer_key");
+                let code = util::st(a, "code");
+                let Some(intro) = a.get("introduction") else {
+                    return Err(inv("请提供 items 数组，或提供单条 composer_key + code + introduction".into()));
+                };
+                let mut item = json!({
+                    "composerKey": ck,
+                    "code": code,
+                    "introduction": intro,
+                });
+                if let Some(ir) = a.get("expected_item_revision").and_then(Value::as_i64) {
+                    item["expectedRevision"] = json!(ir);
+                }
+                Ok(vec![item])
+            };
+            let exp_global = match a.get("expected_revision") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_i64() {
+                    Some(n) if n >= 0 => Some(n),
+                    _ => return Err(inv("expected_revision 必须为非负整数".into())),
+                },
+            };
+            let actor = {
+                let op = util::st(a, "operator");
+                if op.is_empty() { "MCP".to_string() } else { format!("MCP:{}", util::clip(&op, 48)) }
+            };
+            match act.as_str() {
+                "list" => Ok(eng.store.classical_guide_list(
+                    &util::st(a, "composer_key"),
+                    &util::st(a, "code"),
+                    &util::st(a, "query"),
+                    util::b(a, "only_persisted"),
+                    util::b(a, "only_missing"),
+                    util::i(a, "offset", 0).max(0) as usize,
+                    util::i(a, "limit", 50).clamp(1, 200) as usize,
+                )),
+                "get" => eng
+                    .store
+                    .classical_guide_get(&util::st(a, "composer_key"), &util::st(a, "code"))
+                    .map_err(ToolErr::from),
+                "preview" => {
+                    let items = collect_items()?;
+                    eng.store
+                        .classical_guide_preview(&items, exp_global)
+                        .map_err(ToolErr::from)
+                }
+                "apply" => {
+                    if !util::b(a, "confirm") {
+                        return Err(inv(
+                            "apply 必须显式传入 confirm=true（建议先调用 preview 核对变更与 revision）".into(),
+                        ));
+                    }
+                    let items = collect_items()?;
+                    let res = eng
+                        .store
+                        .classical_guide_apply(&items, exp_global, &actor)
+                        .map_err(ToolErr::from)?;
+                    if let Some(bid) = res.get("batchId").and_then(Value::as_str) {
+                        eng.logs.add(
+                            "INFO",
+                            "classical",
+                            &format!(
+                                "MCP 更新古典作品介绍：新增 {} 条，修改 {} 条 (rev={}, batch={bid})",
+                                util::i(&res, "added", 0),
+                                util::i(&res, "updated", 0),
+                                util::i(&res, "guideRevision", 0),
+                            ),
+                            &actor,
+                        );
+                    }
+                    Ok(res)
+                }
+                "rollback" => {
+                    let preview = util::b(a, "preview");
+                    if !preview && !util::b(a, "confirm") {
+                        return Err(inv(
+                            "正式回滚必须传入 confirm=true（或先传 preview=true 预览回滚影响）".into(),
+                        ));
+                    }
+                    let bid = {
+                        let given = util::st(a, "batch_id");
+                        if given.is_empty() {
+                            eng.store.latest_classical_guide_batch_id().map_err(ToolErr::from)?
+                        } else {
+                            given
+                        }
+                    };
+                    let detail = eng.store.mcp_batch_detail(&bid).map_err(ToolErr::from)?;
+                    if util::s(&detail, "kind") != "classical_guide_introductions" {
+                        return Err(inv(format!(
+                            "批次 {bid} 类型为 {}，不是古典作品介绍批次（如需回滚其他批次请使用 backup_rollback）",
+                            util::s(&detail, "kind")
+                        )));
+                    }
+                    let res = eng
+                        .store
+                        .mcp_batch_rollback(&bid, preview, util::b(a, "force"))
+                        .map_err(ToolErr::from)?;
+                    if !preview {
+                        eng.logs.add(
+                            "WARN",
+                            "classical",
+                            &format!(
+                                "MCP 回滚古典作品介绍批次 {bid}：恢复 {} 项，冲突 {} 项",
+                                util::i(&res, "restored", 0),
+                                util::i(&res, "conflicts", 0),
+                            ),
+                            &actor,
+                        );
+                    }
+                    Ok(res)
+                }
+                other => Err(inv(format!("未知 classical_guide_manage action: {other}"))),
             }
         }
         "files_manage" => {

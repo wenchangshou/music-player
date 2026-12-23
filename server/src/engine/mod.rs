@@ -2941,6 +2941,9 @@ impl Engine {
                 };
                 return Ok(store.mirror.classical_insights(DEVICE_ID, &rows));
             }
+            "classical-guide-introductions" => {
+                return Ok(store.classical_guide_introductions_payload());
+            }
             "classical-prefer" => {
                 let wk = util::st(body, "workKey");
                 let ak = util::or(util::st(body, "recordingKey"), &util::st(body, "albumKey"));

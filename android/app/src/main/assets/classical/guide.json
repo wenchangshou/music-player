@@ -35,7 +35,8 @@
             "La primavera"
           ],
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_E_major%2C_RV_269_%28Vivaldi%2C_Antonio%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_E_major%2C_RV_269_%28Vivaldi%2C_Antonio%29#General_Information",
+          "introduction": "这首小提琴协奏曲属于《四季》组曲，以春日复苏为主题。独奏与弦乐队轮流描写景物，也让自然声响融入鲜明的舞曲节奏。"
         },
         {
           "code": "RV 315",
@@ -48,7 +49,8 @@
             "L'estate"
           ],
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_G_minor%2C_RV_315_%28Vivaldi%2C_Antonio%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_G_minor%2C_RV_315_%28Vivaldi%2C_Antonio%29#General_Information",
+          "introduction": "《四季》中的夏季从沉闷不安走向风暴，是四首协奏曲里戏剧张力最强的一首。独奏小提琴与乐队不断加速、停顿，把天气变化写成一连串对抗。"
         },
         {
           "code": "RV 293",
@@ -61,7 +63,8 @@
             "L'autunno"
           ],
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_F_major%2C_RV_293_%28Vivaldi%2C_Antonio%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_F_major%2C_RV_293_%28Vivaldi%2C_Antonio%29#General_Information",
+          "introduction": "秋季协奏曲把丰收庆典、舞蹈和醉意带进小提琴与乐队的对话。快慢乐章之间的转换，让热闹逐渐沉静下来。"
         },
         {
           "code": "RV 297",
@@ -74,7 +77,8 @@
             "L'inverno"
           ],
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_F_minor%2C_RV_297_%28Vivaldi%2C_Antonio%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_in_F_minor%2C_RV_297_%28Vivaldi%2C_Antonio%29#General_Information",
+          "introduction": "冬季协奏曲用颤动的弦乐、急促的音型和舒展的慢乐章描绘寒冷中的不同感受。独奏小提琴时而与乐队对抗，时而在其间寻找安定。"
         },
         {
           "code": "RV 522",
@@ -86,14 +90,16 @@
             "Op. 3 No. 8"
           ],
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Concerto_for_2_Violins_in_A_minor%2C_RV_522_%28Vivaldi%2C_Antonio%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Concerto_for_2_Violins_in_A_minor%2C_RV_522_%28Vivaldi%2C_Antonio%29#General_Information",
+          "introduction": "两把小提琴共同担任主角，彼此模仿、追逐，也会并肩奏出同一条旋律。作品把协奏曲的竞争感变成亲密的室内乐对话。"
         },
         {
           "code": "RV 589",
           "title": "D 大调荣耀颂",
           "english": "Gloria in D major",
           "form": "合唱曲",
-          "note": "听开场乐队的跳进，如何引出合唱的整齐呼喊。"
+          "note": "听开场乐队的跳进，如何引出合唱的整齐呼喊。",
+          "introduction": "这部《荣耀颂》以明亮的合唱与弦乐开篇，随后在独唱、合唱和器乐之间切换。各段情绪鲜明，既有庆典般的力量，也有安静祈祷的片刻。"
         }
       ]
     },
@@ -129,21 +135,24 @@
           "note": "记住咏叹调的低音，再听它如何撑起三十次变化。",
           "aliases": [
             "戈德堡变奏曲"
-          ]
+          ],
+          "introduction": "作品先呈现一首简洁的咏叹调，随后展开三十段性格各异的变奏。旋律、卡农、舞曲和技巧段落不断更替，低音与和声骨架则把全曲连在一起。"
         },
         {
           "code": "BWV 1007",
           "title": "第一号无伴奏大提琴组曲",
           "english": "Cello Suite No. 1 in G major",
           "form": "组曲",
-          "note": "前奏曲里，一把大提琴同时勾勒出旋律和低音。"
+          "note": "前奏曲里，一把大提琴同时勾勒出旋律和低音。",
+          "introduction": "六首无伴奏大提琴组曲之一，包含前奏曲及多种舞曲。没有伴奏的大提琴仍能同时暗示旋律、和声与低音，声音的留白也是作品表达的一部分。"
         },
         {
           "code": "BWV 1048",
           "title": "第三号勃兰登堡协奏曲",
           "english": "Brandenburg Concerto No. 3",
           "form": "协奏曲",
-          "note": "听三组弦乐如何接力，把同一个节奏传遍乐队。"
+          "note": "听三组弦乐如何接力，把同一个节奏传遍乐队。",
+          "introduction": "这部协奏曲把弦乐分成三组，让旋律与节奏在不同声部间接力。织体既有整齐有力的合奏，也有几件乐器之间轻巧的交谈。"
         },
         {
           "code": "BWV 1043",
@@ -152,21 +161,24 @@
           "form": "协奏曲",
           "note": "慢乐章里，两把小提琴交替唱出长句。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Concerto_for_2_Violins_in_D_minor%2C_BWV_1043_%28Bach%2C_Johann_Sebastian%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Concerto_for_2_Violins_in_D_minor%2C_BWV_1043_%28Bach%2C_Johann_Sebastian%29#General_Information",
+          "introduction": "两把小提琴从开篇起便相互追随，随后在慢乐章中展开更长、更柔和的对话。乐队提供稳定的背景，独奏声部则交换旋律与装饰。"
         },
         {
           "code": "BWV 244",
           "title": "马太受难曲",
           "english": "St Matthew Passion",
           "form": "受难曲",
-          "note": "从开篇的两组合唱听起，辨认一问一答的声部。"
+          "note": "从开篇的两组合唱听起，辨认一问一答的声部。",
+          "introduction": "这部受难曲以福音叙事为主线，把独唱、双重合唱、圣咏和乐队交织在一起。叙述段落推动故事，咏叹调与合唱则回应其中的情感与意义。"
         },
         {
           "code": "BWV 232",
           "title": "B 小调弥撒",
           "english": "Mass in B minor",
           "form": "弥撒曲",
-          "note": "比较《求主垂怜》中相继进入的人声。"
+          "note": "比较《求主垂怜》中相继进入的人声。",
+          "introduction": "这部弥撒汇集多个时期写成的乐章，规模宏大、体裁丰富。合唱、独唱与管弦乐轮流承担庄严宣告、祈求和沉思等不同角色。"
         },
         {
           "code": "BWV 846",
@@ -176,14 +188,16 @@
           "note": "先听前奏曲起伏的和声，再追踪赋格的主题。",
           "aliases": [
             "平均律第一卷第一首"
-          ]
+          ],
+          "introduction": "前奏曲以连续流动的分解和弦建立和声空间，赋格再用一个短主题逐层展开。两部分并置，能听见巴赫如何从平稳铺陈走向严谨的多声部对话。"
         },
         {
           "code": "BWV 565",
           "title": "D 小调托卡塔与赋格",
           "english": "Toccata and Fugue in D minor",
           "form": "键盘曲",
-          "note": "留意开头几次停顿，管风琴余音如何填满空间。"
+          "note": "留意开头几次停顿，管风琴余音如何填满空间。",
+          "introduction": "管风琴以自由、戏剧化的托卡塔开场，接着进入结构清晰的赋格。强烈的音响、停顿和回声感，使这首作品常被视作管风琴曲的标志性入门之作。"
         }
       ]
     },
@@ -219,21 +233,24 @@
           "note": "在《哈利路亚》中，听各声部的追逐如何汇成齐唱。",
           "aliases": [
             "哈利路亚"
-          ]
+          ],
+          "introduction": "这部清唱剧以圣经文本讲述弥赛亚的预言、受难与荣耀。独唱、合唱和乐队不断转换叙述视角，从静谧祈祷推向宏大的庆典场面。"
         },
         {
           "code": "HWV 348",
           "title": "水上音乐 · 第一组曲",
           "english": "Water Music Suite No. 1",
           "form": "组曲",
-          "note": "留意圆号和木管怎样在弦乐之间呼应。"
+          "note": "留意圆号和木管怎样在弦乐之间呼应。",
+          "introduction": "《水上音乐》为户外庆典而写，舞曲和号角般的乐句使音乐格外明快。第一组曲中，木管、圆号与弦乐交替呈现不同色彩。"
         },
         {
           "code": "HWV 351",
           "title": "皇家焰火音乐",
           "english": "Music for the Royal Fireworks",
           "form": "组曲",
-          "note": "比较序曲庄重的附点节奏与后面轻快的舞曲。"
+          "note": "比较序曲庄重的附点节奏与后面轻快的舞曲。",
+          "introduction": "这套管弦乐组曲以庄严序曲开场，之后接续节奏各异的舞曲。铜管与木管的明亮音色突出典礼气氛，音乐也保留了舞蹈的轻盈感。"
         },
         {
           "code": "HWV 17",
@@ -243,14 +260,16 @@
           "note": "跟着独唱者的装饰音，听人物情绪在反复中变化。",
           "aliases": [
             "尤利乌斯·凯撒"
-          ]
+          ],
+          "introduction": "这部意大利歌剧围绕凯撒与埃及宫廷人物的权力和情感展开。宣叙调推动剧情，咏叹调则让角色停下来表达心境，并以装饰性旋律展示歌者。"
         },
         {
           "code": "HWV 7a",
           "title": "里纳尔多",
           "english": "Rinaldo",
           "form": "歌剧",
-          "note": "从旋律简洁的《让我痛哭吧》听起。"
+          "note": "从旋律简洁的《让我痛哭吧》听起。",
+          "introduction": "这部早期英语歌剧以十字军故事为背景，融合爱情、冒险与超自然情节。最著名的咏叹调《让我痛哭吧》以克制的旋律表达人物的哀求。"
         },
         {
           "code": "HWV 40",
@@ -260,7 +279,8 @@
           "note": "开场咏叹调《绿树成荫》把一句赞叹拉得很长。",
           "aliases": [
             "Xerxes"
-          ]
+          ],
+          "introduction": "这部歌剧以古罗马皇帝塞尔斯的宫廷关系为故事背景。开场咏叹调《绿树成荫》用宽广、平静的旋律赞美树荫，形成鲜明的抒情停顿。"
         }
       ]
     },
@@ -295,7 +315,8 @@
           "form": "交响曲",
           "note": "第二乐章听过轻柔的主题后，留意乐队的突然回应。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.94_in_G_major%2C_Hob.I%3A94_%28Haydn%2C_Joseph%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.94_in_G_major%2C_Hob.I%3A94_%28Haydn%2C_Joseph%29#General_Information",
+          "introduction": "海顿用清晰的主题、均衡的乐章布局和突然转折组织这部交响曲。第二乐章先营造安静、朴素的气氛，再以突强打破听众的预期。"
         },
         {
           "code": "Hob. I:104",
@@ -304,7 +325,8 @@
           "form": "交响曲",
           "note": "终曲的低音像风笛，托着一首轻快的民间舞曲。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.104_in_D_major%2C_Hob.I%3A104_%28Haydn%2C_Joseph%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.104_in_D_major%2C_Hob.I%3A104_%28Haydn%2C_Joseph%29#General_Information",
+          "introduction": "这部交响曲是海顿在伦敦时期的作品，四个乐章兼有典雅结构和鲜明舞曲感。终曲借用民间舞曲式的节奏，让全曲在明快气氛中收束。"
         },
         {
           "code": "Hob. I:45",
@@ -313,7 +335,8 @@
           "form": "交响曲",
           "note": "在终乐章末尾，数一数还剩几件乐器。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.45_in_F-sharp_minor%2C_Hob.I%3A45_%28Haydn%2C_Joseph%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.45_in_F-sharp_minor%2C_Hob.I%3A45_%28Haydn%2C_Joseph%29#General_Information",
+          "introduction": "作品以升 F 小调的阴郁色彩贯穿前段，终乐章却逐渐放慢并让乐手依次离场。这个舞台化的结尾，把音乐结构变成一幕直观的告别。"
         },
         {
           "code": "Hob. III:77",
@@ -325,7 +348,8 @@
             "Op. 76 No. 3"
           ],
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/String_Quartet_in_C_major%2C_Hob.III%3A77_%28Haydn%2C_Joseph%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/String_Quartet_in_C_major%2C_Hob.III%3A77_%28Haydn%2C_Joseph%29#General_Information",
+          "introduction": "这首弦乐四重奏让四件乐器保持平等，又不断交换主旋律。慢乐章采用后来成为奥地利国歌旋律的主题，并以变奏方式呈现不同音色。"
         },
         {
           "code": "Hob. VIIe:1",
@@ -334,7 +358,8 @@
           "form": "协奏曲",
           "note": "比较小号在慢乐章的连奏与终曲的跳音。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Trumpet_Concerto_in_E-flat_major%2C_Hob.VIIe%3A1_%28Haydn%2C_Joseph%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Trumpet_Concerto_in_E-flat_major%2C_Hob.VIIe%3A1_%28Haydn%2C_Joseph%29#General_Information",
+          "introduction": "海顿为当时新近改良的小号写下这部协奏曲，充分利用它能演奏旋律的特点。独奏小号既有明亮的号角音型，也能在慢乐章中唱出连贯长句。"
         },
         {
           "code": "Hob. XXI:2",
@@ -344,7 +369,8 @@
           "note": "先听序奏飘忽的和声，再等合唱唱出光的瞬间。",
           "aliases": [
             "The Creation"
-          ]
+          ],
+          "introduction": "《创世记》用合唱、独唱和乐队描绘世界从混沌到诞生的过程。序奏刻意模糊调性与音响边界，随后合唱唱出“要有光”，形成清楚的戏剧转折。"
         }
       ]
     },
@@ -380,7 +406,8 @@
           "note": "第一句像号角，下一句换成了轻快的舞步。",
           "aliases": [
             "第十三小夜曲"
-          ]
+          ],
+          "introduction": "这首小夜曲把轻巧的舞曲节奏、清晰的旋律和弦乐合奏结合起来。四个乐章各有不同步态，既适合轻松聆听，也能听见莫扎特对声部平衡的细致安排。"
         },
         {
           "code": "K. 550",
@@ -389,7 +416,8 @@
           "form": "交响曲",
           "note": "开场先有中提琴的脉动，旋律随即在上面浮现。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.40_in_G_minor%2C_K.550_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.40_in_G_minor%2C_K.550_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information",
+          "introduction": "这部小调交响曲以流动的弦乐主题贯穿全曲，情绪明亮而不安。木管与弦乐之间的交接，让旋律在克制的力度中持续积累张力。"
         },
         {
           "code": "K. 467",
@@ -398,7 +426,8 @@
           "form": "协奏曲",
           "note": "听行板中独奏钢琴怎样接过弦乐的旋律。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.21_in_C_major%2C_K.467_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.21_in_C_major%2C_K.467_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information",
+          "introduction": "钢琴与管弦乐在三个乐章中轮流担任引领者。中央行板的旋律平静而宽广，外侧的快板则展现独奏钢琴的灵巧与乐队的回应。"
         },
         {
           "code": "K. 622",
@@ -407,7 +436,8 @@
           "form": "协奏曲",
           "note": "留心单簧管在高低音区之间跳跃时的音色变化。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Clarinet_Concerto_in_A_major%2C_K.622_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Clarinet_Concerto_in_A_major%2C_K.622_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information",
+          "introduction": "莫扎特把单簧管的宽广音域和柔和音色写进这部晚期协奏曲。独奏与乐队亲密交谈，慢乐章尤其突出乐器从低音到高音的歌唱能力。"
         },
         {
           "code": "K. 219",
@@ -416,7 +446,8 @@
           "form": "协奏曲",
           "note": "小提琴第一次登场时，乐队意外放慢了脚步。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto_No.5_in_A_major%2C_K.219_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_No.5_in_A_major%2C_K.219_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information",
+          "introduction": "这首协奏曲先以规整的古典乐章开场，终曲再引入带有异国色彩的舞曲段落。小提琴在华丽技巧与歌唱旋律之间切换，乐队则不断改变背景气氛。"
         },
         {
           "code": "K. 551",
@@ -428,21 +459,24 @@
             "木星"
           ],
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.41_in_C_major%2C_K.551_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.41_in_C_major%2C_K.551_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information",
+          "introduction": "这部交响曲以宏阔的乐队编制和清晰的四乐章结构收束莫扎特的交响曲创作。终曲把多个主题同时织入对位，展示了交响曲兼具活力与严密结构的一面。"
         },
         {
           "code": "K. 492",
           "title": "费加罗的婚礼",
           "english": "Le nozze di Figaro",
           "form": "歌剧",
-          "note": "从序曲窃窃私语般的弦乐听起，再听重唱里的争辩。"
+          "note": "从序曲窃窃私语般的弦乐听起，再听重唱里的争辩。",
+          "introduction": "这部喜歌剧围绕一场婚礼前后的误会、机智和身份错位展开。序曲快速铺开喜剧气氛，重唱则让多个角色同时表达不同想法，推动剧情不断转向。"
         },
         {
           "code": "K. 626",
           "title": "安魂曲",
           "english": "Requiem in D minor",
           "form": "弥撒曲",
-          "note": "试着分辨《落泪之日》里向上攀升的人声与弦乐。"
+          "note": "试着分辨《落泪之日》里向上攀升的人声与弦乐。",
+          "introduction": "这部未完成的安魂弥撒以合唱、独唱和管弦乐描绘哀悼、祈求与希望。不同乐章在庄严合唱和亲密独唱之间转换，留下多层次的情绪空间。"
         },
         {
           "code": "K. 563",
@@ -451,7 +485,8 @@
           "form": "室内乐",
           "note": "听小提琴、中提琴与大提琴怎样在六个乐章里轮流领奏。",
           "movements": 6,
-          "movementSource": "https://imslp.org/wiki/Divertimento_in_E-flat_major%2C_K.563_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Divertimento_in_E-flat_major%2C_K.563_%28Mozart%2C_Wolfgang_Amadeus%29#General_Information",
+          "introduction": "这首弦乐三重奏虽只有三件乐器，却采用六乐章的大型嬉游曲结构。小提琴、中提琴和大提琴在主奏与伴奏间轮换，音色关系比大型乐队更透明。"
         }
       ]
     },
@@ -489,7 +524,8 @@
             "命运交响曲"
           ],
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.5%2C_Op.67_%28Beethoven%2C_Ludwig_van%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.5%2C_Op.67_%28Beethoven%2C_Ludwig_van%29#General_Information",
+          "introduction": "短促的四音动机几乎贯穿整部交响曲，并在不同乐章中改变节奏和性格。作品从紧张的小调出发，最终转向明亮的 C 大调，形成强烈的整体弧线。"
         },
         {
           "code": "Op. 27 No. 2",
@@ -501,7 +537,8 @@
             "月光奏鸣曲"
           ],
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Piano_Sonata_No.14%2C_Op.27_No.2_%28Beethoven%2C_Ludwig_van%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Sonata_No.14%2C_Op.27_No.2_%28Beethoven%2C_Ludwig_van%29#General_Information",
+          "introduction": "作品由安静、缓慢的开篇逐步走向快速而激烈的终乐章，打破了传统奏鸣曲先快后慢的预期。钢琴的持续音型把三个乐章连成一条不断升高的情绪线。"
         },
         {
           "code": "Op. 125",
@@ -513,7 +550,8 @@
             "欢乐颂"
           ],
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.9%2C_Op.125_%28Beethoven%2C_Ludwig_van%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.9%2C_Op.125_%28Beethoven%2C_Ludwig_van%29#General_Information",
+          "introduction": "这部交响曲在传统管弦乐之外加入独唱和合唱，终乐章以席勒《欢乐颂》为核心。前三个乐章的主题先被低弦回顾，随后人声引出新的集体主题。"
         },
         {
           "code": "Op. 55",
@@ -522,7 +560,8 @@
           "form": "交响曲",
           "note": "两声强奏后，大提琴从一个朴素的和弦开始讲述。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.3%2C_Op.55_%28Beethoven%2C_Ludwig_van%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.3%2C_Op.55_%28Beethoven%2C_Ludwig_van%29#General_Information",
+          "introduction": "这部交响曲扩展了交响曲的规模与戏剧张力，既有英雄式的推进，也有葬礼进行曲般的沉思。多个乐章围绕冲突、坚持和转化展开。"
         },
         {
           "code": "Op. 68",
@@ -531,7 +570,8 @@
           "form": "交响曲",
           "note": "从溪边的鸟鸣一路听到暴风雨过后的牧歌。",
           "movements": 5,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.6%2C_Op.68_%28Beethoven%2C_Ludwig_van%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.6%2C_Op.68_%28Beethoven%2C_Ludwig_van%29#General_Information",
+          "introduction": "贝多芬把乡间散步、溪流、聚会与暴风雨写成连续的交响场景。作品虽有鲜明标题，却更像一组由主题和音色串联起来的性格画面。"
         },
         {
           "code": "Op. 92",
@@ -540,7 +580,8 @@
           "form": "交响曲",
           "note": "第二乐章里，试着一直跟住低声部重复的节奏。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.7%2C_Op.92_%28Beethoven%2C_Ludwig_van%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.7%2C_Op.92_%28Beethoven%2C_Ludwig_van%29#General_Information",
+          "introduction": "全曲以强烈的节奏动力贯穿，第二乐章则把简单的重复节型扩展成绵长的层次。终曲的速度和力度不断累积，形成近乎舞蹈般的冲劲。"
         },
         {
           "code": "Op. 73",
@@ -549,7 +590,8 @@
           "form": "协奏曲",
           "note": "听钢琴如何在开篇三个乐队和弦之间自由铺陈。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.5%2C_Op.73_%28Beethoven%2C_Ludwig_van%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.5%2C_Op.73_%28Beethoven%2C_Ludwig_van%29#General_Information",
+          "introduction": "这部协奏曲让钢琴在乐队奏出的和弦之间立即展开，开篇便打破独奏等待的惯例。宏大的旋律、宽广的音域与明亮的调性，共同塑造其庄严气质。"
         },
         {
           "code": "WoO 59",
@@ -559,7 +601,8 @@
           "note": "每次听到开头徘徊的两个音，留意前一段留下的情绪。",
           "aliases": [
             "献给爱丽丝"
-          ]
+          ],
+          "introduction": "这首短小的钢琴小品以反复回归的主题和对比段落构成，音量不大却有清楚的情绪变化。轻巧旋律中夹着迟疑与停顿，使作品留下亲密的独白感。"
         }
       ]
     },
@@ -592,21 +635,24 @@
           "title": "第一夜曲 · 降 E 大调",
           "english": "Nocturne No. 1 in E-flat major",
           "form": "夜曲",
-          "note": "跟着左手的起伏，听高声部怎样把短句连成长线。"
+          "note": "跟着左手的起伏，听高声部怎样把短句连成长线。",
+          "introduction": "菲尔德把夜曲发展成一种以钢琴独奏为核心的抒情体裁。左手保持摇曳的伴奏，右手则像人声一样延展旋律，营造出夜晚独处时的宁静感。"
         },
         {
           "code": "H. 25",
           "title": "第二夜曲 · C 小调",
           "english": "Nocturne No. 2 in C minor",
           "form": "夜曲",
-          "note": "留意右手旋律停顿时，低音怎样接着向前走。"
+          "note": "留意右手旋律停顿时，低音怎样接着向前走。",
+          "introduction": "这首小调夜曲以低声部的持续流动支撑右手旋律，情绪比大调夜曲更内省。旋律并非整齐地落在拍点上，而是在停顿和延宕中保持歌唱感。"
         },
         {
           "code": "H. 26",
           "title": "第三夜曲 · 降 A 大调",
           "english": "Nocturne No. 3 in A-flat major",
           "form": "夜曲",
-          "note": "开头的曲调再次出现时，试着分辨添进来的装饰音。"
+          "note": "开头的曲调再次出现时，试着分辨添进来的装饰音。",
+          "introduction": "降 A 大调夜曲展现菲尔德擅长的装饰性旋律和柔和伴奏。主题重现时加入细节变化，让同一段音乐像记忆再次浮现，而不是简单重复。"
         }
       ]
     },
@@ -645,14 +691,16 @@
             "Forellenquintett"
           ],
           "movements": 5,
-          "movementSource": "https://imslp.org/wiki/Piano_Quintet_in_A_major%2C_D.667_%28Schubert%2C_Franz%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Quintet_in_A_major%2C_D.667_%28Schubert%2C_Franz%29#General_Information",
+          "introduction": "这首五重奏在钢琴和四件弦乐之间建立丰富的音色组合，第四乐章引用舒伯特自己的歌曲主题并加以变奏。舞曲、歌唱与室内乐对话在同一作品里交替出现。"
         },
         {
           "code": "D. 759",
           "title": "B 小调交响曲「未完成」",
           "english": "Unfinished Symphony",
           "form": "交响曲",
-          "note": "先听低弦的低语，再等双簧管与单簧管唱出第一句。"
+          "note": "先听低弦的低语，再等双簧管与单簧管唱出第一句。",
+          "introduction": "这部交响曲只完成两个乐章，却拥有完整而鲜明的情绪世界。低弦的暗色开篇与木管的歌唱主题交替展开，未完成的形式反而留下开放的余韵。"
         },
         {
           "code": "D. 911",
@@ -662,7 +710,8 @@
           "note": "首曲的脚步藏在钢琴里，歌者仿佛边走边回望。",
           "aliases": [
             "Op. 89"
-          ]
+          ],
+          "introduction": "二十四首歌曲组成一段冬日旅程，歌者与钢琴共同刻画孤独、回忆和失落。钢琴不只是伴奏，常用脚步、风声和重复音型描绘旅人的处境。"
         },
         {
           "code": "D. 960",
@@ -671,7 +720,8 @@
           "form": "奏鸣曲",
           "note": "第一乐章的低音颤音，给平静的旋律投下阴影。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Piano_Sonata_in_B-flat_major%2C_D.960_%28Schubert%2C_Franz%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Sonata_in_B-flat_major%2C_D.960_%28Schubert%2C_Franz%29#General_Information",
+          "introduction": "舒伯特最后几首钢琴奏鸣曲之一，以宽广的篇幅和缓慢展开的主题见长。平静旋律下方潜藏的低音颤音与突然转调，为作品增添不易察觉的阴影。"
         },
         {
           "code": "D. 810",
@@ -683,7 +733,8 @@
             "死与少女"
           ],
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/String_Quartet_in_D_minor%2C_D.810_%28Schubert%2C_Franz%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/String_Quartet_in_D_minor%2C_D.810_%28Schubert%2C_Franz%29#General_Information",
+          "introduction": "作品以舒伯特歌曲《死神与少女》的主题为核心，慢乐章将它展开成一组变奏。四件弦乐器在紧迫节奏与抒情段落间切换，形成强烈的戏剧对比。"
         },
         {
           "code": "D. 956",
@@ -695,7 +746,8 @@
             "Op. 163"
           ],
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/String_Quintet%2C_D.956_%28Schubert%2C_Franz%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/String_Quintet%2C_D.956_%28Schubert%2C_Franz%29#General_Information",
+          "introduction": "第二把大提琴扩展了弦乐五重奏的低音层，也让中低音区域拥有独立歌唱线条。全曲在深沉合奏、明亮旋律与漫长的慢乐章之间取得宽广平衡。"
         }
       ]
     },
@@ -730,7 +782,8 @@
           "form": "交响曲",
           "note": "记住首乐章的恋人主题，再听终曲中尖细的单簧管怎样重唱它。",
           "movements": 5,
-          "movementSource": "https://imslp.org/wiki/Symphonie_Fantastique,_Op.14_%28Berlioz,_Hector%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphonie_Fantastique,_Op.14_%28Berlioz,_Hector%29#General_Information",
+          "introduction": "柏辽兹以“固定乐思”让同一主题伴随主人公在不同场景中反复出现。五个乐章从舞会、田野走向怪诞终景，乐队音色和配器本身也成为叙事者。"
         },
         {
           "code": "Op. 16",
@@ -739,14 +792,16 @@
           "form": "交响曲",
           "note": "中提琴扮演旅行者，听它何时融入乐队，又在何时独白。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Harold_en_Italie,_Op.16_%28Berlioz,_Hector%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Harold_en_Italie,_Op.16_%28Berlioz,_Hector%29#General_Information",
+          "introduction": "中提琴独奏贯穿这部交响曲，代表旅行者哈罗尔德在不同风景和人群中的观察。独奏声部有时参与乐队，有时退回独白，形成独特的叙述视角。"
         },
         {
           "code": "Op. 17",
           "title": "罗密欧与朱丽叶",
           "english": "Roméo et Juliette",
           "form": "交响曲",
-          "note": "在爱情场景里，试着辨认由乐队代替两位恋人说出的对白。"
+          "note": "在爱情场景里，试着辨认由乐队代替两位恋人说出的对白。",
+          "introduction": "这部作品把戏剧场景、合唱和交响乐段落结合起来讲述罗密欧与朱丽叶的故事。乐队不只是伴奏，也用音色与主题描绘人物无法直接唱出的情感。"
         }
       ],
       "portraitY": 0
@@ -782,7 +837,8 @@
           "form": "协奏曲",
           "note": "几乎没有等待，独奏小提琴一开场就唱出主题。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.64_%28Mendelssohn,_Felix%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.64_%28Mendelssohn,_Felix%29#General_Information",
+          "introduction": "这首小提琴协奏曲把独奏声部放在开篇第一时间登场，三个乐章之间也衔接紧密。抒情主题、敏捷技巧和清晰结构结合，成为浪漫主义协奏曲的重要范例。"
         },
         {
           "code": "Op. 90",
@@ -791,7 +847,8 @@
           "form": "交响曲",
           "note": "听木管跳动的伴奏，为小提琴划出明亮的背景。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.4,_Op.90_%28Mendelssohn,_Felix%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.4,_Op.90_%28Mendelssohn,_Felix%29#General_Information",
+          "introduction": "这部交响曲以意大利旅行印象为灵感，舞曲般的终曲尤其轻快。明亮的木管、活跃的弦乐和规整的乐章布局，构成鲜明的南方色彩。"
         },
         {
           "code": "Op. 56",
@@ -800,7 +857,8 @@
           "form": "交响曲",
           "note": "记住序奏暗色的旋律，听它如何回到第一乐章。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.3,_Op.56_%28Mendelssohn,_Felix%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.3,_Op.56_%28Mendelssohn,_Felix%29#General_Information",
+          "introduction": "这部交响曲以缓慢、阴郁的序奏引出四个乐章，主题常在回忆中再次出现。苏格兰意象更多体现在氛围和音色上，而非直接引用民歌。"
         },
         {
           "code": "Op. 26",
@@ -811,7 +869,8 @@
           "aliases": [
             "芬格尔山洞",
             "Fingal's Cave"
-          ]
+          ],
+          "introduction": "这首音乐会序曲从海浪般起伏的主题展开，描绘苏格兰海岸洞穴的景象。短小动机在不同乐器之间传递，持续制造潮汐涌动的感觉。"
         },
         {
           "code": "Op. 20",
@@ -820,7 +879,8 @@
           "form": "室内乐",
           "note": "听第一小提琴如何越过其余七件乐器的层层脉动。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/String_Octet,_Op.20_%28Mendelssohn,_Felix%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/String_Octet,_Op.20_%28Mendelssohn,_Felix%29#General_Information",
+          "introduction": "八件弦乐器的编制让室内乐获得接近小型乐队的规模。作品开篇把轻快主题交给第一小提琴，其他声部以模仿、对位和节奏回应它。"
         },
         {
           "code": "Op. 61",
@@ -830,7 +890,8 @@
           "note": "不妨从谐谑曲转到夜曲，比较长笛和圆号的夜色。",
           "aliases": [
             "婚礼进行曲"
-          ]
+          ],
+          "introduction": "这套戏剧配乐为莎士比亚喜剧中的仙境与恋人场景提供音乐。谐谑曲、夜曲和婚礼进行曲各有鲜明性格，也能作为独立管弦乐选段聆听。"
         }
       ]
     },
@@ -863,28 +924,32 @@
           "title": "降 E 大调夜曲",
           "english": "Nocturne in E flat major",
           "form": "夜曲",
-          "note": "每次主旋律回来，右手都会为它换上新的装饰。"
+          "note": "每次主旋律回来，右手都会为它换上新的装饰。",
+          "introduction": "这首夜曲以歌唱性旋律和轻柔的左手伴奏为基础，主题每次返回都会加入新的装饰。自由的速度处理让钢琴仿佛在呼吸，而非严格按拍行进。"
         },
         {
           "code": "Op. 28 No. 15",
           "title": "降 D 大调前奏曲「雨滴」",
           "english": "Prelude Raindrop",
           "form": "前奏曲",
-          "note": "留意中段转暗时，那个反复敲响的音去了哪里。"
+          "note": "留意中段转暗时，那个反复敲响的音去了哪里。",
+          "introduction": "二十四首前奏曲之一，短小篇幅内完成明暗转换。反复音像雨滴般维持表面秩序，中段转入小调后，熟悉的节奏也显出更沉重的意味。"
         },
         {
           "code": "Op. 23",
           "title": "第一叙事曲",
           "english": "Ballade No. 1 in G minor",
           "form": "叙事曲",
-          "note": "听两条主题在尾声前最后一次相遇。"
+          "note": "听两条主题在尾声前最后一次相遇。",
+          "introduction": "肖邦把叙事曲的钢琴写作扩展成一段没有文字的戏剧。两个主题在多次转变后相遇，尾声集中释放此前积累的速度、音量与情绪。"
         },
         {
           "code": "Op. 10 No. 3",
           "title": "E 大调练习曲「离别」",
           "english": "Étude in E major Tristesse",
           "form": "练习曲",
-          "note": "在歌唱的高声部之下，还有一条轻柔移动的内声部。"
+          "note": "在歌唱的高声部之下，还有一条轻柔移动的内声部。",
+          "introduction": "这首练习曲强调旋律连贯与声部平衡，并非只追求速度。右手歌唱线条之下，内声部和左手持续变化，使钢琴织体保持细腻流动。"
         },
         {
           "code": "Op. 35",
@@ -893,7 +958,8 @@
           "form": "奏鸣曲",
           "note": "第三乐章中间的歌唱段落，暂时打断了沉重步伐。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Piano_Sonata_No.2,_Op.35_%28Chopin,_Fr%C3%A9d%C3%A9ric%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Sonata_No.2,_Op.35_%28Chopin,_Fr%C3%A9d%C3%A9ric%29#General_Information",
+          "introduction": "四个乐章把急促、抒情、葬礼进行曲和诙谐终曲并置，情绪反差鲜明。第三乐章的中段像一段短暂回忆，打断庄严步伐后又回到原来的进行曲。"
         },
         {
           "code": "Op. 11",
@@ -902,7 +968,8 @@
           "form": "协奏曲",
           "note": "第二乐章里，弦乐轻轻托起钢琴的独白。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.1,_Op.11_%28Chopin,_Fr%C3%A9d%C3%A9ric%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.1,_Op.11_%28Chopin,_Fr%C3%A9d%C3%A9ric%29#General_Information",
+          "introduction": "作品在管弦乐序奏之后让钢琴进入，展现钢琴与乐队之间的浪漫主义对话。慢乐章有夜曲般的抒情气质，终曲则转为轻快的舞曲节奏。"
         }
       ],
       "portraitY": 0
@@ -939,21 +1006,24 @@
           "note": "听完《梦幻曲》再听最后的《诗人说话》，像把记忆轻轻合上。",
           "aliases": [
             "梦幻曲"
-          ]
+          ],
+          "introduction": "十三首小品以孩童视角串起幻想、游戏和回忆，并非为儿童初学者写的简单曲集。各曲短小独立，最后的《诗人说话》像成年后的回望。"
         },
         {
           "code": "Op. 9",
           "title": "狂欢节",
           "english": "Carnaval",
           "form": "钢琴曲",
-          "note": "短曲接续登场，试着为每一位舞会来宾记住一种节奏。"
+          "note": "短曲接续登场，试着为每一位舞会来宾记住一种节奏。",
+          "introduction": "二十一首性格小品借助舞会人物和字母谜题构成一场想象中的化装舞会。快速的性格切换让钢琴在舞步、讽刺和抒情之间不断变换面貌。"
         },
         {
           "code": "Op. 16",
           "title": "克莱斯勒偶记",
           "english": "Kreisleriana",
           "form": "钢琴曲",
-          "note": "听急促与沉思两种性格如何突然交换位置。"
+          "note": "听急促与沉思两种性格如何突然交换位置。",
+          "introduction": "这组钢琴小品把急切、跳跃的段落与沉思、歌唱的段落放在一起。作品标题借用文学人物，音乐也像在冲动和内省之间来回切换。"
         },
         {
           "code": "Op. 54",
@@ -962,7 +1032,8 @@
           "form": "协奏曲",
           "note": "开场钢琴和弦过后，主题先由双簧管唱出。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Piano_Concerto,_Op.54_%28Schumann,_Robert%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto,_Op.54_%28Schumann,_Robert%29#General_Information",
+          "introduction": "这部协奏曲把传统三乐章压缩成连续相连的整体，钢琴与乐队从开场便紧密互动。主题在不同乐章中变化重现，使作品听起来像一条连贯的叙事线。"
         },
         {
           "code": "Op. 129",
@@ -971,7 +1042,8 @@
           "form": "协奏曲",
           "note": "三个乐章紧紧相连，留心独奏如何跨过段落交界。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Cello_Concerto,_Op.129_%28Schumann,_Robert%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Cello_Concerto,_Op.129_%28Schumann,_Robert%29#General_Information",
+          "introduction": "大提琴独奏与乐队在三个相连的乐章里持续交谈，避免了传统协奏曲中明显的停顿。作品兼有低音弦乐的温厚歌唱和快速段落的灵动技巧。"
         },
         {
           "code": "Op. 97",
@@ -980,7 +1052,8 @@
           "form": "交响曲",
           "note": "第四乐章的铜管突然营造出教堂般庄严的空间。",
           "movements": 5,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.3,_Op.97_%28Schumann,_Robert%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.3,_Op.97_%28Schumann,_Robert%29#General_Information",
+          "introduction": "这部交响曲以宽广的乐队音响和舞曲性主题表现莱茵地区的节庆气氛。中间乐章的庄严铜管与前后明快段落形成对照，赋予作品多面性格。"
         }
       ]
     },
@@ -1016,14 +1089,16 @@
           "note": "在两手交叠的琶音之间，试着一直跟住中间的歌声。",
           "aliases": [
             "Liebestraum"
-          ]
+          ],
+          "introduction": "李斯特将原先的歌曲主题改写为钢琴独奏，旋律像人声一样在装饰音中展开。高潮处音域与音量不断扩张，随后又回到亲密、柔和的歌唱。"
         },
         {
           "code": "S. 178",
           "title": "B 小调钢琴奏鸣曲",
           "english": "Piano Sonata in B minor",
           "form": "奏鸣曲",
-          "note": "记下开头的下行音阶，听它怎样为整首作品划分段落。"
+          "note": "记下开头的下行音阶，听它怎样为整首作品划分段落。",
+          "introduction": "这首单乐章奏鸣曲把多个主题动机贯穿在一段大型结构中，速度和性格不断变化。开头的下行音型会以不同面貌回来，成为聆听全曲的线索。"
         },
         {
           "code": "S. 160",
@@ -1033,28 +1108,32 @@
           "note": "从《泉边》开始，找出细碎音符下藏着的旋律。",
           "aliases": [
             "巡礼之年"
-          ]
+          ],
+          "introduction": "《旅行岁月》第一年以瑞士风景、文学与旅行印象为线索。组曲从静谧景色到壮阔场面，展现钢琴如何模拟自然声响并塑造空间感。"
         },
         {
           "code": "S. 161",
           "title": "旅行岁月 · 意大利",
           "english": "Années de pèlerinage Italie",
           "form": "钢琴曲",
-          "note": "把彼特拉克十四行诗与最后的但丁奏鸣曲连起来听。"
+          "note": "把彼特拉克十四行诗与最后的但丁奏鸣曲连起来听。",
+          "introduction": "意大利卷把绘画、诗歌与旅行体验转化为钢琴音乐，后半部由多首彼特拉克十四行诗引向但丁主题奏鸣曲。文学意象和炫技写作在此交织。"
         },
         {
           "code": "S. 244 No. 2",
           "title": "第二匈牙利狂想曲",
           "english": "Hungarian Rhapsody No. 2",
           "form": "狂想曲",
-          "note": "留意缓慢的开头怎样让位给飞快的舞步。"
+          "note": "留意缓慢的开头怎样让位给飞快的舞步。",
+          "introduction": "这首狂想曲先以自由、缓慢的段落建立期待，再转入快速而富于节奏变化的舞曲。装饰音和速度对比，使钢琴呈现近似即兴演奏的效果。"
         },
         {
           "code": "S. 163",
           "title": "旅行岁月 · 第三年",
           "english": "Années de pèlerinage Troisième année",
           "form": "钢琴曲",
-          "note": "听《埃斯特别墅的喷泉》里不同音区的水花。"
+          "note": "听《埃斯特别墅的喷泉》里不同音区的水花。",
+          "introduction": "第三年《旅行岁月》更趋沉思，宗教与自然主题占据重要位置。《埃斯特别墅的喷泉》用层叠琶音表现水流，也让音响逐渐变得透明、明亮。"
         }
       ],
       "portraitY": 0
@@ -1092,7 +1171,8 @@
           "aliases": [
             "尼伯龙根的指环",
             "瓦尔基里"
-          ]
+          ],
+          "introduction": "《尼伯龙根的指环》第二部把沃坦家族、英雄命运和权力冲突推向核心。管弦乐动机不断代表人物与事件，第三幕的女武神骑行则以密集节奏描绘集体出场。"
         },
         {
           "code": "WWV 86A",
@@ -1102,7 +1182,8 @@
           "note": "持续的低音上，圆号一层层展开莱茵河的水流。",
           "aliases": [
             "尼伯龙根的指环"
-          ]
+          ],
+          "introduction": "这部四联歌剧的开篇从莱茵河深处开始，逐步引入众神、巨人和戒指的争夺。连续不断的音乐与反复出现的动机，把神话世界连成一条长线。"
         },
         {
           "code": "WWV 86C",
@@ -1112,7 +1193,8 @@
           "note": "在森林低语中辨认鸟鸣，再听英雄的圆号回应。",
           "aliases": [
             "尼伯龙根的指环"
-          ]
+          ],
+          "introduction": "歌剧围绕齐格弗里德的成长、冒险和对命运的挑战展开。森林场景让乐队模仿自然声响，动机则把英雄、亲缘和危险联系起来。"
         },
         {
           "code": "WWV 86D",
@@ -1122,21 +1204,24 @@
           "note": "葬礼进行曲借乐队重新讲述英雄的一生。",
           "aliases": [
             "尼伯龙根的指环"
-          ]
+          ],
+          "introduction": "四联歌剧的终篇回收此前出现的重要人物与主题，并以英雄之死和世界毁灭收束故事。葬礼进行曲通过管弦乐回顾齐格弗里德的经历。"
         },
         {
           "code": "WWV 90",
           "title": "特里斯坦与伊索尔德",
           "english": "Tristan und Isolde",
           "form": "歌剧",
-          "note": "把前奏曲与结尾《爱之死》并听，感受和声漫长的等待。"
+          "note": "把前奏曲与结尾《爱之死》并听，感受和声漫长的等待。",
+          "introduction": "这部歌剧把爱情故事写成不断延宕的渴望与等待。前奏曲中悬而未决的和声在全剧反复回响，终场《爱之死》则将张力推向超越现实的结尾。"
         },
         {
           "code": "WWV 111",
           "title": "帕西法尔",
           "english": "Parsifal",
           "form": "歌剧",
-          "note": "开篇旋律之间的大片静默，也值得仔细听。"
+          "note": "开篇旋律之间的大片静默，也值得仔细听。",
+          "introduction": "《帕西法尔》将圣杯传说处理成关于罪责、怜悯与救赎的舞台作品。音乐速度较缓、留白较多，管弦乐动机与沉静合唱共同营造仪式感。"
         }
       ]
     },
@@ -1172,7 +1257,8 @@
           "note": "第一幕《饮酒歌》里，先数三拍，再听男女主角唱过的乐句怎样传给满座宾客。",
           "aliases": [
             "Brindisi"
-          ]
+          ],
+          "introduction": "威尔第把巴黎社交生活与薇奥莱塔的个人选择放在同一条戏剧线上。咏叹调、重唱和合唱交替呈现公共欢宴与私人痛苦，让音乐直接推动人物关系。"
         },
         {
           "code": "Aida",
@@ -1182,14 +1268,16 @@
           "note": "第二幕凯旋场面中，听小号的号角声怎样从合唱和乐队之间穿出来。",
           "aliases": [
             "Aïda"
-          ]
+          ],
+          "introduction": "这部歌剧把战争、王权和爱情冲突放在古埃及宫廷背景中。大型合唱和铜管场面与亲密独唱并置，使宏大典礼始终牵连个人命运。"
         },
         {
           "code": "Otello",
           "title": "奥赛罗",
           "english": "Otello",
           "form": "歌剧",
-          "note": "开场就到了风暴中的海港。试着分辨雷声、乐队描绘的风浪和岸上人群的祈祷。"
+          "note": "开场就到了风暴中的海港。试着分辨雷声、乐队描绘的风浪和岸上人群的祈祷。",
+          "introduction": "威尔第以暴风雨开场，迅速建立紧张的舞台气氛。管弦乐、合唱和人物独唱共同构成心理戏剧，嫉妒与猜疑逐步改变音乐的色彩和力度。"
         }
       ]
     },
@@ -1222,21 +1310,24 @@
           "title": "我的祖国",
           "english": "Má vlast",
           "form": "交响诗",
-          "note": "第二首《伏尔塔瓦河》开篇，两股木管声部先后涌出，汇成弦乐的长旋律。"
+          "note": "第二首《伏尔塔瓦河》开篇，两股木管声部先后涌出，汇成弦乐的长旋律。",
+          "introduction": "《我的祖国》由六首交响诗组成，把河流、传说和捷克历史化为管弦乐场景。《伏尔塔瓦河》以两股水源汇流为起点，最终成为一条贯穿全曲的宽广旋律。"
         },
         {
           "code": "Prodaná nevěsta",
           "title": "被出卖的新娘",
           "english": "The Bartered Bride",
           "form": "歌剧",
-          "note": "从序曲开始，听快速的弦乐音型如何在不同声部间追逐。"
+          "note": "从序曲开始，听快速的弦乐音型如何在不同声部间追逐。",
+          "introduction": "这部喜歌剧以乡村婚姻安排和年轻人的机智周旋为故事核心。舞曲节奏贯穿全剧，序曲中快速流动的弦乐预先带出喜剧的活力。"
         },
         {
           "code": "Z mého života",
           "title": "第一弦乐四重奏《我的生活》",
           "english": "From My Life",
           "form": "室内乐",
-          "note": "终乐章忽然响起持续的尖细高音，打断此前的舞蹈节奏。"
+          "note": "终乐章忽然响起持续的尖细高音，打断此前的舞蹈节奏。",
+          "introduction": "这首四重奏带有自传意味，四个乐章分别呈现青春、舞蹈、爱情和人生转折。终乐章的高音代表耳鸣，也让欢乐舞曲突然出现现实阴影。"
         }
       ]
     },
@@ -1273,7 +1364,8 @@
           "aliases": [
             "Symphony No. 4",
             "Romantic"
-          ]
+          ],
+          "introduction": "这部交响曲把布鲁克纳式的长线条、渐层式高潮和铜管合奏结合起来。圆号主题在弦乐的轻柔背景中出现，随后被乐队不断扩展，形成宏阔空间。"
         },
         {
           "code": "WAB 107",
@@ -1283,7 +1375,8 @@
           "note": "第一乐章开始时，听大提琴和圆号怎样一口气把主题拉得很长。",
           "aliases": [
             "Symphony No. 7"
-          ]
+          ],
+          "introduction": "第七交响曲以宽广旋律和层层推进的乐队织体著称，四个乐章在沉思与壮阔之间切换。慢乐章的弦乐与铜管音响尤其显得庄严而深远。"
         },
         {
           "code": "WAB 109",
@@ -1293,7 +1386,8 @@
           "note": "第二乐章里，细碎的拨弦忽然让位给全乐队的重击。再听一遍，试着预判那个落点。",
           "aliases": [
             "Symphony No. 9"
-          ]
+          ],
+          "introduction": "布鲁克纳最后一部交响曲以未完成的第三乐章收尾，前三个乐章已构成完整而艰深的音乐世界。极弱的拨弦、强烈合奏和漫长停顿交替出现。"
         }
       ]
     },
@@ -1328,7 +1422,8 @@
           "form": "交响曲",
           "note": "开头定音鼓不断敲击，弦乐和管乐向相反方向移动。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.1,_Op.68_%28Brahms,_Johannes%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.1,_Op.68_%28Brahms,_Johannes%29#General_Information",
+          "introduction": "勃拉姆斯用精密的动机联系和古典交响曲结构回应贝多芬传统。开篇定音鼓与弦乐的对向运动贯穿全曲，终乐章则以宽广主题打开明朗结局。"
         },
         {
           "code": "Op. 98",
@@ -1337,7 +1432,8 @@
           "form": "交响曲",
           "note": "终乐章里，听固定的和声骨架如何承载一连串变奏。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.4,_Op.98_%28Brahms,_Johannes%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.4,_Op.98_%28Brahms,_Johannes%29#General_Information",
+          "introduction": "第四交响曲把严谨的结构和浓厚的晚期气质结合起来。终乐章以固定低音与和声框架展开变奏，像从一条古老骨架上长出连续的新段落。"
         },
         {
           "code": "Op. 77",
@@ -1346,7 +1442,8 @@
           "form": "协奏曲",
           "note": "慢乐章先把歌唱的任务交给双簧管。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.77_%28Brahms,_Johannes%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.77_%28Brahms,_Johannes%29#General_Information",
+          "introduction": "这部协奏曲规模宽广，独奏小提琴与乐队在交响化写作中平等交流。慢乐章由双簧管引出核心旋律，小提琴随后以不同音色和装饰回应。"
         },
         {
           "code": "Op. 25",
@@ -1355,7 +1452,8 @@
           "form": "室内乐",
           "note": "末乐章舞曲节奏鲜明，听钢琴和弦乐轮流加速。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Piano_Quartet_No.1,_Op.25_%28Brahms,_Johannes%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Quartet_No.1,_Op.25_%28Brahms,_Johannes%29#General_Information",
+          "introduction": "钢琴与弦乐三重奏共同构成浓密的室内乐织体，四个乐章兼有古典均衡和浪漫张力。终曲采用匈牙利风格舞曲节奏，逐步把速度推向高潮。"
         },
         {
           "code": "Op. 102",
@@ -1364,7 +1462,8 @@
           "form": "协奏曲",
           "note": "听两件独奏乐器如何接成一个跨越宽广音区的声音。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Concerto_for_Violin_and_Cello,_Op.102_%28Brahms,_Johannes%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Concerto_for_Violin_and_Cello,_Op.102_%28Brahms,_Johannes%29#General_Information",
+          "introduction": "小提琴与大提琴共同担任独奏，既会彼此竞逐，也会合成一条宽广旋律。勃拉姆斯把两件乐器与乐队编织成室内乐般亲密的协奏曲结构。"
         },
         {
           "code": "Op. 45",
@@ -1374,7 +1473,8 @@
           "note": "开头没有小提琴，先听中低音弦乐如何托住合唱。",
           "aliases": [
             "德国安魂曲"
-          ]
+          ],
+          "introduction": "这部清唱剧以德语圣经文本表达对哀伤者的安慰，而不是为礼仪服务的弥撒。合唱、独唱与管弦乐在沉静、祈愿和希望之间逐步展开。"
         },
         {
           "code": "Op. 60",
@@ -1383,7 +1483,8 @@
           "form": "室内乐",
           "note": "第三乐章里，先听大提琴在钢琴上方缓缓展开独白。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Piano_Quartet_No.3,_Op.60_%28Brahms,_Johannes%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Quartet_No.3,_Op.60_%28Brahms,_Johannes%29#General_Information",
+          "introduction": "这首钢琴四重奏在沉重的小调气氛中展开，钢琴与弦乐常形成紧张的问答。中间乐章的独白式旋律暂时拉开空间，随后又回到不安的核心。"
         }
       ]
     },
@@ -1422,14 +1523,16 @@
             "Carnival of the Animals",
             "Le Cygne",
             "天鹅"
-          ]
+          ],
+          "introduction": "这套组曲用钢琴、弦乐和多种乐器描绘动物姿态，也夹带对音乐会传统的幽默模仿。每一曲都短小鲜明，配器和节奏直接塑造不同角色。"
         },
         {
           "code": "Op. 33",
           "title": "A 小调第一大提琴协奏曲",
           "english": "Cello Concerto No. 1 in A minor",
           "form": "协奏曲",
-          "note": "乐队只奏出一个和弦，独奏大提琴就冲了进来。留心这串急促的音符何时再现。"
+          "note": "乐队只奏出一个和弦，独奏大提琴就冲了进来。留心这串急促的音符何时再现。",
+          "introduction": "大提琴从乐队和弦后立即进入，三个相连部分构成连续的协奏曲弧线。独奏声部既有敏捷跑动，也有温暖歌唱，展示大提琴从低音到高音的表现力。"
         },
         {
           "code": "Op. 78",
@@ -1439,7 +1542,8 @@
           "note": "把慢段里管风琴轻柔的铺垫和末段响起的明亮大和弦放在一起听。",
           "aliases": [
             "Organ Symphony"
-          ]
+          ],
+          "introduction": "这部交响曲在常规乐队之外加入管风琴和钢琴，扩展了交响曲的音响规模。管风琴先以柔和和弦出现，终段再带来辉煌而有分量的声音。"
         }
       ]
     },
@@ -1474,21 +1578,24 @@
           "form": "协奏曲",
           "note": "听前奏曲末尾怎样不间断地流入慢乐章。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto_No.1,_Op.26_%28Bruch,_Max%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto_No.1,_Op.26_%28Bruch,_Max%29#General_Information",
+          "introduction": "这首小提琴协奏曲以歌唱旋律、浓厚乐队音响和炫技段落结合而闻名。三个部分连续衔接，独奏小提琴常在抒情长句与快速装饰之间切换。"
         },
         {
           "code": "Op. 46",
           "title": "苏格兰幻想曲",
           "english": "Scottish Fantasy",
           "form": "协奏曲",
-          "note": "在小提琴的长句之间，留意竖琴拨弦留下的回响。"
+          "note": "在小提琴的长句之间，留意竖琴拨弦留下的回响。",
+          "introduction": "布鲁赫把苏格兰民歌素材融入小提琴与乐队的幻想曲式结构。不同主题在缓慢抒情和活跃舞曲之间变化，竖琴为独奏线条增添独特光泽。"
         },
         {
           "code": "Op. 47",
           "title": "晚祷",
           "english": "Kol Nidrei",
           "form": "协奏曲",
-          "note": "听大提琴从低音区出发，怎样把短短的叹息拉成长句。"
+          "note": "听大提琴从低音区出发，怎样把短短的叹息拉成长句。",
+          "introduction": "这首大提琴与乐队作品以犹太祈祷旋律为基础，采用沉静、哀婉的变奏写法。大提琴的长线条与乐队的低声部共同营造追忆和祈求的气氛。"
         }
       ]
     },
@@ -1524,14 +1631,16 @@
           "note": "《糖梅仙子之舞》里，听钢片琴清脆的音粒。",
           "aliases": [
             "糖果仙子"
-          ]
+          ],
+          "introduction": "这套组曲从芭蕾舞剧中选取多段舞曲，管弦乐色彩鲜明、段落短小。不同舞蹈对应不同配器，钢片琴在《糖梅仙子之舞》中带来清脆而陌生的音色。"
         },
         {
           "code": "Op. 20a",
           "title": "天鹅湖组曲",
           "english": "Swan Lake Suite",
           "form": "组曲",
-          "note": "竖琴与弦乐衬托着双簧管，湖边的主题缓缓出现。"
+          "note": "竖琴与弦乐衬托着双簧管，湖边的主题缓缓出现。",
+          "introduction": "这套管弦乐组曲浓缩了芭蕾舞剧的主题和舞蹈场景。双簧管与弦乐呈现的湖主题贯穿其中，让舞曲的轻盈与故事的忧伤并置。"
         },
         {
           "code": "Op. 64",
@@ -1540,7 +1649,8 @@
           "form": "交响曲",
           "note": "跟着开场单簧管的低声主题，直到它在终曲变得明亮。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.5,_Op.64_%28Tchaikovsky,_Pyotr%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.5,_Op.64_%28Tchaikovsky,_Pyotr%29#General_Information",
+          "introduction": "第五交响曲让一段低沉主题在四个乐章中反复出现，并逐渐改变面貌。它从犹疑走向更明亮的终曲，形成关于命运与转变的连续叙事。"
         },
         {
           "code": "Op. 74",
@@ -1549,7 +1659,8 @@
           "form": "交响曲",
           "note": "第三乐章的进行曲落幕后，等一等最后那段慢板。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.6,_Op.74_%28Tchaikovsky,_Pyotr%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.6,_Op.74_%28Tchaikovsky,_Pyotr%29#General_Information",
+          "introduction": "这部交响曲打破以欢快终曲收尾的惯例，最后以缓慢、哀伤的乐章结束。快板、舞曲和进行曲式段落不断改变情绪方向，形成独特的下沉感。"
         },
         {
           "code": "Op. 35",
@@ -1558,7 +1669,8 @@
           "form": "协奏曲",
           "note": "听第二乐章的歌声怎样被终乐章的舞步打断。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.35_%28Tchaikovsky,_Pyotr%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.35_%28Tchaikovsky,_Pyotr%29#General_Information",
+          "introduction": "这首小提琴协奏曲把宽广的独奏旋律、民间舞蹈节奏和高难度技巧结合起来。慢乐章像一首短歌，终曲则以快速舞步将音乐重新点燃。"
         },
         {
           "code": "Op. 23",
@@ -1567,7 +1679,8 @@
           "form": "协奏曲",
           "note": "开头钢琴敲出宽阔的和弦，主旋律却在弦乐里。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.1,_Op.23_%28Tchaikovsky,_Pyotr%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_No.1,_Op.23_%28Tchaikovsky,_Pyotr%29#General_Information",
+          "introduction": "作品以宏大的钢琴和弦开场，旋律随后由乐队展开，改变了独奏先声夺人的惯例。钢琴与管弦乐在抒情段落和华彩技巧之间轮流掌控方向。"
         }
       ]
     },
@@ -1605,7 +1718,8 @@
             "B. 191"
           ],
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Cello_Concerto,_Op.104_%28Dvo%C5%99%C3%A1k,_Anton%C3%ADn%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Cello_Concerto,_Op.104_%28Dvo%C5%99%C3%A1k,_Anton%C3%ADn%29#General_Information",
+          "introduction": "这部协奏曲把大提琴的温厚音色放进交响化乐队结构中。独奏主题既能展开宽广歌唱，也会与铜管和木管交换旋律，终段则回望早先的主题。"
         },
         {
           "code": "Op. 46",
@@ -1616,7 +1730,8 @@
           "aliases": [
             "B. 78",
             "B. 83"
-          ]
+          ],
+          "introduction": "第一集舞曲从捷克民间节奏与舞蹈气质中汲取灵感，却并非民歌改编。各曲短小而性格鲜明，重音变化让节拍听起来既规整又灵活。"
         },
         {
           "code": "Op. 72",
@@ -1627,7 +1742,8 @@
           "aliases": [
             "B. 145",
             "B. 147"
-          ]
+          ],
+          "introduction": "第二集延续斯拉夫舞曲的节奏活力，同时增加更鲜明的抒情对比。轻快舞步与略带忧郁的旋律交替出现，使组曲不止有热闹一面。"
         }
       ]
     },
@@ -1663,14 +1779,16 @@
           "note": "先跟着钢琴反复的和弦数拍，再听上方的旋律怎样越过小节线，迟迟才落定。",
           "aliases": [
             "After a Dream"
-          ]
+          ],
+          "introduction": "这首法语艺术歌曲将声乐旋律与钢琴伴奏编织成一段连续的梦境。歌者的句子常跨越小节线，钢琴稳定的和弦则让音乐保有柔和摇曳感。"
         },
         {
           "code": "Op. 77",
           "title": "蝴蝶",
           "english": "Papillon",
           "form": "室内乐",
-          "note": "听大提琴从轻快跳动的短音转向连贯的长句，再回到开头的振翅声。"
+          "note": "听大提琴从轻快跳动的短音转向连贯的长句，再回到开头的振翅声。",
+          "introduction": "这首短小的钢琴与大提琴作品以轻巧跳动的主题开场，随后转入更连贯的歌唱段落。两件乐器交替承担旋律和伴奏，音色亲密而不厚重。"
         },
         {
           "code": "Op. 48",
@@ -1680,7 +1798,8 @@
           "note": "从末曲《进入天堂》听起。女高音唱出旋律时，留心下方一直闪动的管风琴声。",
           "aliases": [
             "In paradisum"
-          ]
+          ],
+          "introduction": "福雷的安魂曲刻意避开强烈恐惧感，整体更接近安慰与安息的祈祷。合唱、独唱和管风琴在平静音响中层层展开，末曲把听者引向宁静结尾。"
         }
       ]
     },
@@ -1716,7 +1835,8 @@
           "note": "第三幕《今夜无人入睡》里，听远处的女声如何回应卡拉夫，直到他唱出最后的高音。",
           "aliases": [
             "Nessun dorma"
-          ]
+          ],
+          "introduction": "这部未完成歌剧以冷酷公主和求婚者的谜题为中心，宏大合唱与异国色彩的管弦乐构成鲜明舞台背景。卡拉夫的咏叹调则把个人情感推到中心。"
         },
         {
           "code": "La bohème",
@@ -1726,7 +1846,8 @@
           "note": "第一幕末，鲁道夫和咪咪各自唱完一段独白，试着听出二重唱里重现的旋律。",
           "aliases": [
             "艺术家的生涯"
-          ]
+          ],
+          "introduction": "歌剧描写巴黎年轻艺术家在贫困、友谊与爱情中的生活。威尔第式的大型戏剧场面在这里收缩成亲密的独唱和重唱，旋律不断回忆人物间的关系。"
         },
         {
           "code": "Tosca",
@@ -1736,7 +1857,8 @@
           "note": "第三幕《星光灿烂》开头，先听单簧管唱出旋律，再听男高音怎样接过它。",
           "aliases": [
             "E lucevan le stelle"
-          ]
+          ],
+          "introduction": "这部歌剧把政治压迫、爱情和背叛压缩在紧凑的三幕戏剧中。普契尼用管弦乐持续描绘人物心理，卡瓦拉多西的独唱则在临近结局时回望失去的一切。"
         }
       ]
     },
@@ -1774,7 +1896,8 @@
             "Adagietto"
           ],
           "movements": 5,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.5_%28Mahler,_Gustav%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.5_%28Mahler,_Gustav%29#General_Information",
+          "introduction": "第五交响曲没有人声，仍以宏大的管弦乐规模展开悲剧、舞蹈和抒情。第四乐章小柔板以弦乐和竖琴构成宁静中心，与前后乐章形成鲜明对照。"
         },
         {
           "code": "Symphony No. 1",
@@ -1784,14 +1907,16 @@
           "note": "第三乐章里，低音提琴把熟悉的儿歌唱成小调。",
           "aliases": [
             "Titan"
-          ]
+          ],
+          "introduction": "这部交响曲从极轻的长音开始，让自然声响和熟悉旋律逐步浮现。葬礼进行曲把儿童歌曲改写成阴郁小调，终曲则以强烈音响回应开篇的静谧。"
         },
         {
           "code": "Symphony No. 2",
           "title": "第二交响曲「复活」",
           "english": "Symphony No. 2 Resurrection",
           "form": "交响曲",
-          "note": "留意终乐章远处的号声与合唱极轻的进入。"
+          "note": "留意终乐章远处的号声与合唱极轻的进入。",
+          "introduction": "第二交响曲从葬礼与追问出发，最终扩展为合唱和独唱参与的复活场景。远处号声、管弦乐高潮与极轻的人声进入，共同塑造由疑问走向希望的过程。"
         },
         {
           "code": "Symphony No. 4",
@@ -1800,7 +1925,8 @@
           "form": "交响曲",
           "note": "记住开头的雪橇铃声，再听最后女高音的讲述。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.4_%28Mahler,_Gustav%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.4_%28Mahler,_Gustav%29#General_Information",
+          "introduction": "第四交响曲的乐队规模相对克制，却以细致音色描绘童真与幻想。雪橇铃声为开场定下轻巧气氛，终曲由女高音讲述一幅天真想象的天国图景。"
         },
         {
           "code": "Symphony No. 9",
@@ -1809,14 +1935,16 @@
           "form": "交响曲",
           "note": "在终曲最后几分钟，听旋律如何逐渐分解为静默。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.9_%28Mahler,_Gustav%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.9_%28Mahler,_Gustav%29#General_Information",
+          "introduction": "马勒第九交响曲让缓慢展开的主题与舞曲、讽刺性段落互相冲撞。终乐章逐渐放慢、变轻，音乐最终接近静默，留下极长的告别感。"
         },
         {
           "code": "Das Lied von der Erde",
           "title": "大地之歌",
           "english": "Das Lied von der Erde",
           "form": "声乐套曲",
-          "note": "在末曲《告别》里，留意歌声停下时乐队仍在说什么。"
+          "note": "在末曲《告别》里，留意歌声停下时乐队仍在说什么。",
+          "introduction": "这部声乐套曲把男高音、女中音或男中音与交响乐队结合，六首歌曲围绕人生短暂与自然循环展开。末曲《告别》尤其宽广，声音慢慢退入沉静。"
         }
       ]
     },
@@ -1854,7 +1982,8 @@
             "CD 82",
             "月光",
             "Clair de lune"
-          ]
+          ],
+          "introduction": "这套钢琴组曲借用巴洛克舞曲名称，却用更自由的和声和音色重塑旧形式。各曲在舞步、光影与朦胧气氛之间变换，钢琴的踏板与共鸣十分重要。"
         },
         {
           "code": "L. 109",
@@ -1864,7 +1993,8 @@
           "note": "第一幅素描从黎明写到正午，试着辨认逐渐亮起来的音色。",
           "aliases": [
             "CD 111"
-          ]
+          ],
+          "introduction": "《大海》由三幅交响素描组成，不是按故事顺序描写海洋，而是捕捉光线、潮汐与风暴的流动。动机在不同乐器间变化，音色本身成为结构线索。"
         },
         {
           "code": "L. 86",
@@ -1874,7 +2004,8 @@
           "note": "长笛最先出现，随后每次回到这条旋律，周围的颜色都不同。",
           "aliases": [
             "CD 87"
-          ]
+          ],
+          "introduction": "牧神主题由长笛吹出，随后在不同和声与配器中反复出现。音乐没有强烈戏剧情节，而以松散的节奏、柔和色彩和悬浮感塑造午后梦境。"
         },
         {
           "code": "L. 91",
@@ -1884,7 +2015,8 @@
           "note": "从《云》的缓行听到《节日》的队伍，最后是无词女声。",
           "aliases": [
             "CD 98"
-          ]
+          ],
+          "introduction": "三首夜曲分别描绘云、节日队伍与海妖。德彪西通过色彩变化和流动织体连接这些场景，最后一曲加入无词女声，扩展乐队的音响空间。"
         },
         {
           "code": "L. 100",
@@ -1894,7 +2026,8 @@
           "note": "第一首《塔》用不同音区叠出远近相间的钟声。",
           "aliases": [
             "CD 108"
-          ]
+          ],
+          "introduction": "这套钢琴组曲由三首作品组成，分别唤起远东钟声、格拉纳达夜色和雨中花园。和声与音区层层叠加，让钢琴呈现出近似管弦乐的色彩。"
         },
         {
           "code": "L. 117",
@@ -1905,7 +2038,8 @@
           "aliases": [
             "CD 125",
             "亚麻色头发的少女"
-          ]
+          ],
+          "introduction": "第一册前奏曲由十二首短曲构成，每首都聚焦一种画面、气氛或诗意暗示。标题通常放在曲末，听者可以先感受声音，再回看文字所指。"
         }
       ]
     },
@@ -1944,7 +2078,8 @@
             "Violin Concerto"
           ],
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.47_%28Sibelius,_Jean%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Violin_Concerto,_Op.47_%28Sibelius,_Jean%29#General_Information",
+          "introduction": "西贝柳斯把小提琴独奏放在寒冷、颤动的弦乐背景上，形成独特的开篇音响。作品在抒情长线和高难度技巧之间切换，乐队也持续参与主题发展。"
         },
         {
           "code": "Op. 26",
@@ -1954,7 +2089,8 @@
           "note": "急促的节奏平息后，木管吹出赞歌般的旋律。再听弦乐接过同一段旋律时，音色怎样变暖。",
           "aliases": [
             "芬兰颂交响诗"
-          ]
+          ],
+          "introduction": "这首交响诗从紧张、急促的段落转向宽广的赞歌主题。旋律在木管与弦乐之间传递，让音乐经历由冲突到集体歌唱的转变。"
         },
         {
           "code": "Op. 112",
@@ -1964,7 +2100,8 @@
           "note": "记住定音鼓之后弦乐奏出的短句。临近结尾，听密集的弦乐怎样掀起风暴，又一点点归于平静。",
           "aliases": [
             "塔皮奥拉交响诗"
-          ]
+          ],
+          "introduction": "塔皮奥拉取材于芬兰神话中的森林之神与北方森林意象。全曲由少量动机生长出浓密音响，乐队像风与树影一样不断聚合、消散。"
         }
       ],
       "source": "https://www.classicfm.com/composers/sibelius/",
@@ -2009,7 +2146,8 @@
           "note": "小鼓反复敲着同一个节奏。听过长笛和单簧管之后，猜猜下一个接过旋律的是谁。",
           "aliases": [
             "波莱罗舞曲"
-          ]
+          ],
+          "introduction": "《波莱罗》以固定节奏和几乎不变的旋律为基础，变化主要来自配器、音量和音区。乐器逐一接过主题，重复因此变成一场不断扩大的音色实验。"
         },
         {
           "code": "M. 35",
@@ -2018,7 +2156,8 @@
           "form": "室内乐",
           "note": "第二乐章开头，分辨四件弦乐器的拨弦，留心不同声部怎样把重音错开。",
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/String_Quartet_in_F_major,_M.35_%28Ravel,_Maurice%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/String_Quartet_in_F_major,_M.35_%28Ravel,_Maurice%29#General_Information",
+          "introduction": "这首四重奏把古典的四乐章结构与鲜明的节奏变化结合起来。第二乐章运用拨弦和错位重音，其他乐章则在精致音色与宽广歌唱之间转换。"
         },
         {
           "code": "M. 83",
@@ -2027,7 +2166,8 @@
           "form": "协奏曲",
           "note": "慢乐章先让钢琴独自歌唱。等英国管接过长旋律，再听钢琴在它周围绕出的细碎音符。",
           "movements": 3,
-          "movementSource": "https://imslp.org/wiki/Piano_Concerto_in_G_major,_M.83_%28Ravel,_Maurice%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Piano_Concerto_in_G_major,_M.83_%28Ravel,_Maurice%29#General_Information",
+          "introduction": "这部协奏曲把爵士节奏、舞曲活力和古典结构放在同一框架里。慢乐章由钢琴与英国管形成亲密对话，外侧乐章则强调敏捷节奏和清晰音色。"
         }
       ]
     },
@@ -2066,7 +2206,8 @@
             "Symphony No. 5"
           ],
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.5,_Op.47_%28Shostakovich,_Dmitry%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.5,_Op.47_%28Shostakovich,_Dmitry%29#General_Information",
+          "introduction": "第五交响曲在清晰的四乐章结构中交替安排抒情、讽刺和进行曲式段落。开场短句不断变形，终乐章的强奏则让结尾保持复杂而有张力的气氛。"
         },
         {
           "code": "Op. 70",
@@ -2079,7 +2220,8 @@
             "Symphony No. 9"
           ],
           "movements": 5,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.9,_Op.70_%28Shostakovich,_Dmitry%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.9,_Op.70_%28Shostakovich,_Dmitry%29#General_Information",
+          "introduction": "这部交响曲规模较小、速度轻快，常以机敏甚至滑稽的面貌出现。第四乐章突然插入庄严铜管与低声部回应，让表面的轻巧显出不安。"
         },
         {
           "code": "Op. 93",
@@ -2092,7 +2234,8 @@
             "Symphony No. 10"
           ],
           "movements": 4,
-          "movementSource": "https://imslp.org/wiki/Symphony_No.10,_Op.93_%28Shostakovich,_Dmitry%29#General_Information"
+          "movementSource": "https://imslp.org/wiki/Symphony_No.10,_Op.93_%28Shostakovich,_Dmitry%29#General_Information",
+          "introduction": "第十交响曲从沉重、缓慢的第一乐章展开，随后经过谐谑曲与舞曲性终曲。第三乐章出现由肖斯塔科维奇姓名缩写构成的音乐签名，并在后段回响。"
         }
       ],
       "source": "https://www.boosey.com/pages/cr/composer/composer_main?composerid=2734&ttype=BIOGRAPHY",
@@ -2134,21 +2277,24 @@
           "title": "白云",
           "english": "Nuvole Bianche",
           "form": "钢琴曲",
-          "note": "先记住低声部起伏的分解和弦。等到琴声渐强，听高音旋律怎样在同一组和弦上越唱越高。"
+          "note": "先记住低声部起伏的分解和弦。等到琴声渐强，听高音旋律怎样在同一组和弦上越唱越高。",
+          "introduction": "这首钢琴曲以反复的分解和弦为底，右手旋律逐步扩展，整体依靠渐强和音区变化形成高潮。简洁材料的反复，让细微的力度差别变得突出。"
         },
         {
           "code": "I Giorni",
           "title": "日子",
           "english": "I Giorni",
           "form": "钢琴曲",
-          "note": "试着跟唱右手的长音。每当旋律停在一个音上，数一数左手还弹了几个音。"
+          "note": "试着跟唱右手的长音。每当旋律停在一个音上，数一数左手还弹了几个音。",
+          "introduction": "作品以平稳的钢琴音型和长线条旋律构成，变化主要来自和声、音区与句尾停顿。熟悉的主题多次回来，每次都带着略有不同的情绪重量。"
         },
         {
           "code": "Una Mattina",
           "title": "一个早晨",
           "english": "Una Mattina",
           "form": "钢琴曲",
-          "note": "记住开头短句之间的空隙。等这段旋律回来，听听前一句的余音有没有留到下一句。"
+          "note": "记住开头短句之间的空隙。等这段旋律回来，听听前一句的余音有没有留到下一句。",
+          "introduction": "这首钢琴作品重视旋律之间的空隙与余音，短句反复出现但不会完全相同。伴奏型稳定而克制，让听者更容易注意到音色和呼吸般的停顿。"
         }
       ],
       "source": "https://ludovicoeinaudi.com/about/",

@@ -90,3 +90,22 @@ test("Smetana's first quartet links the named and abbreviated catalogue entries 
   assert.equal(lookup("smetana::cat:jb1#no1", "《弦乐四重奏》第2首 d小调 JB 1"), undefined);
   assert.equal(lookup("smetana::title:string quartet no 2 in d minor"), undefined);
 });
+
+test("server introduction overrides update work introduction by composerKey::code without altering note", () => {
+  const spring = lookup("vivaldi::cat:rv269");
+  const origNote = spring.note;
+  const origIntro = spring.introduction;
+  const changed = ctx.applyClassicalGuideIntroductions({
+    guideRevision: 5,
+    introductions: { "vivaldi::RV 269": "在线更新后的《四季·春》作品介绍" }
+  });
+  assert.equal(changed, true);
+  assert.equal(spring.introduction, "在线更新后的《四季·春》作品介绍");
+  assert.equal(spring.note, origNote);
+  // Restore original intro for isolation
+  ctx.applyClassicalGuideIntroductions({
+    guideRevision: 6,
+    introductions: { "vivaldi::RV 269": origIntro }
+  });
+  assert.equal(spring.introduction, origIntro);
+});

@@ -48,6 +48,8 @@ final class ClassicalGuideScreens {
     };
     private final Set<String> missingPortraits = new HashSet<>();
     private final Set<String> expandedSources = new HashSet<>();
+    private volatile long lastIntroSyncMs = 0L;
+    private volatile boolean introSyncing = false;
     private final boolean[] collection = new boolean[2];
     private String era = "";
     private String form = "";
@@ -70,7 +72,39 @@ final class ClassicalGuideScreens {
                 guide = new ClassicalGuide();
             }
         }
+        syncRemoteIntroductionsBlocking();
         index = new ClassicalGuide.Index(guide, library);
+    }
+
+    private boolean syncRemoteIntroductionsBlocking() {
+        if (guide == null || PureLocal.on(ui) || !MediaServerClient.isLoggedIn(ui)) return false;
+        try {
+            Map<String, String> remote = MediaServerClient.fetchClassicalGuideIntroductions(ui);
+            lastIntroSyncMs = System.currentTimeMillis();
+            return guide.applyIntroductions(remote);
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    /** Refresh persisted introductions from the server without requiring a library rescan. */
+    void refreshRemoteAsync(boolean force) {
+        if (guide == null || introSyncing || PureLocal.on(ui) || !MediaServerClient.isLoggedIn(ui)) return;
+        long now = System.currentTimeMillis();
+        if (!force && now - lastIntroSyncMs < 5_000L) return;
+        introSyncing = true;
+        ui.worker.submit(() -> {
+            try {
+                boolean changed = syncRemoteIntroductionsBlocking();
+                if (changed) {
+                    ui.handler.post(() -> {
+                        if (!ui.isDestroyed() && !ui.isFinishing() && ui.page == Page.CLASSICAL) ui.render();
+                    });
+                }
+            } finally {
+                introSyncing = false;
+            }
+        });
     }
 
     String stateKey() {
@@ -350,9 +384,18 @@ final class ClassicalGuideScreens {
         title.setPadding(0, ui.dp(4), 0, 0);
         card.addView(title);
         if (!work.english.isEmpty()) card.addView(ui.text(work.english, 12, MUTED, false));
+        if (!work.introduction.isEmpty()) {
+            TextView label = ui.text("作品介绍", 11, GOLD, true);
+            label.setPadding(0, ui.dp(9), 0, 0);
+            card.addView(label);
+            card.addView(paragraph(work.introduction, 13));
+        }
         if (!work.note.isEmpty()) {
+            TextView label = ui.text("聆听提示", 11, GOLD, true);
+            label.setPadding(0, ui.dp(8), 0, 0);
+            card.addView(label);
             TextView note = paragraph(work.note, 13);
-            note.setPadding(0, ui.dp(7), 0, ui.dp(7));
+            note.setPadding(0, ui.dp(3), 0, ui.dp(7));
             card.addView(note);
         }
         int count = index.count(work);
@@ -396,9 +439,20 @@ final class ClassicalGuideScreens {
     void appendNote(LinearLayout hero, ClassicalMeta.WorkEntry entry) {
         ClassicalGuide.Work description = index.descriptions.get(entry.key);
         if (description == null) return;
+        if (!description.introduction.isEmpty()) {
+            TextView label = ui.text("作品介绍", 11, GOLD, true);
+            label.setPadding(0, ui.dp(8), 0, 0);
+            hero.addView(label);
+            TextView introduction = paragraph(description.introduction, 13);
+            introduction.setPadding(0, ui.dp(3), 0, 0);
+            hero.addView(introduction);
+        }
         if (!description.note.isEmpty()) {
+            TextView label = ui.text("聆听提示", 11, GOLD, true);
+            label.setPadding(0, ui.dp(8), 0, 0);
+            hero.addView(label);
             TextView note = paragraph(description.note, 13);
-            note.setPadding(0, ui.dp(8), 0, 0);
+            note.setPadding(0, ui.dp(3), 0, 0);
             hero.addView(note);
         }
         if (!description.movementSource.isEmpty()) {

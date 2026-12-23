@@ -121,4 +121,23 @@ public class ClassicalGuideTest {
         assertEquals("L. 75", index.descriptions.get("debussySuite bergamasque, CD 82").code);
         assertEquals("Symphony No. 5", index.descriptions.get("mahler第五交响曲").code);
     }
+
+    @Test public void applyIntroductionsUpdatesMatchingWorkWithoutOverwritingNote() throws Exception {
+        File folder = new File("src/main/assets/classical");
+        ClassicalGuide guide;
+        try (FileInputStream input = new FileInputStream(new File(folder, "guide.json"))) {
+            guide = ClassicalGuide.parse(TidalClient.readText(input, 2 * 1024 * 1024));
+        }
+        ClassicalGuide.Work spring = guide.composers.get("vivaldi").works.get(0);
+        assertEquals("RV 269", spring.code);
+        String originalNote = spring.note;
+        assertFalse(originalNote.isEmpty());
+        java.util.Map<String, String> overrides = new java.util.HashMap<>();
+        overrides.put("vivaldi::RV 269", "服务端最新在线维护的作品介绍测试文本");
+        overrides.put("unknown::XX 999", "不应影响任何作品");
+        assertTrue(guide.applyIntroductions(overrides));
+        assertEquals("服务端最新在线维护的作品介绍测试文本", spring.introduction);
+        assertEquals(originalNote, spring.note);
+        assertTrue(spring.matchesQuery("在线维护"));
+    }
 }

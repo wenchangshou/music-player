@@ -476,6 +476,7 @@
               :row-key="(r: GovProposal) => r.id"
               :columns="proposalColumns"
               :data="govProposals"
+              :scroll-x="860"
               size="small"
               :bordered="false"
             />
@@ -488,6 +489,7 @@
               v-if="govIssues.length"
               :columns="auditColumns"
               :data="govIssues"
+              :scroll-x="860"
               size="small"
               :bordered="false"
             />
@@ -500,6 +502,7 @@
               v-if="govDirs.length"
               :columns="dirColumns"
               :data="govDirs"
+              :scroll-x="860"
               size="small"
               :bordered="false"
             />
@@ -1358,6 +1361,11 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.editions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 .work-row {
   display: flex;

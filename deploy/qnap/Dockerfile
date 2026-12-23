@@ -20,6 +20,7 @@ COPY server/src src
 COPY server/data data
 COPY android/app/build.gradle /android/app/build.gradle
 COPY android/app/src/main/assets/classical/releases.json /android/app/src/main/assets/classical/releases.json
+COPY android/app/src/main/assets/classical/guide.json /android/app/src/main/assets/classical/guide.json
 RUN cargo build --release --locked --bin listening-room
 
 # Minimal audio-only FFmpeg/FFprobe (with libsoxr + OpenSSL HTTPS), avoiding ~450MB of
