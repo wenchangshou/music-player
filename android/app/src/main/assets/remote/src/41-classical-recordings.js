@@ -497,3 +497,158 @@
     document.body.appendChild(ov);
     ta.focus();
   }
+
+  function openClassicalNotesHubModal(onOpenWork) {
+    $("classicalNotesHubOverlay")?.remove();
+    const ov = document.createElement("div");
+    ov.id = "classicalNotesHubOverlay";
+    ov.className = "cg-overlay";
+    const sheet = document.createElement("section");
+    sheet.className = "output-sheet";
+    sheet.style.maxWidth = "680px";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-label", "我的古典听感笔记");
+
+    const head = document.createElement("div");
+    head.className = "output-head";
+    const hTitle = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = "📝 我的古典听感笔记";
+    const sub = document.createElement("div");
+    sub.className = "output-sub-kicker";
+    sub.textContent = "所有写过笔记或评星的录音版本 · 点击直接跳转作品详情";
+    hTitle.append(strong, sub);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "output-close";
+    closeBtn.textContent = "✕";
+    const close = () => {
+      document.removeEventListener("keydown", onKey);
+      ov.remove();
+    };
+    const onKey = e => { if (e.key === "Escape") close(); };
+    closeBtn.onclick = close;
+    head.append(hTitle, closeBtn);
+
+    let minRating = 0;
+    const bar = document.createElement("div");
+    bar.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0;";
+    const pillsWrap = document.createElement("div");
+    pillsWrap.className = "ver-sort-bar";
+    pillsWrap.style.margin = "0";
+    const qInput = document.createElement("input");
+    qInput.type = "search";
+    qInput.placeholder = "搜索作品、作曲家、指挥或笔记关键词…";
+    qInput.style.cssText = "flex:1;min-width:180px;height:32px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--ink);padding:0 12px;font-size:12.5px;";
+    bar.append(pillsWrap, qInput);
+
+    const listEl = document.createElement("div");
+    listEl.style.cssText = "display:flex;flex-direction:column;gap:8px;max-height:62vh;overflow-y:auto;padding-right:2px;";
+
+    const loadList = async () => {
+      listEl.innerHTML = `<div class="muted" style="padding:20px;text-align:center;">正在载入听感笔记…</div>`;
+      try {
+        const res = await call("library", {
+          action: "classical-notes-list",
+          minRating,
+          query: qInput.value.trim()
+        });
+        const items = Array.isArray(res?.items) ? res.items : [];
+        listEl.innerHTML = "";
+        if (!items.length) {
+          const empty = document.createElement("div");
+          empty.className = "muted";
+          empty.style.cssText = "padding:24px 12px;text-align:center;";
+          empty.textContent = minRating || qInput.value.trim()
+            ? "当前筛选条件下没有匹配的听感笔记。"
+            : "还没有录音听感笔记。打开任意古典作品详情，点击录音卡片上的「📝 笔记」即可记录。";
+          listEl.appendChild(empty);
+          return;
+        }
+        items.forEach(item => {
+          const card = document.createElement("div");
+          card.style.cssText = "padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--surface-2);display:flex;gap:10px;align-items:flex-start;";
+          const body = document.createElement("div");
+          body.style.cssText = "flex:1;min-width:0;";
+          const top = document.createElement("div");
+          top.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+          const wt = document.createElement("strong");
+          wt.style.cssText = "font-size:13.5px;cursor:pointer;";
+          wt.textContent = item.workTitle || item.workKey;
+          wt.onclick = () => { close(); if (typeof onOpenWork === "function") onOpenWork(item.workKey); };
+          top.appendChild(wt);
+          if (item.rating > 0) {
+            const st = document.createElement("span");
+            st.style.cssText = "color:var(--accent);font-size:12px;";
+            st.textContent = "★".repeat(Math.min(5, item.rating));
+            top.appendChild(st);
+          }
+          const meta = document.createElement("div");
+          meta.className = "muted";
+          meta.style.cssText = "font-size:11.5px;margin-top:2px;";
+          meta.textContent = [item.composer, item.performerLine, item.album, item.year, item.audioBadge].filter(Boolean).join(" · ");
+          body.append(top, meta);
+          if (item.note) {
+            const nq = document.createElement("div");
+            nq.className = "ver-user-note";
+            nq.style.marginTop = "6px";
+            nq.textContent = item.note;
+            body.appendChild(nq);
+          }
+          const acts = document.createElement("div");
+          acts.style.cssText = "display:flex;flex-direction:column;gap:5px;flex:none;";
+          const openBtn = document.createElement("button");
+          openBtn.type = "button";
+          openBtn.className = "subtle";
+          openBtn.style.cssText = "font-size:11.5px;padding:3px 9px;";
+          openBtn.textContent = "查看作品";
+          openBtn.onclick = () => { close(); if (typeof onOpenWork === "function") onOpenWork(item.workKey); };
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "subtle";
+          editBtn.style.cssText = "font-size:11.5px;padding:3px 9px;";
+          editBtn.textContent = "编辑";
+          editBtn.onclick = () => openRecordingNoteModal({
+            sourceWorkKey: item.workKey,
+            recordingKey: item.recordingKey,
+            albumKey: item.albumKey,
+            performerLine: item.performerLine,
+            album: item.album,
+            userNote: item.note,
+            userRating: item.rating
+          }, () => loadList());
+          acts.append(openBtn, editBtn);
+          card.append(body, acts);
+          listEl.appendChild(card);
+        });
+      } catch (err) {
+        listEl.innerHTML = `<div class="muted" style="padding:20px;text-align:center;">载入失败：${esc(err.message || "未知错误")}</div>`;
+      }
+    };
+
+    const renderPills = () => {
+      pillsWrap.innerHTML = "";
+      [[0, "全部"], [4, "★4+"], [5, "★5"]].forEach(([val, lbl]) => {
+        const p = document.createElement("button");
+        p.type = "button";
+        p.className = "ver-sort-pill" + (minRating === val ? " active" : "");
+        p.textContent = lbl;
+        p.onclick = () => { minRating = val; renderPills(); loadList(); };
+        pillsWrap.appendChild(p);
+      });
+    };
+    renderPills();
+    let searchTimer = null;
+    qInput.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(loadList, 220);
+    });
+
+    sheet.append(head, bar, listEl);
+    ov.appendChild(sheet);
+    ov.addEventListener("click", e => { if (e.target === ov) close(); });
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(ov);
+    loadList();
+  }

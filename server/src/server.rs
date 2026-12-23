@@ -1255,19 +1255,16 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         }
         let fname = r.q("file");
         let scope = r.q("scope");
-        return match eng.store.resolve_local_booklet(tid, fname, scope) {
-            Ok((pdf_path, clean_name)) => match std::fs::read(&pdf_path) {
-                Ok(bytes) => {
-                    let safe_ascii: String = clean_name
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' })
-                        .collect();
-                    Reply::bytes(200, "application/pdf", bytes, "private, max-age=3600")
-                        .header("Content-Disposition", format!("inline; filename=\"{safe_ascii}\""))
-                        .header("X-Content-Type-Options", "nosniff")
-                }
-                Err(_) => r.json(404, &json!({"error": "无法读取 PDF 文件"})),
-            },
+        return match eng.store.read_booklet_bytes(tid, fname, scope) {
+            Ok((bytes, clean_name)) => {
+                let safe_ascii: String = clean_name
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' })
+                    .collect();
+                Reply::bytes(200, "application/pdf", bytes, "private, max-age=3600")
+                    .header("Content-Disposition", format!("inline; filename=\"{safe_ascii}\""))
+                    .header("X-Content-Type-Options", "nosniff")
+            }
             Err(e) => r.err(&e),
         };
     }

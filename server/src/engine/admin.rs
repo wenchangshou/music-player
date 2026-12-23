@@ -2313,6 +2313,37 @@ impl Engine {
                 util::i(body, "offset", 0).max(0) as usize,
                 util::i(body, "limit", 50).clamp(1, 200) as usize,
             )),
+            "classical-guide-list" => Ok(self.store.classical_guide_list(
+                &util::s(body, "composerKey"),
+                &util::s(body, "code"),
+                &util::s(body, "query"),
+                util::b(body, "onlyPersisted"),
+                util::b(body, "onlyMissing"),
+                util::i(body, "offset", 0).max(0) as usize,
+                util::i(body, "limit", 150).clamp(1, 200) as usize,
+            )),
+            "classical-guide-save" => {
+                let items: Vec<Value> = if let Some(arr) = body.get("items").and_then(Value::as_array) {
+                    arr.clone()
+                } else {
+                    vec![json!({
+                        "composerKey": util::st(body, "composerKey"),
+                        "code": util::st(body, "code"),
+                        "introduction": util::s(body, "introduction"),
+                        "expectedRevision": body.get("expectedRevision").cloned().unwrap_or(Value::Null),
+                    })]
+                };
+                let exp_global = body.get("expectedGlobalRevision").and_then(Value::as_i64);
+                let actor = util::or(current_user.trim().to_string(), "admin");
+                let res = self.store.classical_guide_apply(&items, exp_global, &actor)?;
+                self.logs.add(
+                    "INFO",
+                    "classical_guide",
+                    &format!("管理后台更新古典作品介绍，批次 {}", util::s(&res, "batchId")),
+                    current_user,
+                );
+                Ok(res)
+            }
             "mcp-batch-detail" => self.store.mcp_batch_detail(&util::s(body, "batchId")),
             "mcp-batch-rollback" => {
                 let bid = util::st(body, "batchId");

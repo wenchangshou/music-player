@@ -2599,6 +2599,109 @@ final class MediaServerClient {
         return out;
     }
 
+    /** Fetch all personal classical recording notes & 1–5 star ratings from server. */
+    static Map<String, ClassicalRoonHelper.RecordingNote> fetchClassicalNotes(Context context) throws IOException {
+        Map<String, ClassicalRoonHelper.RecordingNote> out = new LinkedHashMap<>();
+        if (context == null || !isLoggedIn(context)) return out;
+        try {
+            JSONObject res = library(context, new JSONObject().put("action", "classical-notes-list"));
+            JSONArray items = res.optJSONArray("items");
+            if (items != null) {
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject o = items.optJSONObject(i);
+                    if (o == null) continue;
+                    String wk = o.optString("workKey", "");
+                    String rk = o.optString("recordingKey", "");
+                    if (wk.isEmpty() || rk.isEmpty()) continue;
+                    ClassicalRoonHelper.RecordingNote rn = new ClassicalRoonHelper.RecordingNote(
+                            wk, rk,
+                            o.optString("note", ""),
+                            o.optInt("rating", 0),
+                            o.optLong("updatedAt", 0L),
+                            o.optString("workTitle", ""),
+                            o.optString("composer", ""),
+                            o.optString("performerLine", ""),
+                            o.optString("album", "")
+                    );
+                    out.put(ClassicalRoonHelper.noteStorageKey(wk, rk), rn);
+                }
+            }
+        } catch (org.json.JSONException ignored) {
+        }
+        return out;
+    }
+
+    /** Save or clear a personal classical recording note & 1–5 star rating on server. */
+    static ClassicalRoonHelper.RecordingNote saveClassicalRecordingNote(
+            Context context, String workKey, String recordingKey, String note, int rating) throws IOException {
+        if (context == null || !isLoggedIn(context)) throw new IOException("未登录云端听音室");
+        try {
+            JSONObject payload = new JSONObject()
+                    .put("action", "classical-recording-note")
+                    .put("workKey", workKey == null ? "" : workKey)
+                    .put("recordingKey", recordingKey == null ? "" : recordingKey)
+                    .put("note", note == null ? "" : note)
+                    .put("rating", Math.max(0, Math.min(5, rating)));
+            JSONObject res = library(context, payload);
+            return new ClassicalRoonHelper.RecordingNote(
+                    res.optString("workKey", workKey),
+                    res.optString("recordingKey", recordingKey),
+                    res.optString("note", ""),
+                    res.optInt("rating", 0),
+                    res.optLong("updatedAt", 0L),
+                    "", "", "", ""
+            );
+        } catch (org.json.JSONException e) {
+            throw new IOException(e.getMessage());
+        }
+    }
+
+    /** Discover PDF booklets (local / WebDAV / SMB) for the given negative server track IDs. */
+    static List<ClassicalRoonHelper.BookletInfo> fetchAlbumBooklets(Context context, List<Long> trackIds) throws IOException {
+        List<ClassicalRoonHelper.BookletInfo> out = new ArrayList<>();
+        if (context == null || !isLoggedIn(context) || trackIds == null || trackIds.isEmpty()) return out;
+        try {
+            JSONArray ids = new JSONArray();
+            for (Long id : trackIds) {
+                if (id != null && id < 0) ids.put(id.longValue());
+            }
+            if (ids.length() == 0) return out;
+            JSONObject res = library(context, new JSONObject().put("action", "album-booklets").put("trackIds", ids));
+            JSONArray arr = res.optJSONArray("booklets");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    String url = o.optString("url", "");
+                    if (url.isEmpty()) continue;
+                    out.add(new ClassicalRoonHelper.BookletInfo(
+                            o.optLong("trackId", 0L),
+                            o.optString("name", "唱片小册子.pdf"),
+                            o.optString("scope", "dir"),
+                            url,
+                            o.optLong("size", 0L)
+                    ));
+                }
+            }
+        } catch (org.json.JSONException ignored) {
+        }
+        return out;
+    }
+
+    /** Build an authenticated PDF booklet URI for launching an external/system PDF viewer. */
+    static Uri bookletUri(Context context, String relUrl) {
+        if (context == null || relUrl == null || relUrl.isEmpty()) return null;
+        String base = origin(context);
+        String tok = token(context);
+        if (base == null || base.isEmpty()) return null;
+        String full = relUrl.startsWith("http") ? relUrl
+                : base + (relUrl.startsWith("/") ? relUrl : "/" + relUrl);
+        if (tok != null && !tok.isEmpty()) {
+            full += (full.contains("?") ? "&" : "?") + "token=" + Uri.encode(tok);
+        }
+        return Uri.parse(full);
+    }
+
     /** Instant cross-category search supporting pinyin initials and full-text lyrics FTS. */
     static JSONObject quickSearch(Context context, String query) throws IOException {
         if (context == null || query == null || query.trim().isEmpty() || !isLoggedIn(context)) return new JSONObject();

@@ -2417,4 +2417,34 @@ fn classical_roon_extras_notes_booklets_and_related_roaming() {
 
     let trav_rep = route(&st, req(Method::GET, "/api/booklet/-701", &[("file", "../../../../secret.pdf"), ("scope", "dir")], &[("authorization", &auth_hdr)], &[], "127.0.0.1"));
     assert_eq!(trav_rep.status, 400);
+
+    // 4. Personal Notes Hub list endpoint returns enriched work/recording metadata and supports minRating + query filters
+    let notes_all_body = serde_json::to_vec(&json!({"op": "library", "action": "classical-notes-list"})).unwrap();
+    let (nst, nres) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &auth_hdr)], &notes_all_body, "127.0.0.1")));
+    assert_eq!(nst, 200);
+    assert_eq!(nres["total"], 1);
+    assert_eq!(nres["items"][0]["workKey"], "beethoven::cat:op67");
+    assert_eq!(nres["items"][0]["rating"], 5);
+    assert!(nres["items"][0]["note"].as_str().unwrap().contains("铜管辉煌"));
+
+    let notes_miss_body = serde_json::to_vec(&json!({"op": "library", "action": "classical-notes-list", "query": "no-such-keyword"})).unwrap();
+    let (_, nmiss) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &auth_hdr)], &notes_miss_body, "127.0.0.1")));
+    assert_eq!(nmiss["total"], 0);
+
+    // 5. Admin classical-guide-list & classical-guide-save work end-to-end with batch audit
+    let gl_body = serde_json::to_vec(&json!({"action": "classical-guide-list", "query": "BWV 988"})).unwrap();
+    let (gst, gres) = reply_json(route(&st, req(Method::POST, "/admin/api/action", &[], &[("authorization", &auth_hdr)], &gl_body, "127.0.0.1")));
+    assert_eq!(gst, 200);
+    let bwv = gres["items"].as_array().unwrap().iter().find(|x| x["code"] == "BWV 988").expect("BWV 988");
+    let save_body = serde_json::to_vec(&json!({
+        "action": "classical-guide-save",
+        "composerKey": bwv["composerKey"],
+        "code": "BWV 988",
+        "introduction": "巴赫键盘变奏巅峰之作（后台测试修订）。",
+        "expectedRevision": bwv["revision"]
+    })).unwrap();
+    let (sst, sres) = reply_json(route(&st, req(Method::POST, "/admin/api/action", &[], &[("authorization", &auth_hdr)], &save_body, "127.0.0.1")));
+    assert_eq!(sst, 200);
+    assert_eq!(sres["ok"], true);
+    assert!(sres["batchId"].as_str().unwrap_or("").starts_with("cg_"));
 }

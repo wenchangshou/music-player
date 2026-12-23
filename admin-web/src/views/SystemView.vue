@@ -175,7 +175,16 @@
     <!-- MCP Change Batches Audit & One-Click Rollback -->
     <n-card title="🧾 MCP 变更批次审计与一键回滚" size="small" style="margin-bottom: 16px">
       <template #header-extra>
-        <n-space align="center">
+        <n-space align="center" wrap>
+          <n-select
+            v-model:value="batchKindFilter"
+            :options="batchKindOptions"
+            size="small"
+            clearable
+            placeholder="全部类型"
+            style="width: 148px"
+            @update:value="loadMcpBatches"
+          />
           <n-radio-group v-model:value="batchStatusFilter" size="small" @update:value="loadMcpBatches">
             <n-radio-button value="">全部</n-radio-button>
             <n-radio-button value="applied">已生效</n-radio-button>
@@ -416,6 +425,7 @@ const mcpUrl = computed(() => (activeMcpToken.value ? `${location.origin}/mcp?to
 const mcpBatches = ref<McpBatchItem[]>([]);
 const loadingBatches = ref(false);
 const batchStatusFilter = ref<"" | "applied" | "rolled_back">("");
+const batchKindFilter = ref<string | null>(null);
 const showBatchModal = ref(false);
 const activeBatchDetail = ref<McpBatchDetail | null>(null);
 
@@ -435,6 +445,8 @@ const BATCH_KIND_LABELS: Record<string, string> = {
   classical_batch_edit: "古典索引修订",
   classical_guide_introductions: "古典作品介绍",
 };
+
+const batchKindOptions = Object.entries(BATCH_KIND_LABELS).map(([value, label]) => ({ label, value }));
 
 function batchKindLabel(kind: string): string {
   return BATCH_KIND_LABELS[kind] || kind;
@@ -665,6 +677,7 @@ async function loadMcpBatches() {
   loadingBatches.value = true;
   try {
     const res = await callAdmin<{ batches?: McpBatchItem[] }>("mcp-batches-list", {
+      kind: batchKindFilter.value || "",
       status: batchStatusFilter.value,
       limit: 50,
     });

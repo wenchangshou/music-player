@@ -2952,6 +2952,59 @@ impl Engine {
                 let actor = util::or(username.trim().to_string(), "user");
                 return store.set_classical_recording_note(&wk, &rk, &note, rating, &actor);
             }
+            "classical-notes-list" => {
+                let min_rating = util::i(body, "minRating", 0).clamp(0, 5);
+                let q = util::st(body, "query").to_lowercase();
+                let raw = store.list_classical_recording_notes();
+                let mut enriched = Vec::new();
+                for row in raw {
+                    let rating = util::i(&row, "rating", 0);
+                    if min_rating > 0 && rating < min_rating {
+                        continue;
+                    }
+                    let wk = util::s(&row, "workKey");
+                    let rk = util::s(&row, "recordingKey");
+                    let note = util::s(&row, "note");
+                    let mut item = row.clone();
+                    if let Some(detail) = store.mirror.query_classical(DEVICE_ID, &json!({"workKey": wk})) {
+                        item["workTitle"] = detail.get("title").cloned().unwrap_or_else(|| json!(""));
+                        item["composer"] = detail.get("composer").cloned().unwrap_or_else(|| json!(""));
+                        item["composerKey"] = detail.get("composerKey").cloned().unwrap_or_else(|| json!(""));
+                        item["era"] = detail.get("era").cloned().unwrap_or_else(|| json!(""));
+                        item["form"] = detail.get("form").cloned().unwrap_or_else(|| json!(""));
+                        if let Some(perf) = util::as_arr(detail.get("performances")).iter().find(|p| {
+                            util::s(p, "recordingKey") == rk || util::s(p, "albumKey") == rk
+                        }) {
+                            item["album"] = perf.get("album").cloned().unwrap_or_else(|| json!(""));
+                            item["albumKey"] = perf.get("albumKey").cloned().unwrap_or_else(|| json!(""));
+                            item["performerLine"] = perf.get("performerLine").cloned().unwrap_or_else(|| json!(""));
+                            item["label"] = perf.get("label").cloned().unwrap_or_else(|| json!(""));
+                            item["year"] = perf.get("year").cloned().unwrap_or_else(|| json!(""));
+                            item["audioBadge"] = perf.get("audioBadge").cloned().unwrap_or_else(|| json!(""));
+                            item["hiRes"] = perf.get("hiRes").cloned().unwrap_or_else(|| json!(false));
+                            item["duration"] = perf.get("duration").cloned().unwrap_or_else(|| json!(0));
+                            item["cover"] = perf.get("cover").cloned().unwrap_or_else(|| json!(""));
+                        }
+                    }
+                    if !q.is_empty() {
+                        let hay = format!(
+                            "{} {} {} {} {} {}",
+                            util::s(&item, "workTitle"),
+                            util::s(&item, "composer"),
+                            util::s(&item, "performerLine"),
+                            util::s(&item, "album"),
+                            note,
+                            wk
+                        )
+                        .to_lowercase();
+                        if !hay.contains(&q) {
+                            continue;
+                        }
+                    }
+                    enriched.push(item);
+                }
+                return Ok(json!({"ok": true, "total": enriched.len(), "items": enriched}));
+            }
             "album-booklets" => {
                 let tids: Vec<i64> = util::as_arr(body.get("trackIds")).iter().map(tid_of).filter(|&id| id < 0).collect();
                 return Ok(json!({"ok": true, "booklets": store.discover_local_booklets(&tids)}));

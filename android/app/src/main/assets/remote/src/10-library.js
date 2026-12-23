@@ -4261,6 +4261,15 @@
     insightsBtn.title = "查看古典聆听时长、常听作曲家与时期/体裁分布";
     insightsBtn.onclick = () => openClassicalInsightsModal(navToClassical);
     rightControls.appendChild(insightsBtn);
+    const notesHubBtn = document.createElement("button");
+    notesHubBtn.type = "button";
+    notesHubBtn.className = "subtle";
+    notesHubBtn.textContent = "📝 听感笔记";
+    notesHubBtn.title = "查看所有写过私人听感笔记或评过星的古典录音";
+    notesHubBtn.onclick = () => openClassicalNotesHubModal(wk => {
+      if (wk) navToClassical({ workKey: wk });
+    });
+    rightControls.appendChild(notesHubBtn);
     const radioBtn = document.createElement("button");
     radioBtn.type = "button";
     radioBtn.className = "subtle";

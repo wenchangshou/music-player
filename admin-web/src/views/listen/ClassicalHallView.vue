@@ -7,6 +7,8 @@
       </div>
       <n-space align="center" wrap>
         <n-button v-if="workDetail || albumDetail || filterTitle" secondary size="small" @click="goBack">← 返回</n-button>
+        <n-button size="small" secondary @click="openNotesHub">📝 听感笔记</n-button>
+        <n-button v-if="adminStore.isAdmin" size="small" secondary @click="openGuideEditor">📖 导览文案</n-button>
         <n-input
           v-if="activeTab !== 'governance'"
           v-model:value="query"
@@ -685,6 +687,117 @@
       </template>
       <iframe v-if="activeBookletUrl" :src="activeBookletUrl" style="width: 100%; height: 76vh; border: 0; border-radius: 8px; background: #222" />
     </n-modal>
+
+    <!-- Personal Listening Notes Hub Modal -->
+    <n-modal v-model:show="notesHubOpen" preset="card" title="📝 我的古典听感笔记" style="width: min(760px, 95vw)">
+      <n-space style="margin-bottom: 12px" align="center" wrap>
+        <n-radio-group v-model:value="notesHubMinRating" size="small" @update:value="loadNotesHub">
+          <n-radio-button :value="0">全部</n-radio-button>
+          <n-radio-button :value="4">★4+</n-radio-button>
+          <n-radio-button :value="5">★5</n-radio-button>
+        </n-radio-group>
+        <n-input
+          v-model:value="notesHubQuery"
+          size="small"
+          clearable
+          placeholder="搜索作品、作曲家、指挥或笔记关键词…"
+          style="flex: 1; min-width: 200px"
+          @keyup.enter="loadNotesHub"
+          @clear="loadNotesHub"
+        />
+        <n-button size="small" secondary :loading="notesHubLoading" @click="loadNotesHub">刷新</n-button>
+      </n-space>
+      <n-spin :show="notesHubLoading">
+        <div v-if="notesHubItems.length" style="display: flex; flex-direction: column; gap: 10px; max-height: 62vh; overflow-y: auto">
+          <n-card v-for="item in notesHubItems" :key="`${item.workKey}|${item.recordingKey}`" size="small">
+            <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap">
+              <div style="flex: 1; min-width: 220px">
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                  <strong style="cursor: pointer" @click="jumpFromNotesHub(item.workKey)">
+                    {{ item.workTitle || item.workKey }}
+                  </strong>
+                  <span v-if="item.rating" style="color: #e5b869">{{ "★".repeat(Math.min(5, item.rating)) }}</span>
+                  <n-tag v-if="item.audioBadge" size="tiny" :bordered="false" :type="item.hiRes ? 'success' : 'default'">
+                    {{ item.audioBadge }}
+                  </n-tag>
+                </div>
+                <div style="font-size: 12px; opacity: 0.7; margin-top: 2px">
+                  {{ [item.composer, item.performerLine, item.album, item.year].filter(Boolean).join(" · ") }}
+                </div>
+                <div v-if="item.note" class="perf-user-note">{{ item.note }}</div>
+              </div>
+              <n-space :size="6">
+                <n-button size="tiny" secondary @click="jumpFromNotesHub(item.workKey)">查看作品</n-button>
+              </n-space>
+            </div>
+          </n-card>
+        </div>
+        <n-empty v-else description="暂无匹配的听感笔记（可在作品详情的录音卡片上点击「📝 笔记」记录）" style="padding: 24px 0" />
+      </n-spin>
+    </n-modal>
+
+    <!-- Admin Classical Guide Introductions Editor Modal -->
+    <n-modal v-model:show="guideModalOpen" preset="card" :title="`📖 古典导览作品介绍管理（全局版本 r${guideGlobalRev}）`" style="width: min(880px, 95vw)">
+      <n-space style="margin-bottom: 12px" align="center" wrap>
+        <n-input
+          v-model:value="guideQuery"
+          size="small"
+          clearable
+          placeholder="搜索作曲家、作品名、编号（如 BWV 988 / Op. 67）…"
+          style="flex: 1; min-width: 240px"
+          @keyup.enter="loadGuideList"
+          @clear="loadGuideList"
+        />
+        <n-button size="small" secondary :loading="guideLoading" @click="loadGuideList">查询</n-button>
+      </n-space>
+      <n-spin :show="guideLoading">
+        <div v-if="guideEditing" style="margin-bottom: 14px">
+          <n-card size="small" :title="`${guideEditing.composerName} · ${guideEditing.title} (${guideEditing.code})`">
+            <template #header-extra>
+              <n-tag size="tiny" type="info" :bordered="false">revision {{ guideEditing.revision }}</n-tag>
+            </template>
+            <div v-if="guideEditing.note" style="font-size: 12px; opacity: 0.76; margin-bottom: 8px">
+              聆听提示（保留不覆盖）：{{ guideEditing.note }}
+            </div>
+            <n-input
+              v-model:value="guideEditText"
+              type="textarea"
+              :rows="5"
+              :maxlength="2000"
+              show-count
+              placeholder="输入作品背景与导览介绍（保存后网页与手机端刷新即生效，系统页可按 batchId 回滚）"
+            />
+            <n-space justify="end" style="margin-top: 10px">
+              <n-button size="small" secondary @click="guideEditing = null">取消</n-button>
+              <n-button size="small" type="primary" :loading="guideSaving" @click="saveGuideIntro">保存并生效</n-button>
+            </n-space>
+          </n-card>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 8px; max-height: 55vh; overflow-y: auto">
+          <div
+            v-for="item in guideItems"
+            :key="`${item.composerKey}::${item.code}`"
+            class="roam-card"
+            style="display: flex; justify-content: space-between; align-items: flex-start; gap: 12px"
+          >
+            <div style="flex: 1; min-width: 0">
+              <div style="font-size: 13px; font-weight: 600">
+                {{ item.composerName }} · {{ item.title }}
+                <n-tag size="tiny" :bordered="false" style="margin-left: 4px">{{ item.code }}</n-tag>
+                <n-tag v-if="item.persisted" size="tiny" type="success" :bordered="false" style="margin-left: 4px">
+                  在线 r{{ item.revision }}
+                </n-tag>
+              </div>
+              <div style="font-size: 12px; opacity: 0.72; margin-top: 3px; line-height: 1.45">
+                {{ item.introduction || "（暂无作品介绍）" }}
+              </div>
+            </div>
+            <n-button size="tiny" secondary @click="startEditGuide(item)">编辑</n-button>
+          </div>
+          <n-empty v-if="!guideItems.length && !guideLoading" description="未找到匹配的导览作品" style="padding: 20px 0" />
+        </div>
+      </n-spin>
+    </n-modal>
   </div>
 </template>
 
@@ -954,6 +1067,123 @@ const noteFormRating = ref(0);
 const savingNote = ref(false);
 const bookletModalOpen = ref(false);
 const activeBooklet = ref<BookletItem | null>(null);
+
+interface NotesHubItem {
+  workKey: string;
+  recordingKey: string;
+  note: string;
+  rating: number;
+  updatedAt?: number;
+  workTitle?: string;
+  composer?: string;
+  performerLine?: string;
+  album?: string;
+  year?: string;
+  audioBadge?: string;
+  hiRes?: boolean;
+}
+const notesHubOpen = ref(false);
+const notesHubLoading = ref(false);
+const notesHubMinRating = ref(0);
+const notesHubQuery = ref("");
+const notesHubItems = ref<NotesHubItem[]>([]);
+
+async function openNotesHub() {
+  notesHubOpen.value = true;
+  await loadNotesHub();
+}
+
+async function loadNotesHub() {
+  notesHubLoading.value = true;
+  try {
+    const res = await callControl<{ items?: NotesHubItem[] }>("library", {
+      action: "classical-notes-list",
+      minRating: notesHubMinRating.value,
+      query: notesHubQuery.value.trim(),
+    });
+    notesHubItems.value = res.items || [];
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "加载听感笔记失败");
+  } finally {
+    notesHubLoading.value = false;
+  }
+}
+
+async function jumpFromNotesHub(workKey: string) {
+  notesHubOpen.value = false;
+  await openWork(workKey);
+}
+
+interface GuideEntryItem {
+  composerKey: string;
+  composerName: string;
+  code: string;
+  title: string;
+  note?: string;
+  introduction?: string;
+  persisted?: boolean;
+  revision: number;
+}
+const guideModalOpen = ref(false);
+const guideLoading = ref(false);
+const guideSaving = ref(false);
+const guideQuery = ref("");
+const guideGlobalRev = ref(0);
+const guideItems = ref<GuideEntryItem[]>([]);
+const guideEditing = ref<GuideEntryItem | null>(null);
+const guideEditText = ref("");
+
+async function openGuideEditor() {
+  guideModalOpen.value = true;
+  guideEditing.value = null;
+  await loadGuideList();
+}
+
+async function loadGuideList() {
+  guideLoading.value = true;
+  try {
+    const res = await callAdmin<{ guideRevision?: number; items?: GuideEntryItem[] }>("classical-guide-list", {
+      query: guideQuery.value.trim(),
+      limit: 160,
+    });
+    guideGlobalRev.value = Number(res.guideRevision || 0);
+    guideItems.value = res.items || [];
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "加载古典导览列表失败");
+  } finally {
+    guideLoading.value = false;
+  }
+}
+
+function startEditGuide(item: GuideEntryItem) {
+  guideEditing.value = item;
+  guideEditText.value = item.introduction || "";
+}
+
+async function saveGuideIntro() {
+  if (!guideEditing.value) return;
+  const intro = guideEditText.value.trim();
+  if (!intro) {
+    message.warning("作品介绍不能为空");
+    return;
+  }
+  guideSaving.value = true;
+  try {
+    const res = await callAdmin<{ batchId?: string; guideRevision?: number }>("classical-guide-save", {
+      composerKey: guideEditing.value.composerKey,
+      code: guideEditing.value.code,
+      introduction: intro,
+      expectedRevision: guideEditing.value.revision,
+    });
+    message.success(`已保存并生效（批次 ${res.batchId || ""}）`);
+    guideEditing.value = null;
+    await loadGuideList();
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "保存失败");
+  } finally {
+    guideSaving.value = false;
+  }
+}
 
 const activeBookletUrl = computed(() => {
   if (!activeBooklet.value?.url) return "";

@@ -1,8 +1,10 @@
 package com.tidalgui.player;
 
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -13,6 +15,7 @@ import com.tidalgui.player.ClassicalFacets.Field;
 import com.tidalgui.player.ClassicalPerformerProfile.Recording;
 import java.util.EnumMap;
 import java.util.LinkedHashSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -95,8 +98,14 @@ final class ClassicalScreens {
     private boolean composerMultiOnly = false;
     private String comparingWorkKey;
     private String completeOnlyKey;
+    private ClassicalRoonHelper.EditionSort editionSort = ClassicalRoonHelper.EditionSort.DEFAULT;
     private final String[] comparisonKeys = new String[2];
     private final Map<String, Boolean> expandedEditions = new HashMap<>();
+    private final Map<String, ClassicalRoonHelper.RecordingNote> recordingNotes = new ConcurrentHashMap<>();
+    private volatile boolean notesLoaded;
+    private volatile boolean notesLoading;
+    private final Map<String, List<ClassicalRoonHelper.BookletInfo>> bookletCache = new ConcurrentHashMap<>();
+    private final Set<String> bookletInFlight = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private volatile ClassicalPerformerProfile cachedPerformer;
     private volatile boolean buildingCatalogue;
@@ -154,10 +163,14 @@ final class ClassicalScreens {
         });
 
         boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
-        if (cloudMode) guide.refreshRemoteAsync(false);
+        if (cloudMode) {
+            guide.refreshRemoteAsync(false);
+            refreshNotesAsync(false);
+        }
         if (cloudMode && !hasSearch()) {
             ui.content.addView(ui.toolbar(
                     ui.secondary("云端歌单", () -> CloudPlaylists.open(ui)),
+                    ui.secondary("听感笔记", () -> showNotesHubDialog(cat)),
                     ui.secondary("已下载", () -> new DownloadCenter(ui).savedLibrary(CloudMusicKind.CLASSICAL)),
                     ui.secondary("下载管理", () -> MediaServerClient.showOfflineCacheManager(ui))));
         }
@@ -797,7 +810,7 @@ final class ClassicalScreens {
                 ui.render();
                 return;
             }
-            renderWorkDetail(guide.index.display(work));
+            renderWorkDetail(cat, guide.index.display(work));
             return;
         }
         if (composerKey != null) {
@@ -1313,7 +1326,8 @@ final class ClassicalScreens {
         ui.render();
     }
 
-    private void renderWorkDetail(ClassicalMeta.WorkEntry work) {
+    private void renderWorkDetail(ClassicalMeta.Catalogue cat, ClassicalMeta.WorkEntry work) {
+        if (!PureLocal.on(ui) && MediaServerClient.isActive(ui)) refreshNotesAsync(false);
         ClassicalMeta.ComposerProfile compProf = ClassicalMeta.composerProfile(work.composerKey, work.composer);
         String catCode = ClassicalMeta.extractCatalogueCode(work.title);
         int versions = work.performances.size();
@@ -1406,14 +1420,29 @@ final class ClassicalScreens {
             }
         }
         ClassicalMeta.PerformanceEntry selected = selectedRecording(work);
-        if (selected != null && (!filtered || full.contains(selected))) {
+        List<ClassicalMeta.PerformanceEntry> visibleList = new ArrayList<>();
+        for (ClassicalMeta.PerformanceEntry p : work.performances) {
+            if (!filtered || full.contains(p)) visibleList.add(p);
+        }
+        if (visibleList.size() > 1) {
+            ui.content.addView(editionSortBar());
+        }
+        List<ClassicalMeta.PerformanceEntry> sorted = ClassicalRoonHelper.sortEditions(visibleList, editionSort);
+        if (editionSort == ClassicalRoonHelper.EditionSort.DEFAULT && selected != null && sorted.contains(selected)) {
             ui.content.addView(performanceCard(work, selected, work.performances.indexOf(selected) + 1, versions > 1));
+            renderAiWorkGuideCard(work);
+            for (ClassicalMeta.PerformanceEntry perf : sorted) {
+                if (perf != selected) {
+                    ui.content.addView(performanceCard(work, perf, work.performances.indexOf(perf) + 1, versions > 1));
+                }
+            }
+        } else {
+            renderAiWorkGuideCard(work);
+            for (ClassicalMeta.PerformanceEntry perf : sorted) {
+                ui.content.addView(performanceCard(work, perf, work.performances.indexOf(perf) + 1, versions > 1));
+            }
         }
-        renderAiWorkGuideCard(work);
-        for (int v = 0; v < versions; v++) {
-            ClassicalMeta.PerformanceEntry perf = work.performances.get(v);
-            if (perf != selected && (!filtered || full.contains(perf))) ui.content.addView(performanceCard(work, perf, v + 1, versions > 1));
-        }
+        renderRelatedWorksSection(cat, work);
     }
 
     private void renderMovementComparison(ClassicalMeta.WorkEntry work, ClassicalMeta.WorkEntry all) {
@@ -1759,13 +1788,37 @@ final class ClassicalScreens {
         card.addView(head);
         addReleaseLine(card, perf);
 
+        // Saved personal listening note & 1-5 star rating banner
+        ClassicalRoonHelper.RecordingNote savedNote = lookupNote(work.key, perf);
+        if (savedNote != null && !savedNote.isEmpty()) {
+            LinearLayout noteBox = ui.column();
+            noteBox.setPadding(ui.dp(10), ui.dp(7), ui.dp(10), ui.dp(7));
+            noteBox.setBackground(ui.shapeWithStroke(ACCENT_TINT, ACCENT_BORDER, 1, 8));
+            LinearLayout.LayoutParams nbLp = new LinearLayout.LayoutParams(-1, -2);
+            nbLp.topMargin = ui.dp(7);
+            noteBox.setLayoutParams(nbLp);
+            StringBuilder nt = new StringBuilder();
+            if (savedNote.rating > 0) nt.append(ClassicalRoonHelper.starsText(savedNote.rating));
+            if (!savedNote.note.isEmpty()) {
+                if (nt.length() > 0) nt.append("  ");
+                nt.append(savedNote.note);
+            }
+            TextView noteTv = ui.text(nt.toString(), 12, INK, false);
+            noteTv.setLineSpacing(ui.dp(2), 1.05f);
+            noteBox.addView(noteTv);
+            noteBox.setOnClickListener(v -> showRecordingNoteDialog(work, perf));
+            card.addView(noteBox);
+        }
+
         // Compact sleek action bar
+        HorizontalScrollView actScroll = new HorizontalScrollView(ui);
+        actScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout actionRow = ui.row();
         actionRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(-1, -2);
         arLp.topMargin = ui.dp(10);
         arLp.bottomMargin = ui.dp(8);
-        actionRow.setLayoutParams(arLp);
+        actScroll.setLayoutParams(arLp);
 
         ClassicalCoverage check = guide.index.coverage.get(perf);
         actionRow.addView(compactActionPill(ClassicalCoverage.action(check), "play", true, () -> {
@@ -1776,6 +1829,25 @@ final class ClassicalScreens {
             actionRow.addView(new View(ui), new LinearLayout.LayoutParams(ui.dp(6), 1));
             actionRow.addView(compactActionPill("同乐章", "repeat", false, () -> switchEditionAB(work, perf, editionIndex)));
         }
+        actionRow.addView(new View(ui), new LinearLayout.LayoutParams(ui.dp(6), 1));
+        actionRow.addView(compactActionPill(
+                savedNote != null && !savedNote.isEmpty() ? "笔记 ★" : "笔记",
+                "edit", false, () -> showRecordingNoteDialog(work, perf)));
+
+        // PDF Booklet auto-discovery in cloud mode
+        boolean cloudTrack = !PureLocal.on(ui) && MediaServerClient.isActive(ui) && sample != null && sample.id < 0;
+        if (cloudTrack) {
+            String bkKey = "perf:" + perf.key;
+            List<ClassicalRoonHelper.BookletInfo> bks = bookletCache.get(bkKey);
+            if (bks == null) {
+                fetchBookletsAsync(bkKey, perf.tracks);
+            } else if (!bks.isEmpty()) {
+                actionRow.addView(new View(ui), new LinearLayout.LayoutParams(ui.dp(6), 1));
+                String bkLbl = bks.size() > 1 ? "小册子(" + bks.size() + ")" : "小册子";
+                actionRow.addView(compactActionPill(bkLbl, "book", false, () -> openBookletChooser(bks)));
+            }
+        }
+
         View g2 = new View(ui);
         actionRow.addView(g2, new LinearLayout.LayoutParams(ui.dp(6), 1));
         actionRow.addView(compactActionPill("原专辑", "library", false, () -> {
@@ -1783,7 +1855,8 @@ final class ClassicalScreens {
                 ui.remoteScreens.openLocalGroup(LocalLibrary.groupFor(sample, 1));
             }
         }));
-        card.addView(actionRow);
+        actScroll.addView(actionRow);
+        card.addView(actScroll);
         addWorkDownload(card, perf.tracks, work.title);
 
         // Subtle divider before movements
@@ -1793,15 +1866,30 @@ final class ClassicalScreens {
         sepLp.bottomMargin = ui.dp(4);
         card.addView(sep, sepLp);
 
-        // Smart foldable movement list for long multi-edition works
+        // Smart foldable movement list with Opera Act / Book / Disc section headers
         String edKey = work.key + "|" + guide.index.selectionKey(perf);
         boolean canFold = multiEdition && perf.tracks.size() > FOLD_MOVEMENT_THRESHOLD;
         boolean expanded = expandedEditions.getOrDefault(edKey, playingThis);
         int visible = canFold && !expanded ? FOLD_MOVEMENT_PREVIEW : perf.tracks.size();
+        boolean showSections = ClassicalRoonHelper.hasDistinctSections(perf.tracks, perf.movementLabels);
+        String lastSection = "";
         for (int i = 0; i < visible; i++) {
             int idx = i;
             TidalClient.Track mt = perf.tracks.get(i);
             String movLabel = perf.movementLabels.get(i);
+            if (showSections) {
+                String sec = ClassicalRoonHelper.extractSectionGroup(mt, movLabel);
+                if (!sec.isEmpty() && !sec.equals(lastSection)) {
+                    lastSection = sec;
+                    TextView secHead = microBadge(sec, GOLD, ACCENT_TINT, ACCENT_BORDER);
+                    secHead.setTextSize(10.5f);
+                    secHead.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
+                    LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(-2, -2);
+                    shLp.topMargin = ui.dp(i == 0 ? 4 : 8);
+                    shLp.bottomMargin = ui.dp(2);
+                    card.addView(secHead, shLp);
+                }
+            }
             card.addView(movementRow(mt, check == null ? idx + 1 : check.numberAt(idx), movLabel, "", true,
                     () -> ui.catalogueScreens.playTrackInList(perf.tracks, idx)));
         }
@@ -2430,6 +2518,22 @@ final class ClassicalScreens {
         List<ClassicalMeta.WorkBlock> blocks = ClassicalMeta.groupAlbumByWork(tracks);
         if (blocks.isEmpty()) return false;
 
+        // Album-level PDF Booklet strip in cloud mode
+        if (!PureLocal.on(ui) && MediaServerClient.isActive(ui) && !tracks.isEmpty() && tracks.get(0).id < 0) {
+            String albBkKey = "alb:" + tracks.get(0).id;
+            List<ClassicalRoonHelper.BookletInfo> bks = bookletCache.get(albBkKey);
+            if (bks == null) {
+                fetchBookletsAsync(albBkKey, tracks);
+            } else if (!bks.isEmpty()) {
+                Button bkBtn = ui.secondary(
+                        bks.size() > 1 ? "📖 唱片小册子 (" + bks.size() + " 份 PDF)" : "📖 唱片小册子 · " + bks.get(0).name,
+                        () -> openBookletChooser(bks));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                lp.bottomMargin = ui.dp(8);
+                ui.content.addView(bkBtn, lp);
+            }
+        }
+
         int lastDisc = -1;
         for (ClassicalMeta.WorkBlock block : blocks) {
             if (block.disc > 0 && block.disc != lastDisc) {
@@ -2656,5 +2760,310 @@ final class ClassicalScreens {
         lp.bottomMargin = ui.dp(8);
         scroll.setLayoutParams(lp);
         return scroll;
+    }
+
+    private HorizontalScrollView editionSortBar() {
+        ClassicalRoonHelper.EditionSort[] values = ClassicalRoonHelper.EditionSort.values();
+        String[] labels = new String[values.length];
+        int activeIdx = 0;
+        for (int i = 0; i < values.length; i++) {
+            labels[i] = values[i].label;
+            if (values[i] == editionSort) activeIdx = i;
+        }
+        HorizontalScrollView scroll = ui.pills(labels, activeIdx, idx -> {
+            editionSort = values[idx];
+            ui.render();
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = ui.dp(8);
+        lp.bottomMargin = ui.dp(2);
+        scroll.setLayoutParams(lp);
+        return scroll;
+    }
+
+    private String recordingKeyForNote(ClassicalMeta.PerformanceEntry perf) {
+        if (perf == null) return "";
+        if (perf.key != null && !perf.key.isEmpty()) return perf.key;
+        return perf.album == null ? "" : perf.album.toLowerCase(Locale.ROOT).trim();
+    }
+
+    private ClassicalRoonHelper.RecordingNote lookupNote(String workKey, ClassicalMeta.PerformanceEntry perf) {
+        if (workKey == null || perf == null) return null;
+        String rk = recordingKeyForNote(perf);
+        ClassicalRoonHelper.RecordingNote direct = recordingNotes.get(ClassicalRoonHelper.noteStorageKey(workKey, rk));
+        if (direct != null) return direct;
+        String albKey = perf.album == null ? "" : perf.album.toLowerCase(Locale.ROOT).trim();
+        if (!albKey.isEmpty() && !albKey.equals(rk)) {
+            return recordingNotes.get(ClassicalRoonHelper.noteStorageKey(workKey, albKey));
+        }
+        return null;
+    }
+
+    private void refreshNotesAsync(boolean force) {
+        if (PureLocal.on(ui) || !MediaServerClient.isActive(ui)) return;
+        if ((!force && notesLoaded) || notesLoading) return;
+        notesLoading = true;
+        ui.worker.execute(() -> {
+            try {
+                Map<String, ClassicalRoonHelper.RecordingNote> fetched = MediaServerClient.fetchClassicalNotes(ui);
+                recordingNotes.clear();
+                recordingNotes.putAll(fetched);
+                notesLoaded = true;
+                ui.runOnUiThread(() -> {
+                    if (ui.page == Page.CLASSICAL) ui.render();
+                });
+            } catch (Exception ignored) {
+            } finally {
+                notesLoading = false;
+            }
+        });
+    }
+
+    private void showRecordingNoteDialog(ClassicalMeta.WorkEntry work, ClassicalMeta.PerformanceEntry perf) {
+        String rk = recordingKeyForNote(perf);
+        ClassicalRoonHelper.RecordingNote existing = lookupNote(work.key, perf);
+        final int[] chosenRating = {existing == null ? 0 : existing.rating};
+
+        LinearLayout box = ui.column();
+        box.setPadding(ui.dp(18), ui.dp(10), ui.dp(18), ui.dp(6));
+
+        String subText = (perf.performerLine.isEmpty() ? perf.album : perf.performerLine + " · " + perf.album);
+        TextView sub = ui.lines(subText, 12, MUTED, false, 2);
+        sub.setPadding(0, 0, 0, ui.dp(10));
+        box.addView(sub);
+
+        LinearLayout starRow = ui.row();
+        starRow.setGravity(Gravity.CENTER_VERTICAL);
+        starRow.addView(ui.single("评分：", 12, MUTED, false));
+        TextView[] starViews = new TextView[5];
+        Runnable paintStars = () -> {
+            for (int i = 0; i < 5; i++) {
+                boolean active = (i + 1) <= chosenRating[0];
+                starViews[i].setText(active ? "★" : "☆");
+                starViews[i].setTextColor(active ? GOLD : MUTED);
+            }
+        };
+        for (int i = 0; i < 5; i++) {
+            final int score = i + 1;
+            TextView sv = ui.single("☆", 22, MUTED, true);
+            sv.setPadding(ui.dp(5), ui.dp(2), ui.dp(5), ui.dp(2));
+            sv.setOnClickListener(v -> {
+                chosenRating[0] = (chosenRating[0] == score) ? 0 : score;
+                paintStars.run();
+            });
+            starViews[i] = sv;
+            starRow.addView(sv);
+        }
+        paintStars.run();
+        LinearLayout.LayoutParams srLp = new LinearLayout.LayoutParams(-1, -2);
+        srLp.bottomMargin = ui.dp(10);
+        box.addView(starRow, srLp);
+
+        EditText input = new EditText(ui);
+        input.setHint("写下你对这一版录音的听感（如：慢板张力极佳、弦乐通透…）");
+        input.setMinLines(3);
+        input.setMaxLines(6);
+        input.setTextColor(INK);
+        input.setHintTextColor(MUTED);
+        input.setText(existing == null ? "" : existing.note);
+        box.addView(input, new LinearLayout.LayoutParams(-1, -2));
+
+        AlertDialog.Builder dlg = new AlertDialog.Builder(ui)
+                .setTitle("📝 私人听感笔记")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setNeutralButton("清除", (d, w) -> persistRecordingNote(work, perf, rk, "", 0))
+                .setPositiveButton("保存", (d, w) -> persistRecordingNote(work, perf, rk, input.getText().toString().trim(), chosenRating[0]));
+        dlg.show();
+    }
+
+    private void persistRecordingNote(ClassicalMeta.WorkEntry work, ClassicalMeta.PerformanceEntry perf,
+                                      String rk, String noteText, int rating) {
+        String storageKey = ClassicalRoonHelper.noteStorageKey(work.key, rk);
+        boolean cloud = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
+        if (!cloud) {
+            if (noteText.isEmpty() && rating == 0) recordingNotes.remove(storageKey);
+            else recordingNotes.put(storageKey, new ClassicalRoonHelper.RecordingNote(
+                    work.key, rk, noteText, rating, System.currentTimeMillis() / 1000L,
+                    work.title, work.composer, perf.performerLine, perf.album));
+            ui.toast(noteText.isEmpty() && rating == 0 ? "已清除本机听感笔记" : "已保存本机听感笔记");
+            ui.render();
+            return;
+        }
+        ui.worker.execute(() -> {
+            try {
+                ClassicalRoonHelper.RecordingNote saved = MediaServerClient.saveClassicalRecordingNote(ui, work.key, rk, noteText, rating);
+                ClassicalRoonHelper.RecordingNote enriched = new ClassicalRoonHelper.RecordingNote(
+                        saved.workKey, saved.recordingKey, saved.note, saved.rating, saved.updatedAt,
+                        work.title, work.composer, perf.performerLine, perf.album);
+                if (enriched.isEmpty()) recordingNotes.remove(storageKey);
+                else recordingNotes.put(storageKey, enriched);
+                ui.runOnUiThread(() -> {
+                    ui.toast(enriched.isEmpty() ? "已清除听感笔记" : "已保存听感笔记");
+                    ui.render();
+                });
+            } catch (Exception e) {
+                ui.runOnUiThread(() -> ui.toast("保存失败：" + e.getMessage()));
+            }
+        });
+    }
+
+    private void showNotesHubDialog(ClassicalMeta.Catalogue cat) {
+        List<ClassicalRoonHelper.RecordingNote> list = new ArrayList<>(recordingNotes.values());
+        list.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));
+        if (list.isEmpty()) {
+            ui.toast("暂无听感笔记，可在任意作品录音卡片点击「笔记」记录");
+            refreshNotesAsync(true);
+            return;
+        }
+        String[] labels = new String[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            ClassicalRoonHelper.RecordingNote n = list.get(i);
+            String title = n.workTitle.isEmpty() ? n.workKey : n.workTitle;
+            String stars = n.rating > 0 ? ClassicalRoonHelper.starsText(n.rating) + " " : "";
+            String sub = n.note.isEmpty() ? n.performerLine : n.note;
+            labels[i] = stars + title + (sub.isEmpty() ? "" : "\n" + sub);
+        }
+        new AlertDialog.Builder(ui)
+                .setTitle("📝 我的古典听感笔记 (" + list.size() + ")")
+                .setItems(labels, (d, which) -> {
+                    ClassicalRoonHelper.RecordingNote picked = list.get(which);
+                    if (cat != null && cat.workByKey.containsKey(picked.workKey)) {
+                        ui.pushCurrentForBack();
+                        workKey = picked.workKey;
+                        composerKey = performerKey = null;
+                        comparingWorkKey = null;
+                        ui.render();
+                    } else {
+                        ui.toast("当前曲库中未找到对应作品：" + picked.workTitle);
+                    }
+                })
+                .setPositiveButton("关闭", null)
+                .show();
+    }
+
+    private void fetchBookletsAsync(String cacheKey, List<TidalClient.Track> tracks) {
+        if (tracks == null || tracks.isEmpty() || !bookletInFlight.add(cacheKey)) return;
+        List<Long> ids = new ArrayList<>();
+        for (int i = 0; i < Math.min(tracks.size(), 6); i++) {
+            long id = tracks.get(i).id;
+            if (id < 0) ids.add(id);
+        }
+        if (ids.isEmpty()) {
+            bookletInFlight.remove(cacheKey);
+            return;
+        }
+        ui.worker.execute(() -> {
+            try {
+                List<ClassicalRoonHelper.BookletInfo> found = MediaServerClient.fetchAlbumBooklets(ui, ids);
+                bookletCache.put(cacheKey, found);
+                if (!found.isEmpty()) {
+                    ui.runOnUiThread(() -> {
+                        if (ui.page == Page.CLASSICAL || ui.page == Page.LOCAL) ui.render();
+                    });
+                }
+            } catch (Exception ignored) {
+                bookletCache.put(cacheKey, Collections.emptyList());
+            } finally {
+                bookletInFlight.remove(cacheKey);
+            }
+        });
+    }
+
+    private void openBookletChooser(List<ClassicalRoonHelper.BookletInfo> booklets) {
+        if (booklets == null || booklets.isEmpty()) return;
+        if (booklets.size() == 1) {
+            launchBookletPdf(booklets.get(0));
+            return;
+        }
+        String[] names = new String[booklets.size()];
+        for (int i = 0; i < booklets.size(); i++) {
+            names[i] = booklets.get(i).name;
+        }
+        new AlertDialog.Builder(ui)
+                .setTitle("📖 选择唱片小册子 (PDF)")
+                .setItems(names, (d, which) -> launchBookletPdf(booklets.get(which)))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void launchBookletPdf(ClassicalRoonHelper.BookletInfo booklet) {
+        Uri uri = MediaServerClient.bookletUri(ui, booklet.url);
+        if (uri == null) {
+            ui.toast("无法生成 PDF 小册子链接");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ui.startActivity(intent);
+        } catch (Exception e) {
+            ui.toast("未找到可打开 PDF 的应用：" + e.getMessage());
+        }
+    }
+
+    private void renderRelatedWorksSection(ClassicalMeta.Catalogue cat, ClassicalMeta.WorkEntry work) {
+        ClassicalRoonHelper.RelatedWorks rel = ClassicalRoonHelper.buildRelated(cat, work);
+        if (rel.isEmpty()) return;
+
+        LinearLayout wrap = ui.column();
+        wrap.setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12));
+        wrap.setBackground(surfaceCardBg(14));
+        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(-1, -2);
+        wLp.topMargin = ui.dp(12);
+        wrap.setLayoutParams(wLp);
+
+        TextView head = ui.single("🧭 馆藏延伸漫游", 14, GOLD, true);
+        head.setPadding(0, 0, 0, ui.dp(8));
+        wrap.addView(head);
+
+        if (!rel.sameComposer.isEmpty()) {
+            addRelatedGroup(wrap, "同作曲家馆藏代表作", rel.sameComposer);
+        }
+        if (!rel.samePerformer.isEmpty()) {
+            String role = rel.performerRole.isEmpty() ? "" : " (" + rel.performerRole + ")";
+            addRelatedGroup(wrap, rel.performerName + role + " 的其他录音", rel.samePerformer);
+        }
+        if (!rel.samePeer.isEmpty()) {
+            addRelatedGroup(wrap, rel.samePeerTitle, rel.samePeer);
+        }
+        ui.content.addView(wrap);
+    }
+
+    private void addRelatedGroup(LinearLayout parent, String heading, List<ClassicalMeta.WorkEntry> works) {
+        TextView sub = ui.single(heading, 12, MUTED, true);
+        sub.setPadding(0, ui.dp(6), 0, ui.dp(4));
+        parent.addView(sub);
+
+        HorizontalScrollView scroll = new HorizontalScrollView(ui);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = ui.row();
+        for (int i = 0; i < works.size(); i++) {
+            ClassicalMeta.WorkEntry rw = works.get(i);
+            LinearLayout card = ui.column();
+            card.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
+            card.setBackground(ui.shapeWithStroke(RAISED, BORDER, 1, 10));
+            LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(ui.dp(196), -2);
+            if (i > 0) cLp.leftMargin = ui.dp(8);
+            card.setLayoutParams(cLp);
+
+            TextView wt = ui.lines(rw.title, 13, INK, true, 2);
+            card.addView(wt);
+            String meta = rw.composer + (rw.performances.size() > 1 ? " · " + rw.performances.size() + " 版" : "");
+            TextView wm = ui.single(meta, 11, MUTED, false);
+            wm.setPadding(0, ui.dp(3), 0, 0);
+            card.addView(wm);
+            card.setOnClickListener(v -> {
+                ui.pushCurrentForBack();
+                workKey = rw.key;
+                composerKey = performerKey = null;
+                comparingWorkKey = null;
+                editionSort = ClassicalRoonHelper.EditionSort.DEFAULT;
+                ui.render();
+            });
+            row.addView(card);
+        }
+        scroll.addView(row);
+        parent.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
     }
 }
