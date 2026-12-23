@@ -276,7 +276,10 @@ re!(
 );
 re!(NO_BEFORE, r"(?i)\bno\.?\s*(\d+)\b");
 re!(LARGE_FORM, r"(?i)symphon|concerto|交响|协奏");
-re!(ACT, r"(?i)(?:,|\s|/)\s*(?:act|tableau)\s+(?:[ivx]+|\d+)\b");
+re!(
+    ACT,
+    r"(?i)(?:[,.;:/\s]+)\s*(?:(?:act|tableau|akt|atto)\s+(?:[ivx]+|\d+)(?:\s*[,.;:/\-–—]?\s*(?:scene|scena|szene)s?\s+(?:[ivx]+|\d+)(?:\s*(?:,|&|and|und|-|–|—)\s*(?:[ivx]+|\d+))*)?|(?:scene|scena|szene)s?\s+(?:[ivx]+|\d+)(?:\s*(?:,|&|and|und|-|–|—)\s*(?:[ivx]+|\d+))*)\b"
+);
 re!(PIECE_SIDE, r"(?i)^(?:no\.?\s*\d+|nocturne|etude|étude|waltz|mazurka|impromptu|polonaise|ballade|prelude|prélude)\b");
 re!(MASS_SECTION, r"(?i)\b(kyrie|gloria|credo|sanctus|benedictus|agnus|osanna|introitus|dona nobis)\b");
 re!(VARIATION_LABEL, r"(?i)^(aria\b|variation\b|variatio\b)");
@@ -817,7 +820,7 @@ pub fn work_key(composer_key: &str, title: &str, album: &str, ordinal: usize, di
             format!("{probe}::cat:{code}{sub}")
         }
         _ => {
-            let norm = name_key(&PARENS.replace_all(clean, " "));
+            let norm = ascii_fold(&name_key(&PARENS.replace_all(clean, " ")));
             let norm = NON_KEY_CHARS.replace_all(&norm, " ");
             let mut norm = SPACES.replace_all(&norm, " ").trim().to_string();
             if norm.is_empty() {
@@ -2130,5 +2133,42 @@ mod classical_credit_tests {
         ]);
         assert_eq!(display_performer("Emanuel Ax"), "艾克斯 · Emanuel Ax");
         assert_eq!(display_performer("Seiji Ozawa"), "小泽征尔 · Seiji Ozawa");
+    }
+
+    #[test]
+    fn opera_act_scene_umlaut_keys_and_expanded_composers() {
+        // Opera Act + Scene must not leak ". Scene I" into work title
+        let (w1, p1) = parse_work_movement(
+            "Giulio Cesare, HWV 17, Act I. Scene I: Coro \"Viva il nostro alcide\"",
+            "Handel: Giulio Cesare",
+            "",
+            "",
+            "Handel",
+        );
+        assert_eq!(w1, "Giulio Cesare, HWV 17");
+        assert_eq!(p1, "Coro \"Viva il nostro alcide\"");
+
+        let (w2, p2) = parse_work_movement(
+            "Giulio Cesare, HWV 17, Act I. Scene I, II & III: Recitativo",
+            "Handel: Giulio Cesare",
+            "",
+            "",
+            "Handel",
+        );
+        assert_eq!(w2, "Giulio Cesare, HWV 17");
+        assert_eq!(p2, "Recitativo");
+
+        // German umlauts fold cleanly into ASCII letters instead of dropping to spaces
+        assert_eq!(work_key("wagner", "Götterdämmerung", "", 0, false), "wagner::title:gotterdammerung");
+        assert_eq!(work_key("wagner", "Die Walküre", "", 0, false), "wagner::title:die walkure");
+
+        // Expanded composer aliases & era mappings (Johann Strauss II does not collide with Richard Strauss)
+        assert_eq!(match_classical_composer("Modeste Moussorgski").unwrap().0, "mussorgsky");
+        assert_eq!(match_classical_composer("Johann Strauss II").unwrap().0, "johann_strauss_ii");
+        assert_eq!(match_classical_composer("Richard Strauss").unwrap().0, "strauss");
+        assert_eq!(match_classical_composer("Johann Pachelbel").unwrap().0, "pachelbel");
+        assert_eq!(composer_era_years("pachelbel", "Johann Pachelbel").0, "巴洛克");
+        assert_eq!(composer_era_years("johann_strauss_ii", "Johann Strauss II").0, "浪漫主义");
+        assert_eq!(composer_era_years("", "Ólafur Arnalds").0, "印象与现代");
     }
 }

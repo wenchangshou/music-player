@@ -99,9 +99,9 @@ struct ClassicalAuditRow {
 
 pub(crate) fn generic_composer(s: &str) -> bool {
     matches!(s.trim().to_lowercase().as_str(),
-        "various" | "various artists" | "various composers" | "unknown" |
-        "unknown composer" | "unknown composers" | "群星" | "未知" |
-        "未知作曲家" | "多位作曲家" | "佚名" | "匿名")
+        "various" | "various artists" | "various composer" | "various composers" | "unknown" |
+        "unknown composer" | "unknown composers" | "not applicable" | "n/a" | "none" | "null" | "-" |
+        "群星" | "未知" | "未知作曲家" | "多位作曲家" | "佚名" | "匿名")
 }
 
 fn validate_classical_issue(body: &Value) -> ApiResult<()> {
