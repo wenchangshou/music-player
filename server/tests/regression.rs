@@ -2225,3 +2225,82 @@ fn classical_guide_manage_preview_apply_conflicts_and_rollback() {
     let list_after = post_mcp(&ro_tok, "classical_guide_manage", json!({"action": "list", "limit": 5}))["result"]["structuredContent"].clone();
     assert_eq!(list_after["persistedCount"], 0);
 }
+
+#[test]
+fn sqlite_expression_indexes_used_by_planner_and_accelerate_queries() {
+    let tmp = TempDir::new("sqlite-expr-idx");
+    let st = make_state(&tmp);
+
+    // Populate 600 tracks across 2 sources so SQLite query planner chooses indexes cleanly
+    {
+        let mut db = st.eng.store.db();
+        let tx = db.transaction().unwrap();
+        tx.execute("INSERT INTO sources (id, name, kind, library_type, enabled, config_json) VALUES ('std1', '标准库', 'local', 'standard', 1, '{}')", []).unwrap();
+        tx.execute("INSERT INTO sources (id, name, kind, library_type, enabled, config_json) VALUES ('cls1', '古典库', 'local', 'classical', 1, '{}')", []).unwrap();
+        for i in 1..=600i64 {
+            let sid = if i <= 500 { "std1" } else { "cls1" };
+            let genre = match i % 20 {
+                0 => "Jazz",
+                1 => "Post-rock",
+                2 => "",
+                _ => "Pop",
+            };
+            let album = format!("Album {}", i % 100);
+            let lrc = if i % 15 == 0 { "" } else { "x.lrc" };
+            let meta = json!({
+                "title": format!("Track {i}"),
+                "artist": format!("Artist {}", i % 50),
+                "album": album,
+                "genre": genre,
+                "composer": if sid == "cls1" { "Bach" } else { "" },
+                "audioFormat": "FLAC",
+            });
+            tx.execute(
+                "INSERT INTO source_tracks (id, source_id, rel_path, file_name, lrc_rel_path, ord, meta_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                rusqlite::params![-i, sid, format!("{i}.flac"), format!("{i}.flac"), lrc, i, meta.to_string()],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+        let _ = db.execute_batch("ANALYZE;");
+    }
+
+    let plan = |sql: &str| -> String {
+        let db = st.eng.store.read_db();
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let lines: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .flatten()
+            .collect();
+        lines.join(" | ")
+    };
+
+    let p_genre = plan("SELECT id FROM source_tracks WHERE lower(trim(COALESCE(CAST(json_extract(meta_json, '$.genre') AS TEXT), ''))) = 'jazz'");
+    assert!(p_genre.contains("idx_st_meta_genre"), "expected idx_st_meta_genre, got: {p_genre}");
+
+    let p_album = plan("SELECT id FROM source_tracks WHERE lower(trim(COALESCE(CAST(json_extract(meta_json, '$.album') AS TEXT), ''))) = 'album 7'");
+    assert!(p_album.contains("idx_st_meta_album"), "expected idx_st_meta_album, got: {p_album}");
+
+    let p_lrc = plan("SELECT id FROM source_tracks WHERE lrc_rel_path = ''");
+    assert!(p_lrc.contains("idx_st_missing_lrc"), "expected idx_st_missing_lrc, got: {p_lrc}");
+
+    // Verify accelerated MCP genre_list + genre_batch_set + admin library-tracks results
+    let gl = st.eng.store.genre_list("", "", "", 0, 50);
+    assert_eq!(gl["totalTracks"], 600);
+    assert_eq!(gl["unknownCount"], 30);
+
+    let gl_cls = st.eng.store.genre_list("", "", "classical", 0, 50);
+    assert_eq!(gl_cls["totalTracks"], 100);
+
+    let set_prev = st.eng.store.genre_batch_set(&json!({"albums": [{"album": "Album 7", "genre": "爵士"}]}), true, "test").unwrap();
+    assert_eq!(set_prev["totalUpdated"], 6);
+
+    let setup = serde_json::to_vec(&json!({"username": "admin", "password": "test-password-123", "name": "IdxTest"})).unwrap();
+    let (_, setup_body) = reply_json(route(&st, req(Method::POST, "/account/setup", &[], &[], &setup, "127.0.0.1")));
+    let auth = format!("Bearer {}", setup_body["key"].as_str().unwrap());
+    let body = serde_json::to_vec(&json!({"action": "library-tracks", "genre": "Jazz", "missingLyrics": true, "limit": 50})).unwrap();
+    let (code, res) = reply_json(route(&st, req(Method::POST, "/admin/api/action", &[], &[("authorization", &auth), ("content-type", "application/json")], &body, "127.0.0.1")));
+    assert_eq!(code, 200);
+    // i in 1..=600 where i % 20 == 0 AND i % 15 == 0 -> i % 60 == 0 -> 10 tracks
+    assert_eq!(res["total"], 10);
+}

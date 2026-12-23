@@ -1236,13 +1236,6 @@ impl Store {
         limit: usize,
     ) -> Value {
         let db = self.read_db();
-        let src_map: HashMap<String, String> = db
-            .prepare("SELECT id, library_type FROM sources")
-            .and_then(|mut s| {
-                s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                    .map(|it| it.flatten().collect())
-            })
-            .unwrap_or_default();
 
         let mut total_tracks = 0usize;
         let mut unknown_count = 0usize;
@@ -1251,41 +1244,43 @@ impl Store {
         let mut by_display: HashMap<String, (usize, HashSet<String>, BTreeMap<String, usize>, bool)> =
             HashMap::new();
 
-        let lt_filter = library_type.trim().to_lowercase();
+        let lt_filter = {
+            let v = library_type.trim().to_lowercase();
+            if v == "standard" || v == "classical" { v } else { String::new() }
+        };
         let sid_filter = source_id.trim();
 
-        let rows: Vec<(String, String)> = if sid_filter.is_empty() {
-            db.prepare("SELECT source_id, meta_json FROM source_tracks")
-                .and_then(|mut s| {
-                    s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                        .map(|it| it.flatten().collect())
+        // Aggregate directly in SQLite using json_extract + expression index without
+        // deserializing full meta_json blobs in Rust.
+        let rows: Vec<(String, String, usize)> = db
+            .prepare(
+                "SELECT
+                   trim(COALESCE(CAST(json_extract(st.meta_json, '$.genre') AS TEXT), '')) AS raw_genre,
+                   lower(trim(COALESCE(CAST(json_extract(st.meta_json, '$.album') AS TEXT), ''))) || char(0) ||
+                   lower(trim(COALESCE(
+                     NULLIF(trim(COALESCE(CAST(json_extract(st.meta_json, '$.albumArtist') AS TEXT), '')), ''),
+                     COALESCE(CAST(json_extract(st.meta_json, '$.artist') AS TEXT), '')
+                   ))) AS album_key,
+                   COUNT(*) AS cnt
+                 FROM source_tracks st
+                 LEFT JOIN sources s ON s.id = st.source_id
+                 WHERE (?1 = '' OR st.source_id = ?1)
+                   AND (?2 = '' OR COALESCE(s.library_type, 'standard') = ?2)
+                 GROUP BY raw_genre, album_key",
+            )
+            .and_then(|mut s| {
+                s.query_map(params![sid_filter, lt_filter], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as usize))
                 })
-                .unwrap_or_default()
-        } else {
-            db.prepare("SELECT source_id, meta_json FROM source_tracks WHERE source_id = ?")
-                .and_then(|mut s| {
-                    s.query_map([sid_filter], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                        .map(|it| it.flatten().collect())
-                })
-                .unwrap_or_default()
-        };
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
 
-        for (sid, mj) in rows {
-            let slt = src_map.get(&sid).map(String::as_str).unwrap_or("standard");
-            if (lt_filter == "standard" || lt_filter == "classical") && slt != lt_filter {
-                continue;
-            }
-            let meta = util::parse_json_or(&mj, json!({}));
-            let raw_genre = util::st(&meta, "genre");
-            let album_key = format!(
-                "{}\0{}",
-                util::st(&meta, "album").to_lowercase(),
-                util::or(util::st(&meta, "albumArtist"), &util::st(&meta, "artist")).to_lowercase()
-            );
-            total_tracks += 1;
+        for (raw_genre, album_key, cnt) in rows {
+            total_tracks += cnt;
             let is_unk = is_unknown_genre(&raw_genre);
             if is_unk {
-                unknown_count += 1;
+                unknown_count += cnt;
             } else {
                 raw_set.insert(raw_genre.clone());
             }
@@ -1293,9 +1288,9 @@ impl Store {
             let entry = by_display
                 .entry(disp)
                 .or_insert_with(|| (0, HashSet::new(), BTreeMap::new(), is_unk));
-            entry.0 += 1;
+            entry.0 += cnt;
             entry.1.insert(album_key);
-            *entry.2.entry(raw_genre).or_insert(0) += 1;
+            *entry.2.entry(raw_genre).or_insert(0) += cnt;
         }
 
         let q = query.trim().to_lowercase();
@@ -1401,24 +1396,72 @@ impl Store {
                 .collect()
         };
 
-        let rows: Vec<(i64, String)> = {
+        // Count unknown/empty tracks directly via idx_st_meta_genre and fetch only
+        // non-empty genre rows (or exact custom `from` genres) without parsing full meta_json.
+        let (mut unknown_preserved, rows): (usize, Vec<(i64, String, String, String, String)>) = {
             let db = self.read_db();
-            db.prepare("SELECT id, meta_json FROM source_tracks ORDER BY id ASC")
+            let unk: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM source_tracks
+                     WHERE lower(trim(COALESCE(CAST(json_extract(meta_json, '$.genre') AS TEXT), '')))
+                       IN ('', '未知', '未知流派', 'unknown', 'none', 'n/a', 'null', '-')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let list = if has_custom {
+                let mut wanted: Vec<String> = explicit_map.keys().map(|k| k.trim().to_lowercase()).collect();
+                wanted.sort();
+                wanted.dedup();
+                let mut acc = Vec::new();
+                for chunk in wanted.chunks(400) {
+                    let ph = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "SELECT id,
+                           trim(COALESCE(CAST(json_extract(meta_json, '$.genre') AS TEXT), '')),
+                           trim(COALESCE(CAST(json_extract(meta_json, '$.album') AS TEXT), '')),
+                           trim(COALESCE(CAST(json_extract(meta_json, '$.title') AS TEXT), '')),
+                           trim(COALESCE(CAST(json_extract(meta_json, '$.artist') AS TEXT), ''))
+                         FROM source_tracks
+                         WHERE lower(trim(COALESCE(CAST(json_extract(meta_json, '$.genre') AS TEXT), ''))) IN ({ph})
+                         ORDER BY id ASC"
+                    );
+                    if let Ok(mut st) = db.prepare(&sql) {
+                        let p: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                        if let Ok(it) = st.query_map(p.as_slice(), |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                        }) {
+                            acc.extend(it.flatten());
+                        }
+                    }
+                }
+                acc.sort_by_key(|r| r.0);
+                acc
+            } else {
+                db.prepare(
+                    "SELECT id,
+                       trim(COALESCE(CAST(json_extract(meta_json, '$.genre') AS TEXT), '')),
+                       trim(COALESCE(CAST(json_extract(meta_json, '$.album') AS TEXT), '')),
+                       trim(COALESCE(CAST(json_extract(meta_json, '$.title') AS TEXT), '')),
+                       trim(COALESCE(CAST(json_extract(meta_json, '$.artist') AS TEXT), ''))
+                     FROM source_tracks
+                     WHERE lower(trim(COALESCE(CAST(json_extract(meta_json, '$.genre') AS TEXT), '')))
+                       NOT IN ('', '未知', '未知流派', 'unknown', 'none', 'n/a', 'null', '-')
+                     ORDER BY id ASC",
+                )
                 .and_then(|mut s| {
-                    s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                         .map(|it| it.flatten().collect())
                 })
                 .unwrap_or_default()
+            };
+            (unk.max(0) as usize, list)
         };
-
-        let mut unknown_preserved = 0usize;
         // target -> (raw -> (track_count, album_set), samples)
         let mut groups: BTreeMap<String, (BTreeMap<String, (usize, HashSet<String>)>, Vec<Value>)> =
             BTreeMap::new();
 
-        for (tid, mj) in rows {
-            let meta = util::parse_json_or(&mj, json!({}));
-            let raw = util::st(&meta, "genre");
+        for (tid, raw, alb, title, artist) in rows {
             if is_unknown_genre(&raw) {
                 unknown_preserved += 1;
                 continue;
@@ -1429,7 +1472,6 @@ impl Store {
                 Self::resolve_deterministic_genre_synonym(&raw, &saved_rules)
             };
             let Some(target) = target else { continue };
-            let alb = util::st(&meta, "album");
             let entry = groups
                 .entry(target)
                 .or_insert_with(|| (BTreeMap::new(), Vec::new()));
@@ -1444,8 +1486,8 @@ impl Store {
             if entry.1.len() < 5 {
                 entry.1.push(json!({
                     "id": tid,
-                    "title": util::st(&meta, "title"),
-                    "artist": util::st(&meta, "artist"),
+                    "title": title,
+                    "artist": artist,
                     "album": alb,
                     "currentGenre": raw,
                 }));
@@ -1527,15 +1569,30 @@ impl Store {
         let mut to_write: Vec<(i64, String)> = Vec::new();
 
         if !lookup.is_empty() {
-            let rows: Vec<(i64, String)> = {
+            // Index-accelerated lookup via idx_st_meta_genre: only fetch tracks whose genre is in `lookup`.
+            let mut wanted_lower: Vec<String> = lookup.keys().map(|k| k.trim().to_lowercase()).collect();
+            wanted_lower.sort();
+            wanted_lower.dedup();
+            let mut rows: Vec<(i64, String)> = Vec::new();
+            {
                 let db = self.read_db();
-                db.prepare("SELECT id, meta_json FROM source_tracks ORDER BY id ASC")
-                    .and_then(|mut s| {
-                        s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-                            .map(|it| it.flatten().collect())
-                    })
-                    .unwrap_or_default()
-            };
+                for chunk in wanted_lower.chunks(400) {
+                    let ph = vec!["?"; chunk.len()].join(",");
+                    let sql = format!(
+                        "SELECT id, meta_json FROM source_tracks
+                         WHERE lower(trim(COALESCE(CAST(json_extract(meta_json, '$.genre') AS TEXT), ''))) IN ({ph})
+                         ORDER BY id ASC"
+                    );
+                    if let Ok(mut st) = db.prepare(&sql) {
+                        let p: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                        if let Ok(it) = st.query_map(p.as_slice(), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                            rows.extend(it.flatten());
+                        }
+                    }
+                }
+            }
+            rows.sort_by_key(|r| r.0);
+            rows.dedup_by_key(|r| r.0);
             for (tid, mj) in rows {
                 let mut meta = parse_meta(&mj);
                 let old_g = meta.get("genre").and_then(Value::as_str).unwrap_or("").trim().to_string();
@@ -1620,16 +1677,69 @@ impl Store {
             return util::fail(400, "请至少提供 track_ids、tracks 或 albums 之一");
         }
 
-        // Load all tracks once for fast lookup by ID and by (album, optional artist)
-        let rows: Vec<(i64, Map<String, Value>)> = {
+        // Index-accelerated selective fetch: PK lookup for track IDs + idx_st_meta_album for album names.
+        let mut wanted_ids: Vec<i64> = Vec::new();
+        for raw_id in track_ids_raw {
+            let tid = util::py_int(raw_id, 0);
+            if tid != 0 { wanted_ids.push(tid); }
+        }
+        for item in tracks_raw {
+            let tid = util::py_int(item.get("id").unwrap_or(&Value::Null), 0);
+            if tid != 0 { wanted_ids.push(tid); }
+        }
+        wanted_ids.sort_unstable();
+        wanted_ids.dedup();
+
+        let mut wanted_albums: Vec<String> = Vec::new();
+        for item in albums_raw {
+            let alb = match item {
+                Value::String(s) => s.trim().to_lowercase(),
+                Value::Object(m) => m.get("album").and_then(Value::as_str).unwrap_or("").trim().to_lowercase(),
+                _ => String::new(),
+            };
+            if !alb.is_empty() { wanted_albums.push(alb); }
+        }
+        wanted_albums.sort();
+        wanted_albums.dedup();
+
+        let mut rows: Vec<(i64, Map<String, Value>)> = Vec::new();
+        {
             let db = self.read_db();
-            db.prepare("SELECT id, meta_json FROM source_tracks ORDER BY id ASC")
-                .and_then(|mut s| {
-                    s.query_map([], |r| Ok((r.get::<_, i64>(0)?, parse_meta(&r.get::<_, String>(1)?))))
-                        .map(|it| it.flatten().collect())
-                })
-                .unwrap_or_default()
-        };
+            let mut seen_ids: HashSet<i64> = HashSet::new();
+            for chunk in wanted_ids.chunks(400) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let sql = format!("SELECT id, meta_json FROM source_tracks WHERE id IN ({ph}) ORDER BY id ASC");
+                if let Ok(mut st) = db.prepare(&sql) {
+                    let p: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+                    if let Ok(it) = st.query_map(p.as_slice(), |r| Ok((r.get::<_, i64>(0)?, parse_meta(&r.get::<_, String>(1)?)))) {
+                        for (tid, meta) in it.flatten() {
+                            if seen_ids.insert(tid) {
+                                rows.push((tid, meta));
+                            }
+                        }
+                    }
+                }
+            }
+            for chunk in wanted_albums.chunks(400) {
+                let ph = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT id, meta_json FROM source_tracks
+                     WHERE lower(trim(COALESCE(CAST(json_extract(meta_json, '$.album') AS TEXT), ''))) IN ({ph})
+                     ORDER BY id ASC"
+                );
+                if let Ok(mut st) = db.prepare(&sql) {
+                    let p: Vec<&dyn rusqlite::ToSql> = chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                    if let Ok(it) = st.query_map(p.as_slice(), |r| Ok((r.get::<_, i64>(0)?, parse_meta(&r.get::<_, String>(1)?)))) {
+                        for (tid, meta) in it.flatten() {
+                            if seen_ids.insert(tid) {
+                                rows.push((tid, meta));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rows.sort_by_key(|r| r.0);
         let mut by_id: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
         let mut by_album: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, (tid, meta)) in rows.iter().enumerate() {

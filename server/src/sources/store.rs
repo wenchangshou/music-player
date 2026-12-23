@@ -426,6 +426,7 @@ CREATE TABLE IF NOT EXISTS sources (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, library_type TEXT NOT NULL DEFAULT 'standard',
     rate_limited INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, config_json TEXT NOT NULL,
     last_scan_at INTEGER NOT NULL DEFAULT 0, track_count INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_sources_enabled_type ON sources(enabled, library_type);
 CREATE TABLE IF NOT EXISTS source_tracks (
     id INTEGER PRIMARY KEY, source_id TEXT NOT NULL, rel_path TEXT NOT NULL, file_name TEXT NOT NULL,
     file_size INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL DEFAULT '', cover_rel_path TEXT NOT NULL DEFAULT '',
@@ -434,6 +435,14 @@ CREATE TABLE IF NOT EXISTS source_tracks (
 CREATE INDEX IF NOT EXISTS idx_source_tracks_source ON source_tracks(source_id, ord);
 CREATE INDEX IF NOT EXISTS idx_source_tracks_source_rel ON source_tracks(source_id, rel_path);
 CREATE INDEX IF NOT EXISTS idx_source_tracks_favorites ON source_tracks(id) WHERE favorite != 0;
+CREATE INDEX IF NOT EXISTS idx_st_missing_lrc ON source_tracks(source_id, ord) WHERE lrc_rel_path = '';
+CREATE INDEX IF NOT EXISTS idx_st_fingerprint ON source_tracks(fingerprint) WHERE fingerprint != '';
+CREATE INDEX IF NOT EXISTS idx_st_meta_genre ON source_tracks(lower(trim(COALESCE(CAST(json_extract(meta_json, '$.genre') AS TEXT), ''))));
+CREATE INDEX IF NOT EXISTS idx_st_meta_album ON source_tracks(lower(trim(COALESCE(CAST(json_extract(meta_json, '$.album') AS TEXT), ''))));
+CREATE INDEX IF NOT EXISTS idx_st_meta_artist ON source_tracks(lower(trim(COALESCE(CAST(json_extract(meta_json, '$.artist') AS TEXT), ''))));
+CREATE INDEX IF NOT EXISTS idx_st_meta_composer ON source_tracks(lower(trim(COALESCE(CAST(json_extract(meta_json, '$.composer') AS TEXT), ''))));
+CREATE INDEX IF NOT EXISTS idx_st_meta_country ON source_tracks(lower(trim(COALESCE(CAST(json_extract(meta_json, '$.country') AS TEXT), ''))));
+CREATE INDEX IF NOT EXISTS idx_st_meta_audio_format ON source_tracks(upper(trim(COALESCE(CAST(json_extract(meta_json, '$.audioFormat') AS TEXT), ''))));
 CREATE TABLE IF NOT EXISTS tag_seed_cache (
     file_name_lower TEXT NOT NULL, file_size INTEGER NOT NULL, meta_json TEXT NOT NULL, PRIMARY KEY (file_name_lower, file_size));
 CREATE TABLE IF NOT EXISTS playlists (name TEXT PRIMARY KEY, ids_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -470,6 +479,7 @@ CREATE TABLE IF NOT EXISTS mcp_change_batches (
     status TEXT NOT NULL DEFAULT 'applied', manifest_json TEXT NOT NULL, rollback_json TEXT NOT NULL,
     created_at INTEGER NOT NULL, rolled_back_at INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_mcp_change_batches_time ON mcp_change_batches(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_mcp_change_batches_kind_status ON mcp_change_batches(kind, status, created_at DESC);
 CREATE TABLE IF NOT EXISTS classical_guide_introductions (
     composer_key TEXT NOT NULL, code TEXT NOT NULL, introduction TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL DEFAULT 0,
@@ -535,6 +545,7 @@ impl Store {
             "CREATE INDEX IF NOT EXISTS idx_zh_name_changes_track ON zh_name_changes(track_id, rolled_back_at)",
             [],
         );
+        let _ = conn.execute_batch("PRAGMA optimize;");
         util::compact_sqlite_if_bloated(&conn, &db_path);
         let readers = util::SqliteReadPool::open(&db_path, 4, 2000)?;
         let mut status = Map::new();
@@ -598,6 +609,7 @@ impl Store {
 
     pub fn checkpoint_wal(&self) -> (i64, i64, i64) {
         let db = self.db();
+        let _ = db.execute_batch("PRAGMA optimize;");
         util::checkpoint_sqlite_wal(&db)
     }
 
