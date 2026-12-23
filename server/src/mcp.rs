@@ -573,6 +573,21 @@ fn dispatch(eng: &Arc<Engine>, name: &str, a: &Value) -> Result<Value, ToolErr> 
                         "albumKey": util::st(a, "album_key"),
                     }))
                 }
+                "set_note" => {
+                    let wk = util::st(a, "work_key");
+                    let rk = util::or(util::st(a, "recording_key"), &util::st(a, "album_key"));
+                    if wk.is_empty() || rk.is_empty() {
+                        return Err(inv("set_note 必须提供 work_key 和 recording_key（或 album_key）".into()));
+                    }
+                    ctl(eng, json!({
+                        "op": "library",
+                        "action": "classical-recording-note",
+                        "workKey": wk,
+                        "recordingKey": rk,
+                        "note": util::s(a, "note"),
+                        "rating": util::i(a, "rating", 0),
+                    }))
+                }
                 "browse" => {
                     let mut body = json!({
                         "op": "library",

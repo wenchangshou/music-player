@@ -807,7 +807,7 @@
   ]);
   const MUTATING_LIBRARY_ACTIONS = new Set([
     "create", "delete", "delete-tracks", "delete-album", "playlist-add", "playlist-remove",
-    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-bookmarks", "local-bookmarks"
+    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-recording-note", "classical-bookmarks", "local-bookmarks"
   ]);
 
   const remoteCacheMem = new Map();
@@ -1080,7 +1080,7 @@
       const action = fields.action || "";
       if (MUTATING_LIBRARY_ACTIONS.has(action) || (action === "listening-guide" && fields.generate)) {
         invalidateRemoteCacheGroup("files");
-        if (action === "classical-prefer" || action === "classical-bookmarks" || action === "local-bookmarks" || action === "delete-tracks" || action === "delete-album") {
+        if (action === "classical-prefer" || action === "classical-recording-note" || action === "classical-bookmarks" || action === "local-bookmarks" || action === "delete-tracks" || action === "delete-album") {
           remoteCacheMem.clear();
         }
       }
@@ -1127,16 +1127,16 @@
   // which would only fetch them from the same server and send them back through the relay.
   const CLOUD_READ_LIBRARY_ACTIONS = new Set([
     "local", "classical", "lyrics", "album-notes",
-    "classical-insights", "classical-bookmarks", "classical-prefer",
-    "classical-guide-introductions",
+    "classical-insights", "classical-bookmarks", "classical-prefer", "classical-recording-note",
+    "classical-guide-introductions", "album-booklets",
     "classical-compare-ai", "classical-radio", "local-bookmarks",
     "home-discover", "smart-playlists", "smart-playlist-tracks",
     "quick-search", "history-insights", "local-tags",
     "album-credits", "credit-works", "album-versions"
   ]);
   const SERVER_ONLY_LIBRARY_ACTIONS = new Set([
-    "classical-insights", "classical-bookmarks", "classical-prefer",
-    "classical-guide-introductions",
+    "classical-insights", "classical-bookmarks", "classical-prefer", "classical-recording-note",
+    "classical-guide-introductions", "album-booklets",
     "classical-compare-ai", "classical-radio", "local-bookmarks",
     "home-discover", "smart-playlists", "smart-playlist-tracks",
     "quick-search", "history-insights", "local-tags",
@@ -6398,6 +6398,18 @@
       const tracks = albumTrackOrder(detail.tracks || []);
       currentDetailTracks = tracks;
       attachCloudAlbum(tracks);
+      $("albumBookletBtn")?.remove();
+      if (Array.isArray(detail.booklets) && detail.booklets.length && typeof openBookletViewer === "function") {
+        const bkBtn = document.createElement("button");
+        bkBtn.id = "albumBookletBtn";
+        bkBtn.type = "button";
+        bkBtn.className = "subtle";
+        bkBtn.textContent = detail.booklets.length > 1
+          ? `📖 唱片小册子 (${detail.booklets.length})`
+          : "📖 唱片小册子 (PDF)";
+        bkBtn.onclick = () => openBookletViewer(detail.booklets[0]);
+        $("btnDetailShuffle")?.after(bkBtn);
+      }
 
       const finalTitle = detail.title || album.title || "未知专辑";
       entry.data = { ...album, ...detail, classicalKey: albumKey, title: finalTitle, isLocal: true, source: "local" };
@@ -7550,7 +7562,55 @@
 
       const groupSizes = new Map();
       for (const { sourceWorkKey: k } of perfs) groupSizes.set(k, (groupSizes.get(k) || 0) + 1);
-      perfs.forEach((perf, idx) => {
+
+      let verSortMode = "default";
+      const versionsHost = document.createElement("div");
+      versionsHost.className = "ver-cards-host";
+
+      if (perfs.length > 1 && typeof sortClassicalRecordings === "function") {
+        const sortBar = document.createElement("div");
+        sortBar.className = "ver-sort-bar";
+        const sortLbl = document.createElement("span");
+        sortLbl.className = "ver-sort-label";
+        sortLbl.textContent = "版本排序：";
+        sortBar.appendChild(sortLbl);
+        const sortOpts = [
+          ["default", "默认 / 首选"],
+          ["duration_asc", "总时长 ↑"],
+          ["duration_desc", "总时长 ↓"],
+          ["year_asc", "录音最早"],
+          ["year_desc", "录音最新"],
+          ["hires", "规格最高"]
+        ];
+        const sortBtns = [];
+        const syncSortUi = () => {
+          sortBtns.forEach(([m, b]) => {
+            b.className = m === verSortMode ? "ver-sort-pill active" : "ver-sort-pill";
+            b.setAttribute("aria-pressed", String(m === verSortMode));
+          });
+        };
+        sortOpts.forEach(([m, lbl]) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = lbl;
+          b.onclick = () => {
+            verSortMode = m;
+            syncSortUi();
+            renderVersionsList();
+          };
+          sortBtns.push([m, b]);
+          sortBar.appendChild(b);
+        });
+        syncSortUi();
+        container.appendChild(sortBar);
+      }
+
+      const renderVersionsList = () => {
+        versionsHost.replaceChildren();
+        const orderedPerfs = typeof sortClassicalRecordings === "function"
+          ? sortClassicalRecordings(perfs, verSortMode)
+          : perfs;
+        orderedPerfs.forEach((perf, idx) => {
         const card = document.createElement("section");
         card.dataset.coverage = perf.coverage?.status || "";
         card.hidden = fullOnly && card.dataset.coverage !== "complete";
@@ -7567,7 +7627,7 @@
           prefTag.textContent = joined ? "本编号首选" : "首选";
           titleEl.appendChild(prefTag);
         }
-        const version = (perfs.length > 1 ? `录音 ${idx + 1} · ` : "") + (perf.rehearsal ? "排练 · " : "");
+        const version = (orderedPerfs.length > 1 ? `录音 ${idx + 1} · ` : "") + (perf.rehearsal ? "排练 · " : "");
         titleEl.appendChild(document.createTextNode(version + (perf.performerLine || perf.album || "未知演绎")));
         meta.appendChild(titleEl);
 
@@ -7626,6 +7686,29 @@
           meta.appendChild(credRow);
         }
 
+        // Personal Recording Listening Note & Rating
+        const noteBox = document.createElement("div");
+        noteBox.className = "ver-user-note";
+        const renderNoteBox = () => {
+          const hasNote = Boolean(perf.userNote) || Number(perf.userRating || 0) > 0;
+          noteBox.hidden = !hasNote;
+          noteBox.replaceChildren();
+          if (!hasNote) return;
+          if (Number(perf.userRating || 0) > 0) {
+            const st = document.createElement("span");
+            st.className = "ver-user-stars";
+            st.textContent = "★".repeat(Number(perf.userRating));
+            noteBox.appendChild(st);
+          }
+          if (perf.userNote) {
+            const tx = document.createElement("span");
+            tx.textContent = perf.userNote;
+            noteBox.appendChild(tx);
+          }
+        };
+        renderNoteBox();
+        meta.appendChild(noteBox);
+
         const actionsWrap = document.createElement("div");
         actionsWrap.className = "ver-actions";
         if (serverLibrary && perf.albumKey && (perf.preferred || groupSizes.get(perf.sourceWorkKey) > 1)) {
@@ -7648,6 +7731,26 @@
             }
           };
           actionsWrap.appendChild(prefBtn);
+        }
+        if (serverLibrary && typeof openRecordingNoteModal === "function") {
+          const noteBtn = document.createElement("button");
+          noteBtn.type = "button";
+          noteBtn.className = "subtle";
+          noteBtn.textContent = (perf.userNote || perf.userRating) ? "📝 编辑笔记" : "📝 笔记";
+          noteBtn.onclick = () => openRecordingNoteModal(perf, () => {
+            renderNoteBox();
+            noteBtn.textContent = (perf.userNote || perf.userRating) ? "📝 编辑笔记" : "📝 笔记";
+          });
+          actionsWrap.appendChild(noteBtn);
+        }
+        if (Array.isArray(perf.booklets) && perf.booklets.length && typeof openBookletViewer === "function") {
+          const bkBtn = document.createElement("button");
+          bkBtn.type = "button";
+          bkBtn.className = "subtle";
+          bkBtn.textContent = "📖 小册子";
+          bkBtn.title = perf.booklets[0].name || "查看 PDF 小册子";
+          bkBtn.onclick = () => openBookletViewer(perf.booklets[0]);
+          actionsWrap.appendChild(bkBtn);
         }
         if (perf.album && perf.album !== "未知专辑") {
           const albBtn = document.createElement("button");
@@ -7692,7 +7795,26 @@
           card.appendChild(expand);
         }
         card.appendChild(moves);
+
+        // Opera Act/Book/Disc sub-grouping (activated when >= 2 distinct sections exist)
+        const trackSections = typeof extractTrackSectionGroup === "function"
+          ? (perf.tracks || []).map(extractTrackSectionGroup)
+          : [];
+        const uniqueSections = new Set(trackSections.filter(Boolean));
+        const showSections = uniqueSections.size >= 2;
+        let lastSection = "";
+
         (perf.tracks || []).forEach((t, mIdx) => {
+          if (showSections) {
+            const sec = trackSections[mIdx];
+            if (sec && sec !== lastSection) {
+              lastSection = sec;
+              const secHead = document.createElement("div");
+              secHead.className = "move-section-head";
+              secHead.textContent = sec;
+              moves.appendChild(secHead);
+            }
+          }
           const row = document.createElement("button");
           row.type = "button";
           row.className = "shelf-move";
@@ -7715,8 +7837,65 @@
             moves.appendChild(line);
           } else moves.appendChild(row);
         });
-        container.appendChild(card);
-      });
+        versionsHost.appendChild(card);
+        });
+      };
+      renderVersionsList();
+      container.appendChild(versionsHost);
+
+      // Roon-style "More From Your Library" Related Works Roaming
+      const rel = work.related;
+      if (rel && (rel.sameComposer?.length || rel.samePerformer?.works?.length || rel.samePeer?.length)) {
+        const roam = document.createElement("section");
+        roam.className = "related-roam";
+        const rHead = document.createElement("div");
+        rHead.className = "classical-section-head";
+        rHead.append(guideEl("h3", "", "馆藏延伸漫游"), guideEl("span", "", "在你的古典馆中继续探索"));
+        roam.appendChild(rHead);
+
+        const appendRelatedGroup = (heading, items) => {
+          if (!Array.isArray(items) || !items.length) return;
+          const sub = document.createElement("div");
+          sub.className = "related-group";
+          const lbl = document.createElement("div");
+          lbl.className = "related-group-title";
+          lbl.textContent = heading;
+          const grid = document.createElement("div");
+          grid.className = "related-grid";
+          items.forEach(item => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "related-card";
+            const cov = shelfCover(item.cover, item.title, false);
+            const info = document.createElement("div");
+            info.className = "related-card-info";
+            const t = document.createElement("strong");
+            t.textContent = item.title;
+            const metaText = [
+              (item.composer || "").split(" · ")[0],
+              item.versionCount > 1 ? `${item.versionCount} 版` : "",
+              item.hiRes ? "Hi-Res" : ""
+            ].filter(Boolean).join(" · ");
+            const s = document.createElement("small");
+            s.textContent = metaText || item.performerLine || "";
+            info.append(t, s);
+            btn.append(cov, info);
+            btn.onclick = () => navToClassical({ workKey: item.key });
+            grid.appendChild(btn);
+          });
+          sub.append(lbl, grid);
+          roam.appendChild(sub);
+        };
+
+        const compShort = (work.composer || "").split(" · ")[0];
+        if (rel.sameComposer?.length) appendRelatedGroup(`同作曲家 · 更多${compShort || ""}代表作`, rel.sameComposer);
+        if (rel.samePerformer?.works?.length) {
+          const pn = (rel.samePerformer.performerName || "").split(" · ")[0];
+          appendRelatedGroup(`同演绎者 · ${pn} 的其他馆藏录音`, rel.samePerformer.works);
+        }
+        if (rel.samePeer?.length) appendRelatedGroup(rel.samePeerTitle || "馆藏同期延伸", rel.samePeer);
+        container.appendChild(roam);
+      }
 
       // Route D: Cross-Source Streaming Versions (Qobuz / TIDAL)
       const svPlats = ["qobuz", "tidal"].filter(p => typeof isSearchPlatformAllowed !== "function" || isSearchPlatformAllowed(p));
@@ -27137,6 +27316,224 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
     head.append(guideEl("h3", "", "完整录音"), guideEl("span", "", "共 " + editions.length + " 套"));
     container.appendChild(head);
     for (const edition of editions) container.appendChild(cycleVersionCard(cycle, edition));
+  }
+
+  // ── Roon-inspired Classical Extras: Version Sort, Act/Book Grouping, Booklets, Recording Notes ──
+
+  function recordingYearNumber(perf) {
+    const raw = String(perf?.year || perf?.editionMeta || "");
+    const m = raw.match(/\b(19\d{2}|20\d{2})\b/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function recordingAudioRank(perf) {
+    const badge = String(perf?.audioBadge || "").toUpperCase();
+    if (badge.includes("DSD")) return 500000;
+    const rate = badge.match(/(\d+(?:\.\d+)?)\s*KHZ/);
+    const bit = badge.match(/(\d+)\s*-?BIT/);
+    const sr = rate ? Math.round(parseFloat(rate[1]) * 1000) : 0;
+    const bd = bit ? parseInt(bit[1], 10) : 16;
+    return (perf?.hiRes ? 100000 : 0) + bd * 1000 + Math.floor(sr / 100);
+  }
+
+  function sortClassicalRecordings(versions, mode) {
+    const arr = versions.slice();
+    if (!mode || mode === "default") return arr;
+    const byPrefTie = (a, b) => (b.preferred ? 1 : 0) - (a.preferred ? 1 : 0);
+    if (mode === "duration_asc") {
+      arr.sort((a, b) => {
+        const da = a.duration > 0 ? a.duration : 1e9;
+        const db = b.duration > 0 ? b.duration : 1e9;
+        return da - db || byPrefTie(a, b);
+      });
+    } else if (mode === "duration_desc") {
+      arr.sort((a, b) => (b.duration || 0) - (a.duration || 0) || byPrefTie(a, b));
+    } else if (mode === "year_asc") {
+      arr.sort((a, b) => {
+        const ya = recordingYearNumber(a) || 9999;
+        const yb = recordingYearNumber(b) || 9999;
+        return ya - yb || byPrefTie(a, b);
+      });
+    } else if (mode === "year_desc") {
+      arr.sort((a, b) => recordingYearNumber(b) - recordingYearNumber(a) || byPrefTie(a, b));
+    } else if (mode === "hires") {
+      arr.sort((a, b) => recordingAudioRank(b) - recordingAudioRank(a) || byPrefTie(a, b));
+    }
+    return arr;
+  }
+
+  function extractTrackSectionGroup(track) {
+    const texts = [track?.title, track?.part, track?.movementLabel].filter(Boolean).map(String);
+    for (const txt of texts) {
+      const mAct = txt.match(/\b(?:Act|Akt|Atto|Tableau)\s+([IVX]+|\d+)\b/i);
+      if (mAct) return "Act " + mAct[1].toUpperCase();
+      const mCnAct = txt.match(/第\s*([一二三四五六七八九十\d]+)\s*幕/);
+      if (mCnAct) return "第" + mCnAct[1] + "幕";
+      const mBook = txt.match(/\b(?:Book|Part|Parte|Teil)\s+([IVX]+|\d+)\b/i);
+      if (mBook) return mBook[0].replace(/\s+/g, " ");
+      if (/\b(?:Prologue|Prologo|Vorspiel)\b/i.test(txt)) return "序幕 · Prologue";
+      if (/\b(?:Epilogue|Epilogo)\b/i.test(txt)) return "尾声 · Epilogue";
+    }
+    const disc = Number(track?.discNumber || track?.disc || 0);
+    if (disc > 0) return `Disc ${disc}`;
+    return "";
+  }
+
+  function openBookletViewer(booklet) {
+    if (!booklet?.url) return;
+    $("bookletOverlay")?.remove();
+    const tok = typeof key === "string" ? key : "";
+    const sep = booklet.url.includes("?") ? "&" : "?";
+    const fullUrl = tok ? `${booklet.url}${sep}token=${encodeURIComponent(tok)}` : booklet.url;
+    const ov = document.createElement("div");
+    ov.id = "bookletOverlay";
+    ov.className = "cg-overlay";
+    const sheet = document.createElement("section");
+    sheet.className = "bk-sheet";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-label", booklet.name || "唱片小册子");
+    const head = document.createElement("div");
+    head.className = "cg-head";
+    const title = document.createElement("strong");
+    title.className = "cg-title";
+    title.textContent = "📖 " + (booklet.name || "唱片小册子 (PDF)");
+    const btns = document.createElement("div");
+    btns.style.cssText = "display:flex;gap:8px;align-items:center;";
+    const openTab = document.createElement("a");
+    openTab.href = fullUrl;
+    openTab.target = "_blank";
+    openTab.rel = "noopener noreferrer";
+    openTab.className = "bk-ext-link";
+    openTab.textContent = "新窗口打开";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "subtle";
+    closeBtn.textContent = "关闭";
+    const close = () => {
+      document.removeEventListener("keydown", onKey);
+      ov.remove();
+    };
+    const onKey = e => { if (e.key === "Escape") close(); };
+    closeBtn.onclick = close;
+    btns.append(openTab, closeBtn);
+    head.append(title, btns);
+    const frame = document.createElement("iframe");
+    frame.className = "bk-frame";
+    frame.src = fullUrl;
+    frame.title = booklet.name || "PDF Booklet";
+    sheet.append(head, frame);
+    ov.appendChild(sheet);
+    ov.addEventListener("click", e => { if (e.target === ov) close(); });
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(ov);
+  }
+
+  function openRecordingNoteModal(perf, onSaved) {
+    $("recNoteOverlay")?.remove();
+    const ov = document.createElement("div");
+    ov.id = "recNoteOverlay";
+    ov.className = "cg-overlay";
+    const sheet = document.createElement("section");
+    sheet.className = "output-sheet";
+    sheet.style.maxWidth = "520px";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-label", "私人听感笔记");
+    const head = document.createElement("div");
+    head.className = "output-head";
+    const hTitle = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = "📝 私人听感笔记";
+    const sub = document.createElement("div");
+    sub.className = "output-sub-kicker";
+    sub.textContent = [perf.performerLine, perf.album].filter(Boolean).join(" · ");
+    hTitle.append(strong, sub);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "output-close";
+    closeBtn.textContent = "✕";
+    const close = () => {
+      document.removeEventListener("keydown", onKey);
+      ov.remove();
+    };
+    const onKey = e => { if (e.key === "Escape") close(); };
+    closeBtn.onclick = close;
+    head.append(hTitle, closeBtn);
+
+    let curRating = Number(perf.userRating || 0);
+    const starRow = document.createElement("div");
+    starRow.className = "rec-note-stars";
+    const starLbl = document.createElement("span");
+    starLbl.textContent = "版本评分：";
+    starRow.appendChild(starLbl);
+    const starBtns = [];
+    const syncStars = () => {
+      starBtns.forEach((b, i) => {
+        const active = i + 1 <= curRating;
+        b.textContent = active ? "★" : "☆";
+        b.className = "rec-star-btn" + (active ? " active" : "");
+      });
+    };
+    for (let i = 1; i <= 5; i++) {
+      const sb = document.createElement("button");
+      sb.type = "button";
+      sb.title = `${i} 星`;
+      sb.onclick = () => { curRating = curRating === i ? 0 : i; syncStars(); };
+      starBtns.push(sb);
+      starRow.appendChild(sb);
+    }
+    syncStars();
+
+    const ta = document.createElement("textarea");
+    ta.className = "rec-note-input";
+    ta.rows = 4;
+    ta.maxLength = 1000;
+    ta.placeholder = "记下你对这一版的听感（例如：慢板张力极佳、录音现场感通透、羽管键琴颗粒感清晰…）";
+    ta.value = perf.userNote || "";
+
+    const foot = document.createElement("div");
+    foot.className = "output-foot";
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.textContent = "清除笔记";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "primary";
+    saveBtn.style.cssText = "background:var(--accent);color:var(--accent-ink);border-color:transparent;";
+    saveBtn.textContent = "保存笔记";
+
+    const commit = async (noteVal, ratingVal) => {
+      saveBtn.disabled = clearBtn.disabled = true;
+      try {
+        const res = await call("library", {
+          action: "classical-recording-note",
+          workKey: perf.sourceWorkKey,
+          recordingKey: perf.recordingKey || perf.albumKey,
+          note: noteVal,
+          rating: ratingVal
+        });
+        perf.userNote = res.note || "";
+        perf.userRating = Number(res.rating || 0);
+        toast(perf.userNote || perf.userRating ? "已保存听感笔记" : "已清除听感笔记", "i-check");
+        close();
+        if (typeof onSaved === "function") onSaved(perf);
+      } catch (err) {
+        toast(err.message || "保存失败", "i-trash");
+      } finally {
+        saveBtn.disabled = clearBtn.disabled = false;
+      }
+    };
+    clearBtn.onclick = () => commit("", 0);
+    saveBtn.onclick = () => commit(ta.value.trim(), curRating);
+
+    foot.append(clearBtn, saveBtn);
+    sheet.append(head, starRow, ta, foot);
+    ov.appendChild(sheet);
+    ov.addEventListener("click", e => { if (e.target === ov) close(); });
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(ov);
+    ta.focus();
   }
 
   // Co-credits belong to a recording, never to all versions of the same work.

@@ -2213,6 +2213,18 @@
       const tracks = albumTrackOrder(detail.tracks || []);
       currentDetailTracks = tracks;
       attachCloudAlbum(tracks);
+      $("albumBookletBtn")?.remove();
+      if (Array.isArray(detail.booklets) && detail.booklets.length && typeof openBookletViewer === "function") {
+        const bkBtn = document.createElement("button");
+        bkBtn.id = "albumBookletBtn";
+        bkBtn.type = "button";
+        bkBtn.className = "subtle";
+        bkBtn.textContent = detail.booklets.length > 1
+          ? `📖 唱片小册子 (${detail.booklets.length})`
+          : "📖 唱片小册子 (PDF)";
+        bkBtn.onclick = () => openBookletViewer(detail.booklets[0]);
+        $("btnDetailShuffle")?.after(bkBtn);
+      }
 
       const finalTitle = detail.title || album.title || "未知专辑";
       entry.data = { ...album, ...detail, classicalKey: albumKey, title: finalTitle, isLocal: true, source: "local" };
@@ -3365,7 +3377,55 @@
 
       const groupSizes = new Map();
       for (const { sourceWorkKey: k } of perfs) groupSizes.set(k, (groupSizes.get(k) || 0) + 1);
-      perfs.forEach((perf, idx) => {
+
+      let verSortMode = "default";
+      const versionsHost = document.createElement("div");
+      versionsHost.className = "ver-cards-host";
+
+      if (perfs.length > 1 && typeof sortClassicalRecordings === "function") {
+        const sortBar = document.createElement("div");
+        sortBar.className = "ver-sort-bar";
+        const sortLbl = document.createElement("span");
+        sortLbl.className = "ver-sort-label";
+        sortLbl.textContent = "版本排序：";
+        sortBar.appendChild(sortLbl);
+        const sortOpts = [
+          ["default", "默认 / 首选"],
+          ["duration_asc", "总时长 ↑"],
+          ["duration_desc", "总时长 ↓"],
+          ["year_asc", "录音最早"],
+          ["year_desc", "录音最新"],
+          ["hires", "规格最高"]
+        ];
+        const sortBtns = [];
+        const syncSortUi = () => {
+          sortBtns.forEach(([m, b]) => {
+            b.className = m === verSortMode ? "ver-sort-pill active" : "ver-sort-pill";
+            b.setAttribute("aria-pressed", String(m === verSortMode));
+          });
+        };
+        sortOpts.forEach(([m, lbl]) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.textContent = lbl;
+          b.onclick = () => {
+            verSortMode = m;
+            syncSortUi();
+            renderVersionsList();
+          };
+          sortBtns.push([m, b]);
+          sortBar.appendChild(b);
+        });
+        syncSortUi();
+        container.appendChild(sortBar);
+      }
+
+      const renderVersionsList = () => {
+        versionsHost.replaceChildren();
+        const orderedPerfs = typeof sortClassicalRecordings === "function"
+          ? sortClassicalRecordings(perfs, verSortMode)
+          : perfs;
+        orderedPerfs.forEach((perf, idx) => {
         const card = document.createElement("section");
         card.dataset.coverage = perf.coverage?.status || "";
         card.hidden = fullOnly && card.dataset.coverage !== "complete";
@@ -3382,7 +3442,7 @@
           prefTag.textContent = joined ? "本编号首选" : "首选";
           titleEl.appendChild(prefTag);
         }
-        const version = (perfs.length > 1 ? `录音 ${idx + 1} · ` : "") + (perf.rehearsal ? "排练 · " : "");
+        const version = (orderedPerfs.length > 1 ? `录音 ${idx + 1} · ` : "") + (perf.rehearsal ? "排练 · " : "");
         titleEl.appendChild(document.createTextNode(version + (perf.performerLine || perf.album || "未知演绎")));
         meta.appendChild(titleEl);
 
@@ -3441,6 +3501,29 @@
           meta.appendChild(credRow);
         }
 
+        // Personal Recording Listening Note & Rating
+        const noteBox = document.createElement("div");
+        noteBox.className = "ver-user-note";
+        const renderNoteBox = () => {
+          const hasNote = Boolean(perf.userNote) || Number(perf.userRating || 0) > 0;
+          noteBox.hidden = !hasNote;
+          noteBox.replaceChildren();
+          if (!hasNote) return;
+          if (Number(perf.userRating || 0) > 0) {
+            const st = document.createElement("span");
+            st.className = "ver-user-stars";
+            st.textContent = "★".repeat(Number(perf.userRating));
+            noteBox.appendChild(st);
+          }
+          if (perf.userNote) {
+            const tx = document.createElement("span");
+            tx.textContent = perf.userNote;
+            noteBox.appendChild(tx);
+          }
+        };
+        renderNoteBox();
+        meta.appendChild(noteBox);
+
         const actionsWrap = document.createElement("div");
         actionsWrap.className = "ver-actions";
         if (serverLibrary && perf.albumKey && (perf.preferred || groupSizes.get(perf.sourceWorkKey) > 1)) {
@@ -3463,6 +3546,26 @@
             }
           };
           actionsWrap.appendChild(prefBtn);
+        }
+        if (serverLibrary && typeof openRecordingNoteModal === "function") {
+          const noteBtn = document.createElement("button");
+          noteBtn.type = "button";
+          noteBtn.className = "subtle";
+          noteBtn.textContent = (perf.userNote || perf.userRating) ? "📝 编辑笔记" : "📝 笔记";
+          noteBtn.onclick = () => openRecordingNoteModal(perf, () => {
+            renderNoteBox();
+            noteBtn.textContent = (perf.userNote || perf.userRating) ? "📝 编辑笔记" : "📝 笔记";
+          });
+          actionsWrap.appendChild(noteBtn);
+        }
+        if (Array.isArray(perf.booklets) && perf.booklets.length && typeof openBookletViewer === "function") {
+          const bkBtn = document.createElement("button");
+          bkBtn.type = "button";
+          bkBtn.className = "subtle";
+          bkBtn.textContent = "📖 小册子";
+          bkBtn.title = perf.booklets[0].name || "查看 PDF 小册子";
+          bkBtn.onclick = () => openBookletViewer(perf.booklets[0]);
+          actionsWrap.appendChild(bkBtn);
         }
         if (perf.album && perf.album !== "未知专辑") {
           const albBtn = document.createElement("button");
@@ -3507,7 +3610,26 @@
           card.appendChild(expand);
         }
         card.appendChild(moves);
+
+        // Opera Act/Book/Disc sub-grouping (activated when >= 2 distinct sections exist)
+        const trackSections = typeof extractTrackSectionGroup === "function"
+          ? (perf.tracks || []).map(extractTrackSectionGroup)
+          : [];
+        const uniqueSections = new Set(trackSections.filter(Boolean));
+        const showSections = uniqueSections.size >= 2;
+        let lastSection = "";
+
         (perf.tracks || []).forEach((t, mIdx) => {
+          if (showSections) {
+            const sec = trackSections[mIdx];
+            if (sec && sec !== lastSection) {
+              lastSection = sec;
+              const secHead = document.createElement("div");
+              secHead.className = "move-section-head";
+              secHead.textContent = sec;
+              moves.appendChild(secHead);
+            }
+          }
           const row = document.createElement("button");
           row.type = "button";
           row.className = "shelf-move";
@@ -3530,8 +3652,65 @@
             moves.appendChild(line);
           } else moves.appendChild(row);
         });
-        container.appendChild(card);
-      });
+        versionsHost.appendChild(card);
+        });
+      };
+      renderVersionsList();
+      container.appendChild(versionsHost);
+
+      // Roon-style "More From Your Library" Related Works Roaming
+      const rel = work.related;
+      if (rel && (rel.sameComposer?.length || rel.samePerformer?.works?.length || rel.samePeer?.length)) {
+        const roam = document.createElement("section");
+        roam.className = "related-roam";
+        const rHead = document.createElement("div");
+        rHead.className = "classical-section-head";
+        rHead.append(guideEl("h3", "", "馆藏延伸漫游"), guideEl("span", "", "在你的古典馆中继续探索"));
+        roam.appendChild(rHead);
+
+        const appendRelatedGroup = (heading, items) => {
+          if (!Array.isArray(items) || !items.length) return;
+          const sub = document.createElement("div");
+          sub.className = "related-group";
+          const lbl = document.createElement("div");
+          lbl.className = "related-group-title";
+          lbl.textContent = heading;
+          const grid = document.createElement("div");
+          grid.className = "related-grid";
+          items.forEach(item => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "related-card";
+            const cov = shelfCover(item.cover, item.title, false);
+            const info = document.createElement("div");
+            info.className = "related-card-info";
+            const t = document.createElement("strong");
+            t.textContent = item.title;
+            const metaText = [
+              (item.composer || "").split(" · ")[0],
+              item.versionCount > 1 ? `${item.versionCount} 版` : "",
+              item.hiRes ? "Hi-Res" : ""
+            ].filter(Boolean).join(" · ");
+            const s = document.createElement("small");
+            s.textContent = metaText || item.performerLine || "";
+            info.append(t, s);
+            btn.append(cov, info);
+            btn.onclick = () => navToClassical({ workKey: item.key });
+            grid.appendChild(btn);
+          });
+          sub.append(lbl, grid);
+          roam.appendChild(sub);
+        };
+
+        const compShort = (work.composer || "").split(" · ")[0];
+        if (rel.sameComposer?.length) appendRelatedGroup(`同作曲家 · 更多${compShort || ""}代表作`, rel.sameComposer);
+        if (rel.samePerformer?.works?.length) {
+          const pn = (rel.samePerformer.performerName || "").split(" · ")[0];
+          appendRelatedGroup(`同演绎者 · ${pn} 的其他馆藏录音`, rel.samePerformer.works);
+        }
+        if (rel.samePeer?.length) appendRelatedGroup(rel.samePeerTitle || "馆藏同期延伸", rel.samePeer);
+        container.appendChild(roam);
+      }
 
       // Route D: Cross-Source Streaming Versions (Qobuz / TIDAL)
       const svPlats = ["qobuz", "tidal"].filter(p => typeof isSearchPlatformAllowed !== "function" || isSearchPlatformAllowed(p));

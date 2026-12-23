@@ -1245,6 +1245,32 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         }
         _ => {}
     }
+    if let Some(rest) = path.strip_prefix("/api/booklet/") {
+        let tid: i64 = rest.trim_matches('/').parse().unwrap_or(0);
+        if tid >= 0 {
+            return r.json(400, &json!({"error": "无效的本地曲目 ID"}));
+        }
+        if !s.is_admin && !s.perm("allowCloudLibrary") {
+            return r.json(403, &json!({"error": "当前账号未获云端媒体授权"}));
+        }
+        let fname = r.q("file");
+        let scope = r.q("scope");
+        return match eng.store.resolve_local_booklet(tid, fname, scope) {
+            Ok((pdf_path, clean_name)) => match std::fs::read(&pdf_path) {
+                Ok(bytes) => {
+                    let safe_ascii: String = clean_name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' })
+                        .collect();
+                    Reply::bytes(200, "application/pdf", bytes, "private, max-age=3600")
+                        .header("Content-Disposition", format!("inline; filename=\"{safe_ascii}\""))
+                        .header("X-Content-Type-Options", "nosniff")
+                }
+                Err(_) => r.json(404, &json!({"error": "无法读取 PDF 文件"})),
+            },
+            Err(e) => r.err(&e),
+        };
+    }
     if let Some(c) = LYRICS_RAW.captures(path) {
         let t = util::st(&eng.store.read_lyrics(c[1].parse().unwrap_or(0), false), "lyrics");
         return if t.is_empty() { Reply::bytes(404, "text/plain; charset=utf-8", vec![], "no-store") } else { Reply::bytes(200, "text/plain; charset=utf-8", t.into_bytes(), "private, no-cache") };

@@ -233,9 +233,10 @@
      "enum": [
       "browse",
       "insights",
-      "set_preferred"
+      "set_preferred",
+      "set_note"
      ],
-     "description": "操作类型，默认 browse；insights 查看古典聆听洞察；set_preferred 设置或清除作品首选录音（需管理员 Token）"
+     "description": "操作类型，默认 browse；insights 查看古典聆听洞察；set_preferred 设置/清除作品首选录音；set_note 为某录音版本保存/清除私人听感笔记与评分（均需管理员 Token）"
     },
     "tab": {
      "type": "string",
@@ -270,7 +271,17 @@
     },
     "recording_key": {
      "type": "string",
-     "description": "set_preferred 时优先使用的精确 recordingKey（区分同专辑多版）"
+     "description": "set_preferred / set_note 时优先使用的精确 recordingKey（区分同专辑多版）"
+    },
+    "note": {
+     "type": "string",
+     "description": "set_note 时的私人听感笔记文案（留空且 rating=0 可清除）"
+    },
+    "rating": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 5,
+     "description": "set_note 时的可选 1–5 星评分（0 表示不评分）"
     },
     "era": {
      "type": "string",

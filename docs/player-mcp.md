@@ -76,7 +76,7 @@
 | `player_select_track` | 立即播放 (`play`)、插播下一首 (`next`) 或追加到队列 (`add`)（单曲或批量） |
 | `music_search` | 跨 `all` 或单平台 (`local`/`tidal`/`qobuz`/`netease`) 检索单曲/专辑/歌单/艺人，支持中英互搜、拼音、歌词全文与宽泛兜底 |
 | `music_album_tracks` | 读取专辑/歌单/艺人曲目或在线艺人专辑目录 (`ARTIST_ALBUMS`)，支持分页 |
-| `classical_hall_browse` | 浏览 4D 古典音乐馆（作曲家、作品多版本对比、指挥/乐团、分乐章曲目） |
+| `classical_hall_browse` | 浏览 4D 古典音乐馆（作曲家、作品多版本对比、指挥/乐团、分乐章曲目、关联作品漫游 `related`、本地 PDF 小册子 `booklets`）、设置首选录音（`set_preferred`）及单录音私人笔记与星评（`set_note`） |
 | `music_lyrics` | 读取歌词/AI 导聆、触发 AI 导聆生成与轮询、双语翻译、搜索候选歌词、保存 LRC、查询缺歌词曲目 |
 | `music_download` | 将 TIDAL/Qobuz/网易云 单曲、专辑、多专辑批量或歌单加入后台无损下载队列，支持 `preview` 预演落盘目标与音质 |
 | `download_tasks` | 按分组 (`active`/`complete`/`failed`) 查询下载任务、已下载标记、修改默认落盘目录与防封策略、重试/取消/移除/置顶/清理 |

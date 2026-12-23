@@ -2944,6 +2944,18 @@ impl Engine {
             "classical-guide-introductions" => {
                 return Ok(store.classical_guide_introductions_payload());
             }
+            "classical-recording-note" => {
+                let wk = util::st(body, "workKey");
+                let rk = util::or(util::st(body, "recordingKey"), &util::st(body, "albumKey"));
+                let note = util::s(body, "note");
+                let rating = util::i(body, "rating", 0);
+                let actor = util::or(username.trim().to_string(), "user");
+                return store.set_classical_recording_note(&wk, &rk, &note, rating, &actor);
+            }
+            "album-booklets" => {
+                let tids: Vec<i64> = util::as_arr(body.get("trackIds")).iter().map(tid_of).filter(|&id| id < 0).collect();
+                return Ok(json!({"ok": true, "booklets": store.discover_local_booklets(&tids)}));
+            }
             "classical-prefer" => {
                 let wk = util::st(body, "workKey");
                 let ak = util::or(util::st(body, "recordingKey"), &util::st(body, "albumKey"));
@@ -2967,10 +2979,31 @@ impl Engine {
                 let pref_raw = store.get_kv("classical_preferred_v1", "{}");
                 let pref_val = util::parse_json_or(&pref_raw, json!({}));
                 let mut cmd = body.clone();
+                let wk_single = util::s(body, "workKey");
+                let ak_single = util::s(body, "albumKey");
+                let mut note_keys: Vec<String> = Vec::new();
+                if !wk_single.is_empty() {
+                    note_keys.push(wk_single.clone());
+                } else if let Some(arr) = body.get("workKeys").and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            if !s.trim().is_empty() {
+                                note_keys.push(s.trim().to_string());
+                            }
+                        }
+                    }
+                }
+                let notes_val = if note_keys.is_empty() {
+                    Value::Object(Map::new())
+                } else {
+                    let refs: Vec<&str> = note_keys.iter().map(String::as_str).collect();
+                    Value::Object(store.classical_recording_notes_map(&refs))
+                };
                 if let Value::Object(ref mut m) = cmd {
                     m.insert("_preferred".into(), pref_val);
+                    m.insert("_notes".into(), notes_val);
                 }
-                let catalogue = util::s(body, "albumKey").is_empty() && util::s(body, "workKey").is_empty();
+                let catalogue = ak_single.is_empty() && wk_single.is_empty();
                 if catalogue && body.get("workKeys").is_some() {
                     return Ok(store.mirror.query_classical(DEVICE_ID, &cmd).unwrap_or_else(|| json!({"workDetails": []})));
                 }
@@ -2983,6 +3016,17 @@ impl Engine {
                     "stats": {"works": 0, "composers": 0, "performers": 0, "albums": 0, "tracks": 0},
                     "composers": [], "performers": [], "albums": [], "works": [], "shuffledTracks": [],
                 }));
+                if !ak_single.is_empty() {
+                    let tids: Vec<i64> = util::as_arr(res.get("tracks")).iter().map(tid_of).filter(|&id| id < 0).take(12).collect();
+                    res["booklets"] = json!(store.discover_local_booklets(&tids));
+                } else if !wk_single.is_empty() {
+                    if let Some(perfs) = res.get_mut("performances").and_then(Value::as_array_mut) {
+                        for p in perfs.iter_mut() {
+                            let tids: Vec<i64> = util::as_arr(p.get("tracks")).iter().map(tid_of).filter(|&id| id < 0).take(2).collect();
+                            p["booklets"] = json!(store.discover_local_booklets(&tids));
+                        }
+                    }
+                }
                 if catalogue {
                     let uname = util::or(username.trim().to_lowercase(), "default");
                     let bm_raw = store.get_kv(&format!("classical_bookmarks_v1:{uname}"), "[]");

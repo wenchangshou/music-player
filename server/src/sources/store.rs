@@ -20,6 +20,7 @@ use std::time::Duration;
 
 mod ingest;
 pub use ingest::DownloadIngest;
+mod classical_extras;
 mod classical_guide;
 mod mcp_ops;
 pub use mcp_ops::redact_json_secrets;
@@ -484,6 +485,11 @@ CREATE TABLE IF NOT EXISTS classical_guide_introductions (
     composer_key TEXT NOT NULL, code TEXT NOT NULL, introduction TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL DEFAULT 0,
     updated_by TEXT NOT NULL DEFAULT '', PRIMARY KEY (composer_key, code));
+CREATE TABLE IF NOT EXISTS classical_recording_notes (
+    work_key TEXT NOT NULL, recording_key TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '', rating INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0, updated_by TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (work_key, recording_key));
 ";
 
 /// A driver's mtime as Unix seconds: the local driver gives seconds, WebDAV an HTTP date.

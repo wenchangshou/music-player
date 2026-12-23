@@ -279,3 +279,221 @@
     container.appendChild(head);
     for (const edition of editions) container.appendChild(cycleVersionCard(cycle, edition));
   }
+
+  // ── Roon-inspired Classical Extras: Version Sort, Act/Book Grouping, Booklets, Recording Notes ──
+
+  function recordingYearNumber(perf) {
+    const raw = String(perf?.year || perf?.editionMeta || "");
+    const m = raw.match(/\b(19\d{2}|20\d{2})\b/);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function recordingAudioRank(perf) {
+    const badge = String(perf?.audioBadge || "").toUpperCase();
+    if (badge.includes("DSD")) return 500000;
+    const rate = badge.match(/(\d+(?:\.\d+)?)\s*KHZ/);
+    const bit = badge.match(/(\d+)\s*-?BIT/);
+    const sr = rate ? Math.round(parseFloat(rate[1]) * 1000) : 0;
+    const bd = bit ? parseInt(bit[1], 10) : 16;
+    return (perf?.hiRes ? 100000 : 0) + bd * 1000 + Math.floor(sr / 100);
+  }
+
+  function sortClassicalRecordings(versions, mode) {
+    const arr = versions.slice();
+    if (!mode || mode === "default") return arr;
+    const byPrefTie = (a, b) => (b.preferred ? 1 : 0) - (a.preferred ? 1 : 0);
+    if (mode === "duration_asc") {
+      arr.sort((a, b) => {
+        const da = a.duration > 0 ? a.duration : 1e9;
+        const db = b.duration > 0 ? b.duration : 1e9;
+        return da - db || byPrefTie(a, b);
+      });
+    } else if (mode === "duration_desc") {
+      arr.sort((a, b) => (b.duration || 0) - (a.duration || 0) || byPrefTie(a, b));
+    } else if (mode === "year_asc") {
+      arr.sort((a, b) => {
+        const ya = recordingYearNumber(a) || 9999;
+        const yb = recordingYearNumber(b) || 9999;
+        return ya - yb || byPrefTie(a, b);
+      });
+    } else if (mode === "year_desc") {
+      arr.sort((a, b) => recordingYearNumber(b) - recordingYearNumber(a) || byPrefTie(a, b));
+    } else if (mode === "hires") {
+      arr.sort((a, b) => recordingAudioRank(b) - recordingAudioRank(a) || byPrefTie(a, b));
+    }
+    return arr;
+  }
+
+  function extractTrackSectionGroup(track) {
+    const texts = [track?.title, track?.part, track?.movementLabel].filter(Boolean).map(String);
+    for (const txt of texts) {
+      const mAct = txt.match(/\b(?:Act|Akt|Atto|Tableau)\s+([IVX]+|\d+)\b/i);
+      if (mAct) return "Act " + mAct[1].toUpperCase();
+      const mCnAct = txt.match(/第\s*([一二三四五六七八九十\d]+)\s*幕/);
+      if (mCnAct) return "第" + mCnAct[1] + "幕";
+      const mBook = txt.match(/\b(?:Book|Part|Parte|Teil)\s+([IVX]+|\d+)\b/i);
+      if (mBook) return mBook[0].replace(/\s+/g, " ");
+      if (/\b(?:Prologue|Prologo|Vorspiel)\b/i.test(txt)) return "序幕 · Prologue";
+      if (/\b(?:Epilogue|Epilogo)\b/i.test(txt)) return "尾声 · Epilogue";
+    }
+    const disc = Number(track?.discNumber || track?.disc || 0);
+    if (disc > 0) return `Disc ${disc}`;
+    return "";
+  }
+
+  function openBookletViewer(booklet) {
+    if (!booklet?.url) return;
+    $("bookletOverlay")?.remove();
+    const tok = typeof key === "string" ? key : "";
+    const sep = booklet.url.includes("?") ? "&" : "?";
+    const fullUrl = tok ? `${booklet.url}${sep}token=${encodeURIComponent(tok)}` : booklet.url;
+    const ov = document.createElement("div");
+    ov.id = "bookletOverlay";
+    ov.className = "cg-overlay";
+    const sheet = document.createElement("section");
+    sheet.className = "bk-sheet";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-label", booklet.name || "唱片小册子");
+    const head = document.createElement("div");
+    head.className = "cg-head";
+    const title = document.createElement("strong");
+    title.className = "cg-title";
+    title.textContent = "📖 " + (booklet.name || "唱片小册子 (PDF)");
+    const btns = document.createElement("div");
+    btns.style.cssText = "display:flex;gap:8px;align-items:center;";
+    const openTab = document.createElement("a");
+    openTab.href = fullUrl;
+    openTab.target = "_blank";
+    openTab.rel = "noopener noreferrer";
+    openTab.className = "bk-ext-link";
+    openTab.textContent = "新窗口打开";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "subtle";
+    closeBtn.textContent = "关闭";
+    const close = () => {
+      document.removeEventListener("keydown", onKey);
+      ov.remove();
+    };
+    const onKey = e => { if (e.key === "Escape") close(); };
+    closeBtn.onclick = close;
+    btns.append(openTab, closeBtn);
+    head.append(title, btns);
+    const frame = document.createElement("iframe");
+    frame.className = "bk-frame";
+    frame.src = fullUrl;
+    frame.title = booklet.name || "PDF Booklet";
+    sheet.append(head, frame);
+    ov.appendChild(sheet);
+    ov.addEventListener("click", e => { if (e.target === ov) close(); });
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(ov);
+  }
+
+  function openRecordingNoteModal(perf, onSaved) {
+    $("recNoteOverlay")?.remove();
+    const ov = document.createElement("div");
+    ov.id = "recNoteOverlay";
+    ov.className = "cg-overlay";
+    const sheet = document.createElement("section");
+    sheet.className = "output-sheet";
+    sheet.style.maxWidth = "520px";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-label", "私人听感笔记");
+    const head = document.createElement("div");
+    head.className = "output-head";
+    const hTitle = document.createElement("div");
+    const strong = document.createElement("strong");
+    strong.textContent = "📝 私人听感笔记";
+    const sub = document.createElement("div");
+    sub.className = "output-sub-kicker";
+    sub.textContent = [perf.performerLine, perf.album].filter(Boolean).join(" · ");
+    hTitle.append(strong, sub);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "output-close";
+    closeBtn.textContent = "✕";
+    const close = () => {
+      document.removeEventListener("keydown", onKey);
+      ov.remove();
+    };
+    const onKey = e => { if (e.key === "Escape") close(); };
+    closeBtn.onclick = close;
+    head.append(hTitle, closeBtn);
+
+    let curRating = Number(perf.userRating || 0);
+    const starRow = document.createElement("div");
+    starRow.className = "rec-note-stars";
+    const starLbl = document.createElement("span");
+    starLbl.textContent = "版本评分：";
+    starRow.appendChild(starLbl);
+    const starBtns = [];
+    const syncStars = () => {
+      starBtns.forEach((b, i) => {
+        const active = i + 1 <= curRating;
+        b.textContent = active ? "★" : "☆";
+        b.className = "rec-star-btn" + (active ? " active" : "");
+      });
+    };
+    for (let i = 1; i <= 5; i++) {
+      const sb = document.createElement("button");
+      sb.type = "button";
+      sb.title = `${i} 星`;
+      sb.onclick = () => { curRating = curRating === i ? 0 : i; syncStars(); };
+      starBtns.push(sb);
+      starRow.appendChild(sb);
+    }
+    syncStars();
+
+    const ta = document.createElement("textarea");
+    ta.className = "rec-note-input";
+    ta.rows = 4;
+    ta.maxLength = 1000;
+    ta.placeholder = "记下你对这一版的听感（例如：慢板张力极佳、录音现场感通透、羽管键琴颗粒感清晰…）";
+    ta.value = perf.userNote || "";
+
+    const foot = document.createElement("div");
+    foot.className = "output-foot";
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.textContent = "清除笔记";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "primary";
+    saveBtn.style.cssText = "background:var(--accent);color:var(--accent-ink);border-color:transparent;";
+    saveBtn.textContent = "保存笔记";
+
+    const commit = async (noteVal, ratingVal) => {
+      saveBtn.disabled = clearBtn.disabled = true;
+      try {
+        const res = await call("library", {
+          action: "classical-recording-note",
+          workKey: perf.sourceWorkKey,
+          recordingKey: perf.recordingKey || perf.albumKey,
+          note: noteVal,
+          rating: ratingVal
+        });
+        perf.userNote = res.note || "";
+        perf.userRating = Number(res.rating || 0);
+        toast(perf.userNote || perf.userRating ? "已保存听感笔记" : "已清除听感笔记", "i-check");
+        close();
+        if (typeof onSaved === "function") onSaved(perf);
+      } catch (err) {
+        toast(err.message || "保存失败", "i-trash");
+      } finally {
+        saveBtn.disabled = clearBtn.disabled = false;
+      }
+    };
+    clearBtn.onclick = () => commit("", 0);
+    saveBtn.onclick = () => commit(ta.value.trim(), curRating);
+
+    foot.append(clearBtn, saveBtn);
+    sheet.append(head, starRow, ta, foot);
+    ov.appendChild(sheet);
+    ov.addEventListener("click", e => { if (e.target === ov) close(); });
+    document.addEventListener("keydown", onKey);
+    document.body.appendChild(ov);
+    ta.focus();
+  }

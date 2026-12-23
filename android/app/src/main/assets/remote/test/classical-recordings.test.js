@@ -178,3 +178,29 @@ test("From My Life combines two named recordings and one JB recording without M�
     assert.equal(new Set(versions.flatMap(v => v.tracks.map(t => t.id))).size, 12);
   }
 });
+
+test("sortClassicalRecordings sorts editions non-destructively across all modes", () => {
+  const perfs = [
+    { album: "A", duration: 2400, year: "1998", hiRes: false, audioBadge: "FLAC 16/44.1", userRating: 3 },
+    { album: "B", duration: 1800, year: "1963", hiRes: true, audioBadge: "FLAC 24/96", userRating: 5 },
+    { album: "C", duration: 0, year: "", hiRes: true, audioBadge: "DSD64", userRating: 4 },
+  ];
+  assert.deepEqual(render.sortClassicalRecordings(perfs, "default").map(p => p.album), ["A", "B", "C"]);
+  assert.deepEqual(render.sortClassicalRecordings(perfs, "duration_asc").map(p => p.album), ["B", "A", "C"]);
+  assert.deepEqual(render.sortClassicalRecordings(perfs, "duration_desc").map(p => p.album), ["A", "B", "C"]);
+  assert.deepEqual(render.sortClassicalRecordings(perfs, "year_asc").map(p => p.album), ["B", "A", "C"]);
+  assert.deepEqual(render.sortClassicalRecordings(perfs, "year_desc").map(p => p.album), ["A", "B", "C"]);
+  assert.deepEqual(render.sortClassicalRecordings(perfs, "hires").map(p => p.album), ["C", "B", "A"]);
+  // Original array untouched
+  assert.deepEqual(perfs.map(p => p.album), ["A", "B", "C"]);
+});
+
+test("extractTrackSectionGroup detects opera Acts, Books, and multi-disc sections", () => {
+  assert.equal(render.extractTrackSectionGroup({ part: "Act I, Scene 1: Ouverture", title: "" }), "Act I");
+  assert.equal(render.extractTrackSectionGroup({ part: "Act 2: Aria", title: "" }), "Act 2");
+  assert.equal(render.extractTrackSectionGroup({ part: "", title: "Well-Tempered Clavier, Book II: Prelude" }), "Book II");
+  assert.equal(render.extractTrackSectionGroup({ part: "第二幕：终曲", title: "" }), "第二幕");
+  assert.equal(render.extractTrackSectionGroup({ part: "Prologue", title: "" }), "序幕 · Prologue");
+  assert.equal(render.extractTrackSectionGroup({ part: "I. Allegro", title: "Symphony No. 5", discNumber: 2 }), "Disc 2");
+  assert.equal(render.extractTrackSectionGroup({ part: "I. Allegro", title: "Symphony No. 5" }), "");
+});

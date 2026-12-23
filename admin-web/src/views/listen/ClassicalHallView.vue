@@ -197,18 +197,28 @@
     </n-card>
 
     <n-spin :show="loading">
-      <!-- 1. Multi-Edition Work Comparison View (with Preferred Star & A/B Switch) -->
+      <!-- 1. Multi-Edition Work Comparison View (with Preferred Star, Sort, Notes, Booklets & Related Roaming) -->
       <div v-if="workDetail" class="editions-list">
-        <n-space v-if="workDetail.era || workDetail.form" :size="6" style="margin-bottom: 12px">
-          <n-tag v-if="workDetail.era" size="small" type="warning" :bordered="false">{{ workDetail.era }}</n-tag>
-          <n-tag v-if="workDetail.form" size="small" type="info" :bordered="false">{{ workDetail.form }}</n-tag>
-          <n-button v-if="workDetail.composerKey" size="tiny" secondary @click="jumpToComposer(workDetail.composerKey)">
-            查看作曲家全部作品
-          </n-button>
-        </n-space>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px">
+          <n-space :size="6" align="center" wrap>
+            <n-tag v-if="workDetail.era" size="small" type="warning" :bordered="false">{{ workDetail.era }}</n-tag>
+            <n-tag v-if="workDetail.form" size="small" type="info" :bordered="false">{{ workDetail.form }}</n-tag>
+            <n-button v-if="workDetail.composerKey" size="tiny" secondary @click="jumpToComposer(workDetail.composerKey)">
+              查看作曲家全部作品
+            </n-button>
+          </n-space>
+          <n-radio-group v-if="workDetail.performances.length > 1" v-model:value="perfSort" size="small">
+            <n-radio-button value="default">默认/首选</n-radio-button>
+            <n-radio-button value="duration_asc">时长 ↑</n-radio-button>
+            <n-radio-button value="duration_desc">时长 ↓</n-radio-button>
+            <n-radio-button value="year_asc">年代 ↑</n-radio-button>
+            <n-radio-button value="year_desc">年代 ↓</n-radio-button>
+            <n-radio-button value="hires">高规格</n-radio-button>
+          </n-radio-group>
+        </div>
 
         <n-card
-          v-for="(perf, idx) in workDetail.performances"
+          v-for="(perf, idx) in sortedPerformances"
           :key="`${perf.recordingKey || perf.albumKey || perf.album}-${idx}`"
           size="small"
           style="margin-bottom: 14px"
@@ -249,6 +259,10 @@
                   {{ cr.role ? `${cr.role}: ` : "" }}{{ cr.name }}
                 </n-tag>
               </n-space>
+              <div v-if="perf.userNote || perf.userRating" class="perf-user-note">
+                <span v-if="perf.userRating" style="color: #e5b869; margin-right: 6px">{{ "★".repeat(perf.userRating) }}</span>
+                <span>{{ perf.userNote }}</span>
+              </div>
             </div>
             <n-space :size="6" wrap>
               <n-button
@@ -258,6 +272,17 @@
                 @click="togglePreferred(perf)"
               >
                 {{ perf.preferred ? "★ 已是首选" : "☆ 设为首选" }}
+              </n-button>
+              <n-button size="small" secondary @click="openNoteEditor(perf)">
+                {{ perf.userNote || perf.userRating ? "📝 编辑笔记" : "📝 笔记" }}
+              </n-button>
+              <n-button
+                v-if="perf.booklets?.length"
+                size="small"
+                secondary
+                @click="openBooklet(perf.booklets[0])"
+              >
+                📖 小册子
               </n-button>
               <n-button
                 v-if="perf.albumKey"
@@ -283,18 +308,57 @@
           </div>
 
           <div class="move-list">
-            <div
-              v-for="(m, mi) in perf.tracks"
-              :key="m.id"
-              class="move-row"
-              :class="{ playing: player.currentTrack?.id === m.id }"
-              @click="player.playTracks(perf.tracks, mi, false)"
-            >
-              <span class="mono" style="width: 24px; opacity: 0.55; font-size: 12px">{{ String(mi + 1).padStart(2, "0") }}</span>
-              <span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-                {{ m.movementLabel || m.title }}
-              </span>
-              <span class="mono" style="font-size: 11.5px; opacity: 0.65">{{ fmtTrackTime(m.duration || 0) }}</span>
+            <template v-for="(m, mi) in perf.tracks" :key="m.id">
+              <div v-if="sectionHeaderAt(perf.tracks, mi)" class="move-sec-head">
+                {{ sectionHeaderAt(perf.tracks, mi) }}
+              </div>
+              <div
+                class="move-row"
+                :class="{ playing: player.currentTrack?.id === m.id }"
+                @click="player.playTracks(perf.tracks, mi, false)"
+              >
+                <span class="mono" style="width: 24px; opacity: 0.55; font-size: 12px">{{ String(mi + 1).padStart(2, "0") }}</span>
+                <span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                  {{ m.movementLabel || m.title }}
+                </span>
+                <span class="mono" style="font-size: 11.5px; opacity: 0.65">{{ fmtTrackTime(m.duration || 0) }}</span>
+              </div>
+            </template>
+          </div>
+        </n-card>
+
+        <!-- Roon-style Related Works Roaming -->
+        <n-card
+          v-if="workDetail.related && (workDetail.related.sameComposer?.length || workDetail.related.samePerformer?.works?.length || workDetail.related.samePeer?.length)"
+          size="small"
+          title="🧭 馆藏延伸漫游"
+          style="margin-top: 8px"
+        >
+          <div v-if="workDetail.related.sameComposer?.length" style="margin-bottom: 14px">
+            <div class="roam-sub-title">同作曲家其他代表作</div>
+            <div class="roam-grid">
+              <div v-for="rw in workDetail.related.sameComposer" :key="rw.key" class="roam-card" @click="openWork(rw.key)">
+                <div style="font-weight: 650; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ rw.title }}</div>
+                <div class="sub">{{ [rw.form, rw.versionCount && rw.versionCount > 1 ? `${rw.versionCount} 版` : '', rw.hiRes ? 'Hi-Res' : ''].filter(Boolean).join(' · ') }}</div>
+              </div>
+            </div>
+          </div>
+          <div v-if="workDetail.related.samePerformer?.works?.length" style="margin-bottom: 14px">
+            <div class="roam-sub-title">同演绎者 · {{ workDetail.related.samePerformer.performerName }} 的其他馆藏录音</div>
+            <div class="roam-grid">
+              <div v-for="rw in workDetail.related.samePerformer.works" :key="rw.key" class="roam-card" @click="openWork(rw.key)">
+                <div style="font-weight: 650; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ rw.title }}</div>
+                <div class="sub">{{ [rw.composer?.split(' · ')[0], rw.versionCount && rw.versionCount > 1 ? `${rw.versionCount} 版` : '', rw.hiRes ? 'Hi-Res' : ''].filter(Boolean).join(' · ') }}</div>
+              </div>
+            </div>
+          </div>
+          <div v-if="workDetail.related.samePeer?.length">
+            <div class="roam-sub-title">{{ workDetail.related.samePeerTitle || "馆藏同期延伸" }}</div>
+            <div class="roam-grid">
+              <div v-for="rw in workDetail.related.samePeer" :key="rw.key" class="roam-card" @click="openWork(rw.key)">
+                <div style="font-weight: 650; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ rw.title }}</div>
+                <div class="sub">{{ [rw.composer?.split(' · ')[0], rw.form, rw.hiRes ? 'Hi-Res' : ''].filter(Boolean).join(' · ') }}</div>
+              </div>
             </div>
           </div>
         </n-card>
@@ -352,6 +416,14 @@
               </n-space>
             </div>
             <n-space :size="8">
+              <n-button
+                v-if="albumDetail.booklets?.length"
+                size="small"
+                secondary
+                @click="openBooklet(albumDetail.booklets[0])"
+              >
+                📖 唱片小册子 (PDF)
+              </n-button>
               <n-button size="small" type="primary" :disabled="!albumDetail.tracks.length" @click="player.playTracks(albumDetail.tracks, 0, false)">
                 ▶ 整张播放
               </n-button>
@@ -575,6 +647,44 @@
         <n-empty v-if="!sortedWorks.length && !loading" description="当前筛选条件下没有匹配的古典作品" style="padding: 28px 0" />
       </div>
     </n-spin>
+
+    <!-- Recording Personal Listening Note Modal -->
+    <n-modal v-model:show="noteModalOpen" preset="card" title="📝 私人听感笔记" style="width: min(520px, 94vw)">
+      <div v-if="editingNotePerf">
+        <div class="sub" style="margin-bottom: 10px">
+          {{ [editingNotePerf.performerLine, editingNotePerf.album].filter(Boolean).join(" · ") }}
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 12px">
+          <span style="font-size: 13px; opacity: 0.78">版本评分：</span>
+          <n-rate v-model:value="noteFormRating" clearable />
+        </div>
+        <n-input
+          v-model:value="noteFormText"
+          type="textarea"
+          :rows="4"
+          :maxlength="1000"
+          show-count
+          placeholder="记录你对这一版的听感（如：慢板张力极佳、羽管键琴音色通透…）"
+        />
+        <n-space justify="space-between" style="margin-top: 14px">
+          <n-button size="small" quaternary :loading="savingNote" @click="saveRecordingNote(true)">清除笔记</n-button>
+          <n-space :size="8">
+            <n-button size="small" secondary @click="noteModalOpen = false">取消</n-button>
+            <n-button size="small" type="primary" :loading="savingNote" @click="saveRecordingNote(false)">保存</n-button>
+          </n-space>
+        </n-space>
+      </div>
+    </n-modal>
+
+    <!-- PDF Booklet Viewer Modal -->
+    <n-modal v-model:show="bookletModalOpen" preset="card" :title="`📖 ${activeBooklet?.name || '唱片小册子 (PDF)'}`" style="width: min(1040px, 95vw)">
+      <template #header-extra>
+        <n-button v-if="activeBookletUrl" size="tiny" secondary tag="a" :href="activeBookletUrl" target="_blank">
+          新窗口打开
+        </n-button>
+      </template>
+      <iframe v-if="activeBookletUrl" :src="activeBookletUrl" style="width: 100%; height: 76vh; border: 0; border-radius: 8px; background: #222" />
+    </n-modal>
   </div>
 </template>
 
@@ -587,8 +697,10 @@ import {
   NDataTable,
   NEmpty,
   NInput,
+  NModal,
   NRadioButton,
   NRadioGroup,
+  NRate,
   NSelect,
   NSpace,
   NSpin,
@@ -613,6 +725,38 @@ interface ClassicalTrack extends PlayerTrack {
   workKey?: string;
 }
 
+interface BookletItem {
+  trackId: number;
+  name: string;
+  scope?: string;
+  size?: number;
+  url: string;
+}
+
+interface RelatedWorkItem {
+  key: string;
+  title: string;
+  composer?: string;
+  composerKey?: string;
+  era?: string;
+  form?: string;
+  versionCount?: number;
+  hiRes?: boolean;
+  cover?: string;
+}
+
+interface RelatedWorks {
+  sameComposer?: RelatedWorkItem[];
+  samePerformer?: {
+    performerKey: string;
+    performerName: string;
+    performerRole?: string;
+    works: RelatedWorkItem[];
+  } | null;
+  samePeerTitle?: string;
+  samePeer?: RelatedWorkItem[];
+}
+
 interface PerformanceItem {
   album?: string;
   albumKey?: string;
@@ -628,6 +772,9 @@ interface PerformanceItem {
   credits?: CreditItem[];
   cover?: string;
   duration?: number;
+  userNote?: string;
+  userRating?: number;
+  booklets?: BookletItem[];
   tracks: ClassicalTrack[];
 }
 
@@ -662,6 +809,7 @@ interface AlbumDetailData {
   performerLine?: string;
   cover?: string;
   duration?: number;
+  booklets?: BookletItem[];
   tracks: ClassicalTrack[];
 }
 
@@ -795,8 +943,116 @@ const workDetail = ref<{
   era?: string;
   form?: string;
   performances: PerformanceItem[];
+  related?: RelatedWorks | null;
 } | null>(null);
 const albumDetail = ref<AlbumDetailData | null>(null);
+const perfSort = ref<"default" | "duration_asc" | "duration_desc" | "year_asc" | "year_desc" | "hires">("default");
+const noteModalOpen = ref(false);
+const editingNotePerf = ref<PerformanceItem | null>(null);
+const noteFormText = ref("");
+const noteFormRating = ref(0);
+const savingNote = ref(false);
+const bookletModalOpen = ref(false);
+const activeBooklet = ref<BookletItem | null>(null);
+
+const activeBookletUrl = computed(() => {
+  if (!activeBooklet.value?.url) return "";
+  const tok = localStorage.getItem("web_player_auth_token") || localStorage.getItem("tidal_admin_token") || "";
+  const sep = activeBooklet.value.url.includes("?") ? "&" : "?";
+  return tok ? `${activeBooklet.value.url}${sep}token=${encodeURIComponent(tok)}` : activeBooklet.value.url;
+});
+
+function perfYearNum(p: PerformanceItem): number {
+  const m = String(p.year || p.editionMeta || "").match(/\b(19\d{2}|20\d{2})\b/);
+  return m ? Number(m[1]) : 0;
+}
+
+function perfAudioRank(p: PerformanceItem): number {
+  const b = String(p.audioBadge || "").toUpperCase();
+  if (b.includes("DSD")) return 500000;
+  const r = b.match(/(\d+(?:\.\d+)?)\s*KHZ/);
+  const bit = b.match(/(\d+)\s*-?BIT/);
+  const sr = r ? Math.round(parseFloat(r[1]) * 1000) : 0;
+  const bd = bit ? parseInt(bit[1], 10) : 16;
+  return (p.hiRes ? 100000 : 0) + bd * 1000 + Math.floor(sr / 100);
+}
+
+const sortedPerformances = computed(() => {
+  const list = workDetail.value?.performances ? [...workDetail.value.performances] : [];
+  if (perfSort.value === "default") return list;
+  const prefTie = (a: PerformanceItem, b: PerformanceItem) => (b.preferred ? 1 : 0) - (a.preferred ? 1 : 0);
+  if (perfSort.value === "duration_asc") {
+    list.sort((a, b) => (a.duration || 1e9) - (b.duration || 1e9) || prefTie(a, b));
+  } else if (perfSort.value === "duration_desc") {
+    list.sort((a, b) => (b.duration || 0) - (a.duration || 0) || prefTie(a, b));
+  } else if (perfSort.value === "year_asc") {
+    list.sort((a, b) => (perfYearNum(a) || 9999) - (perfYearNum(b) || 9999) || prefTie(a, b));
+  } else if (perfSort.value === "year_desc") {
+    list.sort((a, b) => perfYearNum(b) - perfYearNum(a) || prefTie(a, b));
+  } else if (perfSort.value === "hires") {
+    list.sort((a, b) => perfAudioRank(b) - perfAudioRank(a) || prefTie(a, b));
+  }
+  return list;
+});
+
+function extractSection(t: ClassicalTrack): string {
+  for (const raw of [t.title, t.movementLabel]) {
+    const s = String(raw || "");
+    const mAct = s.match(/\b(?:Act|Akt|Atto|Tableau)\s+([IVX]+|\d+)\b/i);
+    if (mAct) return "Act " + mAct[1].toUpperCase();
+    const mCn = s.match(/第\s*([一二三四五六七八九十\d]+)\s*幕/);
+    if (mCn) return "第" + mCn[1] + "幕";
+    const mBook = s.match(/\b(?:Book|Part|Parte|Teil)\s+([IVX]+|\d+)\b/i);
+    if (mBook) return mBook[0].replace(/\s+/g, " ");
+  }
+  return "";
+}
+
+function sectionHeaderAt(tracks: ClassicalTrack[], idx: number): string {
+  const labels = tracks.map(extractSection);
+  const uniq = new Set(labels.filter(Boolean));
+  if (uniq.size < 2) return "";
+  const cur = labels[idx];
+  if (!cur) return "";
+  if (idx === 0 || labels[idx - 1] !== cur) return cur;
+  return "";
+}
+
+function openNoteEditor(perf: PerformanceItem) {
+  editingNotePerf.value = perf;
+  noteFormText.value = perf.userNote || "";
+  noteFormRating.value = Number(perf.userRating || 0);
+  noteModalOpen.value = true;
+}
+
+async function saveRecordingNote(clear: boolean) {
+  if (!workDetail.value || !editingNotePerf.value) return;
+  savingNote.value = true;
+  try {
+    const note = clear ? "" : noteFormText.value.trim();
+    const rating = clear ? 0 : noteFormRating.value;
+    const res = await callControl<{ note?: string; rating?: number }>("library", {
+      action: "classical-recording-note",
+      workKey: workDetail.value.key,
+      recordingKey: editingNotePerf.value.recordingKey || editingNotePerf.value.albumKey || "",
+      note,
+      rating,
+    });
+    editingNotePerf.value.userNote = res.note || "";
+    editingNotePerf.value.userRating = Number(res.rating || 0);
+    noteModalOpen.value = false;
+    message.success(clear ? "已清除听感笔记" : "已保存听感笔记");
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "保存听感笔记失败");
+  } finally {
+    savingNote.value = false;
+  }
+}
+
+function openBooklet(bk: BookletItem) {
+  activeBooklet.value = bk;
+  bookletModalOpen.value = true;
+}
 
 // Governance state
 const govMode = ref<"suggest" | "audit" | "dirs">("suggest");
@@ -1113,11 +1369,13 @@ async function openWork(workKey: string) {
       era?: string;
       form?: string;
       performances?: PerformanceItem[];
+      related?: RelatedWorks | null;
     }>("library", {
       action: "classical",
       workKey,
     });
     albumDetail.value = null;
+    perfSort.value = "default";
     workDetail.value = {
       key: res.key || workKey,
       title: res.title || "古典作品",
@@ -1126,6 +1384,7 @@ async function openWork(workKey: string) {
       era: res.era || "",
       form: res.form || "",
       performances: res.performances || [],
+      related: res.related || null,
     };
   } catch (err) {
     message.error(err instanceof Error ? err.message : "读取作品演绎失败");
@@ -1444,5 +1703,44 @@ onMounted(() => {
   font-size: 12px;
   opacity: 0.68;
   margin-top: 2px;
+}
+.perf-user-note {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(229, 184, 105, 0.12);
+  border-left: 3px solid #e5b869;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.move-sec-head {
+  margin: 8px 0 3px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  background: rgba(229, 184, 105, 0.12);
+  color: #e5b869;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.roam-sub-title {
+  font-size: 12px;
+  font-weight: 650;
+  opacity: 0.72;
+  margin-bottom: 8px;
+}
+.roam-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+.roam-card {
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(128, 128, 128, 0.08);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.roam-card:hover {
+  background: rgba(229, 184, 105, 0.14);
 }
 </style>

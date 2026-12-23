@@ -84,7 +84,7 @@
   ]);
   const MUTATING_LIBRARY_ACTIONS = new Set([
     "create", "delete", "delete-tracks", "delete-album", "playlist-add", "playlist-remove",
-    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-bookmarks", "local-bookmarks"
+    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-recording-note", "classical-bookmarks", "local-bookmarks"
   ]);
 
   const remoteCacheMem = new Map();
@@ -357,7 +357,7 @@
       const action = fields.action || "";
       if (MUTATING_LIBRARY_ACTIONS.has(action) || (action === "listening-guide" && fields.generate)) {
         invalidateRemoteCacheGroup("files");
-        if (action === "classical-prefer" || action === "classical-bookmarks" || action === "local-bookmarks" || action === "delete-tracks" || action === "delete-album") {
+        if (action === "classical-prefer" || action === "classical-recording-note" || action === "classical-bookmarks" || action === "local-bookmarks" || action === "delete-tracks" || action === "delete-album") {
           remoteCacheMem.clear();
         }
       }
@@ -404,16 +404,16 @@
   // which would only fetch them from the same server and send them back through the relay.
   const CLOUD_READ_LIBRARY_ACTIONS = new Set([
     "local", "classical", "lyrics", "album-notes",
-    "classical-insights", "classical-bookmarks", "classical-prefer",
-    "classical-guide-introductions",
+    "classical-insights", "classical-bookmarks", "classical-prefer", "classical-recording-note",
+    "classical-guide-introductions", "album-booklets",
     "classical-compare-ai", "classical-radio", "local-bookmarks",
     "home-discover", "smart-playlists", "smart-playlist-tracks",
     "quick-search", "history-insights", "local-tags",
     "album-credits", "credit-works", "album-versions"
   ]);
   const SERVER_ONLY_LIBRARY_ACTIONS = new Set([
-    "classical-insights", "classical-bookmarks", "classical-prefer",
-    "classical-guide-introductions",
+    "classical-insights", "classical-bookmarks", "classical-prefer", "classical-recording-note",
+    "classical-guide-introductions", "album-booklets",
     "classical-compare-ai", "classical-radio", "local-bookmarks",
     "home-discover", "smart-playlists", "smart-playlist-tracks",
     "quick-search", "history-insights", "local-tags",

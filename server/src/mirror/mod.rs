@@ -2734,6 +2734,13 @@ pub fn query_classical_index(
         .and_then(Value::as_object)
         .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
         .unwrap_or_default();
+    let notes_map: &Map<String, Value> = command
+        .get("_notes")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| {
+            static EMPTY: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+            &EMPTY
+        });
 
     let fmt_credits = |creds: &[Credit]| -> Vec<Value> {
         creds
@@ -2756,6 +2763,119 @@ pub fn query_classical_index(
             "tracks": a.raw_tracks.iter().map(|(t, ml, wt, wk)| fmt_track(t, ml, art, wt, wk)).collect::<Vec<_>>(),
         });
     }
+    let fmt_related_work = |rw: &Work| -> Value {
+        json!({
+            "key": rw.key,
+            "title": rw.title,
+            "composer": rw.composer,
+            "composerKey": rw.composer_key,
+            "era": rw.era,
+            "form": rw.form,
+            "versionCount": rw.version_count,
+            "hiRes": rw.hi_res,
+            "audioBadge": rw.perf_list.first().map(|p| p.audio_badge.as_str()).unwrap_or(""),
+            "cover": rw.cover,
+            "performerLine": rw.perf_list.first().map(|p| p.performer_line.as_str()).unwrap_or(""),
+        })
+    };
+    let build_related = |w: &Work, ordered: &[&Perf]| -> Value {
+        // 1. Other works by the same composer
+        let mut same_comp: Vec<&Arc<Work>> = idx
+            .works
+            .iter()
+            .filter(|ow| ow.key != w.key && !w.composer_key.is_empty() && ow.composer_key == w.composer_key)
+            .collect();
+        same_comp.sort_by(|a, b| {
+            (b.version_count > 1)
+                .cmp(&(a.version_count > 1))
+                .then_with(|| b.hi_res.cmp(&a.hi_res))
+                .then_with(|| b.version_count.cmp(&a.version_count))
+                .then_with(|| b.movement_count.cmp(&a.movement_count))
+        });
+        let same_comp_out: Vec<Value> = same_comp.into_iter().take(6).map(|ow| fmt_related_work(ow)).collect();
+
+        // 2. Other works by the lead conductor or soloist of the primary/preferred recording
+        // Credit is (key, name, role)
+        let lead_credit = ordered
+            .first()
+            .and_then(|p| {
+                p.credits
+                    .iter()
+                    .find(|(_, _, role)| role == "指挥")
+                    .or_else(|| p.credits.iter().find(|(_, _, role)| role == "演奏家" || role == "独奏"))
+                    .or_else(|| p.credits.first())
+            });
+        let same_perf_out = if let Some((cr_key, cr_name, cr_role)) = lead_credit {
+            let mut sp: Vec<&Arc<Work>> = idx
+                .works
+                .iter()
+                .filter(|ow| ow.key != w.key && ow.performer_keys.contains(cr_key))
+                .collect();
+            sp.sort_by(|a, b| {
+                (b.composer_key == w.composer_key)
+                    .cmp(&(a.composer_key == w.composer_key))
+                    .then_with(|| b.hi_res.cmp(&a.hi_res))
+                    .then_with(|| b.version_count.cmp(&a.version_count))
+            });
+            let list: Vec<Value> = sp.into_iter().take(6).map(|ow| fmt_related_work(ow)).collect();
+            if list.is_empty() {
+                Value::Null
+            } else {
+                json!({
+                    "performerKey": cr_key,
+                    "performerName": display_performer(cr_name),
+                    "performerRole": cr_role,
+                    "works": list,
+                })
+            }
+        } else {
+            Value::Null
+        };
+
+        // 3. Same label or same era+form by a different composer
+        let lead_label = ordered
+            .first()
+            .map(|p| p.label.as_str())
+            .filter(|l| !l.is_empty())
+            .unwrap_or("");
+        let mut peer: Vec<&Arc<Work>> = idx
+            .works
+            .iter()
+            .filter(|ow| {
+                if ow.key == w.key || ow.composer_key == w.composer_key {
+                    return false;
+                }
+                if !lead_label.is_empty() && ow.labels.iter().any(|l| l == lead_label) {
+                    return true;
+                }
+                !w.era.is_empty() && ow.era == w.era && (!w.form.is_empty() && ow.form == w.form)
+            })
+            .collect();
+        peer.sort_by(|a, b| {
+            let a_lbl = !lead_label.is_empty() && a.labels.iter().any(|l| l == lead_label);
+            let b_lbl = !lead_label.is_empty() && b.labels.iter().any(|l| l == lead_label);
+            b_lbl
+                .cmp(&a_lbl)
+                .then_with(|| b.hi_res.cmp(&a.hi_res))
+                .then_with(|| b.version_count.cmp(&a.version_count))
+        });
+        let peer_out: Vec<Value> = peer.into_iter().take(6).map(|ow| fmt_related_work(ow)).collect();
+        let peer_title = if !lead_label.is_empty() {
+            format!("{lead_label} 厂牌与同期推荐")
+        } else if !w.era.is_empty() && !w.form.is_empty() {
+            format!("同为{} · {}", w.era, w.form)
+        } else {
+            "馆藏同期延伸".to_string()
+        };
+
+        json!({
+            "sameComposer": same_comp_out,
+            "samePerformer": same_perf_out,
+            "samePeerTitle": peer_title,
+            "samePeer": peer_out,
+        })
+    };
+
     // Render each requested work from the same immutable catalogue and preference snapshot.
     let work_detail = |w: &Work| {
         let preferred = w.preferred(&preferred_map);
@@ -2768,6 +2888,9 @@ pub fn query_classical_index(
             "era": w.era, "form": w.form, "preferredAlbumKey": pref_alb,
             "streamingQuery": classical_streaming_query(&w.composer_key, &w.composer, &w.title),
             "performances": ordered.iter().map(|p| {
+                let note_obj = notes_map.get(&format!("{}\0{}", w.key, p.recording_key));
+                let user_note = note_obj.and_then(|v| v.get("note")).and_then(Value::as_str).unwrap_or("");
+                let user_rating = note_obj.and_then(|v| v.get("rating")).and_then(Value::as_i64).unwrap_or(0);
                 json!({
                     "album": p.album,
                     "albumKey": p.detail_album_key(),
@@ -2776,9 +2899,11 @@ pub fn query_classical_index(
                     "year": p.year, "audioBadge": p.audio_badge, "hiRes": p.hi_res,
                     "credits": fmt_credits(&p.credits),
                     "duration": p.duration, "cover": p.cover,
+                    "userNote": user_note, "userRating": user_rating,
                     "tracks": p.tracks.iter().map(|(t, ml)| fmt_track(t, ml, art, &w.title, &w.key)).collect::<Vec<_>>(),
                 })
             }).collect::<Vec<_>>(),
+            "related": build_related(w, &ordered),
         })
     };
     if !work_key_q.is_empty() {

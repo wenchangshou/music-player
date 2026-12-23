@@ -2304,3 +2304,117 @@ fn sqlite_expression_indexes_used_by_planner_and_accelerate_queries() {
     // i in 1..=600 where i % 20 == 0 AND i % 15 == 0 -> i % 60 == 0 -> 10 tracks
     assert_eq!(res["total"], 10);
 }
+
+#[test]
+fn classical_roon_extras_notes_booklets_and_related_roaming() {
+    let tmp = TempDir::new("classical-roon-extras");
+    let st = make_state(&tmp);
+
+    // Build a real local classical source folder with a CD1 subfolder and PDF booklets + an outside-root secret PDF
+    let cls_root = tmp.0.join("classical_root");
+    let cd_dir = cls_root.join("Beethoven/Sym5_Karajan/CD1");
+    std::fs::create_dir_all(&cd_dir).unwrap();
+    std::fs::write(cd_dir.join("01.flac"), b"fLaC").unwrap();
+    std::fs::write(cd_dir.join("Disc Booklet.pdf"), b"%PDF-1.4\n%disc-booklet\n").unwrap();
+    std::fs::write(cls_root.join("Beethoven/Sym5_Karajan/Box Booklet.pdf"), b"%PDF-1.4\n%box-booklet\n").unwrap();
+    std::fs::write(tmp.0.join("secret.pdf"), b"%PDF-1.4\n%outside\n").unwrap();
+
+    let cfg = json!({"path": cls_root.to_string_lossy().to_string()}).to_string();
+    {
+        let db = st.eng.store.db();
+        db.execute(
+            "INSERT INTO sources (id, name, kind, library_type, enabled, config_json) VALUES ('cls_local', '本地古典', 'local', 'classical', 1, ?)",
+            [&cfg],
+        ).unwrap();
+        for (id, rel, meta) in [
+            (-701i64, "Beethoven/Sym5_Karajan/CD1/01.flac", json!({
+                "title": "Symphony No. 5 in C minor, Op. 67: I. Allegro con brio",
+                "artist": "Herbert von Karajan",
+                "conductor": "Herbert von Karajan",
+                "album": "Beethoven: Symphonies 5 & 7",
+                "composer": "Beethoven",
+                "work": "Symphony No. 5 in C minor, Op. 67",
+                "duration": 440, "sampleRate": 96000, "bitDepth": 24, "classical": 1
+            })),
+            (-702, "Beethoven/Sym5_Karajan/CD1/02.flac", json!({
+                "title": "Symphony No. 7 in A major, Op. 92: I. Poco sostenuto",
+                "artist": "Herbert von Karajan",
+                "conductor": "Herbert von Karajan",
+                "album": "Beethoven: Symphonies 5 & 7",
+                "composer": "Beethoven",
+                "work": "Symphony No. 7 in A major, Op. 92",
+                "duration": 720, "sampleRate": 96000, "bitDepth": 24, "classical": 1
+            })),
+            (-703, "Mozart/Sym41/01.flac", json!({
+                "title": "Symphony No. 41 in C major, K. 551: I. Allegro vivace",
+                "artist": "Herbert von Karajan",
+                "conductor": "Herbert von Karajan",
+                "album": "Mozart: Late Symphonies",
+                "composer": "Mozart",
+                "work": "Symphony No. 41 in C major, K. 551",
+                "duration": 480, "sampleRate": 96000, "bitDepth": 24, "classical": 1
+            })),
+        ] {
+            db.execute(
+                "INSERT INTO source_tracks (id, source_id, rel_path, file_name, meta_json) VALUES (?, 'cls_local', ?, '01.flac', ?)",
+                rusqlite::params![id, rel, meta.to_string()],
+            ).unwrap();
+        }
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    let admin_tok = st.eng.mcp_token.lock().clone();
+    let ro_tok = st.eng.mcp_readonly_token.lock().clone();
+    let post_mcp = |tok: &str, name: &str, args: Value| -> Value {
+        let raw = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})).unwrap();
+        let auth = format!("Bearer {tok}");
+        let (c, v) = reply_json(route(&st, req(Method::POST, "/mcp", &[], &[("authorization", &auth)], &raw, "127.0.0.1")));
+        assert_eq!(c, 200);
+        v
+    };
+
+    // 1. Browse work detail -> discovers BOTH CD1 booklet and parent Box Booklet + related works!
+    let sym5 = post_mcp(&ro_tok, "classical_hall_browse", json!({"work_key": "beethoven::cat:op67"}))["result"]["structuredContent"].clone();
+    let perf = &sym5["performances"][0];
+    let rk = perf["recordingKey"].as_str().unwrap().to_string();
+    let bks = perf["booklets"].as_array().unwrap();
+    assert_eq!(bks.len(), 2);
+    assert!(bks.iter().any(|b| b["name"] == "Disc Booklet.pdf" && b["scope"] == "dir"));
+    assert!(bks.iter().any(|b| b["name"] == "Box Booklet.pdf" && b["scope"] == "parent"));
+
+    // Related works roaming: sameComposer (Sym 7), samePerformer (Karajan -> Sym 7 + Mozart 41), samePeer (Mozart 41)
+    assert!(sym5["related"]["sameComposer"].as_array().unwrap().iter().any(|w| w["key"] == "beethoven::cat:op92"));
+    assert!(sym5["related"]["samePerformer"]["works"].as_array().unwrap().iter().any(|w| w["key"] == "mozart::cat:k551"));
+    assert!(sym5["related"]["samePeer"].as_array().unwrap().iter().any(|w| w["key"] == "mozart::cat:k551"));
+
+    // 2. Personal recording note: ReadOnly token blocked, Admin token saves & persists
+    let ro_note = post_mcp(&ro_tok, "classical_hall_browse", json!({
+        "action": "set_note", "work_key": "beethoven::cat:op67", "recording_key": rk, "note": "should fail", "rating": 5
+    }));
+    assert_eq!(ro_note["error"]["code"], -32003);
+
+    let saved = post_mcp(&admin_tok, "classical_hall_browse", json!({
+        "action": "set_note", "work_key": "beethoven::cat:op67", "recording_key": rk, "note": "慢板张力极佳，铜管辉煌", "rating": 5
+    }))["result"]["structuredContent"].clone();
+    assert_eq!(saved["ok"], true);
+    let sym5_after = post_mcp(&ro_tok, "classical_hall_browse", json!({"work_key": "beethoven::cat:op67"}))["result"]["structuredContent"].clone();
+    assert_eq!(sym5_after["performances"][0]["userNote"], "慢板张力极佳，铜管辉煌");
+    assert_eq!(sym5_after["performances"][0]["userRating"], 5);
+
+    // 3. HTTP GET /api/booklet/<track_id> streams PDF safely and blocks path traversal
+    let setup = serde_json::to_vec(&json!({"username": "admin", "password": "test-password-123", "name": "BkTest"})).unwrap();
+    let (_, setup_body) = reply_json(route(&st, req(Method::POST, "/account/setup", &[], &[], &setup, "127.0.0.1")));
+    let auth_hdr = format!("Bearer {}", setup_body["key"].as_str().unwrap());
+
+    let pdf_rep = route(&st, req(Method::GET, "/api/booklet/-701", &[("file", "Disc Booklet.pdf"), ("scope", "dir")], &[("authorization", &auth_hdr)], &[], "127.0.0.1"));
+    assert_eq!(pdf_rep.status, 200);
+    assert_eq!(hdr(&pdf_rep, "content-type"), "application/pdf");
+    assert_eq!(hdr(&pdf_rep, "x-content-type-options"), "nosniff");
+    assert!(reply_bytes(pdf_rep).starts_with(b"%PDF-1.4"));
+
+    let box_rep = route(&st, req(Method::GET, "/api/booklet/-701", &[("file", "Box Booklet.pdf"), ("scope", "parent")], &[("authorization", &auth_hdr)], &[], "127.0.0.1"));
+    assert_eq!(box_rep.status, 200);
+
+    let trav_rep = route(&st, req(Method::GET, "/api/booklet/-701", &[("file", "../../../../secret.pdf"), ("scope", "dir")], &[("authorization", &auth_hdr)], &[], "127.0.0.1"));
+    assert_eq!(trav_rep.status, 400);
+}
