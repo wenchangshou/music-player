@@ -767,13 +767,15 @@ final class LocalLibraryScreens {
         // Albums and artist grids flow on without letter headings, so rows stay full; the index
         // rail on the side still jumps to each letter in O(1).
         if (albums) {
+            RecyclerListKit.StageAdapter stage;
             if (columns == 1) {
-                ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, groups.size(), false, false,
+                stage = ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, groups.size(), false, false,
                         i -> albumItem(groups.get(i)), null));
             } else {
-                ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, groups.size(), true, true,
+                stage = ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, groups.size(), true, true,
                         i -> albumItem(groups.get(i)), null), 3, 6, 6);
             }
+            if (stage != null) ui.markUpdates.add(stage::notifyDataSetChanged);
             recyclerIndexed = true;
             activeSectionPlan = null;
         } else if (columns == 3) {
@@ -897,6 +899,9 @@ final class LocalLibraryScreens {
                 String state = stats.cachedCount == stats.totalCount && !cachedOnly()
                         ? "✓ 已下载" : "已下载 " + stats.cachedCount + (cachedOnly() ? " 首" : "/" + stats.totalCount);
                 detail = state + " · " + detail;
+            } else if (ui.downloaded != null) {
+                int saved = ui.downloaded.localCount(sample);
+                if (saved > 0) detail = "本地 " + saved + " 首 · " + detail;
             }
         }
         return new AlbumViews.Item(group.label, detail,
@@ -1195,8 +1200,9 @@ final class LocalLibraryScreens {
         if (ui.classicalScreens.renderAlbumWithWorks(tracks)) return;
 
         if (!tracks.isEmpty()) {
-            ui.mountRecycler(new RecyclerListKit.AlbumTrackAdapter(ui, tracks,
+            RecyclerListKit.StageAdapter stage = ui.mountRecycler(new RecyclerListKit.AlbumTrackAdapter(ui, tracks,
                     index -> ui.catalogueScreens.playTrackInList(tracks, index)));
+            if (stage != null && isCloudAlbum) ui.markUpdates.add(stage::notifyDataSetChanged);
             if (ui.revealTrackId != Long.MIN_VALUE) {
                 for (int i = 0; i < tracks.size(); i++) {
                     if (tracks.get(i).id == ui.revealTrackId) {
@@ -1544,7 +1550,7 @@ final class LocalLibraryScreens {
                                 String title = al.optString("title", "未知专辑");
                                 String artist = al.optString("artist", "");
                                 String year = al.optString("year", "");
-                                TextView row = ui.text("💿 " + title + (artist.isEmpty() ? "" : " · " + artist)
+                                TextView row = ui.text("💿 " + localAlbumPrefix(library.cachedPopularGroupMembers(1, gid)) + title + (artist.isEmpty() ? "" : " · " + artist)
                                         + (year.isEmpty() ? "" : " (" + year + ")"), 13, INK, false);
                                 row.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
                                 row.setBackground(ui.shape(SURFACE, 8));
@@ -1690,7 +1696,7 @@ final class LocalLibraryScreens {
                                         TidalClient.Track t = library.trackOrNull(o.optLong("id", 0L));
                                         if (t == null) continue;
                                         totalHits++;
-                                        TextView row = ui.text("♪ " + t.title + " — " + t.artist, 13, INK, false);
+                                        TextView row = ui.text("♪ " + localTrackPrefix(t) + t.title + " — " + t.artist, 13, INK, false);
                                         row.setPadding(ui.dp(8), ui.dp(7), ui.dp(8), ui.dp(7));
                                         row.setBackground(ui.shape(SURFACE, 8));
                                         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
@@ -1715,7 +1721,7 @@ final class LocalLibraryScreens {
                                         if (t == null) continue;
                                         totalHits++;
                                         String snip = o.optString("snippet", "").replaceAll("<[^>]+>", "");
-                                        TextView row = ui.text("📝 " + t.title + " · " + t.artist + "\n“" + snip + "”", 12, INK, false);
+                                        TextView row = ui.text("📝 " + localTrackPrefix(t) + t.title + " · " + t.artist + "\n“" + snip + "”", 12, INK, false);
                                         row.setPadding(ui.dp(8), ui.dp(7), ui.dp(8), ui.dp(7));
                                         row.setBackground(ui.shape(RAISED, 8));
                                         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
@@ -1740,7 +1746,7 @@ final class LocalLibraryScreens {
                                         String title = a.optString("title", "");
                                         String artist = a.optString("artist", "");
                                         totalHits++;
-                                        TextView row = ui.text("💿 " + title + (artist.isEmpty() ? "" : " · " + artist), 13, INK, false);
+                                        TextView row = ui.text("💿 " + localAlbumPrefix(library.cachedPopularGroupMembers(1, gid)) + title + (artist.isEmpty() ? "" : " · " + artist), 13, INK, false);
                                         row.setPadding(ui.dp(8), ui.dp(7), ui.dp(8), ui.dp(7));
                                         row.setBackground(ui.shape(SURFACE, 8));
                                         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
@@ -2017,6 +2023,22 @@ final class LocalLibraryScreens {
         });
     }
 
+    private String localTrackPrefix(TidalClient.Track track) {
+        if (track.isWebdav() && CloudOfflineCache.isCachedRecently(ui, track)) return "✓ 已下载 · ";
+        String hint = ui.downloaded == null ? null : ui.downloaded.displayMark(track);
+        return hint == null ? "" : hint + " · ";
+    }
+
+    private String localAlbumPrefix(List<TidalClient.Track> tracks) {
+        if (tracks.isEmpty()) return "";
+        TidalClient.Track first = tracks.get(0);
+        if (!first.isWebdav() || !first.webdavUrl.contains("/api/stream/")) return "";
+        int cached = CloudOfflineCache.albumCacheStats(ui, tracks).cachedCount;
+        int saved = ui.downloaded == null ? 0 : ui.downloaded.localCount(first);
+        int count = Math.max(cached, saved);
+        return count > 0 ? "本地 " + count + " 首 · " : "";
+    }
+
     private void renderLocalSearchBundle(LocalLibrary activeLib, boolean cloudMode, String query, LocalSearchBundle bundle) {
         int[] counts = bundle.counts;
         if (!query.equals(kindPickedFor)) {
@@ -2038,18 +2060,21 @@ final class LocalLibraryScreens {
             case 1:
             case 3:
                 List<LocalGroup> matches = ui.filter == 1 ? result.albums : result.artists;
-                ui.mountRecycler(new RecyclerListKit.EntryAdapter(ui, matches.size(), (idx, out) -> {
+                RecyclerListKit.StageAdapter results = ui.mountRecycler(new RecyclerListKit.EntryAdapter(ui, matches.size(), (idx, out) -> {
                     LocalGroup group = matches.get(idx);
                     String detail = group.members.size() + " 首歌曲";
                     if (!group.detail.isEmpty()) detail = group.detail + " · " + detail;
                     out.title = group.label;
-                    out.detail = detail;
+                    String prefix = cloudMode && group.category == 1 ? localAlbumPrefix(group.members) : "";
+                    out.detail = prefix + detail;
+                    if (!prefix.isEmpty()) out.detailColor = ACCENT;
                     if (!group.members.isEmpty()) {
                         TidalClient.Track first = group.members.get(0);
                         out.artLoader = img -> ui.artwork.load(img, first, 160);
                     }
                     out.onClick = () -> ui.remoteScreens.openLocalGroup(scopedGroup(group, scope));
                 }));
+                if (cloudMode && results != null) ui.markUpdates.add(results::notifyDataSetChanged);
                 break;
             case 2:
                 List<String> plNames = result.playlists;

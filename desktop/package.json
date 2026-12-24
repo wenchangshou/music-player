@@ -1,12 +1,13 @@
 {
   "name": "listening-room-desktop",
-  "version": "0.9.3",
+  "version": "0.9.5",
   "description": "听音室 · Hi-Res Lossless Desktop Player (Unified Linux / Windows / macOS)",
   "homepage": "https://stream.5ifly.art",
   "author": "Listening Room <admin@5ifly.art>",
   "main": "main.js",
   "private": true,
   "scripts": {
+    "prestart": "node scripts/build-usb.js",
     "start": "electron .",
     "icons": "node scripts/gen-icons.js",
     "pack": "electron-builder --dir",
@@ -20,6 +21,7 @@
     "electron-builder": "^25.1.8"
   },
   "build": {
+    "beforePack": "./scripts/build-usb.js",
     "appId": "art.fiveifly.listeningroom",
     "productName": "Listening Room",
     "copyright": "Copyright © 2026 Listening Room",
@@ -30,8 +32,16 @@
     "files": [
       "main.js",
       "hifi.js",
+      "mac-player.js",
+      "mac-stream.js",
+      "mac-cache.js",
+      "mac-desktop.js",
+      "mini.html",
+      "mini-preload.js",
       "desktop-layout.css",
       "discovery.js",
+      "remote-compat.js",
+      { "from": "../android/app/src/main/assets/remote/src", "to": "shared", "filter": ["06-remote-art.js", "06-local-badges.js"] },
       "official.js",
       "preload.js",
       "lyrics-preload.js",
@@ -62,6 +72,7 @@
       "shortcutName": "听音室 Listening Room"
     },
     "mac": {
+      "extraResources": [{ "from": "dist/lr-usb", "to": "lr-usb" }],
       "icon": "assets/icon.png",
       "category": "public.app-category.music",
       "darkModeSupport": true,

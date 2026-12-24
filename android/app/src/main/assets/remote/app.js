@@ -746,6 +746,9 @@
         error.status = res.status;
         throw error;
       }
+      if (/^\/api\/(state|control|receipt|devices)(?:\?|$)/.test(path)) {
+        await remoteArt.prepare(path, json, headers.Authorization).catch(() => {});
+      }
       return json;
     } finally {
       clearTimeout(timer);
@@ -2509,6 +2512,237 @@
   }
 
 
+  function createLocalBadges(read, scope) {
+    const cache = new Map(), jobs = [], items = new WeakMap();
+    let running = 0;
+    const clean = text => String(text || "").normalize("NFKC").toLowerCase()
+      .replace(/\.(flac|dsf|dff|wav|mp3|m4a|ape)$/i, "")
+      .replace(/\s*(?:[（(\[【-]|–|—)\s*(?:\d{4}\s+)?(?:re-?master(?:ed)?|deluxe|expanded|anniversary|special edition|hi-?res|lossless|无损|豪华版|重制版|纪念版|高清版|\d+\s*bit|dsd\d+)(?:[ /.,-]*(?:edition|version|\d{2,4}(?:\.\d+)?(?:khz)?|版))*[)\]】]?\s*$/i,"").trim();
+    const norm = s => clean(s).normalize("NFKD").replace(/\p{M}/gu,"").replace(/[^\p{L}\p{N}]/gu,"");
+    const lead = s => String(s || "").split(/\s+·\s+|\s+(?:feat\.?|ft\.?|with)\s+|[,，、;；]/i)[0].trim();
+    function similar(a,b) {
+      if (!a || !b) return false;
+      if (a === b) return true;
+      if (Math.min(a.length,b.length)<8 || Math.abs(a.length-b.length)>1) return false;
+      if (a.replace(/\D/g,"")!==b.replace(/\D/g,"")) return false;
+      if (a.length>b.length) [a,b]=[b,a];
+      let i=0;
+      while(i<a.length && a[i]===b[i]) i++;
+      return a.slice(i + Number(a.length===b.length)) === b.slice(i+1);
+    }
+    function match(item, local) {
+      const a=norm(item.title), b=norm(local.title);
+      if (!item.albumCard && item.duration>0 && local.duration>0 &&
+          Math.abs(item.duration-local.duration)>3) return "";
+      const artist=norm(lead(item.artist)), credit=norm(lead(local.artist || local.detail));
+      if (!similar(a,b) || (artist && credit && !similar(artist,credit))) return "";
+      if (!artist || !credit) return a===b && a.length>=5 ? "疑似已有" : "";
+      if (a!==b || artist!==credit) return "疑似已有";
+      if (item.albumCard) return "本地有收录";
+      return "本地已有";
+    }
+    async function check(node, item) {
+      const context=scope();
+      const artist=lead(item.artist);
+      const query=(artist && !/^(various artists|群星|未知艺人)$/i.test(artist) ? artist : clean(item.title))
+        .replace(/[^\p{L}\p{N}]+/gu," ").trim().slice(0,70);
+      if (!query) return;
+      const key=JSON.stringify([context,item.albumCard,query.toLowerCase()]);
+      let entry=cache.get(key);
+      if (!entry || entry.until<Date.now()) {
+        if (cache.size>=80) cache.delete(cache.keys().next().value);
+        const album=item.albumCard;
+        const result=read({action:"local",category:album?1:0,query,includeClassical:true,limit:album?120:500})
+          .then(res=>(album ? res.groups : res.tracks) || []);
+        entry={result,until:Date.now()+60000};
+        cache.set(key,entry);
+        result.catch(()=>cache.delete(key));
+      }
+      const rows=await entry.result;
+      if (scope()!==context || !node.isConnected || items.get(node)!==item) return;
+      let label="", found;
+      for(const row of rows) {
+        const hit=match(item,row);
+        if (!hit) continue;
+        label=hit;
+        found=row;
+        if (hit!=="疑似已有") break;
+      }
+      node.querySelector(".lr-owned")?.remove();
+      if(!label) return;
+      const tag=document.createElement("span");
+      tag.className="lr-owned";
+      tag.textContent=item.albumCard && label==="本地有收录" && found.count ? "本地 "+found.count+" 首" : label;
+      tag.style.cssText="display:inline-block;align-self:flex-start;max-width:100%;flex:none;border-radius:5px;padding:2px 5px;font:500 11px/1.35 system-ui;white-space:nowrap;color:"+
+        (label==="疑似已有"?"#ffdc98;background:#614923":"#b5f5d6;background:#174d40");
+      tag.title=[found.title,found.artist||found.detail,item.albumCard && found.count ? "本地收录 "+found.count+" 首，未核对整张专辑" : found.album].filter(Boolean).join(" · ");
+      if (node.querySelector(".ai-card-source-tag")) node.querySelector(".card-subtitle").after(tag);
+      else node.append(tag);
+    }
+    function drain() {
+      while(running<2 && jobs.length) {
+        const node=jobs.shift();
+        if (!node.isConnected) continue;
+        running++;
+        check(node,items.get(node)).catch(()=>{}).finally(()=>{running--;drain();});
+      }
+    }
+    const observer=typeof IntersectionObserver==="function" && new IntersectionObserver(entries=>{
+      for(const e of entries) if(e.isIntersecting) {
+        observer.unobserve(e.target);
+        jobs.push(e.target);
+      }
+      drain();
+    });
+    function observe(node, row, albumCard=false) {
+      if(!node || !row?.title || row.isLocal || row.kind==="local" || row.source==="local" || row.searchSourceName==="本地") return;
+      items.set(node,{title:row.title,duration:Number(row.duration),artist:row.artist || row.subtitle || row.detail, albumCard});
+      if(observer) observer.observe(node);
+      else { jobs.push(node); queueMicrotask(drain); }
+    }
+    return { observe, match };
+  }
+
+  // A relay thumbnail belongs to the logged-in listener. An <img> cannot
+  // send the bearer header that /api/state used. Keep it out of image URLs.
+  function createRemoteArt() {
+    const cache = new Map(), pending = new WeakMap();
+    let account;
+    const relay = /^\/artwork\/r\/[\w-]{24}\.jpg$/;
+    const mirror = /^\/artwork\/m\/[\w-]{16,40}\.jpg(?:\?v=[\w.-]+)?$/;
+    function reset() {
+      for (const entry of cache.values()) if (entry.url) URL.revokeObjectURL(entry.url);
+      cache.clear();
+    }
+    window.addEventListener("pagehide", e => { if (!e.persisted) reset(); });
+    async function deviceCover(device, id, headers, signal) {
+      const suffix = "?device="+encodeURIComponent(device);
+      const opts = { headers, signal, mode:"same-origin", redirect:"error" };
+      const request = await fetch("/api/control"+suffix,{...opts, method:"POST",
+        headers:{...headers,"Content-Type":"application/json"},body:JSON.stringify({op:"artwork",id})});
+      if (!request.ok) throw Error();
+      const data = await request.json();
+      let result = data.result;
+      if (!result && data.command) {
+        const reply = await fetch("/api/receipt"+suffix+"&command="+encodeURIComponent(data.command)+"&wait=1",opts);
+        if (!reply.ok) throw Error();
+        result = (await reply.json()).result;
+      }
+      if (!result?.jpeg || result.jpeg.length>700000) throw Error();
+      const bytes = Uint8Array.from(atob(result.jpeg), c=>c.charCodeAt(0));
+      if (bytes[0]!==255 || bytes[1]!==216) throw Error();
+      return new Blob([bytes],{type:"image/jpeg"});
+    }
+    function load(path, auth, device, id) {
+      if (auth !== account) { reset(); account = auth; }
+      const known = cache.get(path);
+      if (known && (!known.retry || known.retry > Date.now())) {
+        cache.delete(path);
+        cache.set(path, known);
+        return known.promise;
+      }
+      if (cache.size >= 64) {
+        const first = cache.keys().next().value;
+        const old = cache.get(first);
+        if (old.url) URL.revokeObjectURL(old.url);
+        cache.delete(first);
+      }
+      const entry = {};
+      cache.set(path, entry);
+      entry.promise = (async () => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 6000);
+        try {
+          const headers = auth ? {Authorization:auth} : {};
+          let blob;
+          if (device) blob = await deviceCover(device,id,headers,controller.signal);
+          else {
+            const res = await fetch(path, { headers, redirect:"error", mode:"same-origin",
+              signal:controller.signal, cache:"no-store" });
+            if (!res.ok || !/^image\/jpeg\b/i.test(res.headers.get("content-type") || "")) throw Error();
+            blob = await res.blob();
+          }
+          if (cache.get(path) !== entry || !blob.size || blob.size > 512*1024) throw Error();
+          entry.url = URL.createObjectURL(blob);
+          return entry.url;
+        } catch {
+          entry.retry = Date.now() + (device ? 60000 : 5000);
+          return "";
+        } finally { clearTimeout(timeout); }
+      })();
+      return entry.promise;
+    }
+    function choose(track, queued) {
+      const choices = [track.coverUrl, track.cover, queued?.coverUrl, queued?.cover];
+      return choices.find(x => relay.test(x)) || choices.find(x => mirror.test(x)) ||
+        choices.find(x => typeof x === "string" && /^(https?:\/\/|[a-f\d-]{36}$)/i.test(x)) || "";
+    }
+    async function prepare(path, data, auth) {
+      const url = new URL(path, location.href);
+      if (url.origin !== location.origin || !data) return;
+      const state = data.result || data;
+      const tasks = [];
+      function resolve(track, queued, device) {
+        if (!track) return;
+        const cover = choose(track, queued);
+        if (!cover) {
+          const id=Number(track.id);
+          if (device && id && Number.isSafeInteger(id) &&
+              (track.kind==="local" || track.isLocal || track.cover==="/api/artwork/"+id)) {
+            tasks.push(load(JSON.stringify([device,id]),auth,device,id).then(src=>{
+              if (src) track.coverUrl=src;
+            }));
+          }
+          return;
+        }
+        if (!relay.test(cover)) {
+          if (mirror.test(cover) || !track.cover && !track.coverUrl) track.cover = cover;
+          if (mirror.test(cover)) track.coverUrl = cover;
+          return;
+        }
+        tasks.push(load(cover, auth).then(src => {
+          if (src) track.coverUrl = src;
+          else if (mirror.test(queued?.cover)) track.coverUrl = queued.cover;
+        }));
+      }
+      if (url.searchParams.has("device")) {
+        const queued = state.queue?.[state.index];
+        const track = state.nowPlaying || queued;
+        resolve(track, track?.id != null && String(track.id) === String(queued?.id) ? queued : null, url.searchParams.get("device"));
+      }
+      const devices = state.zones || state.devices;
+      if (Array.isArray(devices)) for (const d of devices) if (d.id !== "browser") resolve(d.nowPlaying,null,d.id);
+      // A slow thumbnail can finish after the card has been mounted.
+      if (tasks.length && Array.isArray(devices)) {
+        const ready = Promise.all(tasks);
+        for (const d of devices) if (d.nowPlaying) pending.set(d.nowPlaying,ready);
+      }
+      // Never stall transport on a slow cover. The next poll reuses the completed load.
+      if (tasks.length) await Promise.race([Promise.all(tasks), new Promise(done => setTimeout(done, 180))]);
+    }
+    function thumbnail(row, track, url) {
+      if (!track?.title || row.querySelector(".remote-cover")) return;
+      if (pending.has(track) && !track.coverUrl && (relay.test(url) || !url || url.startsWith("/api/artwork/"))) {
+        const ready = pending.get(track);
+        pending.delete(track);
+        ready.then(()=>{ if(row.isConnected && track.coverUrl) thumbnail(row,track,track.coverUrl); });
+        return;
+      }
+      if (!url) return;
+      const img = document.createElement("img");
+      img.className = "remote-cover";
+      img.alt = "";
+      img.width = img.height = 44;
+      img.style.cssText = "object-fit:cover;border-radius:6px;flex:none;align-self:center";
+      const cloud = row.matches(".cloud-device");
+      img.onerror = () => { img.remove(); if (cloud) row.style.gridTemplateColumns = ""; };
+      if (cloud) row.style.gridTemplateColumns = "10px 44px minmax(0,1fr) auto";
+      row.insertBefore(img, row.querySelector(cloud ? ".info" : ".zone-info"));
+      img.src = url;
+    }
+    return { prepare, thumbnail };
+  }
+
   // --- Formatter & Utilities ---
   function formatTime(seconds) {
     if (isNaN(seconds) || seconds < 0) return "0:00";
@@ -2604,7 +2838,7 @@
 
   function markArtworkUrlFailed(url) {
     if (!url) return;
-    const ttl = url.includes("/artwork/m/") ? 15000 : FAILED_ART_TTL_MS;
+    const ttl = /\/artwork\/[rm]\//.test(url) ? 5000 : FAILED_ART_TTL_MS;
     failedArtworkUrls.set(artworkHref(url), Date.now() + ttl);
   }
 
@@ -2676,6 +2910,10 @@
     }
   }
 
+
+  const remoteArt = createRemoteArt();
+  document.documentElement.dataset.remoteArt = "1";
+  const localBadges=createLocalBadges(fields=>call("library",fields),()=>JSON.stringify([device,libraryScope]));
 
   // --- Lyrics Parser & Engine ---
   function parseLrc(text) {
@@ -3295,7 +3533,7 @@
     if (!coverIsOnScreen() || !shownCover || pieceKey(track) !== shownPiece) return false;
     if (!coverUrl || coverUrl === shownCover) return true;
     // A control receipt must not replace the relay thumbnail already on screen.
-    return coverUrl.startsWith("/api/artwork/") && /^https?:/i.test(shownCover);
+    return coverUrl.startsWith("/api/artwork/") && /^(https?:|blob:|\/artwork\/[rm]\/)/i.test(shownCover);
   }
 
   function paintCoverBackdrop(url) {
@@ -5222,6 +5460,7 @@
     }
 
     const titleWrap = li.querySelector(".track-title-wrap");
+    if (track.searchSourceName || ["tidal","netease","qobuz"].includes(track.kind)) localBadges.observe(titleWrap, track);
     if (track.searchSourceName) titleWrap.prepend(searchSourceBadge(track.searchSourceName));
     li.querySelector(".track-title").textContent = track.title || "未知曲目";
     const regInfo = formatRegionInfo(track);
@@ -5549,6 +5788,7 @@
       `;
       card.querySelector(".card-title").textContent = album.title || "未知专辑";
       const subParts = [];
+      if (!isLocalAlbumCard) localBadges.observe(card,album,true);
       if (album.detail || album.artist) subParts.push(album.detail || album.artist);
       if (album.audioBadge) subParts.push(album.audioBadge);
       else if (album.specSummary && (album.editionCount || 0) > 1) subParts.push(album.specSummary);
@@ -5964,6 +6204,7 @@
       `;
       const title = card.querySelector(".card-title");
       title.textContent = item.title || item.name || "";
+      if (kind === "ALBUM") localBadges.observe(card,item,true);
       if (item.searchSourceName) title.before(searchSourceBadge(item.searchSourceName));
       const kindName = isArtist ? "艺人" : kind === "PLAYLIST" ? "歌单" : "专辑";
       const specBit = !isArtist && kind === "ALBUM"
@@ -14461,6 +14702,7 @@ ${excludedList.map(a => `• 《${a}》`).join("\n")}
 
       card.querySelector(".card-title").textContent = item.title || "";
       card.querySelector(".sub-artist").textContent = subtitleText;
+      if (item.source !== "local") localBadges.observe(card, {title:item.title, artist:artistName}, true);
       card.querySelector(".key-track-title").textContent = keyTrackName;
       applyArtwork(card.querySelector(".card-artwork"), card.querySelector(".card-artwork img"), item.coverUrl, item.title || "");
 
@@ -16191,6 +16433,7 @@ ${lines.join("\n")}
       const mirrorText = d.mirror && d.mirror.tracks > 0
         ? `云端曲库 ${d.mirror.tracks} 首 / ${d.mirror.albums || 0} 张专辑`
         : "";
+      remoteArt.thumbnail(row, d.nowPlaying, getArtworkUrl(d.nowPlaying, 160));
       row.querySelector(".name").textContent = d.name;
       row.querySelector(".meta").textContent = [d.platform === "android" ? "Android 播放器" : "桌面端", state, d.version ? "v" + d.version : "", mirrorText].filter(Boolean).join(" · ");
       row.querySelector(".np").textContent = playing;
@@ -19959,6 +20202,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
           <div class="zone-controls"></div>
         `;
 
+        remoteArt.thumbnail(card.querySelector(".zone-card-top"), np, getArtworkUrl(np, 160));
         const ctrls = card.querySelector(".zone-controls");
 
         if (online && supportsZonesApi) {

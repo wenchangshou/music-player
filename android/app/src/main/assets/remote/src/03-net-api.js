@@ -23,6 +23,9 @@
         error.status = res.status;
         throw error;
       }
+      if (/^\/api\/(state|control|receipt|devices)(?:\?|$)/.test(path)) {
+        await remoteArt.prepare(path, json, headers.Authorization).catch(() => {});
+      }
       return json;
     } finally {
       clearTimeout(timer);

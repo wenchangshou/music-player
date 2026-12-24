@@ -483,6 +483,8 @@ final class RecyclerListKit {
                 else if (job != null && job.state == CloudQueue.FAILED) sourceName = "下载失败";
                 else sourceName = "仅云端";
             }
+            String hint = offline || ui.downloaded == null ? null : ui.downloaded.displayMark(track);
+            if (hint != null) { sourceName = "✓ " + hint; offline = true; }
             sourceView.setText(sourceName);
             sourceView.setTextColor(offline ? ACCENT : MUTED);
             sourceView.setTypeface(null, offline ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
@@ -672,7 +674,9 @@ final class RecyclerListKit {
 
             boolean cached = track.isWebdav() && track.webdavUrl.contains("/api/stream/")
                     && CloudOfflineCache.isCachedRecently(ui, track);
-            cachedView.setVisibility(cached ? View.VISIBLE : View.GONE);
+            String hint = cached ? "已下载" : ui.downloaded == null ? null : ui.downloaded.displayMark(track);
+            cachedView.setText(hint == null ? "" : "✓ " + hint + "  ");
+            cachedView.setVisibility(hint != null ? View.VISIBLE : View.GONE);
 
             AudioBadge spec = ui.audioSpecBadge(track);
             if (spec != null) {
@@ -862,7 +866,7 @@ final class RecyclerListKit {
 
         @Override public void onBindHolder(@NonNull RecyclerView.ViewHolder holder, int bodyIndex) {
             AlbumViews.Item item = itemAt.apply(bodyIndex);
-            if (grid) ((AlbumGridVH) holder).bind(item);
+            if (grid) ((AlbumGridVH) holder).bind(item, markLookup == null ? 0 : markLookup.savedCount(bodyIndex));
             else ((AlbumListVH) holder).bind(item, bodyIndex);
         }
     }
@@ -911,12 +915,13 @@ final class RecyclerListKit {
             return card;
         }
 
-        void bind(AlbumViews.Item item) {
+        void bind(AlbumViews.Item item, int saved) {
             boundItem = item;
             if (item.art != null) item.art.into(cover);
             else cover.setImageResource(R.drawable.player_icon);
             titleView.setText(item.title);
-            detailView.setText(item.detail);
+            detailView.setText(saved > 0 && !item.detail.startsWith("本地 ") ? "本地 " + saved + " 首 · " + item.detail : item.detail);
+            detailView.setTextColor(saved > 0 ? ACCENT : MUTED);
         }
     }
 
@@ -977,7 +982,7 @@ final class RecyclerListKit {
             int saved = markLookup == null ? 0 : markLookup.savedCount(index);
             if (saved > 0) {
                 detailView.setVisibility(View.VISIBLE);
-                detailView.setText("已下载 " + saved + " 首 · " + item.detail);
+                detailView.setText("本地 " + saved + " 首 · " + item.detail);
                 detailView.setTextColor(ACCENT);
             } else if (!item.detail.isEmpty()) {
                 detailView.setVisibility(View.VISIBLE);

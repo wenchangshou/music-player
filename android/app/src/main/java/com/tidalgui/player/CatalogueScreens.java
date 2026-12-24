@@ -107,13 +107,11 @@ final class CatalogueScreens {
                 List<AlbumViews.Item> albums = new ArrayList<>(colSnapshot.size());
                 for (TidalClient.Collection item : colSnapshot) albums.add(albumItem(item));
                 albumHeading("专辑");
-                RecyclerListKit.AlbumMarkLookup lookup = ui.albumViews.mode() == AlbumViews.LIST
-                        ? idx -> {
+                RecyclerListKit.AlbumMarkLookup lookup = idx -> {
                             TidalClient.Collection item = colSnapshot.get(idx);
                             return item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null
-                                    ? ui.downloaded.album(item) : 0;
-                        }
-                        : null;
+                                    ? ui.downloaded.displayCount(item) : 0;
+                        };
                 RecyclerListKit.StageAdapter stage = ui.albumViews.showRecycler("artist:" + ui.collection.id, albums, lookup);
                 if (stage != null && lookup != null) {
                     ui.downloadScreens.mark(stage::notifyDataSetChanged);
@@ -347,8 +345,8 @@ final class CatalogueScreens {
             if (item.kind == TidalClient.Collection.Kind.ALBUM) {
                 Button album = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadAlbum(item)), "download", ACCENT);
                 ui.downloadScreens.mark(() -> {
-                    int saved = ui.downloaded == null ? 0 : ui.downloaded.album(item);
-                    album.setText(saved > 0 ? "已下载 " + saved + " 首 · 继续下载" : "下载专辑");
+                    int saved = ui.downloaded == null ? 0 : ui.downloaded.displayCount(item);
+                    album.setText(saved > 0 ? "本地 " + saved + " 首 · 继续下载" : "下载专辑");
                 });
                 download = album;
             } else if (item.kind == TidalClient.Collection.Kind.PLAYLIST && item.isNetease()) {
@@ -467,6 +465,10 @@ final class CatalogueScreens {
 
     AlbumViews.Item albumItem(TidalClient.Collection item) {
         String detail = item.displaySubtitle().isEmpty() ? collectionKind(item) : item.displaySubtitle();
+        if (ui.downloaded != null && ui.albumViews.mode() != AlbumViews.LIST) {
+            int saved = ui.downloaded.displayCount(item);
+            if (saved > 0) detail = "本地 " + saved + " 首 · " + detail;
+        }
         return new AlbumViews.Item(item.title, detail,
                 image -> ui.artwork.load(image, item.cover, 320, item.title),
                 image -> ui.artwork.load(image, item.cover, 1280, item.title),
@@ -488,8 +490,8 @@ final class CatalogueScreens {
             TidalClient.Collection item = items.get(i);
             String detail = item.displaySubtitle().isEmpty() ? collectionKind(item) : item.displaySubtitle();
             ui.downloadScreens.mark(() -> {
-                int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.album(item) : 0;
-                subtitle.setText(saved > 0 ? "已下载 " + saved + " 首 · " + detail : detail);
+                int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.displayCount(item) : 0;
+                subtitle.setText(saved > 0 ? "本地 " + saved + " 首 · " + detail : detail);
                 subtitle.setTextColor(saved > 0 ? ACCENT : MUTED);
             });
         }
@@ -510,8 +512,8 @@ final class CatalogueScreens {
         LinearLayout row = ui.entry(item.title, detail, item.cover, () -> openCollection(item));
         TextView subtitle = (TextView) ((LinearLayout) row.getChildAt(1)).getChildAt(1);
         ui.downloadScreens.mark(() -> {
-            int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.album(item) : 0;
-            subtitle.setText(saved > 0 ? "已下载 " + saved + " 首 · " + detail : detail);
+            int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.displayCount(item) : 0;
+            subtitle.setText(saved > 0 ? "本地 " + saved + " 首 · " + detail : detail);
             subtitle.setTextColor(saved > 0 ? ACCENT : MUTED);
         });
         ui.content.addView(row);
@@ -542,9 +544,9 @@ final class CatalogueScreens {
             String type = collectionKind(item);
             String detail = item.displaySubtitle().isEmpty() ? type : item.displaySubtitle();
             int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null
-                    ? ui.downloaded.album(item) : 0;
+                    ? ui.downloaded.displayCount(item) : 0;
             out.title = item.title;
-            out.detail = saved > 0 ? "已下载 " + saved + " 首 · " + detail : detail;
+            out.detail = saved > 0 ? "本地 " + saved + " 首 · " + detail : detail;
             out.detailColor = saved > 0 ? ACCENT : MUTED;
             out.artLoader = img -> ui.artwork.load(img, item.cover, 160, item.title);
             out.onClick = () -> openCollection(item);
@@ -589,8 +591,9 @@ final class CatalogueScreens {
         }
         if (useRecycler && limit > 0) {
             List<TidalClient.Track> visible = limit == source.size() ? source : source.subList(0, limit);
-            ui.mountRecycler(new RecyclerListKit.TrackAdapter(ui, visible, favoriteList,
+            RecyclerListKit.StageAdapter stage = ui.mountRecycler(new RecyclerListKit.TrackAdapter(ui, visible, favoriteList,
                     index -> playTrackInList(source, index)));
+            if (stage != null) ui.markUpdates.add(stage::notifyDataSetChanged);
             if (ui.revealTrackId != Long.MIN_VALUE) {
                 for (int i = 0; i < limit; i++) {
                     if (source.get(i).id == ui.revealTrackId) {
@@ -732,6 +735,12 @@ final class CatalogueScreens {
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-2, -2);
         sLp.rightMargin = ui.dp(5);
         metaRow.addView(sView, sLp);
+        final String original = sourceName;
+        if (!offline && !track.isLocal()) ui.downloadScreens.mark(() -> {
+            String hint = ui.downloaded == null ? null : ui.downloaded.displayMark(track);
+            sView.setText(hint == null ? original : "✓ " + hint);
+            sView.setTextColor(hint == null ? MUTED : ACCENT);
+        });
 
         String genreText = LocalLibrary.trackGenre(track);
         if (!genreText.isEmpty()) {
@@ -812,6 +821,14 @@ final class CatalogueScreens {
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
         if (track.isWebdav() && track.webdavUrl.contains("/api/stream/") && CloudOfflineCache.isCachedRecently(ui, track)) {
             row.addView(ui.text("✓ 已下载  ", 10, ACCENT, true));
+        } else if (!track.isLocal()) {
+            TextView mark = ui.text("", 10, ACCENT, true);
+            row.addView(mark);
+            ui.downloadScreens.mark(() -> {
+                String hint = ui.downloaded == null ? null : ui.downloaded.displayMark(track);
+                mark.setVisibility(hint == null ? View.GONE : View.VISIBLE);
+                mark.setText(hint == null ? "" : hint + "  ");
+            });
         }
 
         AudioBadge spec = ui.audioSpecBadge(track);

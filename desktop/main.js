@@ -59,8 +59,15 @@ function loadConfig() {
 }
 
 let cfg = null;
-const hifi = require("./hifi");
+const macUSB = process.platform === "darwin";
+const hifi = macUSB ? require("./mac-player") : require("./hifi");
 const nativePlayer = hifi.player();
+let macDesktop;
+function resetPlayback() {
+  if (macUSB) nativePlayer.shutdown();
+  else nativePlayer.stop();
+  macDesktop?.state({ reset: true });
+}
 const official = require("./official").official(url => shell.openExternal(url), process.env.LISTENING_ROOM_TIDAL_CLIENT_ID);
 ipcMain.handle("lr:official", async (ev,feed,id) => {
   if(ev.sender !== mainWindow?.webContents || ev.senderFrame !== ev.sender.mainFrame || !isTrustedMainSender(ev) || !/^https?:/.test(ev.senderFrame.url)) return {error:"请先连接听音室"};
@@ -68,7 +75,7 @@ ipcMain.handle("lr:official", async (ev,feed,id) => {
 });
 function hifiSender(ev) {
   return (
-    process.platform === "linux" &&
+    (macUSB || process.platform === "linux") &&
     ev.sender === mainWindow?.webContents &&
     ev.senderFrame === ev.sender.mainFrame &&
     isTrustedMainSender(ev) &&
@@ -76,24 +83,30 @@ function hifiSender(ev) {
   );
 }
 ipcMain.on("hifi:init", (ev) => {
-  ev.returnValue = hifiSender(ev) ? { device: cfg.usbCard || "" } : null;
+  ev.returnValue = hifiSender(ev) ? { device: cfg.usbName || cfg.usbCard || "" } : null;
 });
 ipcMain.on("hifi:menu", (ev) => {
   if (!hifiSender(ev)) return;
-  const choose = (usbCard) => {
-    nativePlayer.stop();
-    saveConfig({ usbCard });
+  const choose = (usbCard, usbName = "") => {
+    if (macUSB && usbCard && require("electron").dialog.showMessageBoxSync(mainWindow, {
+      type: "warning", buttons: ["取消", "启用独占"], defaultId: 0, cancelId: 0,
+      message: "请先调低耳放或 DAC 音量",
+      detail: "音量滑块会调节 DAC 硬件音量，停止后保留设置。DoP 播放前请先确认耳放音量。",
+    }) !== 1) return;
+    resetPlayback();
+    saveConfig({ usbCard, usbName });
     mainWindow.reload();
   };
   Menu.buildFromTemplate([
+    ...(macUSB ? [{ label: "音频信号路径…", click: () => macDesktop?.toggle() }, { type: "separator" }] : []),
     { label: "系统共享输出", type: "radio", checked: !cfg.usbCard, click: () => choose("") },
     ...hifi
       .devices()
       .map((d) => ({
-        label: d.name + " · ALSA 独占",
+        label: d.name + (macUSB ? " · USB 独占 · 原采样率" : " · ALSA 独占"),
         type: "radio",
         checked: cfg.usbCard === d.id,
-        click: () => choose(d.id),
+        click: () => choose(d.id, macUSB ? d.name : ""),
       })),
     { type: "separator" },
     { label: "切换将刷新页面。独占前请降低音量，关闭其他播放。", enabled: false },
@@ -101,14 +114,22 @@ ipcMain.on("hifi:menu", (ev) => {
 });
 ipcMain.on("hifi:control", (ev, op, arg) => {
   if (!hifiSender(ev) || !cfg.usbCard) return;
-  if (op !== "play") return nativePlayer.control(op, arg);
+  const warm = macUSB && op === "warm";
+  if (op !== "play" && !warm) {
+    if (op === "stop") macDesktop?.state({ reset:true });
+    return nativePlayer.control(op, arg);
+  }
   if (!arg || typeof arg.src !== "string" || !Number.isSafeInteger(arg.key)) return;
   const send = (m) => {
+    if (warm) return;
+    macDesktop?.state(m);
     if (!ev.sender.isDestroyed()) ev.sender.send("hifi:state", { ...m, key: arg.key });
   };
-  const dev = hifi.devices().find((d) => d.id === cfg.usbCard);
+  // The Mac helper resolves the saved UID and validates USB transport before playback.
+  if (!warm) nativePlayer.stop();
+  const dev = macUSB ? { id: cfg.usbCard } : hifi.devices().find((d) => d.id === cfg.usbCard);
   if (!dev) return send({ error: "USB DAC 未连接，请重新选择" });
-  if (!fs.existsSync("/usr/bin/mpv")) return send({ error: "请安装 mpv 后重试" });
+  if (!macUSB && !fs.existsSync("/usr/bin/mpv")) return send({ error: "请安装 mpv 后重试" });
   const origin = normalizeOrigin(cfg.serverOrigin);
   let url;
   try {
@@ -121,15 +142,20 @@ ipcMain.on("hifi:control", (ev, op, arg) => {
   const target = new URL(url.pathname, origin);
   target.searchParams.set("q", "3");
   target.searchParams.set("proxy", "1");
+  if (macUSB) target.searchParams.set("dsd", "1");
   for (const k of ["cid", "start"])
     if (url.searchParams.has(k)) target.searchParams.set(k, url.searchParams.get(k));
   const session = ev.sender.session;
+  const fetchTrack = opts => session.fetch(target.href, { ...opts, credentials: "include", cache: "no-store" });
+  const identity = origin + target.pathname + ":" + (target.searchParams.get("start") || "0");
+  if (warm) return nativePlayer.warm(identity, fetchTrack);
   nativePlayer.start(
     dev,
-    (opts) => session.fetch(target.href, { ...opts, credentials: "include", cache: "no-store" }),
+    fetchTrack,
     send,
     arg.volume,
     arg.position,
+    identity,
   );
 });
 
@@ -257,15 +283,24 @@ function createMainWindow() {
     if (!/^https?:/.test(contents.getURL())) return;
     const layout = fs.readFileSync(path.join(__dirname, "desktop-layout.css"), "utf8");
     contents.insertCSS(layout).catch((error) => console.warn("Desktop layout", error.message));
-    const discovery = fs.readFileSync(path.join(__dirname, "discovery.js"), "utf8");
+    const shared = app.isPackaged ? path.join(__dirname,"shared") :
+      path.join(__dirname,"../android/app/src/main/assets/remote/src");
+    const badges = fs.readFileSync(path.join(shared,"06-local-badges.js"),"utf8");
+    const artwork = fs.readFileSync(path.join(shared,"06-remote-art.js"),"utf8");
+    const compat = fs.readFileSync(path.join(__dirname,"remote-compat.js"),"utf8");
+    if (new URL(contents.getURL()).origin === normalizeOrigin(cfg.serverOrigin)) {
+      contents.executeJavaScript("(() => {\n"+badges+artwork+compat+"\n})()")
+        .catch(error=>console.warn("Remote display",error.message));
+    }
+    const discovery = badges + fs.readFileSync(path.join(__dirname, "discovery.js"), "utf8");
     contents.executeJavaScriptInIsolatedWorld(1001, [{code: discovery}])
       .catch((error) => console.warn("Discovery", error.message));
   });
   mainWindow.webContents.on("did-start-navigation", (_event,_url,inPlace,main)=>{
-    if(main && !inPlace)nativePlayer.stop();
+    if(main && !inPlace)resetPlayback();
   });
-  mainWindow.webContents.on("render-process-gone", nativePlayer.stop);
-  mainWindow.on("closed",nativePlayer.stop);
+  mainWindow.webContents.on("render-process-gone", resetPlayback);
+  mainWindow.on("closed",resetPlayback);
   if (b.maximized) mainWindow.maximize();
 
   let boundsTimer = null;
@@ -323,12 +358,19 @@ function createMainWindow() {
     return { action: "deny" };
   });
 
-  mainWindow.webContents.on("did-fail-load", (_ev, code, desc, url, isMainFrame) => {
+  contents.on("did-fail-load", (_ev, code, desc, url, isMainFrame) => {
     if (!isMainFrame) return;
     if (code === -3) return; // aborted navigation
     if (url && url.startsWith("file://")) return;
-    mainWindow.loadFile(path.join(__dirname, "offline.html"), {
-      query: { origin: cfg.serverOrigin, error: `${desc} (${code})` },
+    const origin = cfg.serverOrigin;
+    // Leave Chromium's failure callback before starting a new navigation.
+    setImmediate(() => {
+      if (contents.isDestroyed() || cfg.serverOrigin !== origin) return;
+      contents.loadFile(path.join(__dirname, "offline.html"), {
+        query: { origin, error: `${desc} (${code})` },
+      }).catch((err) => {
+        if (err.code !== "ERR_ABORTED") console.error("Offline page failed", err);
+      });
     });
   });
 
@@ -338,11 +380,8 @@ function createMainWindow() {
 function loadConfiguredServer() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const target = normalizeOrigin(cfg.serverOrigin);
-  mainWindow.loadURL(target).catch(() => {
-    mainWindow.loadFile(path.join(__dirname, "offline.html"), {
-      query: { origin: target, error: "无法连接到服务器" },
-    });
-  });
+  // did-fail-load handles the fallback, including reloads.
+  mainWindow.loadURL(target).catch(() => {});
 }
 
 function createLyricsWindow() {
@@ -530,7 +569,8 @@ function rebuildTrayMenu() {
       },
     },
   ]);
-  tray.setContextMenu(menu);
+  if (macUSB) tray.lrMenu = menu;
+  else tray.setContextMenu(menu);
   tray.setToolTip(nowLabel);
 }
 
@@ -539,8 +579,9 @@ function createTray() {
   const img = fs.existsSync(trayIconPath)
     ? nativeImage.createFromPath(trayIconPath)
     : nativeImage.createEmpty();
-  tray = new Tray(img);
-  tray.on("click", showMainWindow);
+  tray = new Tray(macUSB ? img.resize({width:18,height:18}) : img);
+  tray.on("click", () => macUSB ? macDesktop?.toggle() : showMainWindow());
+  if (macUSB) tray.on("right-click", () => tray.popUpContextMenu(tray.lrMenu));
   tray.on("double-click", showMainWindow);
   rebuildTrayMenu();
 }
@@ -551,9 +592,9 @@ function registerShortcuts() {
       globalShortcut.register(acc, fn);
     } catch (_) {}
   };
-  bind("MediaPlayPause", () => sendToMain("toggle"));
-  bind("MediaNextTrack", () => sendToMain("next"));
-  bind("MediaPreviousTrack", () => sendToMain("previous"));
+  if (!macUSB) bind("MediaPlayPause", () => sendToMain("toggle"));
+  if (!macUSB) bind("MediaNextTrack", () => sendToMain("next"));
+  if (!macUSB) bind("MediaPreviousTrack", () => sendToMain("previous"));
   // Avoid Ctrl+Alt+L on Linux/Windows where it collides with the OS screen-lock shortcut.
   const lyricsShortcut = process.platform === "darwin" ? "Command+Alt+L" : "Control+Shift+Alt+L";
   bind(lyricsShortcut, () => toggleLyricsWindow());
@@ -649,6 +690,7 @@ ipcMain.on("desktop:playback-state", (ev, data) => {
     Boolean(data.playing) !== Boolean(lastPlayback.playing);
   lastPlayback = { ...lastPlayback, ...data };
   if (changedMeta) rebuildTrayMenu();
+  macDesktop?.push(changedMeta);
   if (lyricsWindow && !lyricsWindow.isDestroyed()) {
     lyricsWindow.webContents.send("lyrics-update", {
       ...lastPlayback,
@@ -695,6 +737,10 @@ if (!gotLock) {
     });
     createMainWindow();
     createTray();
+    if (macUSB) macDesktop = require("./mac-desktop").desktop({
+      binary:hifi.binary, player:nativePlayer, config:()=>cfg, command:sendToMain,
+      show:showMainWindow, tray:()=>tray, playback:()=>lastPlayback,
+    });
     registerShortcuts();
     if (cfg.lyricsVisible) createLyricsWindow();
   });
@@ -705,7 +751,9 @@ app.on("before-quit", () => {
   isQuitting = true;
 });
 app.on("will-quit", () => {
-  nativePlayer.stop();
+  macDesktop?.close();
+  if (macUSB) nativePlayer.shutdown();
+  else nativePlayer.stop();
   globalShortcut.unregisterAll();
 });
 app.on("window-all-closed", () => {

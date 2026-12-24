@@ -249,7 +249,7 @@ final class HomeScreens {
             if (group.members.isEmpty()) ui.artwork.load(cover, "", 320, group.label);
             else ui.artwork.load(cover, group.members.get(0), 320);
             // Only playlistPreview provides a verified count. Never infer it from sampled members.
-            addShelfCard(card, cover, group.label, group.detail, !interactive ? null : () -> {
+            TextView caption = addShelfCard(card, cover, group.label, group.detail, !interactive ? null : () -> {
                 if (group.category == 2) {
                     ui.pushCurrentForBack();
                     ui.localPlaylist = group.label;
@@ -260,6 +260,18 @@ final class HomeScreens {
                     ui.remoteScreens.openLocalGroup(group);
                 }
             });
+            if (group.category == 1 && !group.members.isEmpty()) {
+                TidalClient.Track first = group.members.get(0);
+                if (first.isWebdav() && first.webdavUrl.contains("/api/stream/")) {
+                    ui.downloadScreens.mark(() -> {
+                        int offline = CloudOfflineCache.albumCacheStats(ui, group.members).cachedCount;
+                        int n = Math.max(offline, ui.downloaded == null ? 0 : ui.downloaded.localCount(first));
+                        caption.setText(n > 0 ? "本地 " + n + " 首 · " + group.detail : group.detail);
+                        caption.setTextColor(n > 0 ? ACCENT : MUTED);
+                        caption.setVisibility(n > 0 || !group.detail.isEmpty() ? View.VISIBLE : View.GONE);
+                    });
+                }
+            }
         });
         return label;
     }
@@ -588,8 +600,8 @@ final class HomeScreens {
             TextView caption = addShelfCard(card, cover, item.title, item.subtitle,
                     () -> ui.catalogueScreens.openCollection(item));
             ui.downloadScreens.mark(() -> {
-                int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.album(item) : 0;
-                caption.setText(saved > 0 ? "已下载 " + saved + " 首" : item.subtitle);
+                int saved = item.kind == TidalClient.Collection.Kind.ALBUM && ui.downloaded != null ? ui.downloaded.displayCount(item) : 0;
+                caption.setText(saved > 0 ? "本地 " + saved + " 首 · " + item.subtitle : item.subtitle);
                 caption.setTextColor(saved > 0 ? ACCENT : MUTED);
                 caption.setVisibility(saved > 0 || !item.subtitle.isEmpty() ? View.VISIBLE : View.GONE);
             });
@@ -605,8 +617,14 @@ final class HomeScreens {
             TidalClient.Track track = tracks.get(index);
             ImageView cover = shelfCover();
             ui.artwork.load(cover, track, 320);
-            addShelfCard(card, cover, UiKit.displayTitle(track), track.artist,
+            TextView caption = addShelfCard(card, cover, UiKit.displayTitle(track), track.artist,
                     () -> ui.catalogueScreens.playTrackInList(tracks, index));
+            if (!track.isLocal()) ui.downloadScreens.mark(() -> {
+                String hint = ui.downloaded == null ? null : ui.downloaded.displayMark(track);
+                caption.setText(hint == null ? track.artist : hint + " · " + track.artist);
+                caption.setTextColor(hint == null ? MUTED : ACCENT);
+                caption.setVisibility(hint != null || !track.artist.isEmpty() ? View.VISIBLE : View.GONE);
+            });
         });
     }
 

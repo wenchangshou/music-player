@@ -80,6 +80,7 @@
 
       card.querySelector(".card-title").textContent = item.title || "";
       card.querySelector(".sub-artist").textContent = subtitleText;
+      if (item.source !== "local") localBadges.observe(card, {title:item.title, artist:artistName}, true);
       card.querySelector(".key-track-title").textContent = keyTrackName;
       applyArtwork(card.querySelector(".card-artwork"), card.querySelector(".card-artwork img"), item.coverUrl, item.title || "");
 

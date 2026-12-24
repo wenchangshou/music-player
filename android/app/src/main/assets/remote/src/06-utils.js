@@ -93,7 +93,7 @@
 
   function markArtworkUrlFailed(url) {
     if (!url) return;
-    const ttl = url.includes("/artwork/m/") ? 15000 : FAILED_ART_TTL_MS;
+    const ttl = /\/artwork\/[rm]\//.test(url) ? 5000 : FAILED_ART_TTL_MS;
     failedArtworkUrls.set(artworkHref(url), Date.now() + ttl);
   }
 

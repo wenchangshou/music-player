@@ -124,6 +124,7 @@
       const mirrorText = d.mirror && d.mirror.tracks > 0
         ? `云端曲库 ${d.mirror.tracks} 首 / ${d.mirror.albums || 0} 张专辑`
         : "";
+      remoteArt.thumbnail(row, d.nowPlaying, getArtworkUrl(d.nowPlaying, 160));
       row.querySelector(".name").textContent = d.name;
       row.querySelector(".meta").textContent = [d.platform === "android" ? "Android 播放器" : "桌面端", state, d.version ? "v" + d.version : "", mirrorText].filter(Boolean).join(" · ");
       row.querySelector(".np").textContent = playing;

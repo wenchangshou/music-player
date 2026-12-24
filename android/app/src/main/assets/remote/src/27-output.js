@@ -164,6 +164,7 @@
           <div class="zone-controls"></div>
         `;
 
+        remoteArt.thumbnail(card.querySelector(".zone-card-top"), np, getArtworkUrl(np, 160));
         const ctrls = card.querySelector(".zone-controls");
 
         if (online && supportsZonesApi) {

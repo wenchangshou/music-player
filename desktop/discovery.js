@@ -34,6 +34,8 @@
   async function control(fields) {
     if (document.documentElement.dataset.central === "1") throw Error("请先将播放端切换到本浏览器");
     const headers = { "Content-Type": "application/json" };
+    const auth=localStorage.getItem("listening_room_web_auth");
+    if (auth) headers.Authorization="Bearer "+auth;
     const cid = sessionStorage.getItem("listening_room_client_id");
     if (cid) headers["X-Client-ID"] = cid;
     const res = await fetch("/api/control", {
@@ -46,6 +48,7 @@
     if (!res.ok || body.error) throw Error(body.error || "服务器未返回结果");
     return body;
   }
+  const badges=createLocalBadges(control,()=>location.origin);
   async function official(feed, id) {
     const data = await window.lrOfficial.request(feed, id);
     if (data.error) throw Error(data.error);
@@ -101,6 +104,8 @@
         b.title = [item.title, item.section, label].filter(Boolean).join(" · ");
         b.append(el("span", item.title), el("span", [label, item.section].filter(Boolean).join(" · ")));
         list.append(b);
+        if (item.kind==="ALBUM" || isTrack)
+          badges.observe(b, item.track || item, !isTrack);
       });
     } catch (e) {
       if (rev === revision) status.textContent = e.message;
@@ -163,6 +168,7 @@
             id: a.id,
             kind: "ALBUM",
             title: a.title,
+            artist: a.artist || a.subtitle,
             section: a.subtitle || a.artist,
           }));
         });

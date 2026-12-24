@@ -1037,6 +1037,7 @@
     }
 
     const titleWrap = li.querySelector(".track-title-wrap");
+    if (track.searchSourceName || ["tidal","netease","qobuz"].includes(track.kind)) localBadges.observe(titleWrap, track);
     if (track.searchSourceName) titleWrap.prepend(searchSourceBadge(track.searchSourceName));
     li.querySelector(".track-title").textContent = track.title || "未知曲目";
     const regInfo = formatRegionInfo(track);
@@ -1364,6 +1365,7 @@
       `;
       card.querySelector(".card-title").textContent = album.title || "未知专辑";
       const subParts = [];
+      if (!isLocalAlbumCard) localBadges.observe(card,album,true);
       if (album.detail || album.artist) subParts.push(album.detail || album.artist);
       if (album.audioBadge) subParts.push(album.audioBadge);
       else if (album.specSummary && (album.editionCount || 0) > 1) subParts.push(album.specSummary);
@@ -1779,6 +1781,7 @@
       `;
       const title = card.querySelector(".card-title");
       title.textContent = item.title || item.name || "";
+      if (kind === "ALBUM") localBadges.observe(card,item,true);
       if (item.searchSourceName) title.before(searchSourceBadge(item.searchSourceName));
       const kindName = isArtist ? "艺人" : kind === "PLAYLIST" ? "歌单" : "专辑";
       const specBit = !isArtist && kind === "ALBUM"

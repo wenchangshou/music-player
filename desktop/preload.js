@@ -31,6 +31,21 @@ function installUsbDecks() {
   api.listen((m) => {
     if (active && active.key === m.key) active.update(m);
   });
+  if (api.hardwareVolume) {
+    // The queue controller sends warm-next even when crossfade is disabled.
+    const originalFetch = window.fetch;
+    window.fetch = function(input, options) {
+      if (active && typeof options?.body === "string" && options.body.includes('"warm-next"')) {
+        try {
+          const body = JSON.parse(options.body);
+          if (body.op === "warm-next" && /^-?\d+$/.test(String(body.id)) &&
+              new URL(input,location.href).pathname === "/api/control")
+            api.command("warm", { src: "/api/stream/" + body.id, key: active.key });
+        } catch {}
+      }
+      return originalFetch.apply(this, arguments);
+    };
+  }
   function bind(el) {
     if (!el || el.__usbDeck) return;
     let src = "",
@@ -40,7 +55,14 @@ function installUsbDecks() {
       ended = false,
       failed = false;
     const emit = (name) => el.dispatchEvent(new Event(name));
-    const volume = () => (el.muted ? 0 : el.volume);
+    const volume = () => {
+      if (el.muted) return 0;
+      // The web deck includes ReplayGain and headroom. Hardware volume
+      // follows the actual slider instead, including its two endpoints.
+      const slider = api.hardwareVolume && document.getElementById("volumeSlider");
+      return slider ? slider.valueAsNumber / 100 : el.volume;
+    };
+    let muted = false;
     const deck = {
       update(m) {
         if (m.error) {
@@ -55,9 +77,10 @@ function installUsbDecks() {
           emit("loadedmetadata");
           emit("canplay");
         }
-        if (!paused && m.time != null) {
+        if ((!paused || m.seeked) && m.time != null) {
           time = m.time;
           emit("timeupdate");
+          if (m.seeked) emit("seeked");
         }
         if (m.ended) {
           ended = true;
@@ -100,7 +123,10 @@ function installUsbDecks() {
       },
       removeAttribute: { value: (k) => (k === "src" ? reset("") : remove(k)) },
       getAttribute: { value: (k) => (k === "src" ? src || null : get(k)) },
-      load: { value: () => {} },
+      load: { value: () => {
+        if (api.hardwareVolume && active && active !== deck && src)
+          api.command("warm", { src, key: active.key });
+      } },
       pause: {
         value: () => {
           if (active === deck && !paused) {
@@ -127,6 +153,7 @@ function installUsbDecks() {
           ended = false;
           paused = false;
           active = deck;
+          muted = el.muted;
           deck.key = ++seq;
           api.command("play", { src, key: seq, volume: volume(), position: time });
           emit("play");
@@ -134,7 +161,13 @@ function installUsbDecks() {
       },
     });
     el.addEventListener("volumechange", () => {
-      if (active === deck) api.command("volume", volume());
+      if (active !== deck) return;
+      if (!api.hardwareVolume) return api.command("volume", volume());
+      // Web gain changes (ReplayGain, fades and server echoes) are not
+      // hardware adjustments. Only propagate actual mute transitions.
+      if (muted === el.muted) return;
+      muted = el.muted;
+      api.command("deckMute", muted ? 0 : volume());
     });
   }
   const attach = () => {
@@ -156,20 +189,37 @@ function installUsbDecks() {
   }
 }
 
-if (process.platform === "linux" && process.isMainFrame && /^https?:$/.test(location.protocol)) {
+if (["linux", "darwin"].includes(process.platform) && process.isMainFrame && /^https?:$/.test(location.protocol)) {
   const info = ipcRenderer.sendSync("hifi:init");
   if (info) {
-    let label = info.device ? "Hi-Fi · " + info.device : "输出 · 系统";
-    let button, listener;
+    const idle = info.device ? "Hi-Fi · " + info.device : "输出 · 系统";
+    let label = idle;
+    let button, listener, format, level = "";
     const display = (s) => {
       label = s;
       if (button) button.textContent = s;
     };
     if (info.device) {
+      const mac = process.platform === "darwin";
+      const sliders = ["volumeSlider", "fsVolumeSlider", "miniVolumeSlider"];
+      let activeKey, pendingVolume;
+      if (mac) {
+        // Only a local user interaction may raise the physical output.
+        const adjust = (event) => {
+          if (!event.isTrusted || !sliders.includes(event.target.id)) return;
+          if (event.type === "change" && pendingVolume === event.target.valueAsNumber) return;
+          pendingVolume = event.target.valueAsNumber;
+          ipcRenderer.send("hifi:control", "volume", pendingVolume / 100);
+        };
+        document.addEventListener("input", adjust, true);
+        document.addEventListener("change", adjust, true);
+      }
       contextBridge.exposeInMainWorld("listeningRoomUSB", {
+        hardwareVolume: process.platform === "darwin",
         command: (op, arg) => {
-          if (op === "play") display("Hi-Fi · 连接中");
-          if (op === "stop") display("Hi-Fi · " + info.device);
+          if (mac && op === "volume") return;
+          if (op === "play") { activeKey = arg.key; pendingVolume = undefined; format = ""; level = ""; display("Hi-Fi · 连接中"); }
+          if (op === "stop") display(idle);
           ipcRenderer.send("hifi:control", op, arg);
         },
         listen: (fn) => {
@@ -177,17 +227,34 @@ if (process.platform === "linux" && process.isMainFrame && /^https?:$/.test(loca
         },
       });
       ipcRenderer.on("hifi:state", (_, m) => {
+        if (mac && m.key !== activeKey) return;
+        if (mac && Number.isInteger(m.position) && !m.adjusting &&
+            (pendingVolume === undefined || pendingVolume === m.position)) {
+          pendingVolume = undefined;
+          for (const id of sliders) {
+            const slider = document.getElementById(id);
+            if (slider) {
+              slider.value = String(m.position);
+              slider.style.setProperty("--pct", m.position + "%");
+            }
+          }
+        }
+        if (m.interrupted) display(m.interrupted + " · 保留进度");
+        if (m.downloading) display("USB · 正在缓冲原盘");
         if (m.waiting) display("Hi-Fi · 等待 DAC 释放");
         if (m.error) display("⚠ " + m.error);
-        if (m.ended) display("Hi-Fi · " + info.device);
-        if (m.rate)
-          display(
-            info.device +
-              " · " +
-              (m.rate === m.source ? "" : m.source / 1000 + " → ") +
-              m.rate / 1000 +
-              " kHz",
-          );
+        if (m.ended) display(idle);
+        if (m.muted !== undefined) {
+          level = m.muted ? " · 静音" : " · " + (Number.isFinite(m.db) ? m.db.toFixed(1) : "−∞") + " dB";
+          if (format) display(format + level);
+        }
+        if (m.rate) {
+          const source = m.dop ? "DSD" + m.dop + " DoP · " :
+            m.rate === m.source ? "" : m.source / 1000 + " → ";
+          const bits = m.hardwareBits ? (m.dop ? "" : " · " + m.hardwareBits + " bit") + " · 独占" : "";
+          format = info.device + " · " + source + m.rate / 1000 + " kHz" + bits;
+          display(format + level);
+        }
         listener?.(m);
       });
       require("electron").webFrame.executeJavaScript("(" + installUsbDecks.toString() + ")()");
@@ -197,7 +264,7 @@ if (process.platform === "linux" && process.isMainFrame && /^https?:$/.test(loca
       button.id = "lrUsbOutput";
       button.type = "button";
       button.textContent = label;
-      button.title = "音频输出 · USB 独占使用原盘流，绕过网页 EQ 和淡入淡出，保留音量控制。切换时刷新页面。";
+      button.title = process.platform === "darwin" ? "独占时滑块调节 DAC 硬件音量，停止后保留。" : "音频输出 · USB 独占使用原盘流，绕过网页 EQ 和淡入淡出，保留音量控制。切换时刷新页面。";
       button.style.cssText =
         "position:fixed;right:16px;bottom:104px;z-index:2147483600;background:#142524;color:#9de9d7;border:1px solid #42756c;border-radius:16px;padding:6px 12px;font:12px system-ui;cursor:pointer;-webkit-app-region:no-drag";
       button.onclick = (e) => {

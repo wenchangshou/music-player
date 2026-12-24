@@ -90,6 +90,7 @@ function entries(doc, feed) {
       id: String(obj.id),
       kind: { albums: "ALBUM", tracks: "TRACK", playlists: "PLAYLIST" }[obj.type],
       title: a.title || a.name,
+      artist: a.artistName || obj.relationships?.artists?.data?.map(get).map(x=>x.attributes?.name).filter(Boolean).join(", ") || "",
       section,
     });
   }

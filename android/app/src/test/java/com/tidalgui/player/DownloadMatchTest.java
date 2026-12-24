@@ -99,6 +99,18 @@ public class DownloadMatchTest {
         }
     }
 
+    @Test public void relaxedListingDoesNotChangeDownloadDecisions() throws Exception {
+        DownloadTasks.Downloaded marks = new DownloadTasks.Downloaded();
+        marks.addLibrary(Arrays.asList(local("Yellow (2021 Remastered)", "Coldplay", 269, "Yellow.flac"),
+                local("Nocturnes", "Artist", 123, "Nocturnes.flac")));
+        TidalClient.Track song = tidal(8, "Yellow", "Coldplay", null, 270);
+        assertEquals("本地已有", marks.displayMark(song));
+        assertNull(marks.label(song));
+        assertNull(marks.displayMark(tidal(8,"Yellow","Other",null,270)));
+        assertNull(marks.displayMark(tidal(8,"Yellow","Coldplay",null,300)));
+        assertEquals("疑似已有", marks.displayMark(tidal(9,"Nocturnez","Artist",null,123)));
+    }
+
     @Test public void largeLibrariesFitInOneRelayReply() throws Exception {
         java.util.List<TidalClient.Track> library = new java.util.ArrayList<>();
         for (int i = 0; i < 45000; i++) library.add(local("Song number " + i, "Artist " + (i % 500), 200 + i % 300, "x.flac"));

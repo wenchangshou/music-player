@@ -90,7 +90,7 @@ final class AlbumViews {
         if (mode == LIST) {
             return ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, items.size(), false, false, items::get, markLookup));
         }
-        return ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, items.size(), true, true, items::get, null), 3, 6, 6);
+        return ui.mountRecycler(new RecyclerListKit.AlbumAdapter(ui, items.size(), true, true, items::get, markLookup), 3, 6, 6);
     }
 
     /** All of {@code items} in the current mode, added to the page. */

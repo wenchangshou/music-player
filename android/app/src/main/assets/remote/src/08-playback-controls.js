@@ -183,7 +183,7 @@
     if (!coverIsOnScreen() || !shownCover || pieceKey(track) !== shownPiece) return false;
     if (!coverUrl || coverUrl === shownCover) return true;
     // A control receipt must not replace the relay thumbnail already on screen.
-    return coverUrl.startsWith("/api/artwork/") && /^https?:/i.test(shownCover);
+    return coverUrl.startsWith("/api/artwork/") && /^(https?:|blob:|\/artwork\/[rm]\/)/i.test(shownCover);
   }
 
   function paintCoverBackdrop(url) {

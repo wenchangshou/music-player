@@ -230,7 +230,7 @@ final class ForYouScreens {
             List<LocalLibrary.LocalGroup> groups = new ArrayList<>();
             for (List<TidalClient.Track> album : shelf.albums) {
                 LocalLibrary.LocalGroup group = LocalLibrary.groupFor(album.get(0), 1);
-                group.members.add(album.get(0));
+                group.members.addAll(album);
                 groups.add(group);
             }
             TextView heading = ui.homeScreens.groupShelf(target, shelf.title, null, groups,
@@ -443,6 +443,11 @@ final class ForYouScreens {
             TextView by = ui.text(rec.album.subtitle, 12, MUTED, false);
             by.setSingleLine();
             text.addView(by);
+            ui.downloadScreens.mark(() -> {
+                int n = ui.downloaded == null ? 0 : ui.downloaded.displayCount(rec.album);
+                by.setText(n > 0 ? "本地 " + n + " 首 · " + rec.album.subtitle : rec.album.subtitle);
+                by.setTextColor(n > 0 ? ListeningRoomColors.ACCENT : MUTED);
+            });
             if (!rec.reason.isEmpty()) text.addView(ui.text(rec.reason, 12, GOLD, false));
             row.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
             row.addView(ui.action("下载", "下载专辑 " + rec.album.title, () -> {

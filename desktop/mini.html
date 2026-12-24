@@ -1,0 +1,20 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>听音室 · 迷你播放器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:20px 22px;color:#f4f1e7;background:radial-gradient(circle at 85% 0,#263b35,#151916 65%);font:13px -apple-system,sans-serif;user-select:none}
+header,footer,nav,section,div{display:flex;align-items:center;justify-content:space-between}header,section{color:#dfbf86;letter-spacing:1px;font-size:11px}
+b,p,span,strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}b{font-size:20px;display:block;margin:18px 0 6px}p{margin:0;color:#b7beb5;height:19px}
+button{cursor:pointer;border:0;background:transparent;color:inherit;font:inherit;padding:5px;border-radius:7px}button:hover{background:#ffffff14}nav{justify-content:center;gap:22px;margin:8px 0}nav button{font-size:19px;width:42px;height:42px}#toggle{background:#eed3a1;color:#222820;border-radius:50%;font-weight:700}
+#bar{accent-color:#dbbb80;width:100%;min-width:0;margin:0;cursor:pointer}#bar:disabled,button:disabled{opacity:.45;cursor:default}#time{flex:none}nav{gap:12px}nav .jump{font-size:13px;color:#dbbb80}#time{font-size:11px;font-variant-numeric:tabular-nums;color:#bbc2b9}#lyric{text-align:center;margin-top:10px;color:#d6d8cb}
+section{border-top:1px solid #ffffff21;padding:15px 0 8px;margin-top:10px}div{height:28px;gap:10px}div span:first-child{color:#9daba1;flex:none}strong{font-weight:500}footer{margin-top:12px;color:#dbbb80}#state{max-width:200px}
+</style>
+<header>听 音 室 <span id="state"></span><button data-action="hide" aria-label="收起">✕</button></header>
+<b id="title">听音室</b><p id="artist"></p><p id="lyric"></p>
+<div><input id="bar" type="range" value="0" min="0" max="1" step="0.1" disabled aria-label="播放进度"><span id="time"></span></div>
+<nav><button data-action="previous" aria-label="上一首">⏮︎</button><button class="jump" id="back" disabled aria-label="后退 10 秒">−10</button><button id="toggle" data-action="toggle">▶</button><button class="jump" id="forward" disabled aria-label="前进 10 秒">+10</button><button data-action="next" aria-label="下一首">⏭︎</button></nav>
+<section>音频信号路径 <span id="next"></span></section>
+<div><span>音源</span><strong id="source"></strong></div><div><span>传输</span><strong id="buffer"></strong></div>
+<div><span>CoreAudio</span><strong id="path"></strong></div><div><span>设备</span><strong id="device"></strong></div>
+<div><span>硬件音量</span><strong id="volume"></strong></div>
+<footer><button id="clear" data-action="clear">清理缓存</button><button data-action="open">打开听音室 ↗</button></footer></html>

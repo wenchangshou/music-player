@@ -454,6 +454,35 @@ final class DownloadTasks {
         /** Songs of each local album by album title and album artist. */
         private final Map<String, Integer> namedAlbums = new java.util.HashMap<>();
 
+        private LocalPresence presence = new LocalPresence();
+        private boolean remoteMarks;
+
+        String displayMark(TidalClient.Track track) {
+            if (track.isLocal() || track.isSmb()) return null;
+            if (!track.isWebdav() && (remoteMarks || tracks.containsKey(catalogueSource(track.id) + ":" + track.id))) {
+                String saved = label(track);
+                if (saved != null) return saved;
+            }
+            String hint = presence.hint(track.origTitle(), track.origArtist(), length(track));
+            if (hint == null && (!track.rawOrigTitle().isEmpty() || !track.rawOrigArtist().isEmpty()))
+                hint = presence.hint(track.title, track.artist, length(track));
+            return hint;
+        }
+
+        int displayCount(TidalClient.Collection item) {
+            if (item.kind != TidalClient.Collection.Kind.ALBUM) return 0;
+            Integer record = albums.get((item.isNetease() ? "网易云" : item.isQobuz() ? "Qobuz" : "TIDAL") + ":" + item.id);
+            int saved = remoteMarks ? album(item) : record == null ? 0 : record;
+            return Math.max(saved, presence.count(item.title,
+                    item.albumArtist.isEmpty() ? item.subtitle : item.albumArtist));
+        }
+
+        int localCount(TidalClient.Track sample) {
+            String by = sample.payload.optString("album_artist");
+            return Math.max(presence.count(sample.album, by.isEmpty() ? sample.artist : by),
+                    presence.count(sample.origAlbum(), sample.origArtist()));
+        }
+
         /** "已下载 · Max", "本地已有", or null when the song is on neither list. */
         String label(TidalClient.Track track) {
             if (track.isLocal()) return null;
@@ -496,6 +525,8 @@ final class DownloadTasks {
         void addLibrary(List<TidalClient.Track> library) {
             for (TidalClient.Track track : library) {
                 String title = fileTitle(track.title);
+                if (!track.isWebdav() && !track.isSmb())
+                    presence.add(title, track.artist, track.album, track.payload.optString("album_artist"), length(track));
                 String key = nameKey(title, track.artist);
                 if (key == null) continue;
                 String lengths = named.get(key);
@@ -528,6 +559,7 @@ final class DownloadTasks {
 
         static Downloaded fromJson(JSONObject data) {
             Downloaded result = new Downloaded();
+            result.remoteMarks = true;
             if (data == null) return result;
             JSONObject tracks = data.optJSONObject("tracks");
             for (java.util.Iterator<String> keys = tracks == null ? null : tracks.keys(); keys != null && keys.hasNext(); ) {
@@ -672,6 +704,7 @@ final class DownloadTasks {
                 libraryIndexRevision = libraryRevision;
                 libraryIndexSource = library;
             }
+            result.presence = libraryIndexCache.presence;
             result.named.putAll(libraryIndexCache.named);
             result.namedAlbums.putAll(libraryIndexCache.namedAlbums);
         }
