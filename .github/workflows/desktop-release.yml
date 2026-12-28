@@ -3,8 +3,12 @@ name: Build Listening Room Desktop (Linux / Windows / macOS)
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags:
       - "desktop-v*"
+
+permissions:
+  contents: read
 
 jobs:
   build-desktop:
@@ -36,13 +40,13 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Generate Obsidian+Gold icons
         run: npm run icons
 
       - name: Build desktop installers
-        run: ${{ matrix.cmd }}
+        run: ${{ matrix.cmd }} -- --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
 
@@ -56,4 +60,32 @@ jobs:
             desktop/dist/*.exe
             desktop/dist/*.dmg
             desktop/dist/*.zip
-          if-no-files-found: warn
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: listening-room-desktop-*
+          merge-multiple: true
+          path: installers
+
+      - name: Publish desktop release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          tag="desktop-main-${GITHUB_RUN_ID}-${GITHUB_SHA:0:8}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" installers/* --clobber
+          else
+            gh release create "$tag" installers/* --target "$GITHUB_SHA" \
+              --title "Listening Room Desktop #${GITHUB_RUN_NUMBER} (${GITHUB_SHA:0:8})" \
+              --generate-notes
+          fi
