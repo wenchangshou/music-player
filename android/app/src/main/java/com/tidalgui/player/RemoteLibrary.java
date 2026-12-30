@@ -236,9 +236,10 @@ final class RemoteLibrary {
                 JSONObject words = track.isLocal()
                         ? LocalMusicFiles.lyrics(player.getContentResolver(), library.latest(track))
                         : PureLocal.on() ? new JSONObject()
-                        : track.isNetease()
-                        ? player.netease().lyrics(id)
-                        : account(player, main).lyrics(id);
+                        : track.isWebdav() ? WebDavClient.lyrics(player, track)
+                        : track.isSmb() ? SmbClient.lyrics(player, track)
+                        : track.isNetease() ? player.netease().lyrics(id)
+                        : track.needsTidal() ? account(player, main).lyrics(id) : new JSONObject();
                 String lyrics = words.optString("subtitles");
                 if (!lyrics.isEmpty()) {
                     // Chinese under foreign lyrics: the kept translation now, a new one for next time.
@@ -266,6 +267,7 @@ final class RemoteLibrary {
                 JSONArray entries = input.getJSONArray(withTracks ? "tracks" : "ids");
                 if (entries.length() < 1 || entries.length() > 500) throw new IOException("每次可播放 1–500 首歌曲");
                 boolean orderedCycle = input.optBoolean("orderedCycle");
+                boolean transfer = input.optBoolean("transfer");
                 JSONArray ids = orderedCycle && withTracks && input.has("ids") ? input.getJSONArray("ids") : null;
                 if (ids != null && ids.length() != entries.length()) throw new IOException("整套曲目数量不一致");
                 HashSet<Long> seen = orderedCycle ? new HashSet<>() : null;
@@ -280,7 +282,9 @@ final class RemoteLibrary {
                         throw new IOException("整套曲目重复或顺序不一致");
                     }
                     // A cycle needs every movement. Validate before changing the queue or playback modes.
-                    TidalClient.Track track = resolve(player, main, trackId, sent, known, !orderedCycle);
+                    boolean transferTrack = transfer && i == requested;
+                    TidalClient.Track track = resolve(player, main, trackId, sent, known, !orderedCycle && !transferTrack);
+                    if (transferTrack && (track == null || track.id != trackId)) throw new IOException("无法在本机播放转移的歌曲");
                     if (orderedCycle && (track == null || track.id != trackId)) throw new IOException("整套录音缺少乐章");
                     if (track == null) continue;
                     if (i < requested) beforeStart++;
@@ -292,6 +296,7 @@ final class RemoteLibrary {
                 boolean shuffle = input.optBoolean("shuffle");
                 return main.run(() -> {
                     if (orderedCycle) player.playOrderedCycle(tracks);
+                    else if (transfer) player.receiveTransfer(tracks, start, position);
                     else {
                         if (!shuffle && player.shuffle) player.toggleShuffle();
                         player.replaceQueue(tracks, start, shuffle, position);
@@ -882,7 +887,8 @@ final class RemoteLibrary {
             Map<Long, TidalClient.Track> known, boolean keepUnavailable) throws Exception {
         if (id == 0) throw new IOException("无效曲目");
         if (PureLocal.on(player)) return offlineTrack(player, main, id, sent, known, keepUnavailable);
-        if (sent != null && "cloud".equals(sent.optString("kind"))) return cloudTrack(player, id);
+        if (sent != null && ("cloud".equals(sent.optString("kind"))
+                || id < 0 && sent.optLong("cloudId") == id)) return cloudTrack(player, id);
         if (id < 0) {
             try {
                 return player.localLibrary.track(id);
@@ -900,15 +906,17 @@ final class RemoteLibrary {
             if (sent == null || sent.optString("title").isEmpty()) throw new IOException("缺少网易云曲目信息");
             return summary(id, sent);
         }
-        TidalClient api = main.run(() -> player.client);
+        TidalClient api = main.run(player::tidal);
         // The switch can change while this request is waiting on the player thread.
         if (PureLocal.on(player)) return offlineTrack(player, main, id, sent, known, keepUnavailable);
         if (api == null) throw new IOException("请先在设备登录 TIDAL");
+        // A transfer already carries display metadata. Playback resolves its own stream by id.
+        if (sent != null && !sent.optString("title").isEmpty()) return summary(id, sent);
         return api.track(id);
     }
 
     /** A song of the cloud library this device has synced, which it streams from the server. */
-    private static TidalClient.Track cloudTrack(PlaybackService player, long id) throws IOException {
+    static TidalClient.Track cloudTrack(PlaybackService player, long id) throws IOException {
         LocalLibrary cloud = player.mediaServerLibrary;
         if (cloud == null) throw new IOException("此设备未登录云端曲库");
         try {
@@ -969,7 +977,7 @@ final class RemoteLibrary {
     }
 
     /** Only accept display metadata from a controller. File and stream locations come from this player. */
-    private static TidalClient.Track summary(long id, JSONObject sent) throws Exception {
+    static TidalClient.Track summary(long id, JSONObject sent) throws Exception {
         return new TidalClient.Track(new JSONObject().put("id", id).put("title", sent.optString("title"))
                 .put("artist", new JSONObject().put("name", sent.optString("artist")))
                 .put("album", new JSONObject().put("title", sent.optString("album")).put("cover", sent.optString("cover"))));

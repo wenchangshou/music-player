@@ -93,7 +93,7 @@ pub enum Ev {
     RemoteDownloads(u64, Result<serde_json::Value, String>),
     RemoteMarks(u64, Result<serde_json::Value, String>),
     /// Tracks fetched to continue a remote device's playback here: (tracks, index, seconds).
-    TransferHere(Result<(Vec<TrackItem>, usize, f64), String>),
+    Transferred(u64, Option<String>, Result<String, String>),
 }
 
 // ───────────────────────────── UI intents ─────────────────────────────
@@ -269,6 +269,7 @@ pub struct App {
     pub player_account: Option<crate::relay::PlayerAccount>,
     pub player_account_busy: bool,
     pub remote: Option<crate::remote::Remote>,
+    pub transfer_busy: bool,
     /// The controlled device whose TIDAL login this computer browses with, if any.
     borrowed_tidal: Option<String>,
     /// This computer's finished downloads, for "已下载" marks; refreshed now and then.
@@ -312,6 +313,7 @@ impl App {
             player_account: crate::relay::PlayerAccount::load(),
             player_account_busy: false,
             remote: None,
+            transfer_busy: false,
             borrowed_tidal: None,
             local_marks: Default::default(),
             local_marks_at: None,
@@ -460,6 +462,8 @@ impl App {
         self.pb.player.stop();
         self.pb.stream = None;
         self.pb.pending_start = start;
+        self.pb.transfer_deadline = None;
+        self.pb.start_error = None;
         if start == 0.0 {
             self.remember_album(i);
         }
@@ -530,6 +534,10 @@ impl App {
     }
 
     fn tick_playback(&mut self) {
+        if self.pb.expire_transfer() {
+            self.notify("转移播放启动超时");
+            return;
+        }
         let st = self.pb.player.snapshot();
         if st.finished {
             self.pb.player.stop();
@@ -539,6 +547,8 @@ impl App {
             }
         } else if let Some(e) = st.error.filter(|_| !st.active) {
             self.pb.player.stop();
+            self.pb.transfer_deadline = None;
+            self.pb.start_error = Some(e.clone());
             self.notify(format!("播放错误：{}", e));
         }
     }
@@ -614,6 +624,10 @@ impl App {
                     if seq != self.pb.req {
                         continue; // superseded by a newer track choice
                     }
+                    if self.pb.expire_transfer() {
+                        self.notify("转移播放启动超时");
+                        continue;
+                    }
                     self.pb.req = 0;
                     let start = std::mem::take(&mut self.pb.pending_start);
                     let res = r.and_then(|info| {
@@ -626,6 +640,8 @@ impl App {
                     });
                     if let Err(e) = res {
                         self.pb.stream = None;
+                        self.pb.transfer_deadline = None;
+                        self.pb.start_error = Some(e.clone());
                         self.notify(format!("无法播放：{}", e));
                     }
                 }
@@ -674,15 +690,6 @@ impl App {
                 Ev::RemoteDevices(result) => {
                     if let Some(remote) = &mut self.remote {
                         remote.set_devices(result);
-                        // Fall back to this computer when the controlled device is gone or offline.
-                        let lost = remote.devices_loaded
-                            && remote.target.is_some()
-                            && remote.target_device().is_none_or(|device| !device.online);
-                        if lost {
-                            let name = remote.target_name();
-                            remote.select(None);
-                            self.notify(format!("{name} 已离线，已切回本机"));
-                        }
                     }
                 }
                 Ev::RemoteState(generation, result) => {
@@ -765,14 +772,19 @@ impl App {
                         }
                     }
                 }
-                Ev::TransferHere(result) => match result {
-                    Ok((tracks, index, start)) => {
-                        let title = tracks.get(index).map(TrackItem::full_title).unwrap_or_default();
-                        self.start_queue_local(tracks, index, false, None, start);
-                        self.notify(format!("已在本机继续播放：{title}"));
+                Ev::Transferred(generation, target, result) => {
+                    self.transfer_busy = false;
+                    if let Some(remote) = self.remote.as_mut().filter(|r| r.generation == generation) {
+                        remote.refresh_devices_soon();
+                        match result {
+                            Ok(warning) => {
+                                remote.select(target);
+                                self.notify(if warning.is_empty() { "已转移播放".to_string() } else { warning });
+                            }
+                            Err(error) => self.notify(error),
+                        }
                     }
-                    Err(error) => self.notify(error),
-                },
+                }
                 Ev::Auth(r) => {
                     self.auth_busy = false;
                     match r {
@@ -1044,7 +1056,24 @@ impl App {
             }
             Action::SelectDevice(target) => {
                 let Some(remote) = &mut self.remote else { return };
-                let target = target.filter(|id| remote.devices.iter().any(|device| &device.id == id && !device.is_self));
+                if self.transfer_busy { return; }
+                if let Some(id) = &target {
+                    if !remote.devices.iter().any(|d| d.id == *id && !d.is_self && d.online) {
+                        self.notify("设备已离线，请重新选择");
+                        return;
+                    }
+                    if remote.target.is_none() {
+                        let player = self.pb.player.snapshot();
+                        if player.active && !player.paused {
+                            if let Err(error) = self.pb.player.set_paused(true) {
+                                self.notify(error);
+                                return;
+                            }
+                        }
+                        self.pb.req = 0;
+                        self.pb.transfer_deadline = None;
+                    }
+                }
                 remote.select(target);
                 let message = match remote.target_device() {
                     Some(device) => format!("{} 正在遥控：{}", device.icon(), device.name),
@@ -1081,7 +1110,12 @@ impl App {
             }
             Action::RemoteLibrarySong(id, mode) => {
                 let name = self.remote_target().map(crate::remote::Remote::target_name).unwrap_or_default();
-                if self.remote_send(serde_json::json!({"op": "library", "action": "song", "id": id, "mode": mode})) {
+                let command = if self.remote_target().and_then(|r| r.target_device()).is_some_and(|d| d.session_player()) {
+                    serde_json::json!({"op": "tracks", "ids": [id], "mode": if mode == "add" { "end" } else { mode }})
+                } else {
+                    serde_json::json!({"op": "library", "action": "song", "id": id, "mode": mode})
+                };
+                if self.remote_send(command) {
                     self.notify(if mode == "next" { format!("已加入 {name} 的下一首") } else { format!("已加入 {name} 的队列") });
                 }
             }
@@ -1093,7 +1127,12 @@ impl App {
                     return;
                 }
                 let name = remote.target_name();
-                if self.remote_send(serde_json::json!({"op": "library", "action": "play-list", "ids": ids, "shuffle": shuffle})) {
+                let command = if remote.target_device().is_some_and(|d| d.session_player()) {
+                    serde_json::json!({"op": "tracks", "mode": "play", "ids": ids, "shuffle": shuffle})
+                } else {
+                    serde_json::json!({"op": "library", "action": "play-list", "ids": ids, "shuffle": shuffle})
+                };
+                if self.remote_send(command) {
                     self.notify(format!("正在 {name} 播放本页歌曲"));
                 }
             }
@@ -1103,75 +1142,8 @@ impl App {
                     self.spawn(move |_| Ev::RemoteLoggedOutOthers(connection.logout_others()));
                 }
             }
-            Action::TransferTo(id) => {
-                let Some(remote) = &mut self.remote else { return };
-                let Some(name) = remote.devices.iter().find(|device| device.id == id && device.online && !device.is_self)
-                    .map(|device| device.name.clone()) else {
-                    self.notify("设备离线");
-                    return;
-                };
-                match self.pb.current() {
-                    None => {
-                        self.notify("本机没有正在播放的歌曲");
-                        return;
-                    }
-                    Some(track) if crate::netease::native_id(track.id).is_some() => {
-                        self.notify("网易云歌曲只能在本机播放");
-                        return;
-                    }
-                    Some(_) => {}
-                }
-                remote.select(Some(id));
-                let player = self.pb.player.snapshot();
-                let position = if player.active { player.position } else { 0.0 };
-                let (tracks, index) = (self.pb.queue.clone(), self.pb.index);
-                if self.remote_tracks(tracks, index, false, "play", position) > 0 {
-                    if player.active && !player.paused {
-                        self.pb.player.toggle_pause();
-                    }
-                    self.notify(format!("已转到 {name} 继续播放"));
-                }
-            }
-            Action::TransferHere => {
-                let Some(remote) = self.remote_target() else { return };
-                let Some(state) = &remote.state else {
-                    self.notify("尚未读取到设备状态，请稍候");
-                    return;
-                };
-                let Some(index) = state.index else {
-                    self.notify("该设备没有正在播放的歌曲");
-                    return;
-                };
-                if state.queue[index].tidal_id.is_none() {
-                    self.notify("当前歌曲是该设备的本地或网易云歌曲，无法在本机继续");
-                    return;
-                }
-                // Same 50-track window around the current track as when sending a list.
-                let tidal: Vec<(usize, u64)> = state.queue.iter().enumerate()
-                    .filter_map(|(at, track)| track.tidal_id.map(|id| (at, id))).collect();
-                let current = tidal.iter().position(|(at, _)| *at == index).unwrap_or(0);
-                let start = current.min(tidal.len().saturating_sub(50));
-                let ids: Vec<u64> = tidal[start..tidal.len().min(start + 50)].iter().map(|(_, id)| *id).collect();
-                let current_id = tidal[current].1;
-                let position = state.position();
-                let pause = state.playing.then(|| (remote.connection.clone(), remote.target.clone().unwrap_or_default()));
-                let name = remote.target_name();
-                // Pause the device directly: the command queue is dropped when switching back here.
-                if let Some((connection, target)) = pause {
-                    thread::spawn(move || { let _ = connection.control(&target, &serde_json::json!({"op": "toggle"})); });
-                }
-                if let Some(remote) = &mut self.remote {
-                    remote.select(None);
-                }
-                self.notify(format!("正在把 {name} 的播放转到本机…"));
-                self.spawn(move |api| {
-                    let tracks: Vec<TrackItem> = crate::relay::fetch_tracks(&api, &ids).into_iter().flatten().collect();
-                    Ev::TransferHere(match tracks.iter().position(|track| track.id == current_id) {
-                        Some(index) => Ok((tracks, index, position)),
-                        None => Err("无法读取当前歌曲，未能在本机继续".into()),
-                    })
-                });
-            }
+            Action::TransferTo(id) => self.transfer_playback(Some(id)),
+            Action::TransferHere => self.transfer_playback(None),
             Action::RefreshDevices => {
                 if let Some(remote) = &mut self.remote {
                     remote.refresh_devices_soon();
@@ -1217,14 +1189,28 @@ impl App {
 impl App {
     fn relay_command(&mut self, body: serde_json::Value) -> Result<(), String> {
         let operation = body["op"].as_str().unwrap_or_default();
+        crate::relay::check_playback_target(&self.pb, &body)?;
         let index = || {
-            if body["revision"].as_str() != Some(&crate::relay::revision(&self.pb)) {
-                return Err("队列已更新，请重试".to_string());
-            }
-            body["index"].as_u64().and_then(|index| usize::try_from(index).ok())
+            if body["revision"].is_null() { return Err("队列已更新，请重试".to_string()); }
+            let pos = if operation == "move" && body.get("from").is_some() { &body["from"] } else { &body["index"] };
+            pos.as_u64().and_then(|index| usize::try_from(index).ok())
                 .filter(|index| *index < self.pb.queue.len()).ok_or_else(|| "队列项不存在".to_string())
         };
         let action = match operation {
+            "state" => return Ok(()),
+            "pause" | "resume" => {
+                if self.pb.current().is_none() { return Err("当前没有可播放的曲目".into()); }
+                if self.pb.player.snapshot().active {
+                    return self.pb.player.set_paused(operation == "pause");
+                }
+                if operation == "pause" {
+                    self.pb.req = 0;
+                    self.pb.transfer_deadline = None;
+                } else if !self.pb.is_loading() {
+                    self.play_index_at(self.pb.index, self.pb.pending_start);
+                }
+                return Ok(());
+            }
             "toggle" => Action::TogglePause,
             "next" => Action::Next,
             "previous" => Action::Prev,
@@ -1255,7 +1241,11 @@ impl App {
                     Some("play") => {
                         let index = body["index"].as_u64().map_or(0, |index| index as usize).min(tracks.len().saturating_sub(1));
                         let start = body["position"].as_u64().unwrap_or(0) as f64 / 1000.0;
-                        self.start_queue_local(tracks, index, body["shuffle"] == true, None, start);
+                        self.pb.shuffle = body["shuffle"] == true;
+                        self.start_queue_local(tracks, index, self.pb.shuffle, None, start);
+                        if body["transfer"] == true {
+                            self.pb.transfer_deadline = Some(Instant::now() + Duration::from_secs(10));
+                        }
                         return Ok(());
                     }
                     Some("next") => Action::PlayNext(tracks),
@@ -1263,7 +1253,7 @@ impl App {
                     _ => return Err("无效播放操作".into()),
                 }
             }
-            "clear" => Action::ClearQueue,
+            "clear" | "clear-upcoming" => Action::ClearQueue,
             "quality" => match body["value"].as_str().unwrap_or_default().strip_prefix("netease:") {
                 Some(level) => Action::SetNeteaseLevel(
                     crate::netease::PLAY_LEVELS.iter().find(|(code, _, _)| *code == level).map(|(code, _, _)| *code).ok_or("音质无效")?,
@@ -1422,7 +1412,11 @@ impl App {
     fn relay_tick(&mut self) {
         if let Some(command) = self.relay.as_ref().and_then(crate::relay::Relay::recv) {
             let operation = command.body["op"].as_str().unwrap_or_default();
-            let response = if operation == "download" || operation == "downloads" {
+            let response = if Instant::now() >= command.deadline {
+                serde_json::json!({"error": "遥控请求已超时，请重试"})
+            } else if operation == "queue" {
+                crate::relay::queue_page(&self.pb, &command.body)
+            } else if operation == "download" || operation == "downloads" {
                 self.relay_downloads(&command.body).unwrap_or_else(|error| serde_json::json!({"error": error}))
             } else {
                 match self.relay_command(command.body) {
@@ -1488,8 +1482,54 @@ impl App {
         self.remote.as_ref().filter(|remote| remote.target.is_some())
     }
 
+    fn transfer_playback(&mut self, target: Option<String>) {
+        use serde_json::json;
+        let Some(remote) = &self.remote else { return };
+        if self.transfer_busy || remote.pending() > 0 {
+            self.notify("请等待当前操作完成");
+            return;
+        }
+        let Some(this) = remote.devices.iter().find(|d| d.is_self && d.online) else {
+            self.notify("本机未连接到远程服务");
+            return;
+        };
+        let (from, to, track_id, index, revision) = if let Some(id) = &target {
+            if remote.target.is_some() || !remote.devices.iter().any(|d| d.id == *id && d.online && !d.is_self) {
+                self.notify("请重新选择在线的播放设备");
+                return;
+            }
+            let Some(track) = self.pb.current().filter(|t| crate::relay::is_tidal_id(t.id)) else {
+                self.notify("本机只能转移正在播放的 TIDAL 曲目");
+                return;
+            };
+            (this.id.clone(), id.clone(), track.id, self.pb.index, json!(crate::relay::revision(&self.pb)))
+        } else {
+            let Some(source) = remote.target_device().filter(|d| d.online) else {
+                self.notify("原设备已离线");
+                return;
+            };
+            let Some(state) = &remote.state else { self.notify("请等待设备状态同步"); return };
+            let Some(track_id) = state.current().and_then(|track| track.tidal_id) else {
+                self.notify("此版本只能接收 TIDAL 曲目");
+                return;
+            };
+            let Some(index) = state.index else { return };
+            (source.id.clone(), this.id.clone(), track_id, state.queue_offset + index, state.revision.clone())
+        };
+        let command = json!({"op":"zones","action":"transfer","from":from,"to":to,
+            "expectedTrackId":track_id,"expectedIndex":index,"revision":revision});
+        let (connection, generation) = (remote.connection.clone(), remote.generation);
+        self.transfer_busy = true;
+        self.notify("正在转移播放…");
+        self.spawn(move |_| Ev::Transferred(generation, target, connection.transfer(&command)));
+    }
+
     fn remote_send(&mut self, command: serde_json::Value) -> bool {
         let Some(remote) = &mut self.remote else { return false };
+        if self.transfer_busy || !remote.target_device().is_some_and(|d| d.online) {
+            self.notify(if self.transfer_busy { "正在转移播放，请稍候" } else { "目标设备已离线" });
+            return false;
+        }
         if remote.pending() >= 60 {
             self.notify("遥控命令过多，请稍后再试");
             return false;
@@ -1503,13 +1543,16 @@ impl App {
     /// and start at `index`), "next" or "end". The device looks tracks up by TIDAL id, so NetEase
     /// tracks only play on this computer. Returns how many tracks were sent.
     fn remote_tracks(&mut self, tracks: Vec<TrackItem>, index: usize, shuffle: bool, mode: &str, start_at: f64) -> usize {
-        let chosen = tracks.get(index).map(|track| track.id);
-        let tracks: Vec<_> = tracks.into_iter().filter(|track| crate::netease::native_id(track.id).is_none()).collect();
-        if tracks.is_empty() {
-            self.notify("网易云歌曲只能在本机播放");
+        if mode == "play" && tracks.get(index).is_none_or(|t| !crate::relay::is_tidal_id(t.id)) {
+            self.notify("所选曲目只能在本机播放");
             return 0;
         }
-        let index = chosen.and_then(|id| tracks.iter().position(|track| track.id == id)).unwrap_or(0);
+        let index = tracks.iter().take(index).filter(|t| crate::relay::is_tidal_id(t.id)).count();
+        let tracks: Vec<_> = tracks.into_iter().filter(|t| crate::relay::is_tidal_id(t.id)).collect();
+        if tracks.is_empty() {
+            self.notify("没有可发送的 TIDAL 曲目");
+            return 0;
+        }
         // One command carries at most 50 tracks: keep the chosen track inside the window.
         let start = index.min(tracks.len().saturating_sub(50));
         let window = &tracks[start..tracks.len().min(start + 50)];
@@ -1533,6 +1576,14 @@ impl App {
         let revision = state.map(|state| state.revision.clone()).unwrap_or_default();
         let queue_len = state.map_or(0, |state| state.queue.len());
         let current = state.and_then(|state| state.index);
+        let offset = state.map_or(0, |s| s.queue_offset);
+        let guarded = |mut cmd: serde_json::Value| {
+            if let (Some(track), Some(i)) = (state.and_then(|s| s.current()), current) {
+                cmd["expectedTrackId"] = json!(track.id);
+                cmd["expectedIndex"] = json!(offset + i);
+            }
+            cmd
+        };
         let name = remote.target_name();
         let downloads = remote.remote_downloads();
         match action {
@@ -1559,17 +1610,24 @@ impl App {
             Action::RemoteDownload(action, id) => {
                 self.remote_downloads_query(json!({"op": "downloads", "action": action, "id": id}));
             }
-            Action::TogglePause => { self.remote_send(json!({"op": "toggle"})); }
+            Action::TogglePause => {
+                let op = match state {
+                    Some(s) if s.supports_pause && s.playing => "pause",
+                    Some(s) if s.supports_pause => "resume",
+                    _ => "toggle",
+                };
+                self.remote_send(guarded(json!({"op": op})));
+            }
             Action::Next => { self.remote_send(json!({"op": "next"})); }
             Action::Prev => { self.remote_send(json!({"op": "previous"})); }
             Action::ToggleShuffle => { self.remote_send(json!({"op": "shuffle"})); }
             Action::CycleRepeat => { self.remote_send(json!({"op": "repeat"})); }
-            Action::Seek(seconds) => { self.remote_send(json!({"op": "seek", "ms": (seconds.max(0.0) * 1000.0) as u64})); }
+            Action::Seek(seconds) => { self.remote_send(guarded(json!({"op": "seek", "ms": (seconds.max(0.0) * 1000.0) as u64}))); }
             Action::JumpQueue(index) if index < queue_len => {
-                self.remote_send(json!({"op": "play", "index": index, "revision": revision}));
+                self.remote_send(json!({"op": "play", "index": offset + index, "revision": revision}));
             }
             Action::RemoveQueue(index) if index < queue_len && Some(index) != current => {
-                self.remote_send(json!({"op": "remove", "index": index, "revision": revision}));
+                self.remote_send(json!({"op": "remove", "index": offset + index, "revision": revision}));
             }
             Action::JumpQueue(_) | Action::RemoveQueue(_) => {}
             Action::PlayNext(tracks) => {
@@ -1584,8 +1642,15 @@ impl App {
                     self.notify(format!("已发送 {count} 首到 {name} 的播放队列"));
                 }
             }
+            Action::SetVolume(_) if !state.is_some_and(|s| s.volume_controllable) => self.notify("请在播放设备上调节音量"),
             Action::SetVolume(volume) => { self.remote_send(json!({"op": "volume", "value": volume.clamp(0.0, 100.0).round()})); }
-            Action::ClearQueue => { self.remote_send(json!({"op": "clear"})); }
+            Action::ClearQueue => {
+                let op = if state.is_some_and(|s| s.session_player) { "clear-upcoming" } else { "clear" };
+                self.remote_send(json!({"op": op, "revision": revision}));
+            }
+            Action::SetStreamQuality(_) | Action::SetNeteaseLevel(_) if state.is_some_and(|s| s.session_player) => {
+                self.notify("请在播放设备上选择音质");
+            }
             Action::SetStreamQuality(quality) => { self.remote_send(json!({"op": "quality", "value": quality.api_name()})); }
             Action::SetNeteaseLevel(level) => { self.remote_send(json!({"op": "quality", "value": format!("netease:{level}")})); }
             Action::StopPlayback => {

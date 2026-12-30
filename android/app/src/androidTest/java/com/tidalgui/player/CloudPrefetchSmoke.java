@@ -24,6 +24,9 @@ import org.json.JSONObject;
 /** Exercise the real queue, Media3 and profile switch against two disposable loopback origins. */
 @UnstableApi
 final class CloudPrefetchSmoke {
+    // Observe prefix prefetch before the final 25 seconds, when the gapless player
+    // is allowed to open the next stream itself. Keep the real gapless setting on.
+    private static final int TRACK_SECONDS = 40;
     private static final String HEAD = "bytes=0-262143", TAIL = "bytes=262144-";
     private static final String[] EXPECTED = {
             "A /api/stream/1 full",
@@ -46,7 +49,7 @@ final class CloudPrefetchSmoke {
             throw new AssertionError("Requires a fresh emulator");
         InetAddress local = InetAddress.getByName("127.0.0.1");
         try (ServerSocket a = new ServerSocket(0, 8, local); ServerSocket b = new ServerSocket(0, 8, local)) {
-            String first = start(a, "A", 20), second = start(b, "B", 16);
+            String first = start(a, "A", TRACK_SECONDS), second = start(b, "B", 16);
             ServerProfiles.prefs(context).edit().putString("name:" + first, "A")
                     .putString("name:" + second, "B").putString("selected", first).apply();
             ServerProfiles.activate(first);
@@ -61,15 +64,16 @@ final class CloudPrefetchSmoke {
                     player.autoDj = false;
                     player.replaceQueue(Arrays.asList(one, two), 0, false);
                 });
-                await(test, () -> playing(player, -1, 20) && player.player.getBufferedPosition() >= 19_900,
+                await(test, () -> playing(player, -1, TRACK_SECONDS)
+                                && player.player.getBufferedPosition() >= TRACK_SECONDS * 1000L - 100,
                         "buffering the proxy track");
                 // Let the worker consume the last TCP packet and publish the prefix before advancing.
                 await(test, () -> prefixSent > 0 && SystemClock.elapsedRealtime() - prefixSent >= 350
-                        && playing(player, -1, 20), "automatic 302 prefetch during track 1");
+                        && playing(player, -1, TRACK_SECONDS), "automatic 302 prefetch during track 1");
                 test.runOnMainSync(player::next);
-                await(test, () -> playing(player, -2, 20), "playing the prefetched track");
+                await(test, () -> playing(player, -2, TRACK_SECONDS), "playing the prefetched track");
                 test.runOnMainSync(() -> player.playAt(0, 0, true));
-                await(test, () -> playing(player, -1, 20), "replaying the proxy track");
+                await(test, () -> playing(player, -1, TRACK_SECONDS), "replaying the proxy track");
                 if (MediaServerClient.canDownload(context) || CloudOfflineCache.cachedAudioFile(context, two) != null)
                     throw new AssertionError("Playback-only account acquired a download");
 

@@ -5,6 +5,8 @@
 pub mod admin;
 pub mod mood;
 mod mobile_delta;
+mod players;
+mod radio;
 mod watcher;
 
 use crate::ai::Ai;
@@ -35,7 +37,6 @@ const ADMIN_ONLY_LIBRARY: &[&str] = &["genre-update", "lyrics-fill", "lyrics-sto
 #[derive(Debug, Default, Clone)]
 struct PendingSessionIo {
     persist_queue: bool,
-    plays: Vec<(i64, i64, String, String, i64)>,
     kv_writes: Vec<(String, String)>,
 }
 
@@ -56,7 +57,15 @@ pub struct PlayerSession {
     pub state_time: f64,
     pub queue_revision: i64,
     pub auto_dj: bool,
+    radio: Option<radio::Station>,
+    // Stopping a station should not immediately start the generic Auto-DJ.
+    station_stopped: bool,
     pub last_active: f64,
+    receiver: Option<players::Receiver>,
+    transport_revision: u64,
+    play_revision: u64,
+    play_intent: &'static str,
+    pending_transfer: Option<players::PendingTransfer>,
     persist_seq: u64,
     pending_io: PendingSessionIo,
 }
@@ -79,10 +88,26 @@ impl PlayerSession {
             state_time: util::now_f64(),
             queue_revision: 1,
             auto_dj: true,
+            radio: None,
+            station_stopped: false,
             last_active: util::now_f64(),
+            receiver: None,
+            transport_revision: 1,
+            play_revision: 1,
+            play_intent: "",
+            pending_transfer: None,
             persist_seq: 0,
             pending_io: PendingSessionIo::default(),
         }
+    }
+
+    fn note_selection(&mut self, previous: Option<i64>, body: &Value) {
+        self.play_intent = match body["intent"].as_str() {
+            Some("auto") => "auto",
+            Some("search") => "search",
+            _ if previous.is_some() && previous == self.current().map(tid_of) => "replay",
+            _ => "manual",
+        };
     }
 
     pub fn current(&self) -> Option<&Value> {
@@ -147,6 +172,7 @@ pub struct Engine {
     pub mcp_readonly_token: Mutex<String>,
     pub central: OnceLock<Arc<crate::central::Central>>,
     sessions: Mutex<HashMap<String, PlayerSession>>,
+    receiver_changed: parking_lot::Condvar,
     queue_persist_seq: Mutex<HashMap<String, u64>>,
     default_quality: i64,
     lrc_cache: Mutex<HashMap<String, Value>>,
@@ -176,6 +202,7 @@ impl Engine {
         let hub = StreamingHub::new(store.clone(), netease);
         let downloads = Downloads::new(store.clone(), hub.clone());
         let auth = Arc::new(Auth::open(&cfg.data_dir.join("web_accounts.sqlite3"))?);
+        store.import_legacy_likes(&auth.list_users())?;
         let pair_token = { let t = store.get_kv("lan_pair_token", ""); if t.is_empty() { util::token_urlsafe(24) } else { t } };
         store.set_kv("lan_pair_token", &pair_token);
         let mcp_token = { let t = store.get_kv("mcp_api_token", ""); if t.is_empty() { pair_token.clone() } else { t } };
@@ -218,6 +245,7 @@ impl Engine {
             mcp_readonly_token: Mutex::new(mcp_readonly_token),
             central: OnceLock::new(),
             sessions: Mutex::new(HashMap::new()),
+            receiver_changed: parking_lot::Condvar::new(),
             queue_persist_seq: Mutex::new(HashMap::new()),
             default_quality,
             lrc_cache: Mutex::new(HashMap::new()),
@@ -326,13 +354,13 @@ impl Engine {
     }
 
     /// Run `f` with the (created or restored) session for `key`, holding the session lock.
-    /// Cold session hydration and deferred SQLite writes (queue snapshot, play log, handoff)
+    /// Cold session hydration and deferred SQLite writes (queue snapshot and handoff)
     /// execute outside `self.sessions.lock()`, synchronously before returning.
     pub fn with_session<R>(&self, key: &str, f: impl FnOnce(&mut PlayerSession) -> R) -> R {
         let key = if key.is_empty() { DEFAULT_SESSION_KEY } else { key };
         let missing = !self.sessions.lock().contains_key(key);
         let restored = if missing { Some(self.restore_session(key)) } else { None };
-        let (out, queue_write, kv_writes, plays) = {
+        let (out, queue_write, kv_writes) = {
             let mut sessions = self.sessions.lock();
             if !sessions.contains_key(key) {
                 let ps = restored.unwrap_or_else(|| self.restore_session(key));
@@ -358,11 +386,8 @@ impl Engine {
             } else {
                 None
             };
-            (out, queue_write, pending.kv_writes, pending.plays)
+            (out, queue_write, pending.kv_writes)
         };
-        for (tid, played_ms, device, username, completed) in plays {
-            self.store.record_play(tid, played_ms, &device, &username, completed);
-        }
         for (k, v) in kv_writes {
             self.store.set_kv(&k, &v);
         }
@@ -461,6 +486,7 @@ impl Engine {
     }
 
     fn select_index(&self, ps: &mut PlayerSession, idx: i64, play: bool) {
+        ps.transport_revision += 1;
         if ps.queue.is_empty() {
             ps.index = -1;
             ps.playing = false;
@@ -474,7 +500,8 @@ impl Engine {
         ps.duration_ms = util::i(&cur, "duration", 0) * 1000;
         ps.state_time = util::now_f64();
         ps.playing = play;
-        ps.pending_io.plays.push((tid_of(&cur), 0, String::new(), String::new(), 0));
+        ps.play_revision += 1;
+        ps.play_intent = "";
         self.persist_queue(ps);
         if play {
             let next_i = (ps.index + 1) as usize;
@@ -518,8 +545,9 @@ impl Engine {
         let perms = if eff.is_empty() { Auth::default_permissions(false) } else { self.auth.get_user_permissions(&eff, Some(&role)) };
         let has_now = now.is_object();
         let mut out = json!({
+            "personalRevision": self.store.personal_revision(&eff),
             "webPlayer": true, "username": eff, "role": role, "isAdmin": role == "admin", "permissions": perms,
-            "clientSession": ps.session_key,
+            "clientSession": ps.session_key, "remoteSeekRevision": ps.transport_revision, "playRevision": ps.play_revision, "playIntent": ps.play_intent,
             "deviceName": if eff.is_empty() { "本机无损直放".to_string() } else { format!("👤 {eff} · 独立播放端") },
             "playing": ps.playing, "loading": false, "shuffle": ps.shuffle, "repeat": ps.repeat, "volume": ps.volume,
             "position": pos, "duration": dur, "speed": 1, "autoDj": ps.auto_dj, "quality": ps.quality,
@@ -527,6 +555,8 @@ impl Engine {
             "actualLevel": if has_now { util::or(util::or(util::s(&now, "audioBadge"), &util::s(&now, "audioFormat")), "无损直通") } else { "无损直通".into() },
             "audioSummary": if has_now { util::s(&now, "audioSummary") } else { String::new() },
             "revision": ps.queue_revision, "queueRevision": ps.queue_revision,
+            "radioSession": ps.radio.as_ref().map_or("", |r| r.id.as_str()),
+            "radioMode": ps.radio.as_ref().map_or("", |r| r.mode.as_str()),
             "filesRevision": self.store.files_revision.load(std::sync::atomic::Ordering::SeqCst).to_string(),
             "rawIndex": ps.index, "queueTotal": ps.queue.len(), "nowPlaying": now.clone(), "nextTrack": next,
             "scanStatus": self.store.scan_snapshot(), "librarySummary": summary,
@@ -721,6 +751,10 @@ impl Engine {
 
     pub fn handle_control(self: &Arc<Self>, body: &Value, session_key: &str, username: &str, is_admin: bool, permissions: Option<&Map<String, Value>>) -> ApiResult<Value> {
         let op = util::st(body, "op");
+        let expected = util::st(body, "expectedUsername");
+        if !expected.is_empty() && expected.to_lowercase() != username.trim().to_lowercase() {
+            return util::fail(409, "登录账号已切换，请刷新");
+        }
         let slim = util::b(body, "slim");
         let skey = if session_key.is_empty() { DEFAULT_SESSION_KEY } else { session_key };
         let perms: Map<String, Value> = match permissions {
@@ -764,6 +798,12 @@ impl Engine {
                     return util::fail(403, "仅管理员可修改服务器下载落盘与并发配置");
                 }
             }
+            if !perm("allowCloudLibrary") && (op=="profile-sync"
+                || (op=="listening-stats" && util::i(body, "trackId", util::i(body,"id",0)) < 0)
+                || (op=="library" && matches!(util::st(body,"action").as_str(),
+                    "personal-home" | "personal-radio" | "personal-profile" | "personal-seen" | "personal-preference" | "personal-tuning" | "track-versions" | "preferred-version" | "local-favorite" | "smart-playlists" | "smart-playlist-tracks"))) {
+                return util::fail(403, "当前账号未获授权使用云端曲库");
+            }
             if op == "library" {
                 let act = util::s(body, "action");
                 if ADMIN_ONLY_LIBRARY.contains(&act.as_str()) {
@@ -792,7 +832,7 @@ impl Engine {
                 let act = util::s(body, "action");
                 if act == "mood-playlist" {
                     return self.generate_mood_playlist(
-                        body,
+                        body, username,
                         is_admin || perm("allowAi"),
                         is_admin || perm("allowCloudLibrary"),
                         is_admin || perm("allowNetease"),
@@ -802,13 +842,13 @@ impl Engine {
                 }
                 if act == "listening-guide" && !util::b(body, "generate") && !util::b(body, "job") {
                     // Tell the page whether it may offer "generate" (players report the same field).
-                    let mut res = self.handle_library(body, skey, username)?;
+                    let mut res = self.handle_library(body, skey, username, is_admin)?;
                     if let Some(m) = res.as_object_mut() {
                         m.insert("canGenerate".into(), json!(is_admin || perm("allowAi")));
                     }
                     return Ok(res);
                 }
-                return self.handle_library(body, skey, username);
+                return self.handle_library(body, skey, username, is_admin);
             }
             "queue" => return Ok(self.queue_page(body, skey)),
             "files" => return Ok(self.store.list_roots_for_explorer()),
@@ -902,17 +942,13 @@ impl Engine {
             "peq" => return services::peq_handle(&self.store, Some(&self.ai), body, username),
             "listening-stats" => {
                 if util::or(util::st(body, "action"), "get").to_lowercase() == "record" {
-                    let tid = { let t = util::i(body, "trackId", 0); if t != 0 { t } else { util::i(body, "id", 0) } };
-                    if tid != 0 {
-                        self.store.record_play(tid, util::i(body, "playedMs", 0), &util::or(util::s(body, "device"), "client"), username, 0);
-                    }
-                    return Ok(json!({"ok": true}));
+                    return self.store.record_listening(username, body);
                 }
-                let target_user = if is_admin { util::s(body, "username") } else { username.to_string() };
+                let target_user = if is_admin { util::or(util::st(body, "username"), username) } else { username.to_string() };
                 return Ok(self.store.get_listening_stats(util::i(body, "days", 30), &target_user));
             }
             "profile-sync" => {
-                return Ok(self.store.sync_profile(
+                return self.store.sync_profile(
                     util::as_arr(body.get("favoritesAdd")),
                     util::as_arr(body.get("favoritesRemove")),
                     body.get("playlists"),
@@ -920,26 +956,49 @@ impl Engine {
                     util::as_arr(body.get("history")),
                     &util::s(body, "device"),
                     username,
-                ))
+                )
             }
             _ => {}
         }
         // Transport & queue mutations (isolated per browser session).
         let early = self.with_session(skey, |ps| -> ApiResult<Option<Value>> {
+            let transport = matches!(op.as_str(), "pause" | "resume" | "toggle" | "seek" | "next" | "previous");
+            if (transport || matches!(op.as_str(), "play" | "remove" | "move" | "clear" | "clear-upcoming"))
+                && body.get("revision").or_else(|| body.get("queueRevision")).is_some_and(|v| !v.is_null() && util::py_int(v, -1) != ps.queue_revision)
+            {
+                return util::fail(409, "队列已在其他设备更新，请刷新后重试");
+            }
+            if transport
+                && (body.get("expectedTrackId").is_some_and(|tid| ps.current().map(tid_of) != Some(util::py_int(tid, 0)))
+                    || body.get("expectedIndex").is_some_and(|i| util::py_int(i, -1) != ps.index))
+            {
+                return util::fail(409, "播放曲目已切换，请刷新后重试");
+            }
             match op.as_str() {
-                "toggle" => {
-                    if ps.index < 0 && !ps.queue.is_empty() {
+                "pause" | "resume" | "toggle" => {
+                    let play = match op.as_str() {
+                        "pause" => false,
+                        "resume" => true,
+                        _ => !ps.playing,
+                    };
+                    if ps.index < 0 && !ps.queue.is_empty() && play {
                         self.select_index(ps, 0, true);
-                    } else if ps.index >= 0 {
+                    } else if ps.index >= 0 && play != ps.playing {
                         ps.position_ms = ps.position();
                         ps.state_time = util::now_f64();
-                        ps.playing = !ps.playing;
+                        ps.playing = play;
+                        ps.transport_revision += 1;
                     }
                 }
                 "play" => {
                     let idx = util::py_int(body.get("index").unwrap_or(&json!(0)), 0);
-                    let target = if body.get("offset").is_some() { idx + util::py_int(&body["offset"], 0) } else { idx };
+                    let target = idx.saturating_add(util::py_int(&body["offset"], 0));
+                    if target < 0 || target >= ps.queue.len() as i64 {
+                        return util::fail(409, "队列项不存在，请刷新后重试");
+                    }
+                    let previous = ps.current().map(tid_of);
                     self.select_index(ps, target, true);
+                    ps.note_selection(previous, body);
                 }
                 "next" => {
                     if !ps.queue.is_empty() {
@@ -950,12 +1009,16 @@ impl Engine {
                         } else {
                             ps.position_ms = ps.duration_ms;
                             ps.playing = false;
+                            ps.transport_revision += 1;
                         }
                     }
                 }
                 "previous" => {
                     if !ps.queue.is_empty() {
                         if ps.position() > 4000 {
+                            ps.transport_revision += 1;
+                            ps.play_revision += 1;
+                            ps.play_intent = "replay";
                             ps.position_ms = 0;
                             ps.state_time = util::now_f64();
                         } else if ps.index > 0 {
@@ -967,6 +1030,7 @@ impl Engine {
                     }
                 }
                 "seek" => {
+                    ps.transport_revision += 1;
                     let mut ms = util::py_int(body.get("ms").unwrap_or(&json!(0)), 0).max(0);
                     if ps.duration_ms > 0 {
                         ms = ms.min(ps.duration_ms);
@@ -979,6 +1043,8 @@ impl Engine {
                     self.persist_queue(ps);
                 }
                 "shuffle" => {
+                    ps.radio = None;
+                    ps.station_stopped = false;
                     ps.shuffle = !ps.shuffle;
                     if !ps.queue.is_empty() {
                         let cur = ps.current().cloned();
@@ -1010,17 +1076,33 @@ impl Engine {
                     self.persist_queue(ps);
                 }
                 "repeat" => {
+                    ps.radio = None;
+                    ps.station_stopped = false;
                     ps.repeat = (ps.repeat + 1) % 3;
                     self.persist_queue(ps);
                 }
                 "auto-dj" => {
+                    ps.station_stopped = false;
                     ps.auto_dj = match body.get("enabled").and_then(Value::as_bool) {
                         Some(v) => v,
                         None => !ps.auto_dj,
                     };
                     self.persist_queue(ps);
                 }
+                "clear-upcoming" => {
+                    ps.station_stopped |= ps.radio.take().is_some();
+                    let keep = (ps.index + 1).max(0) as usize;
+                    if ps.queue.len() > keep {
+                        ps.queue.truncate(keep);
+                        ps.unshuffled = ps.queue.clone();
+                        ps.queue_revision += 1;
+                        self.persist_queue(ps);
+                    }
+                }
                 "clear" => {
+                    ps.transport_revision += 1;
+                    ps.radio = None;
+                    ps.station_stopped = false;
                     ps.queue.clear();
                     ps.unshuffled.clear();
                     ps.index = -1;
@@ -1032,33 +1114,47 @@ impl Engine {
                 }
                 "remove" => {
                     let idx = util::py_int(body.get("index").unwrap_or(&json!(-1)), -1);
-                    if idx >= 0 && (idx as usize) < ps.queue.len() {
-                        ps.queue.remove(idx as usize);
-                        if ps.queue.is_empty() {
-                            ps.index = -1;
-                            ps.playing = false;
-                        } else if idx < ps.index {
-                            ps.index -= 1;
-                        } else if idx == ps.index {
-                            let play = ps.playing;
-                            self.select_index(ps, idx.min(ps.queue.len() as i64 - 1), play);
-                        }
-                        ps.queue_revision += 1;
-                        self.persist_queue(ps);
+                    if idx < 0 || idx >= ps.queue.len() as i64 {
+                        return util::fail(409, "队列项不存在，请刷新后重试");
                     }
+                    let removed = ps.queue.remove(idx as usize);
+                    if let Some(i) = ps.unshuffled.iter().position(|t| t["id"] == removed["id"]) {
+                        ps.unshuffled.remove(i);
+                    }
+                    if ps.queue.is_empty() {
+                        ps.radio = None;
+                        ps.station_stopped = false;
+                        ps.transport_revision += 1;
+                        ps.position_ms = 0;
+                        ps.duration_ms = 0;
+                        ps.index = -1;
+                        ps.playing = false;
+                    } else if idx < ps.index {
+                        ps.index -= 1;
+                    } else if idx == ps.index {
+                        let play = ps.playing;
+                        self.select_index(ps, idx.min(ps.queue.len() as i64 - 1), play);
+                        ps.play_intent = "auto";
+                    }
+                    ps.queue_revision += 1;
+                    self.persist_queue(ps);
                 }
                 "move" => {
-                    let (s, d) = (util::py_int(body.get("from").unwrap_or(&json!(-1)), -1), util::py_int(body.get("to").unwrap_or(&json!(-1)), -1));
+                    let (s, d) = (util::py_int(body.get("from").or_else(|| body.get("index")).unwrap_or(&json!(-1)), -1), util::py_int(body.get("to").unwrap_or(&json!(-1)), -1));
                     let n = ps.queue.len() as i64;
-                    if s >= 0 && s < n && d >= 0 && d < n && s != d {
-                        let cur_id = ps.current().map(|c| c["id"].clone());
+                    if s < 0 || s >= n || d < 0 || d >= n {
+                        return util::fail(409, "队列项不存在，请刷新后重试");
+                    }
+                    if s != d {
                         let item = ps.queue.remove(s as usize);
                         ps.queue.insert(d as usize, item);
-                        if let Some(cid) = cur_id {
-                            if let Some(i) = ps.queue.iter().position(|t| t["id"] == cid) {
-                                ps.index = i as i64;
-                            }
-                        }
+                        // An id may occur more than once. Follow the playing occurrence.
+                        ps.index = match ps.index {
+                            i if i == s => d,
+                            i if s < i && i <= d => i - 1,
+                            i if d <= i && i < s => i + 1,
+                            i => i,
+                        };
                         ps.queue_revision += 1;
                         self.persist_queue(ps);
                     }
@@ -1102,8 +1198,11 @@ impl Engine {
                     }
                     let mode = util::or(util::s(body, "mode"), "play").to_lowercase();
                     if mode == "play" {
+                        ps.radio = None;
+                        ps.station_stopped = false;
                         let start = util::py_int(body.get("index").unwrap_or(&json!(0)), 0).clamp(0, hydrated.len() as i64 - 1);
                         let shuffle = util::b(body, "shuffle");
+                        let previous = ps.current().map(tid_of);
                         ps.unshuffled = hydrated.clone();
                         if shuffle {
                             ps.shuffle = true;
@@ -1114,10 +1213,12 @@ impl Engine {
                             ps.queue_revision += 1;
                             self.select_index(ps, 0, true);
                         } else {
+                            ps.shuffle = false;
                             ps.queue = hydrated;
                             ps.queue_revision += 1;
                             self.select_index(ps, start, true);
                         }
+                        ps.note_selection(previous, body);
                         let pos = util::py_int(body.get("position").unwrap_or(&json!(0)), 0);
                         if pos > 0 {
                             ps.position_ms = pos;
@@ -1199,7 +1300,9 @@ impl Engine {
                 if !target.is_empty() && target == me {
                     return util::fail(400, "不能删除当前正在登录的账号");
                 }
-                self.auth.delete_user(&target)?;
+                if self.auth.delete_user(&target)? {
+                    self.store.retire_personal_account(&target)?;
+                }
                 self.relay.evict_user_devices(&target);
                 Ok(lists(json!({"ok": true})))
             }
@@ -1324,6 +1427,9 @@ impl Engine {
                     "resumedDownloads": self.downloads.on_platform_reauthenticated("qobuz"),
                 }))
             }
+            "qobuz-set-disabled" => hub.qobuz_set_disabled(&util::st(body, "accountId"),
+                body["disabled"].as_bool().ok_or_else(|| ApiError::bad("缺少停用状态"))?),
+            "qobuz-account-status" => hub.qobuz_account_status(&util::st(body, "accountId")),
             "qobuz-remove" => Ok(json!({"status": hub.qobuz_remove_account(&util::s(body, "accountId"))})),
             "qobuz-logout" => Ok(json!({"status": hub.qobuz_logout()})),
             "netease-qr-start" => hub.netease_qr_start(),
@@ -1351,7 +1457,15 @@ impl Engine {
 
     fn client_sync(&self, body: &Value, skey: &str, username: &str) -> Value {
         self.with_session(skey, |ps| {
+            // A delayed progress/ended event for the *same* song must not undo a
+            // newer seek, pause, repeat or cross-device transfer.
+            if body.get("remoteSeekRevision").and_then(Value::as_u64).is_some_and(|r| r != ps.transport_revision) {
+                return;
+            }
             let cur_id = ps.current().map(tid_of);
+            if cur_id.is_none() && body.get("trackId").is_some() {
+                return;
+            }
             if let (Some(cid), Some(t)) = (cur_id, body.get("trackId").filter(|v| !v.is_null())) {
                 if util::py_int(t, 0) != cid {
                     return;
@@ -1382,6 +1496,8 @@ impl Engine {
             }
             if util::b(body, "ended") && !ps.queue.is_empty() && ps.index >= 0 {
                 if ps.repeat == 2 {
+                    ps.play_revision += 1;
+                    ps.transport_revision += 1;
                     ps.position_ms = 0;
                     ps.state_time = util::now_f64();
                     ps.playing = true;
@@ -1389,30 +1505,38 @@ impl Engine {
                     self.select_index(ps, ps.index + 1, true);
                 } else if ps.repeat == 1 {
                     self.select_index(ps, 0, true);
-                } else if ps.auto_dj && self.append_classical_radio(ps, false).is_some() {
-                    // Classical Radio seamlessly enqueued and started the next complete work.
+                } else if ps.auto_dj && ps.radio.is_none() && !ps.station_stopped
+                    && (self.append_classical_radio(ps, false).is_some()
+                        || self.append_standard_radio(ps).is_some())
+                {
+                    // Auto-DJ seamlessly enqueued either the next complete classical work
+                    // or a curated batch of related non-classical tracks.
                 } else {
                     ps.playing = false;
                     ps.position_ms = 0;
                 }
+                if ps.playing { ps.play_intent = "auto"; }
             }
-            if let Some(cur) = ps.current().cloned() {
-                if tid_of(&cur) < 0 {
-                    let pos = ps.position();
-                    if pos >= 15000 {
-                        ps.pending_io.plays.push((tid_of(&cur), pos, "Web 无损播放端".into(), username.to_string(), 0));
-                    }
-                    if !username.is_empty() {
-                        self.queue_handoff(username, ps, "Web 无损播放端");
-                    }
-                }
+            // Position includes seeks and cached progress. Only the output device
+            // reports actual listening time via listening-stats/record.
+            if !username.is_empty() && ps.current().is_some() {
+                self.queue_handoff(username, ps, "Web 无损播放端");
             }
         });
+        if body.get("playing").is_some() || util::b(body, "ended") {
+            self.receiver_changed.notify_all();
+        }
         self.build_state(true, skey, username)
     }
 
-    fn preferred_recordings_map(&self) -> HashMap<String, String> {
-        let raw = self.store.get_kv("classical_preferred_v1", "{}");
+    fn preferred_recordings_map(&self, username: &str) -> HashMap<String, String> {
+        let uname = username.trim().to_lowercase();
+        let raw = if !uname.is_empty() {
+            let user_raw = self.store.get_kv(&format!("classical_preferred_v1:{uname}"), "");
+            if !user_raw.is_empty() { user_raw } else { self.store.get_kv("classical_preferred_v1", "{}") }
+        } else {
+            self.store.get_kv("classical_preferred_v1", "{}")
+        };
         match util::parse_json_or(&raw, json!({})) {
             Value::Object(m) => m.into_iter().filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string()))).collect(),
             _ => HashMap::new(),
@@ -1421,9 +1545,10 @@ impl Engine {
 
     fn append_classical_radio(&self, ps: &mut PlayerSession, force: bool) -> Option<Value> {
         let seed_id = ps.current().map(tid_of).unwrap_or(0);
-        let exclude: HashSet<i64> = ps.queue.iter().map(tid_of).filter(|i| *i != 0).collect();
-        let pref = self.preferred_recordings_map();
-        let res = self.store.mirror.next_classical_radio_work(DEVICE_ID, seed_id, &exclude, &pref, force)?;
+        let archived = self.store.preferences(&ps.username).ok()?.excluded;
+        let exclude = ps.queue.iter().map(tid_of).collect();
+        let pref = self.preferred_recordings_map(&ps.username);
+        let res = self.store.mirror.next_classical_radio_work(DEVICE_ID, seed_id, &exclude, &archived, &pref, force)?;
         let tracks = util::as_arr(res.get("tracks"));
         if tracks.is_empty() {
             return None;
@@ -1437,6 +1562,96 @@ impl Engine {
         self.select_index(ps, start_idx, true);
         self.persist_queue(ps);
         Some(res)
+    }
+
+    /// Server-side non-classical Auto-DJ: picks 6 artist-diverse local tracks matching
+    /// genre / decade / country / artist affinity of the current track.
+    fn append_standard_radio(&self, ps: &mut PlayerSession) -> Option<usize> {
+        let cur = ps.current()?.clone();
+        if util::b(&cur, "classical") {
+            return None;
+        }
+        let entry = self.store.mirror_entry()?;
+        let prefs = self.store.preferences(&ps.username).ok()?;
+        let versions = self.store.version_view(&prefs).ok()?;
+        let exclude = prefs.excluded;
+        let mut queued: HashSet<_> = ps.queue.iter().map(|t|versions.key(tid_of(t))).collect();
+        let seed_genre = crate::mirror::heur::canonical_genre(&util::st(&cur, "genre")).to_lowercase();
+        let seed_artist = util::st(&cur, "artist").to_lowercase();
+        let seed_country = util::st(&cur, "country").to_lowercase();
+        let seed_year = util::st(&cur, "year").chars().take(4).collect::<String>().parse::<i32>().unwrap_or(0);
+        let seed_decade = if seed_year >= 1920 { (seed_year / 10) * 10 } else { 0 };
+        let seed_salt = (util::now_secs() as u64).wrapping_mul(6364136223846793005);
+
+        let mut scored: Vec<(i32, u64, usize)> = Vec::new();
+        for (idx, t) in entry.tracks.iter().enumerate() {
+            if t.id == 0 || exclude.contains(&t.id) || t.classical != 0 || t.duration < 45 {
+                continue;
+            }
+            let mut score = 0i32;
+            let tg = crate::mirror::heur::canonical_genre(&t.genre).to_lowercase();
+            let ta = t.artist.trim().to_lowercase();
+            let tc = t.country.trim().to_lowercase();
+            if !seed_genre.is_empty() && !tg.is_empty() && tg == seed_genre {
+                score += 6;
+            }
+            if !seed_country.is_empty() && !tc.is_empty() && tc == seed_country {
+                score += 3;
+            }
+            if seed_decade > 0 {
+                let ty = t.year.chars().take(4).collect::<String>().parse::<i32>().unwrap_or(0);
+                if ty >= 1920 && (ty / 10) * 10 == seed_decade {
+                    score += 2;
+                }
+            }
+            if !seed_artist.is_empty() && ta == seed_artist {
+                score += 2;
+            }
+            if t.lossless {
+                score += 1;
+            }
+            let jitter = ((t.id as u64).wrapping_mul(2862933555777941757) ^ seed_salt) % 97;
+            scored.push((score, jitter, idx));
+        }
+        if scored.is_empty() {
+            return None;
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut picked: Vec<Value> = Vec::new();
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+        for (_, _, idx) in scored {
+            let id = versions.recommend(entry.tracks[idx].id, |id| {
+                !exclude.contains(&id) && entry.track(id).is_some_and(|t| t.classical == 0 && t.duration >= 45)
+            });
+            if !queued.insert(versions.key(id)) { continue; }
+            let t = entry.track(id)?;
+            let ak = t.artist.trim().to_lowercase();
+            let cnt = artist_counts.entry(ak).or_insert(0);
+            if *cnt >= 2 {
+                continue;
+            }
+            *cnt += 1;
+            if let Some(rt) = self.store.get_remote_track(t.id) {
+                picked.push(rt);
+            }
+            if picked.len() >= 6 {
+                break;
+            }
+        }
+        if picked.is_empty() {
+            return None;
+        }
+        let start_idx = ps.queue.len() as i64;
+        let added = picked.len();
+        for t in picked {
+            ps.queue.push(t.clone());
+            ps.unshuffled.push(t);
+        }
+        ps.queue_revision += 1;
+        self.select_index(ps, start_idx, true);
+        self.persist_queue(ps);
+        Some(added)
     }
 
     fn build_handoff_snap(ps: &PlayerSession, device: &str) -> Option<Value> {
@@ -1548,6 +1763,8 @@ impl Engine {
                 let idx = idx.clamp(0, hydrated.len() as i64 - 1);
                 let pos = util::i(&snap, "positionMs", 0).max(0);
                 let key = self.with_session(skey, |ps| {
+                    ps.radio = None;
+                    ps.station_stopped = false;
                     ps.queue = hydrated.clone();
                     ps.unshuffled = hydrated;
                     ps.shuffle = false;
@@ -1608,12 +1825,16 @@ impl Engine {
                     "lanIp": crate::dlna::detect_lan_ipv4().unwrap_or_default(),
                 }))
             }
-            "cast" => {
+            "cast" | "set-next" => {
                 let av_url = util::st(body, "avTransportUrl");
                 if av_url.is_empty() {
                     return util::fail(400, "缺少 DLNA 设备控制地址");
                 }
                 Self::validate_dlna_lan_url(&av_url)?;
+                let cm_url = util::st(body, "connectionManagerUrl");
+                if !cm_url.is_empty() {
+                    Self::validate_dlna_lan_url(&cm_url)?;
+                }
                 let tid = util::py_int(body.get("trackId").or(body.get("id")).unwrap_or(&json!(0)), 0);
                 if tid == 0 {
                     return util::fail(400, "缺少要投射的曲目 ID");
@@ -1632,16 +1853,28 @@ impl Engine {
                 let album = util::st(&tr, "album");
                 let dur = util::i(&tr, "duration", 0).max(0) as u64;
                 let fmt = util::st(&tr, "audioFormat").to_lowercase();
-                let mime = if fmt.contains("mp3") {
-                    "audio/mpeg"
-                } else if fmt.contains("wav") {
-                    "audio/wav"
-                } else if fmt.contains("aac") || fmt.contains("m4a") {
-                    "audio/mp4"
-                } else if fmt.contains("dsf") || fmt.contains("dsd") {
-                    "audio/x-dsf"
+                let is_dsd = fmt.contains("dsf") || fmt.contains("dff") || fmt.contains("dsd");
+                let renderer_dsd = if is_dsd {
+                    util::b(body, "supportsDsd")
+                        || util::b(body, "dsd")
+                        || (!cm_url.is_empty() && crate::dlna::sink_supports_dsd(&cm_url))
                 } else {
-                    "audio/flac"
+                    false
+                };
+                let (mime, stream_qs, seekable) = if fmt.contains("mp3") {
+                    ("audio/mpeg", "proxy=1", true)
+                } else if fmt.contains("wav") {
+                    ("audio/wav", "proxy=1", true)
+                } else if fmt.contains("aac") || fmt.contains("m4a") {
+                    ("audio/mp4", "proxy=1", true)
+                } else if is_dsd && renderer_dsd {
+                    let m = if fmt.contains("dff") { "audio/x-dff" } else { "audio/x-dsf" };
+                    (m, "proxy=1&dsd=1", true)
+                } else if is_dsd {
+                    // Transcode DSD safely to 24-bit/176.4k (or 88.2/96k when requested) FLAC for PCM-only UPnP renderers.
+                    ("audio/flac", "proxy=1&maxSr=176400", false)
+                } else {
+                    ("audio/flac", "proxy=1", true)
                 };
 
                 let mut origin = util::st(body, "origin");
@@ -1654,11 +1887,16 @@ impl Engine {
                 let origin = origin.trim_end_matches('/');
                 let share = self.store.create_share_link(username, "dlna", &title, &artist, &[tid], 12);
                 let tok = util::s(&share, "token");
-                let media_url = format!("{origin}/api/share-stream/{tok}/{tid}");
-                let art_url = format!("{origin}/api/share-art/{tok}/{tid}");
-                crate::dlna::cast_track(&av_url, &media_url, &title, &artist, &album, &art_url, mime, dur)
-                    .map_err(|e| ApiError::new(502, e))?;
-                Ok(json!({ "ok": true, "trackId": tid, "title": title, "mediaUrl": media_url }))
+                let media_url = format!("{origin}/api/share-stream/{tok}/{tid}?{stream_qs}");
+                let art_url = format!("{origin}/api/share-art/{tok}/{tid}?w=640");
+                if action == "set-next" {
+                    crate::dlna::set_next_track(&av_url, &media_url, &title, &artist, &album, &art_url, mime, dur, seekable)
+                        .map_err(|e| ApiError::new(502, e))?;
+                } else {
+                    crate::dlna::cast_track(&av_url, &media_url, &title, &artist, &album, &art_url, mime, dur, seekable)
+                        .map_err(|e| ApiError::new(502, e))?;
+                }
+                Ok(json!({ "ok": true, "trackId": tid, "title": title, "mediaUrl": media_url, "mime": mime, "nativeDsd": is_dsd && renderer_dsd }))
             }
             "pause" => {
                 let av_url = util::st(body, "avTransportUrl");
@@ -1815,175 +2053,34 @@ impl Engine {
         }
     }
 
-    fn handle_zones(
-        self: &Arc<Self>,
-        body: &Value,
-        skey: &str,
-        username: &str,
-        is_admin: bool,
-        permissions: Option<&Map<String, Value>>,
-    ) -> ApiResult<Value> {
-        let action = util::or(util::st(body, "action"), "list").to_lowercase();
-        match action.as_str() {
-            "list" => {
-                let browser_zone = self.with_session(skey, |ps| {
-                    let cur = ps.current().cloned();
-                    json!({
-                        "id": "browser",
-                        "name": "本浏览器",
-                        "platform": "web",
-                        "online": true,
-                        "playing": ps.playing,
-                        "volume": ps.volume,
-                        "positionMs": ps.position(),
-                        "durationMs": ps.duration_ms,
-                        "queueTotal": ps.queue.len(),
-                        "nowPlaying": cur.map(|t| json!({
-                            "id": tid_of(&t),
-                            "title": util::s(&t, "title"),
-                            "artist": util::s(&t, "artist"),
-                            "album": util::s(&t, "album"),
-                            "cover": util::s(&t, "cover"),
-                            "playing": ps.playing,
-                        })),
-                    })
-                });
-                let dev_res = self.relay.list_devices(username, "");
-                let mut zones = vec![browser_zone];
-                for d in util::as_arr(dev_res.get("devices")) {
-                    if util::s(d, "platform") == "web" {
-                        continue;
-                    }
-                    zones.push(d.clone());
-                }
-                Ok(json!({ "ok": true, "username": username, "zones": zones }))
-            }
-            "control" => {
-                let target = util::or(util::st(body, "target"), "browser");
-                let cmd = util::st(body, "cmd");
-                if cmd.is_empty() {
-                    return util::fail(400, "缺少 cmd 参数");
-                }
-                const ALLOWED_ZONE_CMDS: &[&str] = &[
-                    "play", "pause", "toggle", "stop", "next", "prev", "seek", "volume", "shuffle", "repeat", "quality", "jump",
-                ];
-                if !ALLOWED_ZONE_CMDS.contains(&cmd.as_str()) {
-                    return util::fail(403, format!("不允许通过播放区控制执行操作: {cmd}"));
-                }
-                let mut payload = json!({ "op": cmd });
-                if let Some(v) = body.get("value") {
-                    payload["value"] = v.clone();
-                }
-                if target == "browser" {
-                    let st = self.handle_control(&payload, skey, username, is_admin, permissions)?;
-                    return Ok(json!({ "ok": true, "target": "browser", "state": st }));
-                }
-                let dref = self.relay.target_device_for_user(username, &target)?;
-                let r = self.relay.control(&dref, &payload)?;
-                Ok(json!({ "ok": true, "target": target, "receipt": r }))
-            }
-            "transfer" => {
-                let from = util::or(util::st(body, "from"), "browser");
-                let to = util::st(body, "to");
-                if to.is_empty() || from == to {
-                    return util::fail(400, "请选择不同的目标播放端");
-                }
-                let uname = util::or(username.trim().to_lowercase(), "default");
-                // 1. Capture queue, index, positionMs from `from` zone
-                let (tracks, idx, pos_ms, from_name) = if from == "browser" {
-                    self.with_session(skey, |ps| {
-                        let pos = ps.position();
-                        let i = ps.index.clamp(0, ps.queue.len().saturating_sub(1) as i64);
-                        let q = ps.queue.clone();
-                        if ps.playing {
-                            ps.playing = false;
-                            ps.position_ms = pos;
-                            ps.state_time = util::now_f64();
-                        }
-                        self.queue_handoff(&uname, ps, "本浏览器");
-                        (q, i, pos, "本浏览器".to_string())
-                    })
-                } else {
-                    let dref = self.relay.target_device_for_user(username, &from)?;
-                    let snap = self.relay.snapshot(&dref, false)?;
-                    let q = util::as_arr(snap.get("queue")).to_vec();
-                    let i = util::i(&snap, "index", 0).clamp(0, q.len().saturating_sub(1) as i64);
-                    let pos = util::i(&snap, "position", 0).max(0);
-                    if util::b(&snap, "playing") {
-                        let _ = self.relay.control(&dref, &json!({ "op": "toggle" }));
-                    }
-                    (q, i, pos, dref.name.clone())
-                };
-                if tracks.is_empty() {
-                    return util::fail(400, format!("「{from_name}」当前队列为空，无法转移播放"));
-                }
-                // 2. Dispatch queue + seek to `to` zone
-                if to == "browser" {
-                    let hydrated: Vec<Value> = tracks.iter().take(120).filter_map(|t| {
-                        let tid = tid_of(t);
-                        if tid < 0 {
-                            self.hydrate_track(&json!(tid)).or_else(|| Some(t.clone()))
-                        } else {
-                            Some(t.clone())
-                        }
-                    }).collect();
-                    let safe_idx = idx.clamp(0, hydrated.len().saturating_sub(1) as i64);
-                    let key = self.with_session(skey, |ps| {
-                        ps.queue = hydrated.clone();
-                        ps.unshuffled = hydrated;
-                        ps.shuffle = false;
-                        ps.queue_revision += 1;
-                        self.select_index(ps, safe_idx, true);
-                        ps.position_ms = pos_ms;
-                        ps.state_time = util::now_f64();
-                        self.persist_queue(ps);
-                        ps.session_key.clone()
-                    });
-                    let st = self.build_state(false, &key, username);
-                    return Ok(json!({ "ok": true, "from": from, "to": "browser", "positionMs": pos_ms, "state": st }));
-                }
-                let to_ref = self.relay.target_device_for_user(username, &to)?;
-                let device_tracks: Vec<Value> = tracks.iter().take(80).map(|t| {
-                    let mut m = t.as_object().cloned().unwrap_or_default();
-                    if tid_of(t) < 0 {
-                        m.insert("kind".into(), json!("cloud"));
-                    }
-                    Value::Object(m)
-                }).collect();
-                let safe_idx = idx.clamp(0, device_tracks.len().saturating_sub(1) as i64);
-                let _ = self.relay.control(&to_ref, &json!({
-                    "op": "library",
-                    "action": "play-list",
-                    "tracks": device_tracks,
-                    "index": safe_idx,
-                    "shuffle": false,
-                }))?;
-                if pos_ms > 2000 {
-                    let _ = self.relay.control(&to_ref, &json!({ "op": "seek", "ms": pos_ms }));
-                }
-                Ok(json!({ "ok": true, "from": from, "to": to, "toName": to_ref.name, "positionMs": pos_ms }))
-            }
-            a => util::fail(400, format!("未知 zones 操作: {a}")),
-        }
-    }
-
     // ------------------------------------------------------------------ library actions
 
-    fn handle_library(self: &Arc<Self>, body: &Value, skey: &str, username: &str) -> ApiResult<Value> {
+    fn handle_library(self: &Arc<Self>, body: &Value, skey: &str, username: &str, is_admin: bool) -> ApiResult<Value> {
         let action = util::or(util::s(body, "action"), "local");
         let store = &self.store;
         match action.as_str() {
+            "personal-home" => return store.personal_home(username, body),
+            "personal-radio" if body["edit"] == "queue" => return self.radio_queue(body, skey, username),
+            "personal-radio" => return store.personal_radio(username, body),
+            "personal-profile" => return store.personal_profile(username, body),
+            "personal-seen" => return store.personal_seen(username, body),
+            "personal-tuning" => return store.personal_tuning(username, body),
+            "personal-preference" => return store.personal_preference(username, body),
+            "track-versions" | "preferred-version" => return store.track_versions(username, body, action == "preferred-version"),
             "local" => {
+                let prefs = store.preferences(username)?;
                 let played_filter = util::st(body, "playedFilter");
                 let tag_inc = util::st(body, "tag");
                 let tag_exc = util::st(body, "excludeTag");
                 let sort_str = util::st(body, "sort");
                 let has_q = !util::st(body, "query").is_empty() || !util::st(body, "artist").is_empty();
                 let extra = crate::mirror::LocalFocusExtra {
-                    played_ids: if !played_filter.is_empty() { Some(store.played_track_ids()) } else { None },
-                    include_tag_entities: if !tag_inc.is_empty() { Some(store.entities_with_tag(&tag_inc)) } else { None },
-                    exclude_tag_entities: if !tag_exc.is_empty() { Some(store.entities_with_tag(&tag_exc)) } else { None },
-                    play_counts: if sort_str == "most_played" { Some(store.play_counts_map()) } else { None },
+                    versions: if has_q { Some(store.search_versions(username)?) } else { Some(Arc::new(store.version_view(&prefs)?)) },
+                    favorite_ids: Some(prefs.favorites.clone()),
+                    played_ids: if !played_filter.is_empty() { Some(store.user_play_counts(username)?.into_keys().collect()) } else { None },
+                    include_tag_entities: if !tag_inc.is_empty() { Some(store.entities_with_tag_for_user(&tag_inc, username, is_admin)) } else { None },
+                    exclude_tag_entities: if !tag_exc.is_empty() { Some(store.entities_with_tag_for_user(&tag_exc, username, is_admin)) } else { None },
+                    play_counts: if sort_str == "most_played" { Some(store.user_play_counts(username)?) } else { None },
                     zh_dict_pairs: if has_q { store.zh_dict_pairs() } else { vec![] },
                     include_classical: util::b(body, "includeClassical"),
                 };
@@ -1991,6 +2088,14 @@ impl Engine {
                     .mirror
                     .query_local_with_extra(DEVICE_ID, body, &extra)
                     .unwrap_or_else(|| json!({"tracks": [], "groups": [], "total": 0, "next": -1, "playlists": []}));
+                prefs.decorate_tracks(&mut res);
+                if let (Some(versions),Some(tracks)) = (&extra.versions, res.get_mut("tracks").and_then(Value::as_array_mut)) {
+                    for t in tracks { versions.decorate(t); }
+                }
+                if let Some(names) = res.get_mut("playlists").and_then(Value::as_array_mut) {
+                    names.retain(|n| n != crate::sources::LIKES);
+                    if !prefs.favorites.is_empty() { names.insert(0, json!(crate::sources::LIKES)); }
+                }
                 if util::b(body, "group") {
                     let ids: Vec<i64> = util::as_arr(res.get("tracks")).iter().take(20).map(tid_of).collect();
                     if !ids.is_empty() {
@@ -1998,14 +2103,14 @@ impl Engine {
                     }
                     let gk = util::s(body, "group");
                     if !gk.is_empty() {
-                        res["tags"] = json!(store.get_entity_tags(&format!("album:{gk}")));
+                        res["tags"] = json!(store.get_entity_tags_for_user(&format!("album:{gk}"), username, is_admin));
                     }
                 } else if util::i(body, "offset", 0) == 0 {
                     let uname = util::or(username.trim().to_lowercase(), "default");
                     let bm_raw = store.get_kv(&format!("local_bookmarks_v1:{uname}"), "[]");
                     res["localBookmarks"] = util::parse_json_or(&bm_raw, json!([]));
                     let all_tags: Vec<Value> = store
-                        .list_all_user_tags()
+                        .list_all_user_tags_for_user(username, is_admin)
                         .into_iter()
                         .map(|(t, c)| json!({"tag": t, "count": c}))
                         .collect();
@@ -2026,13 +2131,13 @@ impl Engine {
                 let entity_key = util::st(body, "entityKey");
                 let tag = util::st(body, "tag");
                 let tags = match sub.as_str() {
-                    "add" => store.add_entity_tag(&entity_key, &tag),
-                    "remove" => store.remove_entity_tag(&entity_key, &tag),
-                    "get" => store.get_entity_tags(&entity_key),
+                    "add" => store.add_entity_tag_for_user(&entity_key, &tag, username, is_admin),
+                    "remove" => store.remove_entity_tag_for_user(&entity_key, &tag, username, is_admin),
+                    "get" => store.get_entity_tags_for_user(&entity_key, username, is_admin),
                     _ => vec![],
                 };
                 let all_tags: Vec<Value> = store
-                    .list_all_user_tags()
+                    .list_all_user_tags_for_user(username, is_admin)
                     .into_iter()
                     .map(|(t, c)| json!({"tag": t, "count": c}))
                     .collect();
@@ -2258,7 +2363,8 @@ impl Engine {
                         "topArtists": [], "libraryStats": {"albums": 0, "tracks": 0, "hiresCount": 0, "unplayedCount": 0}
                     }));
                 };
-                let played = store.played_track_ids();
+                let last_played = store.user_last_plays(username)?;
+                let played: HashSet<_> = last_played.keys().copied().collect();
                 let mut album_order: Vec<String> = Vec::new();
                 let mut albums_map: HashMap<String, (String, String, Vec<&Arc<crate::mirror::MTrack>>)> = HashMap::new();
                 let mut hires_tracks = 0usize;
@@ -2279,8 +2385,15 @@ impl Engine {
                         }
                     }
                 }
+                // Keep the full collection totals and album details. A release
+                // consisting entirely of archive-only tracks is not a suggestion.
+                let album_count = album_order.len();
+                let archived = store.preferences(username)?.excluded;
+                if !archived.is_empty() {
+                    album_order.retain(|k| albums_map[k].2.iter().any(|t| !archived.contains(&t.id)));
+                }
                 let make_album = |gk: &str, l: &str, d: &str, members: &[&Arc<crate::mirror::MTrack>]| -> Value {
-                    let first = members[0];
+                    let first = members.iter().copied().find(|m| !archived.contains(&m.id)).unwrap_or(members[0]);
                     let yr = members.iter().map(|m| m.year.as_str()).find(|y| !y.is_empty()).unwrap_or("");
                     let badge = members.iter().map(|m| m.audio_badge.as_str()).find(|b| !b.is_empty()).unwrap_or("");
                     let has_classical = members.iter().any(|m| crate::mirror::heur::is_classical(m));
@@ -2342,7 +2455,7 @@ impl Engine {
                     }))
                 });
                 let continue_listening = cur_q.or_else(|| {
-                    store.recent_tracks(1).into_iter().next().map(|t| json!({
+                    store.recent_for_user(username,1).ok()?.into_iter().next().map(|t| json!({
                         "track": t,
                         "playing": false,
                         "positionMs": 0,
@@ -2354,7 +2467,6 @@ impl Engine {
                 let stats30 = store.get_listening_stats(30, username);
                 let top_artists = stats30.get("topArtists").cloned().unwrap_or_else(|| json!([]));
                 // 5. Dusty Gems (尘封好碟: played > 14 days ago OR complete Hi-Res/CUE albums waiting to be revisited)
-                let last_played = store.last_played_map();
                 let now_ts = util::now_secs();
                 let mut dusty_candidates: Vec<(String, i64, bool, bool)> = Vec::new();
                 for k in &album_order {
@@ -2477,43 +2589,45 @@ impl Engine {
                     "spotlights": spotlights,
                     "topArtists": top_artists,
                     "libraryStats": {
-                        "albums": album_order.len(),
+                        "albums": album_count,
                         "tracks": entry.tracks.len(),
                         "hiresCount": hires_tracks,
                         "unplayedCount": unplayed_tracks,
                     },
                 }));
             }
-            "smart-playlists" => {
-                let op = util::or(util::st(body, "op"), "list").to_lowercase();
+            "smart-playlists" | "smart-playlist-tracks" => {
+                let details = action=="smart-playlist-tracks" || util::st(body,"subOp")=="tracks";
                 let sp_id = util::st(body, "id");
                 let Some(entry) = store.mirror_entry() else {
                     return Ok(json!({ "ok": true, "playlists": [], "tracks": [] }));
                 };
-                let played_ids = store.played_track_ids();
-                let play_counts = store.play_counts_map();
-                let fav_ids = store.favorite_track_ids();
+                let play_counts = store.user_play_counts(username)?;
+                let prefs = store.preferences(username)?;
+                let fav_ids = &prefs.favorites;
                 let high_dr_ids = store.high_dr_track_ids(12.0);
                 let recent_ids = store.recently_added_track_ids(120);
 
-                let compute_ids = |kind: &str| -> Vec<i64> {
+                let versions = store.version_view(&prefs)?;
+                let heard: HashSet<_> = play_counts.keys().map(|id| versions.key(*id)).collect();
+                let eligible_ids = |kind: &str| -> Vec<i64> {
                     match kind {
-                        "recent_added" => recent_ids.iter().copied().filter(|id| entry.track(*id).is_some()).take(80).collect(),
-                        "unplayed" => entry.tracks.iter().filter(|t| !played_ids.contains(&t.id)).map(|t| t.id).take(120).collect(),
+                        "recent_added" => recent_ids.iter().copied().filter(|id| !prefs.excluded.contains(id) && entry.track(*id).is_some()).take(80).collect(),
+                        "unplayed" => entry.tracks.iter().filter(|t| !heard.contains(&versions.key(t.id)) && !prefs.excluded.contains(&t.id)).map(|t| t.id).take(120).collect(),
                         "top_played" => {
                             let mut v: Vec<(i64, i64)> = play_counts
                                 .iter()
-                                .filter(|(id, c)| **c > 0 && entry.track(**id).is_some())
+                                .filter(|(id, c)| **c > 0 && !prefs.excluded.contains(*id) && entry.track(**id).is_some())
                                 .map(|(id, c)| (*id, *c))
                                 .collect();
-                            v.sort_by(|a, b| b.1.cmp(&a.1));
+                            v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
                             v.into_iter().take(50).map(|(id, _)| id).collect()
                         }
                         "hires_dsd" => {
                             let mut v: Vec<(i64, i64)> = entry
                                 .tracks
                                 .iter()
-                                .filter(|t| crate::mirror::is_hi_res(t))
+                                .filter(|t| !prefs.excluded.contains(&t.id) && crate::mirror::is_hi_res(t))
                                 .map(|t| {
                                     let dsd = t.audio_format.to_uppercase().contains("DSD") || t.sample_rate >= 2_822_400;
                                     (t.id, (if dsd { 10_000_000 } else { 0 }) + t.sample_rate + t.bit_depth * 1000)
@@ -2522,10 +2636,25 @@ impl Engine {
                             v.sort_by(|a, b| b.1.cmp(&a.1));
                             v.into_iter().take(120).map(|(id, _)| id).collect()
                         }
-                        "high_dr" => high_dr_ids.iter().copied().filter(|id| entry.track(*id).is_some()).take(100).collect(),
+                        "high_dr" => high_dr_ids.iter().copied().filter(|id| !prefs.excluded.contains(id) && entry.track(*id).is_some()).take(100).collect(),
                         "favorites" => fav_ids.iter().copied().filter(|id| entry.track(*id).is_some()).take(120).collect(),
                         _ => vec![],
                     }
+                };
+
+                let compute_ids = |kind: &str| {
+                    let ids = eligible_ids(kind);
+                    if kind == "favorites" {
+                        return ids;
+                    }
+                    // Preserve the smart playlist's eligibility rules, e.g.
+                    // never pull a lossy copy into the Hi-Res selection.
+                    let available: HashSet<_> = ids.iter().copied().collect();
+                    let mut seen = HashSet::new();
+                    ids.into_iter()
+                        .filter(|&id| seen.insert(versions.key(id)))
+                        .map(|id| versions.recommend(id, |choice| available.contains(&choice)))
+                        .collect()
                 };
 
                 let defs: &[(&str, &str, &str, &str)] = &[
@@ -2537,10 +2666,14 @@ impl Engine {
                     ("favorites", "红心收藏精选", "所有已标红心喜爱的本地曲目", "fav"),
                 ];
 
-                if op == "tracks" {
+                if details {
                     let ids = compute_ids(&sp_id);
                     let meta = defs.iter().find(|d| d.0 == sp_id);
-                    let tracks: Vec<Value> = ids.iter().filter_map(|id| store.get_remote_track(*id)).collect();
+                    let tracks: Vec<Value> = ids.iter().filter_map(|id| store.get_remote_track(*id)).map(|mut t| {
+                        prefs.decorate(&mut t);
+                        versions.decorate(&mut t);
+                        t
+                    }).collect();
                     return Ok(json!({
                         "ok": true,
                         "id": sp_id,
@@ -2573,6 +2706,7 @@ impl Engine {
             }
             "quick-search" => {
                 let raw_q = util::st(body, "query");
+                let versions = store.search_versions(username)?;
                 let q_simp = crate::text::to_simplified(&raw_q).to_lowercase();
                 let tokens: Vec<&str> = q_simp.split_whitespace().collect();
                 let uname = util::or(username.trim().to_lowercase(), "default");
@@ -2581,10 +2715,11 @@ impl Engine {
                     Value::Array(a) => a,
                     _ => vec![],
                 };
-                let all_tags = store.list_all_user_tags();
+                let all_tags = store.list_all_user_tags_for_user(username, is_admin);
 
                 if tokens.is_empty() {
-                    let recent = store.recent_tracks(6);
+                    let mut recent = store.recent_for_user(username,6)?;
+                    for t in &mut recent { versions.decorate(t); }
                     return Ok(json!({
                         "ok": true,
                         "query": "",
@@ -2631,12 +2766,17 @@ impl Engine {
                     matched_pairs = scored.into_iter().take(80).collect();
                 }
 
+                let prefs = store.preferences(username)?;
+                let mut songs: Vec<_> = matched_pairs.iter().map(|(_, t)| *t).collect();
+                versions.rank(&mut songs, &raw_q, &bq, true, true);
+                for t in songs.into_iter().take(12) {
+                    let mut obj = Value::Object(crate::mirror::to_remote_track(t, &entry.art_secret));
+                    obj["isLocal"] = json!(true);
+                    versions.decorate(&mut obj);
+                    prefs.decorate(&mut obj);
+                    track_hits.push(obj);
+                }
                 for (base_sc, t) in matched_pairs {
-                    if track_hits.len() < 12 {
-                        let mut obj = crate::mirror::to_remote_track(t, &entry.art_secret);
-                        obj.insert("isLocal".into(), json!(true));
-                        track_hits.push(Value::Object(obj));
-                    }
                     // Aggregate matching artists (checked across display name, pinyin, orig_credit, orig_names, composer)
                     let (ak, al, _) = crate::mirror::heur::group_for(t, 3);
                     let artist_raw = format!("{} {} {} {} {}", al, crate::text::pinyin_terms(&al), t.orig_credit, t.composer, t.orig_names);
@@ -2852,6 +2992,7 @@ impl Engine {
             "autodj" => {
                 let enabled = util::b_or(body, "enabled", true);
                 self.with_session(skey, |ps| {
+                    ps.station_stopped = false;
                     ps.auto_dj = enabled;
                     self.persist_queue(ps);
                 });
@@ -2866,9 +3007,10 @@ impl Engine {
                     } else {
                         ps.current().map(tid_of).unwrap_or(0)
                     };
-                    let exclude: HashSet<i64> = ps.queue.iter().map(tid_of).filter(|i| *i != 0).collect();
-                    let pref = self.preferred_recordings_map();
-                    let res = self.store.mirror.next_classical_radio_work(DEVICE_ID, eff_seed, &exclude, &pref, true)?;
+                    let archived = self.store.preferences(username).ok()?.excluded;
+                    let exclude = ps.queue.iter().map(tid_of).collect();
+                    let pref = self.preferred_recordings_map(username);
+                    let res = self.store.mirror.next_classical_radio_work(DEVICE_ID, eff_seed, &exclude, &archived, &pref, true)?;
                     let tracks = util::as_arr(res.get("tracks"));
                     if tracks.is_empty() {
                         return None;
@@ -2881,6 +3023,7 @@ impl Engine {
                     ps.queue_revision += 1;
                     if play_now || ps.index < 0 {
                         self.select_index(ps, start_idx, true);
+                        ps.play_intent = "auto";
                     }
                     self.persist_queue(ps);
                     Some(res)
@@ -2933,11 +3076,18 @@ impl Engine {
                 }
             }
             "classical-insights" => {
+                let target_u = if is_admin { util::st(body, "username") } else { username.trim().to_string() };
                 let rows: Vec<(i64, String, String, i64, i64)> = {
-                    let db = store.db();
-                    db.prepare("SELECT track_id, composer, title, played_ms, played_at FROM play_events ORDER BY played_at DESC LIMIT 3000")
-                        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()))
-                        .unwrap_or_default()
+                    let db = store.read_db();
+                    if !target_u.is_empty() {
+                        db.prepare("SELECT track_id, composer, title, played_ms, played_at FROM play_events WHERE username = ? ORDER BY played_at DESC LIMIT 3000")
+                            .and_then(|mut s| s.query_map([&target_u], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()))
+                            .unwrap_or_default()
+                    } else {
+                        db.prepare("SELECT track_id, composer, title, played_ms, played_at FROM play_events ORDER BY played_at DESC LIMIT 3000")
+                            .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map(|it| it.flatten().collect()))
+                            .unwrap_or_default()
+                    }
                 };
                 return Ok(store.mirror.classical_insights(DEVICE_ID, &rows));
             }
@@ -2949,13 +3099,12 @@ impl Engine {
                 let rk = util::or(util::st(body, "recordingKey"), &util::st(body, "albumKey"));
                 let note = util::s(body, "note");
                 let rating = util::i(body, "rating", 0);
-                let actor = util::or(username.trim().to_string(), "user");
-                return store.set_classical_recording_note(&wk, &rk, &note, rating, &actor);
+                return store.set_classical_recording_note_for_user(&wk, &rk, &note, rating, username, is_admin);
             }
             "classical-notes-list" => {
                 let min_rating = util::i(body, "minRating", 0).clamp(0, 5);
                 let q = util::st(body, "query").to_lowercase();
-                let raw = store.list_classical_recording_notes();
+                let raw = store.list_classical_recording_notes_for_user(username, is_admin);
                 let mut enriched = Vec::new();
                 for row in raw {
                     let rating = util::i(&row, "rating", 0);
@@ -3015,7 +3164,12 @@ impl Engine {
                 if wk.is_empty() {
                     return util::fail(400, "缺少 workKey");
                 }
-                let raw = store.get_kv("classical_preferred_v1", "{}");
+                let uname = username.trim().to_lowercase();
+                let kv_key = if uname.is_empty() { "classical_preferred_v1".to_string() } else { format!("classical_preferred_v1:{uname}") };
+                let raw = {
+                    let r = store.get_kv(&kv_key, "");
+                    if !r.is_empty() { r } else if is_admin { store.get_kv("classical_preferred_v1", "{}") } else { "{}".to_string() }
+                };
                 let mut map = match util::parse_json_or(&raw, json!({})) {
                     Value::Object(m) => m,
                     _ => Map::new(),
@@ -3025,11 +3179,21 @@ impl Engine {
                 } else {
                     map.insert(wk.clone(), json!(ak));
                 }
-                store.set_kv("classical_preferred_v1", &util::to_json(&Value::Object(map)));
+                let encoded = util::to_json(&Value::Object(map));
+                store.set_kv(&kv_key, &encoded);
+                if is_admin && !uname.is_empty() {
+                    store.set_kv("classical_preferred_v1", &encoded);
+                }
                 return Ok(json!({"ok": true, "workKey": wk, "albumKey": ak}));
             }
             "classical" => {
-                let pref_raw = store.get_kv("classical_preferred_v1", "{}");
+                let uname = username.trim().to_lowercase();
+                let pref_raw = if !uname.is_empty() {
+                    let r = store.get_kv(&format!("classical_preferred_v1:{uname}"), "");
+                    if !r.is_empty() { r } else if is_admin { store.get_kv("classical_preferred_v1", "{}") } else { "{}".to_string() }
+                } else {
+                    store.get_kv("classical_preferred_v1", "{}")
+                };
                 let pref_val = util::parse_json_or(&pref_raw, json!({}));
                 let mut cmd = body.clone();
                 let wk_single = util::s(body, "workKey");
@@ -3050,7 +3214,7 @@ impl Engine {
                     Value::Object(Map::new())
                 } else {
                     let refs: Vec<&str> = note_keys.iter().map(String::as_str).collect();
-                    Value::Object(store.classical_recording_notes_map(&refs))
+                    Value::Object(store.classical_recording_notes_map_for_user(&refs, username, is_admin))
                 };
                 if let Value::Object(ref mut m) = cmd {
                     m.insert("_preferred".into(), pref_val);
@@ -3094,7 +3258,7 @@ impl Engine {
                 return Ok(res);
             }
             "recent" => {
-                let tracks = store.recent_tracks(util::py_int(body.get("limit").unwrap_or(&json!(100)), 100));
+                let tracks = store.recent_for_user(username,util::i(body, "limit",100))?;
                 return Ok(json!({"tracks": tracks, "total": tracks.len(), "next": -1}));
             }
             "play-list" => {
@@ -3106,7 +3270,9 @@ impl Engine {
                 let hydrated: Vec<Value> = raw_list.iter().filter_map(|t| {
                     // A stale title from the client cannot replace a missing local movement.
                     let item = if cycle && util::i(t, "id", 0) < 0 { &t["id"] } else { t };
-                    self.hydrate_track(item)
+                    let mut track = self.hydrate_track(item)?;
+                    crate::sources::store::Store::carry_recommendation(t, &mut track);
+                    Some(track)
                 }).collect();
                 if cycle {
                     if hydrated.len() != raw_list.len() {
@@ -3128,9 +3294,12 @@ impl Engine {
                 let has_index = body.get("index").is_some();
                 let pos = if cycle { 0 } else { util::i(body, "position", 0) };
                 self.with_session(skey, |ps| {
+                    ps.radio = None;
+                    ps.station_stopped = false;
                     if cycle && ps.repeat == 2 {
                         ps.repeat = 0;
                     }
+                    let previous = ps.current().map(tid_of);
                     ps.unshuffled = hydrated.clone();
                     if shuffle {
                         ps.shuffle = true;
@@ -3146,6 +3315,7 @@ impl Engine {
                         ps.queue_revision += 1;
                         self.select_index(ps, start, true);
                     }
+                    ps.note_selection(previous, body);
                     if pos > 0 {
                         ps.position_ms = pos;
                         ps.state_time = util::now_f64();
@@ -3170,13 +3340,16 @@ impl Engine {
                         }
                         return;
                     }
+                    let previous = ps.current().map(tid_of);
                     if let Some(i) = ps.queue.iter().position(|e| e["id"] == tr["id"]) {
                         self.select_index(ps, i as i64, true);
+                        ps.note_selection(previous, body);
                         return;
                     }
                     ps.queue.insert(insert_at, tr);
                     ps.queue_revision += 1;
                     self.select_index(ps, insert_at as i64, true);
+                    ps.note_selection(previous, body);
                 });
                 return Ok(self.build_state(false, skey, username));
             }
@@ -3267,7 +3440,10 @@ impl Engine {
                 }
                 return Ok(res);
             }
-            "listening-stats" => return Ok(store.get_listening_stats(util::i(body, "days", 30), &util::s(body, "username"))),
+            "listening-stats" => {
+                let target_user = if is_admin { util::or(util::st(body, "username"), username) } else { username.to_string() };
+                return Ok(store.get_listening_stats(util::i(body, "days", 30), &target_user));
+            }
             "lyrics-status" => {
                 let st = self.health.enrich_status();
                 return Ok(json!({"running": st["running"], "done": st["done"], "total": st["total"], "matched": st["fixed"], "current": st["current"]}));
@@ -3286,20 +3462,34 @@ impl Engine {
                     .get_track_record(tid)
                     .map(|r| util::or(util::s(&Value::Object(r.meta), "album"), &tid.to_string()).to_lowercase())
                     .unwrap_or_else(|| tid.to_string());
+                let uname = username.trim().to_lowercase();
+                let kv_key = if uname.is_empty() { format!("album_notes:{key}") } else { format!("album_notes_v2:{uname}:{key}") };
                 if util::b(body, "notes") {
-                    store.set_kv(&format!("album_notes:{key}"), &util::to_json(&body["notes"]));
+                    let serialized = util::to_json(&body["notes"]);
+                    store.set_kv(&kv_key, &serialized);
+                    if is_admin && !uname.is_empty() {
+                        store.set_kv(&format!("album_notes:{key}"), &serialized);
+                    }
                     return Ok(json!({"ok": true}));
                 }
-                let saved = store.get_kv(&format!("album_notes:{key}"), "");
+                let saved = {
+                    let r = store.get_kv(&kv_key, "");
+                    if !r.is_empty() { r } else if is_admin { store.get_kv(&format!("album_notes:{key}"), "") } else { String::new() }
+                };
                 if saved.is_empty() {
                     return Ok(json!({"notes": null}));
                 }
                 return Ok(json!({"notes": serde_json::from_str::<Value>(&saved).unwrap_or(json!(saved))}));
             }
-            "create" => return store.create_playlist(&util::or(util::s(body, "name"), &util::s(body, "playlist"))),
-            "delete" => return store.delete_playlist(&util::or(util::s(body, "name"), &util::s(body, "playlist"))),
+            "create" => return store.create_playlist_for_user(&util::or(util::s(body, "name"), &util::s(body, "playlist")), username, is_admin),
+            "delete" => {
+                let pname = util::or(util::s(body, "name"), &util::s(body, "playlist"));
+                store.assert_playlist_writable(&pname, username, is_admin)?;
+                return store.delete_playlist(&pname);
+            }
             "playlist-add" | "playlist-remove" => {
                 let pname = util::or(util::s(body, "playlist"), &util::s(body, "name"));
+                store.assert_playlist_writable(&pname, username, is_admin)?;
                 let desc = body.get("description").and_then(Value::as_str);
                 let cover = body.get("coverUrl").and_then(Value::as_str);
                 if let Some(Value::Array(items)) = body.get("items") {
@@ -3317,13 +3507,16 @@ impl Engine {
             }
             "playlist-detail" => {
                 let pname = util::or(util::s(body, "playlist"), &util::s(body, "name"));
-                return store.playlist_detail(&pname);
+                let mut detail = store.playlist_detail_for_user(&pname, username)?;
+                store.preferences(username)?.decorate_tracks(&mut detail);
+                return Ok(detail);
             }
             "playlist-summaries" => {
-                return Ok(json!({"ok": true, "playlists": store.list_playlists_summary()}));
+                return Ok(json!({"ok": true, "playlists": store.list_playlists_summary_for_user(username, is_admin)}));
             }
             "playlist-reorder" => {
                 let pname = util::or(util::s(body, "playlist"), &util::s(body, "name"));
+                store.assert_playlist_writable(&pname, username, is_admin)?;
                 let ids: Vec<i64> = util::as_arr(body.get("ids"))
                     .iter()
                     .map(|x| util::py_int(x, 0))
@@ -3333,6 +3526,7 @@ impl Engine {
             }
             "playlist-update-meta" => {
                 let pname = util::or(util::s(body, "playlist"), &util::s(body, "name"));
+                store.assert_playlist_writable(&pname, username, is_admin)?;
                 let new_name = body.get("newName").and_then(Value::as_str);
                 let desc = body.get("description").and_then(Value::as_str);
                 let cover = body.get("coverUrl").and_then(Value::as_str);
@@ -3340,7 +3534,7 @@ impl Engine {
             }
             "local-favorite" => {
                 let fav = body.get("favorite").filter(|v| !v.is_null()).map(util::truthy);
-                return store.toggle_favorite(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), fav);
+                return store.toggle_favorite_for_user(util::py_int(body.get("id").unwrap_or(&json!(0)), 0), fav, username, is_admin);
             }
             "genre-update" => return Ok(store.update_genres(body.get("albumGenres"), body.get("trackGenres"))),
             "delete-tracks" | "delete-album" => {

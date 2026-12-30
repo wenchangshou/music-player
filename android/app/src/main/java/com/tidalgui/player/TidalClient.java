@@ -157,7 +157,8 @@ final class TidalClient {
 
     static boolean homeArtwork(String url, String origin) {
         if (!ServerProfiles.HOME.equals(origin) || url == null) return false;
-        return url.startsWith(origin + "/artwork/m/") || url.startsWith(origin + "/api/artwork/");
+        return url.startsWith(origin + "/artwork/m/") || url.startsWith(origin + "/artwork/r/")
+                || url.startsWith(origin + "/api/artwork/");
     }
 
     static Uri artwork(String cover, int size) {

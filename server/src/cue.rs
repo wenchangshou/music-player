@@ -16,6 +16,8 @@ pub struct CueTrack {
     pub start_sec: f64,
     /// `None` for the last track of a FILE block until the image duration is probed.
     pub end_sec: Option<f64>,
+    pub rg_track_gain: Option<f64>,
+    pub rg_track_peak: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +28,8 @@ pub struct CueSheet {
     pub date: String,
     pub genre: String,
     pub disc_number: i64,
+    pub rg_album_gain: Option<f64>,
+    pub rg_album_peak: Option<f64>,
     pub tracks: Vec<CueTrack>,
 }
 
@@ -177,7 +181,15 @@ pub fn parse_cue_text(text: &str) -> CueSheet {
         file_name: String,
         index01: Option<f64>,
         index00: Option<f64>,
+        rg_track_gain: Option<f64>,
+        rg_track_peak: Option<f64>,
     }
+
+    let parse_cue_db = |raw: &str| -> Option<f64> {
+        let s = unquote(raw);
+        let tok = s.split_whitespace().next()?;
+        tok.trim_end_matches("dB").trim_end_matches("db").trim_end_matches("DB").parse::<f64>().ok()
+    };
 
     let mut raw_tracks: Vec<RawTrack> = Vec::new();
 
@@ -223,7 +235,41 @@ pub fn parse_cue_text(text: &str) -> CueSheet {
                             sheet.composer = c;
                         }
                     }
+                    "REPLAYGAIN_ALBUM_GAIN" => {
+                        if sheet.rg_album_gain.is_none() {
+                            sheet.rg_album_gain = parse_cue_db(val);
+                        }
+                    }
+                    "REPLAYGAIN_ALBUM_PEAK" => {
+                        if sheet.rg_album_peak.is_none() {
+                            sheet.rg_album_peak = parse_cue_db(val).filter(|v| *v > 0.0);
+                        }
+                    }
+                    "REPLAYGAIN_TRACK_GAIN" => {
+                        if let Some(tr) = raw_tracks.last_mut() {
+                            if tr.rg_track_gain.is_none() {
+                                tr.rg_track_gain = parse_cue_db(val);
+                            }
+                        }
+                    }
+                    "REPLAYGAIN_TRACK_PEAK" => {
+                        if let Some(tr) = raw_tracks.last_mut() {
+                            if tr.rg_track_peak.is_none() {
+                                tr.rg_track_peak = parse_cue_db(val).filter(|v| *v > 0.0);
+                            }
+                        }
+                    }
                     _ => {}
+                }
+            }
+            "SONGWRITER" => {
+                let c = unquote(rest);
+                if let Some(tr) = raw_tracks.last_mut() {
+                    if tr.composer.is_empty() {
+                        tr.composer = c;
+                    }
+                } else if sheet.composer.is_empty() {
+                    sheet.composer = c;
                 }
             }
             "FILE" => {
@@ -245,6 +291,8 @@ pub fn parse_cue_text(text: &str) -> CueSheet {
                     file_name: current_file.clone(),
                     index01: None,
                     index00: None,
+                    rg_track_gain: None,
+                    rg_track_peak: None,
                 });
             }
             "TITLE" => {
@@ -312,6 +360,8 @@ pub fn parse_cue_text(text: &str) -> CueSheet {
             file_name: tr.file_name.clone(),
             start_sec: start,
             end_sec: end,
+            rg_track_gain: tr.rg_track_gain,
+            rg_track_peak: tr.rg_track_peak,
         });
     }
 
@@ -406,6 +456,18 @@ pub fn build_cue_track_meta(
     }
     base.insert("classical".into(), json!(is_classical as i64));
     base.insert("lyrics".into(), json!(if has_lrc { "synced" } else { "none" }));
+    if let Some(v) = track.rg_track_gain {
+        base.insert("rgTrackGain".into(), util::jf(v));
+    }
+    if let Some(v) = track.rg_track_peak {
+        base.insert("rgTrackPeak".into(), util::jf(v));
+    }
+    if let Some(v) = sheet.rg_album_gain {
+        base.insert("rgAlbumGain".into(), util::jf(v));
+    }
+    if let Some(v) = sheet.rg_album_peak {
+        base.insert("rgAlbumPeak".into(), util::jf(v));
+    }
     base
 }
 

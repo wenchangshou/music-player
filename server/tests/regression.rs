@@ -15,6 +15,13 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[path = "regression/players.rs"]
+mod players;
+#[path = "regression/personal.rs"]
+mod personal;
+#[path = "regression/qnap_update.rs"]
+mod qnap_update;
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -2447,4 +2454,109 @@ fn classical_roon_extras_notes_booklets_and_related_roaming() {
     assert_eq!(sst, 200);
     assert_eq!(sres["ok"], true);
     assert!(sres["batchId"].as_str().unwrap_or("").starts_with("cg_"));
+}
+
+#[test]
+fn security_multiuser_true_peq_and_autodj_hardening() {
+    let tmp = TempDir::new("sec-multiuser-peq-autodj");
+    let st = make_state(&tmp);
+    let music = tmp.0.join("music");
+    std::fs::create_dir_all(&music).unwrap();
+    st.eng.store.save_source(&json!({"id": "src_sec", "name": "SecLocal", "kind": "local", "config": {"path": music}})).unwrap();
+
+    // Seed two distinct artists sharing identical album title "Greatest Hits" + extra Rock tracks for Auto-DJ
+    let tracks = vec![
+        (-901, "Queen/GH/01.flac", json!({"title": "Bohemian Rhapsody", "artist": "Queen", "albumArtist": "Queen", "album": "Greatest Hits", "genre": "Rock", "year": "1975", "duration": 354, "lossless": true})),
+        (-902, "BonJovi/GH/01.flac", json!({"title": "Livin On A Prayer", "artist": "Bon Jovi", "albumArtist": "Bon Jovi", "album": "Greatest Hits", "genre": "Rock", "year": "1986", "duration": 249, "lossless": true})),
+        (-903, "PinkFloyd/DSOTM/01.flac", json!({"title": "Time", "artist": "Pink Floyd", "albumArtist": "Pink Floyd", "album": "DSOTM", "genre": "Rock", "year": "1973", "duration": 413, "lossless": true})),
+        (-904, "LedZep/IV/01.flac", json!({"title": "Stairway", "artist": "Led Zeppelin", "albumArtist": "Led Zeppelin", "album": "IV", "genre": "Rock", "year": "1971", "duration": 482, "lossless": true})),
+    ];
+    for (id, rel, meta) in tracks {
+        st.eng.store.db().execute(
+            "INSERT INTO source_tracks (id, source_id, rel_path, file_name, file_size, meta_json, tags_enriched) VALUES (?, 'src_sec', ?, 'a.flac', 1000, ?, 1)",
+            rusqlite::params![id, rel, serde_json::to_string(&meta).unwrap()],
+        ).unwrap();
+    }
+    st.eng.store.sync_mirror_from_db();
+
+    // 1. Setup admin (alice) and non-admin user (bob) with >= 8 char passwords; short 4-char password rejected
+    assert!(st.eng.auth.setup_first_admin("alice", "1234", "Web", "127.0.0.1").is_err());
+    let alice = st.eng.auth.setup_first_admin("alice", "alice-secret-123", "Web", "127.0.0.1").unwrap();
+    let alice_hdr = format!("Bearer {}", alice["key"].as_str().unwrap());
+    let mut perms = serde_json::Map::new();
+    perms.insert("allowCloudLibrary".into(), json!(true));
+    st.eng.auth.upsert_user("bob", "bob-secret-123", Some("user"), Some(&Value::Object(perms))).unwrap();
+    let bob = st.eng.auth.login("bob", "bob-secret-123", "Web", "127.0.0.1", "web", "").unwrap();
+    let bob_hdr = format!("Bearer {}", bob["key"].as_str().unwrap());
+
+    // 2. export_user_backup() strips ALL sensitive kv keys and import_user_backup() rejects injected secrets
+    st.eng.store.set_kv("ai_config", r#"{"endpoint":"https://api.example.com","apiKey":"sk-super-secret-xyz"}"#);
+    st.eng.store.set_kv("tidal_session", r#"{"accessToken":"tidal-secret-tok"}"#);
+    st.eng.store.set_kv("zh_display_mode", "zh");
+    let bkp = st.eng.store.export_user_backup();
+    let bkp_str = serde_json::to_string(&bkp).unwrap();
+    assert!(!bkp_str.contains("sk-super-secret-xyz"), "export_user_backup must never leak AI API key");
+    assert!(!bkp_str.contains("tidal-secret-tok"), "export_user_backup must never leak TIDAL session");
+    assert_eq!(bkp["sanitized"], json!(true));
+    assert_eq!(bkp["containsCredentials"], json!(false));
+
+    let malicious = json!({"kv": [{"key": "mcp_api_token", "value": "hijacked-token"}, {"key": "safe_pref", "value": "1"}]});
+    st.eng.store.import_user_backup(&malicious);
+    assert_ne!(st.eng.store.get_kv("mcp_api_token", ""), "hijacked-token");
+    assert_eq!(st.eng.store.get_kv("safe_pref", ""), "1");
+
+    // 3. Per-user PEQ isolation + True PEQ AutoEQ import
+    let bob_peq_body = serde_json::to_vec(&json!({
+        "op": "peq",
+        "action": "import-autoeq",
+        "name": "Bob HD650",
+        "text": "Preamp: -4.0 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.71\nFilter 2: ON PK Fc 60 Hz Gain 3.0 dB Q 1.41\n"
+    })).unwrap();
+    let (pst, pres) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &bob_hdr)], &bob_peq_body, "127.0.0.1")));
+    assert_eq!(pst, 200);
+    assert_eq!(pres["profile"]["bands"].as_array().unwrap().len(), 2);
+    assert!(pres["recommendedPreampDb"].as_f64().unwrap() < -6.0);
+    // Alice's PEQ and default PEQ MUST remain untouched by Bob
+    assert!(st.eng.store.get_kv("peq_v1:default", "").is_empty());
+    let alice_peq_get = serde_json::to_vec(&json!({"op": "peq", "action": "get"})).unwrap();
+    let (_, a_peq) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &alice_hdr)], &alice_peq_get, "127.0.0.1")));
+    assert_eq!(a_peq["profile"]["enabled"], json!(false));
+
+    // 4. Non-admin RBAC on op=library, action=listening-stats (cannot query alice's plays)
+    st.eng.store.record_play(-901, 200_000, "AliceDev", "alice", 0);
+    let stats_req = serde_json::to_vec(&json!({"op": "library", "action": "listening-stats", "username": "alice"})).unwrap();
+    let (_, bob_stats) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &bob_hdr)], &stats_req, "127.0.0.1")));
+    assert_eq!(bob_stats["totalPlays"].as_i64().unwrap_or(0), 0, "bob must not see alice's listening stats");
+
+    // 5. Per-user playlist ownership enforcement
+    let create_pl = serde_json::to_vec(&json!({"op": "library", "action": "create", "name": "AliceShared"})).unwrap();
+    let (cst, _) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &alice_hdr)], &create_pl, "127.0.0.1")));
+    assert_eq!(cst, 200);
+    let del_pl = serde_json::to_vec(&json!({"op": "library", "action": "delete", "name": "AliceShared"})).unwrap();
+    let (dst, _) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &bob_hdr)], &del_pl, "127.0.0.1")));
+    assert_eq!(dst, 403, "non-admin must not delete admin/shared playlists");
+
+    // 6. Same-named albums by different album artists stay distinct
+    let albums_q = serde_json::to_vec(&json!({"op": "library", "action": "local", "category": 1})).unwrap();
+    let (_, albums_res) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &alice_hdr)], &albums_q, "127.0.0.1")));
+    let gh_count = albums_res["groups"].as_array().unwrap().iter().filter(|g| g["title"] == "Greatest Hits").count();
+    assert_eq!(gh_count, 2, "Queen and Bon Jovi 'Greatest Hits' albums must not merge");
+
+    // 7. Non-classical Auto-DJ continues queue on track end
+    let play_q = serde_json::to_vec(&json!({"op": "library", "action": "play-list", "ids": [-901]})).unwrap();
+    let _ = route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &alice_hdr)], &play_q, "127.0.0.1"));
+    let autodj_on = serde_json::to_vec(&json!({"op": "library", "action": "auto-dj", "enabled": true})).unwrap();
+    let _ = route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &alice_hdr)], &autodj_on, "127.0.0.1"));
+    let ended = serde_json::to_vec(&json!({"op": "client-sync", "trackId": -901, "ended": true})).unwrap();
+    let (est, eres) = reply_json(route(&st, req(Method::POST, "/api/control", &[], &[("authorization", &alice_hdr)], &ended, "127.0.0.1")));
+    assert_eq!(est, 200);
+    assert!(eres["queueTotal"].as_i64().unwrap_or(0) > 1, "standard non-classical Auto-DJ must enqueue next tracks");
+    assert_eq!(eres["playing"], json!(true));
+
+    // 8. CSRF cross-site cookie POST rejection & /app -> / redirect
+    let csrf_rep = route(&st, req(Method::POST, "/api/control", &[], &[("cookie", "lr_web_session=abc"), ("sec-fetch-site", "cross-site")], b"{}", "127.0.0.1"));
+    assert_eq!(csrf_rep.status, 403);
+    let app_rep = route(&st, req(Method::GET, "/app", &[], &[], &[], "127.0.0.1"));
+    assert_eq!(app_rep.status, 302);
+    assert_eq!(hdr(&app_rep, "location"), "/");
 }

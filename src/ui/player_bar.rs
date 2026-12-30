@@ -239,11 +239,10 @@ fn transport(cui: &mut egui::Ui, st: &mut UiState, acts: &mut Vec<Action>, t: &T
     });
 }
 
-/// Picker for the device the player bar controls (this computer or another of the account's).
 /// Picker for the device the app controls. `pill` shows it labelled, for the top bar.
 pub fn device_menu(ui: &mut egui::Ui, app: &App, acts: &mut Vec<Action>, pill: bool) {
     let Some(remote) = &app.remote else { return };
-    let target = remote.target_device();
+    let target = remote.target_device().filter(|device| device.online);
     let (icon, color) = match target {
         Some(device) => (device.icon(), ACCENT),
         None => ("📡", Color32::from_rgb(200, 200, 208)),
@@ -251,6 +250,7 @@ pub fn device_menu(ui: &mut egui::Ui, app: &App, acts: &mut Vec<Action>, pill: b
     let button = if pill {
         let (text, fill, ink) = match target {
             Some(device) => (format!("{} {} ▾", device.icon(), device.name), ACCENT, Color32::BLACK),
+            None if remote.target.is_some() => ("设备离线 ▾".to_string(), theme::CARD, theme::DANGER),
             None => ("💻 本机 ▾".to_string(), Color32::from_rgb(34, 34, 40), theme::TEXT),
         };
         egui::Button::new(RichText::new(text).size(14.0).strong().color(ink)).fill(fill).corner_radius(16)
@@ -287,7 +287,7 @@ pub fn device_menu(ui: &mut egui::Ui, app: &App, acts: &mut Vec<Action>, pill: b
             }
         }
         if others.is_empty() {
-            let note = if remote.devices_loaded { "其他电脑或手机登录同一播放器账号后会出现在这里" } else { "正在读取设备…" };
+            let note = if remote.devices_loaded { "在其他浏览器、电脑或安卓设备上登录同一账号并打开播放器" } else { "正在读取设备…" };
             ui.label(RichText::new(note).size(11.5).color(TEXT_WEAK));
         }
         if let Some(error) = &remote.devices_error {
@@ -454,6 +454,7 @@ fn show_remote(
         let (title, artist) = match track {
             Some(t) => (t.title.clone(), t.artist.clone()),
             None if state.is_some() => ("尚未播放".to_string(), "可从歌曲菜单发送到此设备".to_string()),
+            None if remote.error.is_some() => ("设备未连接".to_string(), String::new()),
             None => ("正在连接…".to_string(), String::new()),
         };
         ui.add(egui::Label::new(RichText::new(title).strong().size(14.5)).truncate());
@@ -481,6 +482,10 @@ fn show_remote(
 
     // ── Center: transport + progress (same controls, sent to the device) ──
     let mut cui = ui.new_child(UiBuilder::new().max_rect(center).layout(Layout::top_down(Align::Center)));
+    if state.is_none() {
+        cui.disable();
+        st.seek_drag = None;
+    }
     transport(&mut cui, st, acts, &Transport {
         has: track.is_some(),
         playing: state.is_some_and(|state| state.playing),
@@ -498,9 +503,7 @@ fn show_remote(
     if rui.button("切回本机").on_hover_text("让播放条重新控制这台电脑").clicked() {
         acts.push(Action::SelectDevice(None));
     }
-    if track.is_some_and(|track| track.tidal_id.is_some())
-        && rui.button("在本机继续").on_hover_text(format!("把 {name} 的队列和进度转到这台电脑，并暂停 {name}")).clicked()
-    {
+    if track.is_some_and(|track| track.tidal_id.is_some()) && super::transfer_button(&mut rui, app, None) {
         acts.push(Action::TransferHere);
     }
     if let Some(volume) = state.and_then(|state| state.volume) {
@@ -517,13 +520,19 @@ fn show_remote(
         }
         let icon = if vol < 1.0 { "🔇" } else if vol < 50.0 { "🔉" } else { "🔊" };
         rui.label(RichText::new(icon).size(15.0).color(Color32::from_rgb(200, 200, 208)));
+    } else {
+        st.remote_volume_drag = None;
+        if state.is_some_and(|state| !state.volume_controllable) {
+            rui.label(RichText::new("设备音量").size(11.5).color(TEXT_WEAK))
+                .on_hover_text("请在播放设备上调节音量");
+        }
     }
     if icon_btn(&mut rui, "☰", 16.0, st.show_queue, true).on_hover_text("播放队列").clicked() {
         st.show_queue = !st.show_queue;
     }
     device_menu(&mut rui, app, acts, false);
     rui.add_space(6.0);
-    if let Some(state) = state.filter(|state| state.requested.is_some() || state.quality.is_some()) {
+    if let Some(state) = state.filter(|state| !state.session_player && (state.requested.is_some() || state.quality.is_some())) {
         let netease = track.is_some_and(|track| track.source == "网易云");
         let text = state.quality.clone().or_else(|| state.requested.map(|quality| quality.short().to_string())).unwrap_or_default();
         let color = if text.starts_with("Max") { theme::GOLD } else { Color32::from_rgb(0, 185, 175) };

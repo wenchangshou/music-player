@@ -1,6 +1,6 @@
   // =========================================================================
   // 云端（中转服务器）模式：必须登录播放器账号，登录后选择要遥控的终端。
-  // 账号会话保存在本浏览器；所选终端记在 localStorage，下次自动连上（离线时也保留）。
+  // 登录会话在浏览器内共享。统一页面分别保存各标签页的遥控目标。
   // =========================================================================
 
   const CLOUD_DEVICE_KEY = "tidal-central-device";
@@ -21,14 +21,32 @@
     } catch {}
   }
 
-  /** "网页 · Chrome · Windows"：账号的设备列表里显示这个浏览器。 */
+  /** 同一套网页也在桌面应用内运行。设备名应反映实际的播放端。 */
   function cloudClientName() {
+    const desk = window.listeningRoomDesktop;
+    if (desk?.isDesktop) {
+      const system = { darwin: "macOS", win32: "Windows", linux: "Linux" }[desk.platform];
+      return system ? `桌面端 · ${system}` : "桌面端";
+    }
     const ua = navigator.userAgent;
     const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome"
       : /Safari\//.test(ua) ? "Safari" : "浏览器";
     const os = /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS" : /Mac OS X/.test(ua) ? "macOS"
       : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "";
     return ["网页", browser, os].filter(Boolean).join(" · ").slice(0, 80);
+  }
+
+  function cloudPlatformLabel(d) {
+    if (d.platform === "web") return "浏览器";
+    if (d.platform === "android") return "Android 播放器";
+    return "桌面端";
+  }
+
+  // Older relays list account logins alongside players. A web login without
+  // an active player ID is not a remote target, even if the login is current.
+  function playableCloudDevices(rows) {
+    return (rows || []).filter(d => d?.id && !d.self && d.id !== "browser" &&
+      (d.platform !== "web" || d.id.startsWith("web-")));
   }
 
   function cloudLock(locked) {
@@ -47,10 +65,17 @@
 
   /** 会话失效或未登录：锁住界面，只显示登录框。 */
   function cloudRequireLogin(message) {
+    if (typeof personalSession !== "undefined") personalSession?.dialog?.close();
     ready = false;
+    webAuthOk = false;
+    key = "";
     device = "";
+    lastState = null;
+    window.__notifyDesktopBridge?.();
+    if (unifiedPage) closeOutputSwitcher();
     clearSearchResults();
     cloudDeviceName = "";
+    cloudDeviceMirror = null;
     $("status").textContent = message || "请登录播放器账号";
     $("status").classList.remove("ok");
     cloudLock(true);
@@ -92,9 +117,9 @@
 
   async function cloudLoadDevices() {
     const res = await fetchJson("/api/devices", {}, 10000);
+    webAuthOk = true;
     cloudAccountUsername = res.username || cloudAccountUsername;
-    // 只列可遥控的终端（播放器手机 / 桌面端），不列其他网页会话。
-    cloudDevices = (res.devices || []).filter(d => d.platform !== "web");
+    cloudDevices = playableCloudDevices(res.devices);
     return cloudDevices;
   }
 
@@ -105,17 +130,17 @@
     if (!cloudDevices.length) {
       const empty = document.createElement("p");
       empty.className = "modal-lead";
-      empty.textContent = "这个账号下还没有终端。请在播放器的首页或「音源」页登录同一个播放器账号。";
+      empty.textContent = "暂无其他播放器。请在另一台电脑、浏览器或安卓设备上登录同一账号并打开播放器。";
       list.append(empty);
       return;
     }
-    const sorted = [...cloudDevices].sort((a, b) => (b.online - a.online) || a.name.localeCompare(b.name));
+    const sorted = [...cloudDevices].sort((a, b) => (b.online - a.online) || (a.name || a.id).localeCompare(b.name || b.id));
     for (const d of sorted) {
       const row = document.createElement("button");
       row.type = "button";
       row.className = "cloud-device" + (d.id === device ? " current" : "") + (d.online ? "" : " offline");
-      const playing = d.nowPlaying && d.nowPlaying.title
-        ? `${d.nowPlaying.playing ? "正在播放" : "已暂停"}：${d.nowPlaying.title}${d.nowPlaying.artist ? " — " + d.nowPlaying.artist : ""}`
+      const playing = d.online && d.nowPlaying?.title
+        ? `${(d.nowPlaying.playing ?? d.playing) ? "正在播放" : "已暂停"} · ${d.nowPlaying.title}${d.nowPlaying.artist ? " — " + d.nowPlaying.artist : ""}`
         : "";
       const state = d.online ? "在线" : (cloudAgo(d.lastSeenAgo) || "离线");
       row.innerHTML = `<span class="dot"></span>
@@ -125,17 +150,32 @@
         ? `云端曲库 ${d.mirror.tracks} 首 / ${d.mirror.albums || 0} 张专辑`
         : "";
       remoteArt.thumbnail(row, d.nowPlaying, getArtworkUrl(d.nowPlaying, 160));
-      row.querySelector(".name").textContent = d.name;
-      row.querySelector(".meta").textContent = [d.platform === "android" ? "Android 播放器" : "桌面端", state, d.version ? "v" + d.version : "", mirrorText].filter(Boolean).join(" · ");
+      row.querySelector(".name").textContent = d.name || d.id;
+      row.querySelector(".meta").textContent = [cloudPlatformLabel(d), state, d.version ? "v" + d.version : "", mirrorText].filter(Boolean).join(" · ");
       row.querySelector(".np").textContent = playing;
       row.querySelector(".np").hidden = !playing;
-      row.querySelector(".pick").textContent = d.id === device ? "当前" : (d.online ? "遥控" : (mirrorText ? "浏览曲库" : "遥控"));
+      row.disabled = !d.online && !mirrorText;
+      row.querySelector(".pick").textContent = d.id === device ? "当前" : (d.online ? "遥控" : (mirrorText ? "浏览曲库" : "离线"));
       row.addEventListener("click", () => chooseCloudDevice(d));
       list.append(row);
     }
   }
 
   async function openCloudDevices() {
+    if (unifiedPage) {
+      cloudLock(false);
+      $("adminPanel").hidden = true;
+      if (!device) {
+        cloudDeviceName = "";
+        cloudDeviceMirror = null;
+        lastState = null;
+        ready = false;
+        window.__notifyDesktopBridge?.();
+        syncPlaybackAvailability();
+        resetQueueStore();
+      }
+      return openOutputSwitcher();
+    }
     cloudShowPanel("devices");
     $("cloudDeviceList").textContent = "正在读取终端…";
     try {
@@ -156,11 +196,16 @@
     const switching = device && device !== d.id;
     if (device !== d.id) clearSearchResults();
     device = d.id;
-    cloudDeviceName = d.name;
+    cloudDeviceName = d.name || d.id;
     cloudDeviceMirror = d.mirror || null;
+    // The browser and the desktop app already use this server's library.
+    if (device.startsWith("web-")) libraryScope = "device";
     cloudSaveDevice(d.id);
     if (unifiedPage) saveOutputTarget(d.id);
     lastState = null;
+    ready = false;
+    window.__notifyDesktopBridge?.();
+    syncPlaybackAvailability();
     resetQueueStore();
     clearInterval(cloudRefreshTimer);
     $("adminPanel").hidden = true;
@@ -186,9 +231,9 @@
     }
   }
 
-  /** 云端模式启动：未登录 → 登录框；已登录 → 恢复上次的终端，或只有一台在线时自动选中，否则让用户选。 */
-  async function cloudStart() {
-    if (!key) {
+  /** 只恢复明确选择过的设备。离线或退出登录时，不能把命令转给另一台在线设备。 */
+  async function cloudStart(target = unifiedPage ? savedOutput : cloudSavedDevice()) {
+    if (!key && !unifiedPage) {
       cloudRequireLogin();
       return;
     }
@@ -200,29 +245,14 @@
     } catch (err) {
       if (err.status === 401) return; // fetchJson 已切到登录框
       $("status").textContent = err.message;
+      if (unifiedPage) return openCloudDevices();
       cloudShowPanel("devices", err.message);
       return;
     }
-    const saved = devices.find(d => d.id === cloudSavedDevice());
-    const online = devices.filter(d => d.online);
-    if (saved) chooseCloudDevice(saved);
-    else if (online.length === 1) chooseCloudDevice(online[0]);
-    else {
-      // 上次记录的设备不属于当前登录用户（例如切换了账号）：统一页自动切回本浏览器播放。
-      cloudSaveDevice("");
-      if (unifiedPage && !devices.length) {
-        saveOutputTarget("browser");
-        location.reload();
-        return;
-      }
-      $("status").textContent = "请选择要遥控的终端";
-      if (unifiedPage) {
-        cloudLock(false);
-        openOutputSwitcher();
-      } else {
-        openCloudDevices();
-      }
-    }
+    const saved = devices.find(d => d.id === target);
+    if (saved && (saved.online || saved.mirror?.tracks > 0)) return chooseCloudDevice(saved);
+    $("status").textContent = target ? "原播放设备已离线，请重新选择" : "请选择要遥控的设备";
+    return openCloudDevices();
   }
 
   function mountCloud() {
@@ -285,7 +315,7 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
         await cloudLogin($("accountName").value.trim(), $("accountPassword").value);
         $("accountPassword").value = "";
         toast("登录成功", "i-music");
-        await cloudStart();
+        await cloudStart("");
       } catch (err) {
         $("adminMessage").textContent = err.status === 400 ? "用户名或密码格式无效" : err.message;
       } finally {
@@ -293,5 +323,5 @@ body.cloud-locked #btnMobileMood, body.cloud-locked #btnMobileAiChat, body.cloud
       }
     });
 
-    $("btnDevices").title = "选择终端 / 账号";
+    if (!unifiedPage) $("btnDevices").title = "选择终端 / 账号";
   }

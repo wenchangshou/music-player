@@ -141,10 +141,11 @@
 
     api.onUpdate((d) => {
       shell.classList.toggle("locked", !!d.locked);
+      for (const id of ["bPrev", "bPlay", "bNext"]) document.getElementById(id).disabled = d.canControl === false;
       playSvg.innerHTML = d.playing
         ? '<rect x="6" y="4" width="4" height="16" rx="1.5"/><rect x="14" y="4" width="4" height="16" rx="1.5"/>'
         : '<polygon points="6 3 20 12 6 21 6 3"/>';
-      trackTag.textContent = [d.title, d.artist].filter(Boolean).join(" · ") || "听音室";
+      trackTag.textContent = [d.remote && d.deviceName, d.title, d.artist].filter(Boolean).join(" · ") || "听音室";
       const mainTxt = d.lyric || (d.title ? `${d.title}${d.artist ? " — " + d.artist : ""}` : "听音室 · Hi-Res Lossless");
       lineMain.textContent = mainTxt;
       const fs = Number(d.fontSize || 22);

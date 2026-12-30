@@ -39,7 +39,29 @@ import java.util.concurrent.atomic.AtomicLong;
 final class AudioPeq {
 
     private static final String PREFS = "audio_peq_v1";
+    private static final String KEY_PARAMETRIC_BANDS = "parametric_bands_json";
+    private static final String KEY_REPLAYGAIN_MODE = "replaygain_mode";
     static final int[] FREQS = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
+
+    static final int RG_OFF = 0;
+    static final int RG_TRACK = 1;
+    static final int RG_ALBUM = 2;
+
+    static final class AutoEqImport {
+        final float preampDb;
+        final List<PeqAudioProcessor.Band> bands;
+
+        AutoEqImport(float preampDb, List<PeqAudioProcessor.Band> bands) {
+            this.preampDb = preampDb;
+            this.bands = bands;
+        }
+    }
+
+    private static final java.util.regex.Pattern AUTOEQ_PREAMP_RE =
+            java.util.regex.Pattern.compile("(?i)preamp\\s*:\\s*([+-]?\\d+(?:\\.\\d+)?)\\s*db");
+    private static final java.util.regex.Pattern AUTOEQ_FILTER_RE =
+            java.util.regex.Pattern.compile(
+                    "(?i)filter\\s+\\d+\\s*:\\s*(on|off)\\s+(pk|lsc|hsc|lsq|hsq|ls|hs|lpq|hpq|lp|hp)\\s+fc\\s+(\\d+(?:\\.\\d+)?)\\s*hz(?:\\s+gain\\s+([+-]?\\d+(?:\\.\\d+)?)\\s*db)?(?:\\s+q\\s+(\\d+(?:\\.\\d+)?))?");
 
     static final String CAT_OVER_EAR = "over-ear";
     static final String CAT_IEM = "iem";
@@ -185,12 +207,183 @@ final class AudioPeq {
 
     private static final Object LOCK = new Object();
     private static volatile PeqAudioProcessor peqProcessor;
+    private static volatile double activeRgDb = 0.0;
+    private static volatile double activeRgPeak = 0.0;
     private static Equalizer dsp;
     private static int activeSessionId = 0;
 
     static void registerProcessor(PeqAudioProcessor processor, Context ctx) {
         peqProcessor = processor;
         if (ctx != null) applyCurrent(ctx);
+    }
+
+    static int replayGainMode(Context ctx) {
+        if (ctx == null) return RG_OFF;
+        int m = prefs(ctx).getInt(KEY_REPLAYGAIN_MODE, RG_OFF);
+        return (m == RG_TRACK || m == RG_ALBUM) ? m : RG_OFF;
+    }
+
+    static void setReplayGainMode(Context ctx, int mode) {
+        if (ctx == null) return;
+        int clamped = (mode == RG_TRACK || mode == RG_ALBUM) ? mode : RG_OFF;
+        prefs(ctx).edit().putInt(KEY_REPLAYGAIN_MODE, clamped).apply();
+        PlaybackService svc = PlaybackService.activeInstance;
+        applyReplayGainForTrack(ctx, svc != null ? svc.current() : null);
+    }
+
+    static String replayGainLabel(Context ctx) {
+        int mode = replayGainMode(ctx);
+        if (mode == RG_TRACK) return "单曲 (Track)";
+        if (mode == RG_ALBUM) return "专辑 (Album)";
+        return "关闭";
+    }
+
+    static String replayGainShortLabel(Context ctx) {
+        int mode = replayGainMode(ctx);
+        if (mode == RG_TRACK) return "RG单曲";
+        if (mode == RG_ALBUM) return "RG专辑";
+        return "关闭";
+    }
+
+    /** Extracts (gainDb, peak) for a track under the chosen ReplayGain mode. Pure helper for JVM tests. */
+    static double[] resolveTrackReplayGain(TidalClient.Track track, int mode) {
+        if (track == null || track.payload == null || mode == RG_OFF) return new double[]{0.0, 0.0};
+        JSONObject p = track.payload;
+        double trackGain = p.optDouble("rgTrackGain", Double.NaN);
+        double trackPeak = p.optDouble("rgTrackPeak", Double.NaN);
+        double albumGain = p.optDouble("rgAlbumGain", Double.NaN);
+        double albumPeak = p.optDouble("rgAlbumPeak", Double.NaN);
+        double gain;
+        double peak;
+        if (mode == RG_ALBUM) {
+            if (Double.isFinite(albumGain)) {
+                gain = albumGain;
+                peak = Double.isFinite(albumPeak) ? albumPeak : (Double.isFinite(trackPeak) ? trackPeak : 0.0);
+            } else if (Double.isFinite(trackGain)) {
+                gain = trackGain;
+                peak = Double.isFinite(trackPeak) ? trackPeak : 0.0;
+            } else {
+                return new double[]{0.0, 0.0};
+            }
+        } else {
+            if (Double.isFinite(trackGain)) {
+                gain = trackGain;
+                peak = Double.isFinite(trackPeak) ? trackPeak : (Double.isFinite(albumPeak) ? albumPeak : 0.0);
+            } else if (Double.isFinite(albumGain)) {
+                gain = albumGain;
+                peak = Double.isFinite(albumPeak) ? albumPeak : 0.0;
+            } else {
+                return new double[]{0.0, 0.0};
+            }
+        }
+        return new double[]{gain, peak > 0.0 ? peak : 0.0};
+    }
+
+    /** Updates the 64-bit ReplayGain stage for the current track (auto-bypassed in Bit-Perfect mode). */
+    static void applyReplayGainForTrack(Context ctx, TidalClient.Track track) {
+        if (ctx == null) return;
+        double[] rg = resolveTrackReplayGain(track, replayGainMode(ctx));
+        activeRgDb = rg[0];
+        activeRgPeak = rg[1];
+        PeqAudioProcessor proc = peqProcessor;
+        if (proc != null) {
+            proc.updateReplayGain(activeRgDb, activeRgPeak, DirectOutput.shouldBypassDsp(ctx));
+        }
+    }
+
+    /** Parses EqualizerAPO / AutoEQ .txt format into 1–20 parametric bands + anti-clipping preamp. */
+    static AutoEqImport parseAutoEqTxt(String text) {
+        if (text == null || text.trim().isEmpty()) return null;
+        Double parsedPreamp = null;
+        List<PeqAudioProcessor.Band> bands = new ArrayList<>();
+        for (String line : text.split("\\r?\\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+            java.util.regex.Matcher pm = AUTOEQ_PREAMP_RE.matcher(trimmed);
+            if (pm.find()) {
+                try {
+                    double v = Double.parseDouble(pm.group(1));
+                    if (Double.isFinite(v)) {
+                        parsedPreamp = Math.round(Math.max(-18.0, Math.min(6.0, v)) * 10.0) / 10.0;
+                    }
+                } catch (NumberFormatException ignored) {}
+                continue;
+            }
+            java.util.regex.Matcher fm = AUTOEQ_FILTER_RE.matcher(trimmed);
+            if (fm.find()) {
+                if (!"on".equalsIgnoreCase(fm.group(1))) continue;
+                int ftype = PeqAudioProcessor.Band.parseType(fm.group(2), bands.size(), 10);
+                double fc = 1000.0;
+                double gain = 0.0;
+                double q = 0.71;
+                try { fc = Double.parseDouble(fm.group(3)); } catch (NumberFormatException ignored) {}
+                if (fm.group(4) != null) {
+                    try { gain = Double.parseDouble(fm.group(4)); } catch (NumberFormatException ignored) {}
+                }
+                if (fm.group(5) != null) {
+                    try { q = Double.parseDouble(fm.group(5)); } catch (NumberFormatException ignored) {}
+                }
+                bands.add(new PeqAudioProcessor.Band(
+                        ftype,
+                        Math.round(fc * 10.0) / 10.0,
+                        Math.round(q * 100.0) / 100.0,
+                        Math.round(gain * 10.0) / 10.0));
+                if (bands.size() >= PeqAudioProcessor.MAX_BANDS) break;
+            }
+        }
+        if (bands.isEmpty()) return null;
+        float safePreamp = PeqAudioProcessor.recommendedAutoPreampDb(bands);
+        float finalPreamp = parsedPreamp != null ? Math.min(parsedPreamp.floatValue(), safePreamp) : safePreamp;
+        return new AutoEqImport(finalPreamp, bands);
+    }
+
+    static JSONArray encodeBandsJson(List<PeqAudioProcessor.Band> bands) {
+        JSONArray arr = new JSONArray();
+        if (bands == null) return arr;
+        for (PeqAudioProcessor.Band b : bands) {
+            if (b == null) continue;
+            try {
+                arr.put(new JSONObject()
+                        .put("type", PeqAudioProcessor.Band.typeName(b.type))
+                        .put("freq", Math.round(b.freq * 10.0) / 10.0)
+                        .put("gainDb", Math.round(b.gainDb * 10.0) / 10.0)
+                        .put("q", Math.round(b.q * 100.0) / 100.0));
+            } catch (Exception ignored) {}
+        }
+        return arr;
+    }
+
+    static List<PeqAudioProcessor.Band> decodeBandsJson(JSONArray arr) {
+        if (arr == null || arr.length() == 0) return null;
+        int count = Math.min(PeqAudioProcessor.MAX_BANDS, arr.length());
+        List<PeqAudioProcessor.Band> out = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            JSONObject b = arr.optJSONObject(i);
+            if (b == null) continue;
+            double defaultFreq = i < FREQS.length ? FREQS[i] : 1000.0;
+            double freq = b.optDouble("freq", defaultFreq);
+            double gainDb = b.has("gainDb") ? b.optDouble("gainDb", 0.0) : b.optDouble("gain", 0.0);
+            double q = b.optDouble("q", PeqAudioProcessor.DEFAULT_Q);
+            int type = PeqAudioProcessor.Band.parseType(b.optString("type", ""), i, count);
+            out.add(new PeqAudioProcessor.Band(type, freq, q, gainDb));
+        }
+        return out.isEmpty() ? null : out;
+    }
+
+    static boolean hasCustomParametricBands(Context ctx) {
+        String raw = prefs(ctx).getString(KEY_PARAMETRIC_BANDS, "");
+        return raw != null && !raw.isEmpty();
+    }
+
+    static List<PeqAudioProcessor.Band> parametricBands(Context ctx) {
+        String raw = prefs(ctx).getString(KEY_PARAMETRIC_BANDS, "");
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                List<PeqAudioProcessor.Band> parsed = decodeBandsJson(new JSONArray(raw));
+                if (parsed != null && !parsed.isEmpty()) return parsed;
+            } catch (Exception ignored) {}
+        }
+        return PeqAudioProcessor.bandsFromFixedGains(gains(ctx));
     }
 
     private static final ExecutorService AI_WORKER = Executors.newSingleThreadExecutor(r -> {
@@ -279,10 +472,11 @@ final class AudioPeq {
         String cleanId = (presetId == null || presetId.isEmpty()) ? "custom" : presetId;
         ed.putBoolean("enabled", enabled);
         ed.putString("preset_id", cleanId);
-        ed.putFloat("preamp_db", Math.max(-12f, Math.min(6f, preampDb)));
+        ed.putFloat("preamp_db", Math.max(-18f, Math.min(6f, preampDb)));
+        ed.remove(KEY_PARAMETRIC_BANDS);
         for (int i = 0; i < FREQS.length; i++) {
             float g = (gains != null && i < gains.length) ? gains[i] : 0f;
-            ed.putFloat("g_" + i, Math.max(-12f, Math.min(12f, g)));
+            ed.putFloat("g_" + i, Math.max(-18f, Math.min(18f, g)));
         }
         Preset p = findPreset(cleanId);
         if (aiBaseHp != null && !aiBaseHp.isEmpty() && !"ai_smart".equals(aiBaseHp)) {
@@ -296,9 +490,38 @@ final class AudioPeq {
         applyCurrent(ctx);
     }
 
+    static void saveParametricLocal(Context ctx, boolean enabled, String presetId, float preampDb,
+                                    List<PeqAudioProcessor.Band> bands, String aiStyle, String aiReason, String aiBaseHp) {
+        if (bands == null || bands.isEmpty()) {
+            saveLocal(ctx, enabled, presetId, preampDb, new float[FREQS.length], aiStyle, aiReason, aiBaseHp);
+            return;
+        }
+        SharedPreferences.Editor ed = prefs(ctx).edit();
+        String cleanId = (presetId == null || presetId.isEmpty()) ? "custom_peq" : presetId;
+        ed.putBoolean("enabled", enabled);
+        ed.putString("preset_id", cleanId);
+        ed.putFloat("preamp_db", Math.max(-18f, Math.min(6f, preampDb)));
+        ed.putString(KEY_PARAMETRIC_BANDS, encodeBandsJson(bands).toString());
+        for (int i = 0; i < FREQS.length; i++) {
+            float g = i < bands.size() ? (float) bands.get(i).gainDb : 0f;
+            ed.putFloat("g_" + i, Math.max(-18f, Math.min(18f, g)));
+        }
+        if (aiBaseHp != null && !aiBaseHp.isEmpty() && !"ai_smart".equals(aiBaseHp)) {
+            ed.putString("ai_base_hp", aiBaseHp);
+        }
+        if (aiStyle != null) ed.putString("ai_style", aiStyle);
+        if (aiReason != null) ed.putString("ai_reason", aiReason);
+        ed.apply();
+        applyCurrent(ctx);
+    }
+
     static String shortLabel(Context ctx) {
         if (DirectOutput.shouldBypassDsp(ctx)) return "直通";
-        if (!isEnabled(ctx)) return isAiMode(ctx) ? "AI待机" : "EQ";
+        if (!isEnabled(ctx)) {
+            if (isAiMode(ctx)) return "AI待机";
+            if (replayGainMode(ctx) != RG_OFF) return replayGainShortLabel(ctx);
+            return "EQ";
+        }
         String id = presetId(ctx);
         if ("ai_smart".equals(id) || isAiMode(ctx)) {
             String style = aiStyle(ctx).replaceFirst("(?i)^AI\\s*", "").trim();
@@ -306,6 +529,9 @@ final class AudioPeq {
                 return "AI·" + (style.length() > 3 ? style.substring(0, 3) : style);
             }
             return "AI智能";
+        }
+        if (hasCustomParametricBands(ctx)) {
+            return "PEQ·" + parametricBands(ctx).size() + "段";
         }
         Preset p = findPreset(id);
         if (p != null) {
@@ -330,12 +556,12 @@ final class AudioPeq {
     static void applyCurrent(Context ctx) {
         if (ctx == null) return;
         boolean bypass = DirectOutput.shouldBypassDsp(ctx);
-        boolean enabled = !bypass && isEnabled(ctx);
+        boolean enabled = isEnabled(ctx);
         float preamp = preampDb(ctx);
-        float[] g = gains(ctx);
+        List<PeqAudioProcessor.Band> bands = parametricBands(ctx);
         PeqAudioProcessor proc = peqProcessor;
         if (proc != null) {
-            proc.updateConfig(enabled, preamp, g);
+            proc.updateAll(bypass, enabled, preamp, bands, activeRgDb, activeRgPeak);
         }
         synchronized (LOCK) {
             if (dsp != null) {
@@ -657,24 +883,66 @@ final class AudioPeq {
 
         List<TextView> quickChips = new ArrayList<>();
 
-        // Category Pickers Row: All Headphones | Common Genre Presets | Reset Flat
+        // Category Pickers Row: All Headphones | Common Genre Presets | Import AutoEQ | Reset Flat
         LinearLayout pickerRow = new LinearLayout(ui);
         pickerRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(-1, -2);
         prLp.bottomMargin = ui.dp(10);
         root.addView(pickerRow, prLp);
 
-        TextView hpPickBtn = actionPill(ui, "🎧 耳机型号 ▾", false);
-        TextView genrePickBtn = actionPill(ui, "🎵 常见曲风 ▾", false);
+        TextView hpPickBtn = actionPill(ui, "🎧 耳机", false);
+        TextView genrePickBtn = actionPill(ui, "🎵 曲风", false);
+        TextView importBtn = actionPill(ui, "📥 AutoEQ", false);
         TextView resetBtn = actionPill(ui, "↺ 归零", false);
         LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, -2, 1f);
-        p1.rightMargin = ui.dp(6);
+        p1.rightMargin = ui.dp(5);
         LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(0, -2, 1f);
-        p2.rightMargin = ui.dp(6);
-        LinearLayout.LayoutParams p3 = new LinearLayout.LayoutParams(-2, -2);
+        p2.rightMargin = ui.dp(5);
+        LinearLayout.LayoutParams p3 = new LinearLayout.LayoutParams(0, -2, 1f);
+        p3.rightMargin = ui.dp(5);
+        LinearLayout.LayoutParams p4 = new LinearLayout.LayoutParams(-2, -2);
         pickerRow.addView(hpPickBtn, p1);
         pickerRow.addView(genrePickBtn, p2);
-        pickerRow.addView(resetBtn, p3);
+        pickerRow.addView(importBtn, p3);
+        pickerRow.addView(resetBtn, p4);
+
+        // ReplayGain quick row (64-bit loudness normalization, auto-bypassed on Bit-Perfect)
+        LinearLayout rgRow = new LinearLayout(ui);
+        rgRow.setOrientation(LinearLayout.HORIZONTAL);
+        rgRow.setGravity(Gravity.CENTER_VERTICAL);
+        rgRow.setBackground(pillBg(ui, ListeningRoomColors.RAISED, ListeningRoomColors.BORDER, 10));
+        rgRow.setPadding(ui.dp(10), ui.dp(6), ui.dp(10), ui.dp(6));
+        LinearLayout.LayoutParams rgLp = new LinearLayout.LayoutParams(-1, -2);
+        rgLp.bottomMargin = ui.dp(10);
+        TextView rgTitle = new TextView(ui);
+        rgTitle.setText("🎚 响度均衡 (ReplayGain)");
+        rgTitle.setTextSize(12);
+        rgTitle.setTextColor(ListeningRoomColors.INK);
+        rgRow.addView(rgTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+        TextView rgValBtn = actionPill(ui, replayGainLabel(appCtx) + " ▾", replayGainMode(appCtx) != RG_OFF);
+        rgValBtn.setOnClickListener(v -> {
+            String[] rgOpts = new String[]{"关闭（原电平直出）", "单曲模式 (Track Gain)", "专辑模式 (Album Gain)"};
+            new AlertDialog.Builder(ui)
+                    .setTitle("选择 ReplayGain 响度均衡模式")
+                    .setSingleChoiceItems(rgOpts, replayGainMode(appCtx), (d, which) -> {
+                        setReplayGainMode(appCtx, which);
+                        rgValBtn.setText(replayGainLabel(appCtx) + " ▾");
+                        boolean on = which != RG_OFF;
+                        rgValBtn.setBackground(pillBg(ui,
+                                on ? ListeningRoomColors.GOLD : ListeningRoomColors.RAISED,
+                                on ? ListeningRoomColors.GOLD : ListeningRoomColors.BORDER, 10));
+                        rgValBtn.setTextColor(on
+                                ? (ListeningRoomColors.isLight() ? ListeningRoomColors.ON_ACCENT : ListeningRoomColors.BG)
+                                : ListeningRoomColors.INK);
+                        ui.nowPlaying.updateOutputButton();
+                        ui.toast("ReplayGain：" + replayGainLabel(appCtx));
+                        d.dismiss();
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+        });
+        rgRow.addView(rgValBtn);
+        root.addView(rgRow, rgLp);
 
         // AI Smart Tuning Card
         LinearLayout aiCard = new LinearLayout(ui);
@@ -752,6 +1020,18 @@ final class AudioPeq {
                 presetInfo.setText("✨ " + st + " · 耳机基准：" + baseName);
                 aiReasonView.setText(curAiReason[0].isEmpty()
                         ? "已按当前播放曲目与耳机声学曲线智能校准。" : curAiReason[0]);
+            } else if (hasCustomParametricBands(appCtx)) {
+                List<PeqAudioProcessor.Band> pb = parametricBands(appCtx);
+                presetInfo.setText("🎛 真参数 PEQ 曲线 · " + pb.size() + " 段（含任意频点与 Q 值）");
+                StringBuilder summary = new StringBuilder();
+                for (int i = 0; i < Math.min(4, pb.size()); i++) {
+                    PeqAudioProcessor.Band b = pb.get(i);
+                    if (i > 0) summary.append(" · ");
+                    summary.append(Math.round(b.freq)).append("Hz ")
+                            .append(String.format(Locale.US, "%+.1fdB Q%.2f", b.gainDb, b.q));
+                }
+                if (pb.size() > 4) summary.append(" …");
+                aiReasonView.setText(summary.toString());
             } else if (active != null) {
                 presetInfo.setText("当前预设：" + active.name);
                 aiReasonView.setText(active.desc);
@@ -910,6 +1190,41 @@ final class AudioPeq {
                     .show();
         });
 
+        importBtn.setOnClickListener(v -> {
+            EditText input = new EditText(ui);
+            input.setHint("粘贴 EqualizerAPO / AutoEQ .txt 内容：\nPreamp: -6.2 dB\nFilter 1: ON PK Fc 105 Hz Gain 3.4 dB Q 0.71");
+            input.setMinLines(6);
+            input.setMaxLines(12);
+            input.setTextSize(12);
+            input.setTypeface(Typeface.MONOSPACE);
+            input.setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10));
+            new AlertDialog.Builder(ui)
+                    .setTitle("📥 导入 AutoEQ / EqualizerAPO 曲线")
+                    .setView(input)
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("解析并应用", (d, w) -> {
+                        String rawTxt = input.getText() == null ? "" : input.getText().toString();
+                        AutoEqImport parsed = parseAutoEqTxt(rawTxt);
+                        if (parsed == null) {
+                            ui.toast("未解析到有效的 Filter 滤波器行，请检查 AutoEQ 格式");
+                            return;
+                        }
+                        enabled[0] = true;
+                        aiMode[0] = false;
+                        setAiMode(appCtx, false);
+                        pid[0] = "autoeq_imported";
+                        preamp[0] = parsed.preampDb;
+                        for (int i = 0; i < FREQS.length; i++) {
+                            g[i] = i < parsed.bands.size() ? (float) parsed.bands.get(i).gainDb : 0f;
+                        }
+                        saveParametricLocal(appCtx, true, pid[0], preamp[0], parsed.bands, "", "", baseHp[0]);
+                        refreshUi.run();
+                        ui.nowPlaying.updateOutputButton();
+                        ui.toast("已导入 " + parsed.bands.size() + " 段真参数 PEQ（Preamp " + String.format(Locale.US, "%+.1f", preamp[0]) + " dB）");
+                    })
+                    .show();
+        });
+
         resetBtn.setOnClickListener(v -> {
             Preset flat = findPreset("flat");
             if (flat != null) {
@@ -999,11 +1314,17 @@ final class AudioPeq {
         refreshUi.run();
 
         AlertDialog dialog = new AlertDialog.Builder(ui)
-                .setTitle("🎛️ 10 段参数均衡器 (PEQ · AI)")
+                .setTitle("🎛️ 参数均衡器 (True PEQ · AI)")
                 .setView(scroll)
                 .setPositiveButton("同步云端", (d, w) -> {
-                    saveLocal(appCtx, enabled[0], pid[0], preamp[0], g, curAiStyle[0], curAiReason[0], baseHp[0]);
-                    pushToCloudAsync(ui, enabled[0], pid[0], preamp[0], g);
+                    if (hasCustomParametricBands(appCtx)) {
+                        List<PeqAudioProcessor.Band> pb = parametricBands(appCtx);
+                        saveParametricLocal(appCtx, enabled[0], pid[0], preamp[0], pb, curAiStyle[0], curAiReason[0], baseHp[0]);
+                        pushToCloudAsync(ui, enabled[0], pid[0], preamp[0], g, pb);
+                    } else {
+                        saveLocal(appCtx, enabled[0], pid[0], preamp[0], g, curAiStyle[0], curAiReason[0], baseHp[0]);
+                        pushToCloudAsync(ui, enabled[0], pid[0], preamp[0], g, PeqAudioProcessor.bandsFromFixedGains(g));
+                    }
                 })
                 .setNeutralButton("拉取云端", (d, w) -> pullFromCloudAsync(ui))
                 .setNegativeButton("关闭", (d, w) -> {
@@ -1060,6 +1381,11 @@ final class AudioPeq {
     }
 
     static void pushToCloudAsync(MainActivity ui, boolean enabled, String presetId, float preampDb, float[] gains) {
+        pushToCloudAsync(ui, enabled, presetId, preampDb, gains, PeqAudioProcessor.bandsFromFixedGains(gains));
+    }
+
+    static void pushToCloudAsync(MainActivity ui, boolean enabled, String presetId, float preampDb,
+                                 float[] gains, List<PeqAudioProcessor.Band> bands) {
         if (!MediaServerClient.isLoggedIn(ui)) {
             ui.toast("本地 EQ 已生效（登录云端后可跨端同步）");
             ui.nowPlaying.updateOutputButton();
@@ -1078,6 +1404,9 @@ final class AudioPeq {
                         .put("presetId", presetId)
                         .put("preampDb", Math.round(preampDb * 10.0) / 10.0)
                         .put("gains", gArr);
+                if (bands != null && !bands.isEmpty()) {
+                    req.put("bands", encodeBandsJson(bands));
+                }
                 MediaServerClient.postControl(appCtx, req);
                 ui.runOnUiThread(() -> {
                     if (!ui.isDestroyed()) {
@@ -1111,15 +1440,31 @@ final class AudioPeq {
                 String aiSt = prof.optString("aiStyle", "");
                 String aiRs = prof.optString("aiReason", "");
                 String aiHp = prof.optString("aiBaseHeadphoneId", "");
-                float[] g = new float[FREQS.length];
-                JSONArray bands = prof.optJSONArray("bands");
-                if (bands != null) {
-                    for (int i = 0; i < Math.min(FREQS.length, bands.length()); i++) {
-                        JSONObject b = bands.optJSONObject(i);
-                        g[i] = b != null ? (float) b.optDouble("gainDb", 0.0) : 0f;
+                JSONArray bandsArr = prof.optJSONArray("bands");
+                List<PeqAudioProcessor.Band> decoded = decodeBandsJson(bandsArr);
+                boolean isStandardFixed = decoded != null && decoded.size() == FREQS.length;
+                if (isStandardFixed) {
+                    for (int i = 0; i < FREQS.length; i++) {
+                        PeqAudioProcessor.Band b = decoded.get(i);
+                        if (Math.abs(b.freq - FREQS[i]) > 0.5
+                                || b.type != PeqAudioProcessor.Band.defaultType(i, FREQS.length)
+                                || Math.abs(b.q - PeqAudioProcessor.DEFAULT_Q) > 0.15) {
+                            isStandardFixed = false;
+                            break;
+                        }
                     }
                 }
-                saveLocal(appCtx, en, pid, pre, g, aiSt, aiRs, aiHp);
+                if (decoded != null && !isStandardFixed) {
+                    saveParametricLocal(appCtx, en, pid, pre, decoded, aiSt, aiRs, aiHp);
+                } else {
+                    float[] g = new float[FREQS.length];
+                    if (decoded != null) {
+                        for (int i = 0; i < Math.min(FREQS.length, decoded.size()); i++) {
+                            g[i] = (float) decoded.get(i).gainDb;
+                        }
+                    }
+                    saveLocal(appCtx, en, pid, pre, g, aiSt, aiRs, aiHp);
+                }
                 ui.runOnUiThread(() -> {
                     if (!ui.isDestroyed()) {
                         ui.toast("已从云端应用 EQ 配置：" + shortLabel(appCtx));

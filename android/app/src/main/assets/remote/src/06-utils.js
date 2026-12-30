@@ -18,7 +18,7 @@
         pos = live.pos;
         if (live.dur > 0) dur = live.dur;
       }
-    } else if (lastState?.playing && !lastState?.loading && lastState?.time) {
+    } else if (lastState?.playing && !lastState?.loading && lastState?.time && (typeof ready === "undefined" || ready)) {
       const delta = Math.max(0, (Date.now() - lastState.time) / 1000);
       pos += delta * (lastState.speed || 1);
     }

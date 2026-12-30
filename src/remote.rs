@@ -2,8 +2,8 @@
 //!
 //! Choosing a device sends the player bar, queue panel and shortcuts to that device, in the
 //! style of Spotify Connect. Requests go through the relay's `/api` routes with this
-//! installation's account session. Commands are sent one at a time, each followed by polling
-//! for its receipt.
+//! installation's account session. Browser and Electron players return an inline receipt;
+//! Android and native desktop players normally acknowledge through the relay.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -29,18 +29,33 @@ pub struct DeviceInfo {
     pub online: bool,
     pub version: String,
     pub is_self: bool,
+    pub has_queue: bool,
     pub now: Option<NowPlaying>,
     /// Seconds since the device last reached the relay; `None` if not since the relay started.
     pub last_seen_ago: Option<u64>,
 }
 
 impl DeviceInfo {
+    pub fn session_player(&self) -> bool {
+        self.id.starts_with("web-")
+    }
+
     pub fn icon(&self) -> &'static str {
-        if self.platform == "android" { "📱" } else { "💻" }
+        match self.platform.as_str() {
+            "android" => "📱",
+            "web" => "🌐",
+            _ => "💻",
+        }
     }
 
     pub fn platform_label(&self) -> &'static str {
-        if self.platform == "android" { "Android" } else { "Linux 桌面" }
+        match self.platform.as_str() {
+            "android" => "Android",
+            "web" => "浏览器",
+            "desktop" if self.session_player() => "桌面客户端",
+            "desktop" => "Linux 桌面",
+            _ => "播放器",
+        }
     }
 
     pub fn last_seen_label(&self) -> String {
@@ -56,6 +71,7 @@ impl DeviceInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct RemoteTrack {
+    pub id: i64,
     /// TIDAL track id; `None` for local files and NetEase tracks, which only play on their device.
     pub tidal_id: Option<u64>,
     pub title: String,
@@ -69,7 +85,13 @@ pub struct RemoteTrack {
 pub struct RemoteState {
     pub queue: Vec<RemoteTrack>,
     pub revision: Value,
+    /// `index` is relative to this queue window. Commands use absolute indices.
     pub index: Option<usize>,
+    pub queue_offset: usize,
+    pub queue_total: usize,
+    pub session_player: bool,
+    pub supports_pause: bool,
+    pub volume_controllable: bool,
     pub playing: bool,
     pub loading: bool,
     position_ms: u64,
@@ -99,26 +121,48 @@ pub struct RemoteState {
 impl RemoteState {
     fn parse(value: &Value) -> Option<Self> {
         let queue = value["queue"].as_array()?;
+        if queue.iter().any(|item| !item.is_object()) {
+            return None;
+        }
+        let session_player = value["remotePlayer"] == true || value["webPlayer"] == true;
         let text = |item: &Value, key: &str| item[key].as_str().unwrap_or_default().to_owned();
         let queue: Vec<RemoteTrack> = queue
             .iter()
             .map(|item| RemoteTrack {
+                id: item["id"].as_i64().unwrap_or_default(),
                 tidal_id: item["id"].as_u64().filter(|id| {
-                    *id > 0 && item["kind"].as_str().map_or(item["source"] != "本地音乐", |kind| kind == "tidal")
-                        && crate::netease::native_id(*id).is_none()
+                    crate::relay::is_tidal_id(*id) && item["kind"].as_str().map_or_else(
+                        || matches!(item["source"].as_str(), None | Some("" | "TIDAL")),
+                        |kind| kind == "tidal",
+                    )
                 }),
                 title: text(item, "title"),
                 artist: text(item, "artist"),
                 // Only web artwork can be shown here; Android local covers are content:// URIs.
                 cover: item["cover"].as_str().filter(|url| url.starts_with("https://")).map(str::to_owned),
-                source: item["source"].as_str().map(str::to_owned).unwrap_or_else(|| match item["kind"].as_str() {
-                    Some("local") => "本地音乐".into(),
-                    Some("netease") => "网易云".into(),
-                    _ => "TIDAL".into(),
-                }),
+                source: if session_player && item["id"].as_i64().is_some_and(|id| id < 0) {
+                    "云端曲库".into()
+                } else {
+                    item["source"].as_str().map(str::to_owned).unwrap_or_else(|| match item["kind"].as_str() {
+                        Some("local") => "本地音乐".into(),
+                        Some("cloud") => "云端曲库".into(),
+                        Some("netease") => "网易云".into(),
+                        Some("qobuz") => "Qobuz".into(),
+                        _ => "TIDAL".into(),
+                    })
+                },
             })
             .collect();
-        let index = value["index"].as_u64().map(|index| index as usize).filter(|index| *index < queue.len());
+        let index = value["index"].as_u64().map(|i| i as usize);
+        let raw_index = value["rawIndex"].as_u64().map(|i| i as usize);
+        let queue_offset = value["queueOffset"].as_u64().map(|i| i as usize)
+            .or_else(|| raw_index?.checked_sub(index?)).unwrap_or(0);
+        let end = queue_offset.checked_add(queue.len())?;
+        if index.is_some_and(|i| i >= queue.len() || raw_index.is_some_and(|raw| raw != queue_offset + i)) {
+            return None;
+        }
+        let queue_total = (value["queueTotal"].as_u64().unwrap_or(0) as usize).max(end);
+        let volume = value["volume"].as_f64().filter(|v| *v >= 0.0 && value["volumeControllable"] != false);
         let error = value["error"].as_str().filter(|error| !error.is_empty()).map(str::to_owned);
         // TIDAL levels by TIDAL's names; NetEase devices already report "网易云 · 超清母带" etc.
         let netease = value["actualQuality"].as_str().filter(|quality| quality.starts_with("网易云")).map(str::to_owned);
@@ -127,18 +171,23 @@ impl RemoteState {
                 Some(resolution) => format!("{label} · {resolution}"),
                 None => label.to_owned(),
             }
-        }));
+        })).or_else(|| value["audioSummary"].as_str().filter(|text| !text.is_empty()).map(str::to_owned));
         let features: Vec<&str> = value["features"].as_array().map(Vec::as_slice).unwrap_or_default()
             .iter().filter_map(Value::as_str).collect();
         Some(Self {
             queue,
-            revision: value["revision"].clone(),
+            revision: if value["revision"].is_null() { value["queueRevision"].clone() } else { value["revision"].clone() },
             index,
+            queue_offset,
+            queue_total,
+            session_player,
+            supports_pause: session_player || value["supportsPause"] == true || features.contains(&"pause"),
+            volume_controllable: volume.is_some(),
             playing: value["playing"] == true,
             loading: value["loading"] == true,
             position_ms: value["position"].as_u64().unwrap_or(0),
             duration_ms: value["duration"].as_u64().unwrap_or(0),
-            seekable: value["seekable"] == true,
+            seekable: value["seekable"].as_bool().unwrap_or(session_player && value["duration"].as_u64().unwrap_or(0) > 0),
             shuffle: value["shuffle"] == true,
             repeat: match value["repeat"].as_u64() {
                 Some(1) => Repeat::All,
@@ -147,7 +196,7 @@ impl RemoteState {
             },
             error,
             quality,
-            volume: value["volume"].as_f64().map(|volume| volume.clamp(0.0, 100.0) as f32),
+            volume: volume.map(|v| v.min(100.0) as f32),
             requested: value["requestedQuality"].as_str().and_then(stream_quality),
             requested_netease: value["requestedNetease"].as_str().filter(|level| !level.is_empty()).map(str::to_owned),
             lends_tidal: value["loggedIn"] == true && features.contains(&"tidal"),
@@ -179,31 +228,36 @@ impl RemoteState {
     }
 
     pub fn has_next(&self) -> bool {
-        self.index.is_some_and(|index| index + 1 < self.queue.len()) || self.repeat != Repeat::Off || self.shuffle
+        self.upcoming() > 0 || self.repeat != Repeat::Off || self.shuffle
+    }
+
+    pub fn upcoming(&self) -> usize {
+        self.index.map_or(0, |index| self.queue_total.saturating_sub(self.queue_offset + index + 1))
     }
 
     /// Immediate feedback before the device confirms a command.
     fn predict(&mut self, command: &Value) {
         let position = (self.position() * 1000.0) as u64;
         match command["op"].as_str() {
-            Some("toggle") => {
+            Some("toggle" | "pause" | "resume") => {
                 self.position_ms = position;
                 self.received = Instant::now();
-                self.playing = !self.playing;
+                self.playing = if command["op"] == "toggle" { !self.playing } else { command["op"] == "resume" };
             }
             Some("seek") => {
                 self.position_ms = command["ms"].as_u64().unwrap_or(position);
                 self.received = Instant::now();
             }
             Some("shuffle") => self.shuffle = !self.shuffle,
-            Some("volume") => self.volume = command["value"].as_f64().map(|volume| volume as f32),
+            Some("volume") if self.volume_controllable => self.volume = command["value"].as_f64().map(|volume| volume as f32),
             Some("quality") => match command["value"].as_str().unwrap_or_default().strip_prefix("netease:") {
                 Some(level) => self.requested_netease = Some(level.to_owned()),
                 None => self.requested = command["value"].as_str().and_then(stream_quality),
             },
-            Some("clear") => {
+            Some("clear" | "clear-upcoming") => {
                 if let Some(index) = self.index {
                     self.queue.truncate(index + 1);
+                    self.queue_total = self.queue_offset + self.queue.len();
                 }
             }
             Some("repeat") => self.repeat = match self.repeat {
@@ -298,7 +352,7 @@ impl Connection {
         }
         Err(match status.as_u16() {
             401 => "播放器账号登录已失效，请重新登录".into(),
-            409 => "设备离线".into(),
+            409 => body["error"].as_str().unwrap_or("设备离线").to_owned(),
             _ => body["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("后台请求失败（HTTP {status}）")),
         })
     }
@@ -315,6 +369,9 @@ impl Connection {
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
+            .filter(|item| item["id"].as_str().is_some_and(|id| {
+                !id.is_empty() && id != "browser" && (item["platform"] != "web" || id.starts_with("web-"))
+            }))
             .map(|item| DeviceInfo {
                 id: text(item, "id"),
                 name: text(item, "name"),
@@ -322,13 +379,14 @@ impl Connection {
                 online: item["online"] == true,
                 version: text(item, "version"),
                 is_self: item["self"] == true,
+                has_queue: item["queueTotal"].as_u64().is_some_and(|n| n > 0) || item["nowPlaying"].is_object(),
                 last_seen_ago: item["lastSeenAgo"].as_u64(),
                 now: item["nowPlaying"].as_object().map(|now| NowPlaying {
                     title: now.get("title").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     artist: now.get("artist").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     cover: now.get("cover").and_then(Value::as_str)
                         .filter(|url| url.starts_with("https://")).map(str::to_owned),
-                    playing: now.get("playing").and_then(Value::as_bool).unwrap_or(false),
+                    playing: now.get("playing").and_then(Value::as_bool).unwrap_or(item["playing"] == true),
                 }),
             })
             .collect())
@@ -342,7 +400,23 @@ impl Connection {
     /// Send one command and wait for the device's receipt. Returns the new state when the
     /// device reports one.
     pub fn control(&self, device: &str, command: &Value) -> Result<Option<RemoteState>, String> {
-        self.query(device, command).map(|result| RemoteState::parse(&result))
+        self.query(device, command).map(|result| RemoteState::parse(&result).or_else(|| RemoteState::parse(&result["state"])))
+    }
+
+    fn result(mut reply: Value) -> Result<Value, String> {
+        let result = reply.get_mut("result").map(Value::take).unwrap_or_default();
+        for value in [&reply, &result] {
+            if let Some(error) = value["error"].as_str().filter(|error| !error.is_empty()) {
+                return Err(error.to_owned());
+            }
+            if value["ok"] == false {
+                return Err("设备未确认操作".into());
+            }
+        }
+        if result.is_null() {
+            return Err("设备未返回操作结果".into());
+        }
+        Ok(result)
     }
 
     /// Send one command and return the device's raw reply, e.g. a page of its music library.
@@ -351,6 +425,9 @@ impl Connection {
         let sent = self.request(
             self.client.post(format!("{}/api/control?device={device}", self.origin)).json(command),
         )?;
+        if !sent["result"].is_null() || sent["ok"] == false || sent["error"].as_str().is_some_and(|s| !s.is_empty()) {
+            return Self::result(sent);
+        }
         let id = sent["command"].as_str().ok_or("后台未返回命令编号")?;
         // `wait=1` lets the relay hold the request until the device answers; older relays answer
         // at once without `held`, so pause between requests for them.
@@ -358,19 +435,36 @@ impl Connection {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             let receipt = self.get(&path)?;
+            if receipt["id"].as_str().is_some_and(|received| received != id) {
+                return Err("设备回执与命令不匹配".into());
+            }
             if receipt["pending"] == true {
                 if receipt["held"] != true {
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 continue;
             }
-            let result = receipt["result"].clone();
-            if let Some(error) = result["error"].as_str() {
-                return Err(error.to_owned());
-            }
-            return Ok(result);
+            return Self::result(receipt);
         }
         Err("设备未及时响应".into())
+    }
+
+    /// Wait for the server to confirm playback before changing the selected output.
+    pub fn transfer(&self, command: &Value) -> Result<String, String> {
+        let from = command["from"].as_str().unwrap_or_default();
+        let to = command["to"].as_str().unwrap_or_default();
+        if command["op"] != "zones" || command["action"] != "transfer" || from.is_empty() || to.is_empty() || from == to {
+            return Err("请选择不同的播放设备".into());
+        }
+        let reply = self.request(self.client.post(format!("{}/api/control", self.origin))
+            .timeout(Duration::from_secs(45)).json(command))?;
+        if let Some(error) = reply["error"].as_str().filter(|s| !s.is_empty()) {
+            return Err(error.to_owned());
+        }
+        if reply["ok"] != true || reply["pending"] == true || reply["from"] != from || reply["to"] != to {
+            return Err("未收到目标设备的转移确认".into());
+        }
+        Ok(reply["warning"].as_str().unwrap_or_default().to_owned())
     }
 
     /// End every other session of this player account, including web sessions.
@@ -380,6 +474,9 @@ impl Connection {
     }
 
     pub fn remove(&self, device: &str) -> Result<(), String> {
+        if device.starts_with("web-") {
+            return Err("请在对应的播放页面退出登录".into());
+        }
         self.request(
             self.client.post(format!("{}/account/remove-device", self.origin)).json(&json!({"id": device})),
         )
@@ -455,9 +552,9 @@ impl Remote {
         self.devices.iter().find(|device| &device.id == target)
     }
 
-    /// The controlled device has its own music library to browse (Android phones do).
+    /// Android exposes its local library. Browser and Electron players expose the server library.
     pub fn target_has_library(&self) -> bool {
-        self.target_device().is_some_and(|device| device.platform == "android")
+        self.target_device().is_some_and(|device| device.online && (device.platform == "android" || device.session_player()))
     }
 
     pub fn target_name(&self) -> String {
@@ -469,6 +566,10 @@ impl Remote {
             return;
         }
         self.target = target;
+        self.reset_target();
+    }
+
+    fn reset_target(&mut self) {
         self.state = None;
         self.error = None;
         self.generation += 1;
@@ -509,16 +610,24 @@ impl Remote {
         self.devices_busy = false;
         match result {
             Ok(devices) => {
+                let was_online = self.target_device().is_some_and(|device| device.online);
                 self.devices = devices;
                 self.devices_error = None;
                 self.devices_loaded = true;
+                if self.target.is_some() && !self.target_device().is_some_and(|device| device.online) {
+                    // Keep the user's selection but never replay commands after reconnecting.
+                    if was_online || self.state.is_some() || self.state_busy || self.pending() != 0 {
+                        self.reset_target();
+                    }
+                    self.error = Some("播放设备离线，请重新选择或等待重连".into());
+                }
             }
             Err(error) => self.devices_error = Some(error),
         }
     }
 
     pub fn state_due(&self) -> bool {
-        self.target.is_some()
+        self.target_device().is_some_and(|device| device.online)
             && !self.state_busy
             && !self.command_busy
             && self.commands.is_empty()
@@ -530,16 +639,22 @@ impl Remote {
         self.last_state = Some(Instant::now());
     }
 
+    fn accept_state(&mut self, mut state: RemoteState) {
+        // Preserve intents queued while the poll or prior command was in flight.
+        for command in &self.commands {
+            state.predict(command);
+        }
+        self.state = Some(state);
+        self.error = None;
+    }
+
     pub fn set_state(&mut self, generation: u64, result: Result<RemoteState, String>) {
         if generation != self.generation {
             return;
         }
         self.state_busy = false;
         match result {
-            Ok(state) => {
-                self.state = Some(state);
-                self.error = None;
-            }
+            Ok(state) => self.accept_state(state),
             Err(error) => self.error = Some(error),
         }
     }
@@ -569,10 +684,13 @@ impl Remote {
         self.last_state = Some(Instant::now());
         match result {
             Ok(Some(state)) => {
-                self.state = Some(state);
+                self.accept_state(state);
                 None
             }
-            Ok(None) => None,
+            Ok(None) => {
+                self.last_state = None;
+                None
+            }
             Err(error) => {
                 // Our prediction may be wrong now; fetch the real state right away.
                 self.last_state = None;
@@ -589,6 +707,93 @@ impl Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handles_inline_and_polled_receipts_and_checks_transfer_targets() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connection = Connection {
+            origin: format!("http://{}", listener.local_addr().unwrap()),
+            key: "test".into(),
+            client: Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap(),
+        };
+        let worker = std::thread::spawn(move || {
+            for (path, body) in [
+                ("POST /api/control?device=web-1", json!({"ok":true,"result":{"queue":[],"remotePlayer":true}})),
+                ("POST /api/control?device=phone", json!({"command":"c1","queued":true,"error":"","result":null})),
+                ("GET /api/receipt?device=phone&command=c1&wait=1", json!({"id":"c1","pending":true,"held":true})),
+                ("GET /api/receipt?device=phone&command=c1&wait=1", json!({"id":"c1","result":{"queue":[]}})),
+                ("POST /api/control", json!({"ok":true,"from":"phone","to":"web-1","warning":"部分转移"})),
+                ("POST /api/control", json!({"ok":true,"from":"phone","to":"web-2"})),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut lines = reader.by_ref().lines().map(Result::unwrap);
+                assert_eq!(lines.next().unwrap(), format!("{path} HTTP/1.1"));
+                let mut length = 0;
+                for line in lines.take_while(|line| !line.is_empty()) {
+                    if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        length = size.parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                let body = body.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let pause = json!({"op":"pause"});
+        assert!(connection.control("web-1", &pause).unwrap().unwrap().session_player);
+        assert!(!connection.control("phone", &pause).unwrap().unwrap().session_player);
+        let transfer = json!({"op":"zones","action":"transfer","from":"phone","to":"web-1"});
+        assert_eq!(connection.transfer(&transfer).unwrap(), "部分转移");
+        assert!(connection.transfer(&transfer).is_err());
+        worker.join().unwrap();
+        assert_eq!(Connection::result(json!({"result":{"error":"队列已变化"}})).unwrap_err(), "队列已变化");
+    }
+
+    #[test]
+    fn session_state_tracks_queue_window_and_output_capabilities() {
+        let mut state = RemoteState::parse(&json!({
+            "remotePlayer":true,"queue":[{"id":-5},{"id":(1u64 << 51) + 5},{"id":32}],
+            "index":2,"queueOffset":66,"rawIndex":68,"queueTotal":140,"queueRevision":"r1",
+            "duration":180000,"volume":80,"volumeControllable":false
+        })).unwrap();
+        assert_eq!(state.current().unwrap().id, 32);
+        assert_eq!(state.current().unwrap().tidal_id, Some(32));
+        assert_eq!(state.queue[0].source, "云端曲库");
+        assert!(state.queue[1].tidal_id.is_none());
+        assert_eq!(state.revision, json!("r1"));
+        assert_eq!(state.upcoming(), 71);
+        assert!(state.has_next() && state.seekable && state.supports_pause);
+        state.predict(&json!({"op":"volume","value":90}));
+        assert_eq!(state.volume, None);
+        state.predict(&json!({"op":"clear-upcoming"}));
+        assert_eq!(state.queue_total, 69);
+        assert!(!state.has_next());
+        assert!(RemoteState::parse(&json!({"queue":[{}],"queueOffset":3,"index":0,"rawIndex":4})).is_none());
+    }
+
+    #[test]
+    fn going_offline_invalidates_old_commands_without_switching_output() {
+        let mut remote = Remote::new("http://127.0.0.1".into(), "test".into()).unwrap();
+        let device = DeviceInfo { id: "web-1".into(), platform: "desktop".into(), online: true, ..Default::default() };
+        remote.set_devices(Ok(vec![device.clone()]));
+        remote.select(Some(device.id.clone()));
+        let generation = remote.generation;
+        let state = RemoteState::parse(&json!({"queue":[{"id":1}],"index":0,"playing":true})).unwrap();
+        remote.push(json!({"op":"pause"}));
+        remote.set_state(generation, Ok(state.clone()));
+        assert!(!remote.state.as_ref().unwrap().playing);
+        assert!(remote.next_command().is_some());
+        remote.push(json!({"op":"next"}));
+        remote.set_devices(Ok(vec![DeviceInfo { online: false, ..device.clone() }]));
+        remote.command_done(generation, Ok(Some(state)));
+        assert!(remote.state.is_none() && !remote.state_due());
+        assert_eq!(remote.pending(), 0);
+        assert_eq!(remote.target.as_deref(), Some("web-1"));
+        remote.set_devices(Ok(vec![device]));
+        assert!(remote.state_due());
+    }
 
     #[test]
     fn parses_android_and_desktop_states() {

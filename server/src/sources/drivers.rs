@@ -922,7 +922,26 @@ impl LocalDriver {
 
     fn target(&self, rel: &str) -> Result<PathBuf> {
         let rel = normalize_rel_path(rel)?;
-        Ok(if rel.is_empty() { self.root.clone() } else { self.root.join(rel) })
+        let candidate = if rel.is_empty() { self.root.clone() } else { self.root.join(&rel) };
+        if let Ok(canon_root) = self.root.canonicalize() {
+            // Walk up to the deepest existing ancestor (or candidate itself) and ensure it stays
+            // within the canonical source root, preventing pre-existing symlink escapes.
+            let mut probe = candidate.as_path();
+            loop {
+                if probe.exists() {
+                    let canon = probe.canonicalize()?;
+                    if !canon.starts_with(&canon_root) {
+                        bail!("路径越界（符号链接指向源目录之外）");
+                    }
+                    break;
+                }
+                match probe.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => probe = p,
+                    _ => break,
+                }
+            }
+        }
+        Ok(candidate)
     }
 }
 
@@ -1270,10 +1289,12 @@ mod smbc {
                 self.raw[11] as i64
             }
             #[cfg(target_arch = "x86_64")]
+            #[allow(dead_code)]
             pub fn is_dir(&self) -> bool {
                 (self.raw[3] as u32 & 0o170000) == 0o040000
             }
             #[cfg(not(target_arch = "x86_64"))]
+            #[allow(dead_code)]
             pub fn is_dir(&self) -> bool {
                 (self.raw[2] as u32 & 0o170000) == 0o040000
             }

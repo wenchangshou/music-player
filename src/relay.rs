@@ -16,6 +16,13 @@ use crate::types::TrackItem;
 pub struct Command {
     pub body: Value,
     pub reply: mpsc::SyncSender<Value>,
+    pub deadline: Instant,
+}
+
+fn prepare_deadline(response: &Value) -> Instant {
+    let budget = response["remainingMs"].as_u64().unwrap_or(12_000).min(12_000);
+    // Leave room for UI dispatch and the receipt's return trip.
+    Instant::now() + Duration::from_millis(budget.saturating_sub(750))
 }
 
 pub fn account_origin() -> Option<String> {
@@ -159,6 +166,7 @@ impl Relay {
                             } else if body["op"] == "tidal" {
                                 forward(&api, body)
                             } else {
+                                let preparation_limit = (body["transfer"] == true).then(|| prepare_deadline(&response));
                                 let body = match prepare(&api, body.clone()) {
                                     Ok(body) => body,
                                     Err(error) => {
@@ -168,12 +176,18 @@ impl Relay {
                                     }
                                 };
                                 let (reply, outcome) = mpsc::sync_channel(1);
-                                if send.send(Command { body, reply }).is_err() {
+                                let ui_limit = Instant::now() + Duration::from_secs(5);
+                                let deadline = preparation_limit.map_or(ui_limit, |limit| limit.min(ui_limit));
+                                if Instant::now() >= deadline {
+                                    receipt = Some(json!({"id":id,"payload":{"error":"转移请求已超时，请重试"}}));
+                                    continue;
+                                }
+                                if send.send(Command { body, reply, deadline }).is_err() {
                                     break;
                                 }
                                 ctx.request_repaint();
                                 outcome
-                                    .recv_timeout(Duration::from_secs(5))
+                                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                                     .unwrap_or_else(|_| json!({"error": "桌面播放器未响应"}))
                             };
                             receipt = Some(json!({"id": id, "payload": payload}));
@@ -347,21 +361,57 @@ pub fn fetch_tracks(api: &TidalApi, ids: &[u64]) -> Vec<Result<TrackItem, String
     tracks
 }
 
+pub fn is_tidal_id(id: u64) -> bool {
+    (1..(1 << 51)).contains(&id)
+}
+
+/// A server transfer can contain several catalogues. Keep the requested occurrence,
+/// even if another copy of this song exists earlier in the queue.
+fn normalize_tracks(command: &mut Value) -> Result<Vec<u64>, String> {
+    let library = command["op"] == "library";
+    let transfer = library && command["action"] == "play-list" && command["transfer"] == true;
+    if library && command["action"] == "song" {
+        command["ids"] = json!([command["id"]]);
+    }
+    let mode = match command["mode"].as_str().unwrap_or("play") {
+        "play" => "play",
+        "next" => "next",
+        "add" | "end" => "end",
+        _ => return Err("无效播放操作".into()),
+    };
+    let entries = command["ids"].as_array().or_else(|| command["tracks"].as_array()).ok_or("曲目列表无效")?;
+    if entries.is_empty() || entries.len() > if transfer { 500 } else { 50 } {
+        return Err("此播放器每次最多接收 50 首歌曲".into());
+    }
+    let requested = command["index"].as_u64().unwrap_or_default() as usize;
+    if requested >= entries.len() { return Err("队列项不存在".into()); }
+    let mut index = 0;
+    let mut ids = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let id = entry.as_u64().or_else(|| entry["id"].as_u64())
+            .filter(|id| is_tidal_id(*id) && matches!(entry["kind"].as_str(), None | Some("tidal")));
+        if i == requested { index = ids.len(); }
+        match id {
+            Some(id) => ids.push(id),
+            None if transfer && i != requested => continue,
+            None => return Err("此播放器只能接收 TIDAL 曲目".into()),
+        }
+    }
+    let start = index.saturating_sub(10).min(ids.len().saturating_sub(50));
+    let ids = ids.into_iter().skip(start).take(50).collect();
+    command["op"] = json!("tracks");
+    command["index"] = json!(index - start);
+    command["mode"] = json!(mode);
+    Ok(ids)
+}
+
 fn prepare(api: &TidalApi, mut command: Value) -> Result<Value, String> {
     if command["op"] == "add" {
-        let id = command["id"]
-            .as_u64()
-            .filter(|id| *id > 0)
-            .ok_or("曲目编号无效")?;
+        let id = command["id"].as_u64().filter(|id| is_tidal_id(*id)).ok_or("曲目编号无效")?;
         command["track"] = serde_json::to_value(api.get_track(id)?).map_err(|e| e.to_string())?;
     }
-    if command["op"] == "tracks" {
-        let ids: Vec<u64> = command["ids"].as_array().ok_or("曲目列表无效")?.iter()
-            .map(|id| id.as_u64().filter(|id| *id > 0 && crate::netease::native_id(*id).is_none()))
-            .collect::<Option<_>>().ok_or("曲目编号无效")?;
-        if ids.is_empty() || ids.len() > 50 {
-            return Err("每次可发送 1–50 首歌曲".into());
-        }
+    if command["op"] == "tracks" || (command["op"] == "library" && matches!(command["action"].as_str(), Some("play-list" | "song"))) {
+        let ids = normalize_tracks(&mut command)?;
         let tracks = fetch_tracks(api, &ids).into_iter().collect::<Result<Vec<_>, _>>()?;
         command["tracks"] = serde_json::to_value(tracks).map_err(|e| e.to_string())?;
     }
@@ -457,7 +507,7 @@ fn shareable_cover(url: String) -> String {
 }
 
 fn track(item: &TrackItem) -> Value {
-    json!({"id": item.id, "title": item.full_title(), "artist": item.artist_names(),
+    json!({"id": item.id, "title": item.full_title(), "artist": item.artist_names(), "duration": item.duration,
         "album": item.album.as_ref().map(|album| &album.title),
         "cover": item.cover().map(|cover| shareable_cover(crate::types::image_url(cover, 640))),
         "kind": if crate::netease::native_id(item.id).is_some() { "netease" } else { "tidal" },
@@ -490,15 +540,115 @@ pub fn lends_tidal() -> bool {
 
 pub const NOT_LENT: &str = "对方未允许其他设备借用它的 TIDAL 登录（在对方的设置 › 播放器账号中开启）";
 
+pub fn check_playback_target(pb: &Playback, command: &Value) -> Result<(), String> {
+    let expected = |key: &str| command.get(key).filter(|v| !v.is_null());
+    if expected("revision").is_some_and(|v| v != &revision(pb))
+        || expected("expectedIndex").is_some_and(|v| v.as_u64() != Some(pb.index as u64))
+        || expected("expectedTrackId").is_some_and(|v| !pb.current().is_some_and(|t| Some(t.id) == v.as_u64()))
+    {
+        return Err("曲目或队列已更新，请重试".into());
+    }
+    Ok(())
+}
+
+pub fn queue_page(pb: &Playback, body: &Value) -> Value {
+    let total = pb.queue.len();
+    let limit = body["limit"].as_u64().unwrap_or(100).clamp(1, 300) as usize;
+    let offset = if body["aroundCurrent"] == true {
+        pb.index.saturating_sub(limit / 3).min(total.saturating_sub(limit))
+    } else {
+        (body["offset"].as_u64().unwrap_or_default() as usize).min(total)
+    };
+    let items: Vec<_> = pb.queue.iter().skip(offset).take(limit).map(track).collect();
+    json!({"revision": revision(pb), "total":total, "index":pb.current().map(|_| pb.index),
+        "offset":offset, "hasPrev":offset > 0, "hasMore":offset + items.len() < total, "items":items})
+}
+
 pub fn snapshot(playback: &Playback, logged_in: bool) -> Value {
     let player = playback.player.snapshot();
+    let pending = playback.is_loading();
+    let index = playback.current().map(|_| playback.index);
+    let position = if player.active { player.position } else { playback.pending_start };
+    let mut features = vec!["downloads", "pause", "state", "orderedPlayList", "volumePercent"];
+    if lends_tidal() { features.push("tidal"); }
     json!({"queue": playback.queue.iter().map(track).collect::<Vec<_>>(),
-        "revision": revision(playback), "index": playback.current().map(|_| playback.index),
-        "playing": player.active && !player.paused, "loading": playback.is_loading(),
-        "position": (player.position.max(0.0) * 1000.0) as u64,
+        "queueTotal":playback.queue.len(), "queueOffset":0, "nowPlaying":playback.current().map(track),
+        "revision": revision(playback), "index": index, "rawIndex":index,
+        "supportsPause":true, "volumeControllable":true,
+        "playing": pending || (player.active && !player.paused),
+        "actualPlaying": player.active && player.started && !player.paused,
+        "loading": pending || (player.active && !player.started),
+        "position": (position.max(0.0) * 1000.0) as u64,
         "duration": (player.duration.max(0.0) * 1000.0) as u64, "seekable": player.active && player.duration > 0.0,
-        "loggedIn": logged_in, "features": if lends_tidal() { json!(["tidal", "downloads"]) } else { json!(["downloads"]) }, "version": env!("CARGO_PKG_VERSION"), "volume": playback.player.volume.round(), "requestedQuality": playback.quality.api_name(), "requestedNetease": playback.netease_level, "shuffle": playback.shuffle, "error": player.error,
+        "loggedIn": logged_in, "features": features, "version": env!("CARGO_PKG_VERSION"), "volume": playback.player.volume.round(), "requestedQuality": playback.quality.api_name(), "requestedNetease": playback.netease_level, "shuffle": playback.shuffle,
+        "error": player.error.as_ref().or(playback.start_error.as_ref()),
         "actualQuality": playback.stream.as_ref().map(|stream| stream.quality.as_str()).unwrap_or(""),
         "resolution": playback.stream.as_ref().map(stream_resolution).unwrap_or_default(),
         "repeat": match playback.repeat { Repeat::Off => 0, Repeat::All => 1, Repeat::One => 2 }})
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    #[test]
+    fn expired_transfer_cannot_start_after_preparation() {
+        assert!(prepare_deadline(&json!({"remainingMs":100})) <= Instant::now());
+        let mut pb = Playback::new();
+        pb.req = 3;
+        pb.transfer_deadline = Some(Instant::now());
+        assert!(pb.expire_transfer());
+        assert!(!pb.is_loading());
+        assert!(snapshot(&pb, true)["error"].is_string());
+    }
+
+    #[test]
+    fn transfer_keeps_exact_occurrence_and_rejects_an_unplayable_selection() {
+        let mut body = json!({"op":"library","action":"play-list","transfer":true,"index":4,"position":555,
+            "tracks":[{"id":-3},{"id":5},{"id":7},{"id":3,"kind":"local"},{"id":5},{"id":1u64<<51}]});
+        assert_eq!(normalize_tracks(&mut body).unwrap(), vec![5, 7, 5]);
+        assert_eq!((body["index"].as_u64(), body["position"].as_u64()), (Some(2), Some(555)));
+        body["op"] = json!("library");
+        body["index"] = json!(3);
+        assert!(normalize_tracks(&mut body).is_err());
+        let mut single = json!({"op":"library","action":"song","id":5,"mode":"add"});
+        assert_eq!(normalize_tracks(&mut single).unwrap(), vec![5]);
+        assert_eq!(single["mode"], "end");
+    }
+
+    #[test]
+    fn long_transfers_keep_the_selected_song_in_the_window() {
+        let mut body = json!({"op":"library","action":"play-list","transfer":true,"index":456,
+            "tracks":(1..=500).collect::<Vec<_>>()});
+        let ids = normalize_tracks(&mut body).unwrap();
+        assert_eq!(ids.len(), 50);
+        assert_eq!(ids[body["index"].as_u64().unwrap() as usize], 457);
+    }
+
+    #[test]
+    fn queue_pages_and_guard_use_absolute_indices_and_start_requires_mpv() {
+        let mut pb = Playback::new();
+        pb.set_queue((1..=200).map(|id| TrackItem { id, ..Default::default() }).collect(), 140, false);
+        let page = queue_page(&pb, &json!({"aroundCurrent":true,"limit":30}));
+        assert_eq!(page["offset"], 130);
+        assert_eq!(page["items"][10]["id"], 141);
+        let guard = json!({"revision":page["revision"],"expectedIndex":140,"expectedTrackId":141});
+        assert!(check_playback_target(&pb, &guard).is_ok());
+        pb.req = 1;
+        pb.pending_start = 7.25;
+        let pending = snapshot(&pb, true);
+        assert_eq!(pending["nowPlaying"]["id"], 141);
+        assert_eq!(pending["position"], 7250);
+        assert_eq!(pending["actualPlaying"], false);
+        pb.req = 0;
+        pb.player.state.lock().unwrap().active = true;
+        assert_eq!(snapshot(&pb, true)["actualPlaying"], false);
+        pb.player.state.lock().unwrap().started = true;
+        assert_eq!(snapshot(&pb, true)["actualPlaying"], true);
+        pb.index += 1;
+        assert!(check_playback_target(&pb, &guard).is_err());
+        pb.index -= 1;
+        pb.queue.pop();
+        assert!(check_playback_target(&pb, &guard).is_err());
+    }
 }

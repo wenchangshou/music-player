@@ -354,6 +354,7 @@
         <div class="page-title-group"><h2>今日听音室</h2><small></small></div>
         <div class="home-tools"></div>
       </header>
+      <section class="personal-home" aria-label="我的音乐" hidden></section>
       <section class="home-front" aria-label="选听与播放">
         <div class="home-feature home-wait" role="status">正在整理今日选听…</div>
         <div class="home-now" hidden></div>
@@ -380,6 +381,7 @@
     }
     homeClassicalIndex(find(".home-index"), {});
     body.setAttribute("aria-busy", "true");
+    if (webPlayerMode || unifiedPage) loadPersonalHome(find(".personal-home"));
     const smart = loadSmartPlaylists(true);
     const [music, classical] = await Promise.allSettled([
       homeLibraryData().then(library => {

@@ -530,12 +530,86 @@ final class AudioTags {
         } else if ("CONDUCTOR".equalsIgnoreCase(name)) remember(notes, "CONDUCTOR", value);
         else if ("ENSEMBLE".equalsIgnoreCase(name) || "ORCHESTRA".equalsIgnoreCase(name)) remember(notes, "ENSEMBLE", value);
         else if ("DISCSUBTITLE".equalsIgnoreCase(name)) remember(notes, "DISCSUBTITLE", value);
+        else if ("REPLAYGAIN_TRACK_GAIN".equalsIgnoreCase(name)) remember(notes, "REPLAYGAIN_TRACK_GAIN", value);
+        else if ("REPLAYGAIN_ALBUM_GAIN".equalsIgnoreCase(name)) remember(notes, "REPLAYGAIN_ALBUM_GAIN", value);
+        else if ("REPLAYGAIN_TRACK_PEAK".equalsIgnoreCase(name)) remember(notes, "REPLAYGAIN_TRACK_PEAK", value);
+        else if ("REPLAYGAIN_ALBUM_PEAK".equalsIgnoreCase(name)) remember(notes, "REPLAYGAIN_ALBUM_PEAK", value);
+        else if ("R128_TRACK_GAIN".equalsIgnoreCase(name)) remember(notes, "R128_TRACK_GAIN", value);
+        else if ("R128_ALBUM_GAIN".equalsIgnoreCase(name)) remember(notes, "R128_ALBUM_GAIN", value);
+    }
+
+    /** Parses ReplayGain dB values such as "-6.42 dB", "+1.2 dB", or "-4.5". Returns NaN if invalid. */
+    static double parseReplayGainDb(String raw) {
+        if (raw == null) return Double.NaN;
+        String clean = raw.trim().replaceAll("(?i)\\s*db\\s*$", "").trim();
+        if (clean.isEmpty()) return Double.NaN;
+        try {
+            double v = Double.parseDouble(clean);
+            return (Double.isFinite(v) && v >= -36.0 && v <= 36.0) ? v : Double.NaN;
+        } catch (NumberFormatException ignored) {
+            return Double.NaN;
+        }
+    }
+
+    /** Parses EBU R128 Q7.8 integer gain tag (-23 LUFS ref) into ReplayGain dB (-18 LUFS ref). */
+    static double parseR128GainDb(String raw) {
+        if (raw == null) return Double.NaN;
+        try {
+            double q78 = Double.parseDouble(raw.trim());
+            if (!Double.isFinite(q78)) return Double.NaN;
+            double db = (q78 / 256.0) + 5.0;
+            return (db >= -36.0 && db <= 36.0) ? Math.round(db * 100.0) / 100.0 : Double.NaN;
+        } catch (NumberFormatException ignored) {
+            return Double.NaN;
+        }
+    }
+
+    static double parseReplayGainPeak(String raw) {
+        if (raw == null) return Double.NaN;
+        try {
+            double v = Double.parseDouble(raw.trim());
+            return (Double.isFinite(v) && v > 0.0 && v <= 4.0) ? v : Double.NaN;
+        } catch (NumberFormatException ignored) {
+            return Double.NaN;
+        }
     }
 
     private static void remember(JSONObject notes, String key, String value) {
         if (value == null) return;
         value = value.trim();
         if (value.isEmpty()) return;
+        try {
+            if ("REPLAYGAIN_TRACK_GAIN".equals(key)) {
+                double db = parseReplayGainDb(value);
+                if (!Double.isNaN(db)) notes.put("rgTrackGain", db);
+                return;
+            }
+            if ("REPLAYGAIN_ALBUM_GAIN".equals(key)) {
+                double db = parseReplayGainDb(value);
+                if (!Double.isNaN(db)) notes.put("rgAlbumGain", db);
+                return;
+            }
+            if ("REPLAYGAIN_TRACK_PEAK".equals(key)) {
+                double pk = parseReplayGainPeak(value);
+                if (!Double.isNaN(pk)) notes.put("rgTrackPeak", pk);
+                return;
+            }
+            if ("REPLAYGAIN_ALBUM_PEAK".equals(key)) {
+                double pk = parseReplayGainPeak(value);
+                if (!Double.isNaN(pk)) notes.put("rgAlbumPeak", pk);
+                return;
+            }
+            if ("R128_TRACK_GAIN".equals(key) && !notes.has("rgTrackGain")) {
+                double db = parseR128GainDb(value);
+                if (!Double.isNaN(db)) notes.put("rgTrackGain", db);
+                return;
+            }
+            if ("R128_ALBUM_GAIN".equals(key) && !notes.has("rgAlbumGain")) {
+                double db = parseR128GainDb(value);
+                if (!Double.isNaN(db)) notes.put("rgAlbumGain", db);
+                return;
+            }
+        } catch (org.json.JSONException ignored) {}
         String stored = key.equals("DESCRIPTION") ? "description"
                 : key.equals("COPYRIGHT") ? "copyright"
                 : key.equals("LABEL") || key.equals("ORGANIZATION") ? "label"

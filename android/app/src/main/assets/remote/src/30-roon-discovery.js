@@ -10,6 +10,7 @@
   let localAlphaFilter = "";
   let localSortByCat = { songs: "added", albums: "name", artists: "name", "4": "name" };
   let smartPlaylistsCache = [];
+  let smartPlaylistsAccount;
   let quickSearchTimer = null;
   let quickSearchSeq = 0;
   let quickSearchItems = [];
@@ -104,9 +105,15 @@
 
   // --- Feature 5: Smart Dynamic Playlists ---
   async function loadSmartPlaylists(force = false) {
+    const account = personalAccount();
+    if (smartPlaylistsAccount !== account) {
+      smartPlaylistsAccount = account;
+      smartPlaylistsCache = [];
+    }
     if (!force && smartPlaylistsCache.length) return smartPlaylistsCache;
     try {
-      const res = await call("library", { action: "smart-playlists", op: "list" });
+      const res = await call("library", { action: "smart-playlists" });
+      if (account !== personalAccount()) return [];
       if (Array.isArray(res.playlists)) smartPlaylistsCache = res.playlists;
     } catch {}
     return smartPlaylistsCache;
@@ -189,7 +196,7 @@
     $("albumHeroMeta").textContent = "正在实时计算曲目列表…";
 
     try {
-      const res = await call("library", { action: "smart-playlists", op: "tracks", id: sp.id });
+      const res = await call("library", { action: "smart-playlist-tracks", id: sp.id });
       if (rev !== libraryRevision) return;
       const tracks = Array.isArray(res.tracks) ? res.tracks : [];
       currentDetailTracks = tracks;
@@ -245,7 +252,7 @@
     }
   }
 
-  async function runQuickSearch(query) {
+  async function runQuickSearch(query, keepPosition = false) {
     const body = $("quickSearchResults");
     if (!body) return;
     const seq = ++quickSearchSeq;
@@ -257,6 +264,7 @@
       ]);
       if (seq !== quickSearchSeq) return;
 
+      const previousScroll = body.scrollTop;
       quickSearchItems = [];
       body.replaceChildren();
       const frag = document.createDocumentFragment();
@@ -285,7 +293,13 @@
             closeQuickSearchModal();
             built.action();
           });
-          sec.appendChild(row);
+          if (built.versionTrack && typeof trackVersionInfo === "function" && trackVersionInfo(built.versionTrack).count > 1) {
+            const pair = document.createElement("div");
+            pair.className = "qs-version-result";
+            pair.append(row);
+            appendVersionButton(pair, built.versionTrack);
+            sec.appendChild(pair);
+          } else sec.appendChild(row);
         });
         frag.appendChild(sec);
       };
@@ -344,12 +358,14 @@
       );
 
       // Tracks (or Recent plays when query empty)
-      addGroup(q ? "歌曲（回车直接播放）" : "最近播放", res.tracks || [], t =>
-        makeRow(t.cover || getArtworkUrl(t, 120), "▶", escapeHtml(t.title || "未知曲目"), escapeHtml([t.artist, t.album].filter(Boolean).join(" · ")), t.audioBadge || "", () => {
-          playTracks([t], false, 0);
+      addGroup(q ? "歌曲（回车直接播放）" : "最近播放", res.tracks || [], t => {
+        const row = makeRow(t.cover || getArtworkUrl(t, 120), "▶", escapeHtml(t.title || "未知曲目"), escapeHtml([t.artist, t.album].filter(Boolean).join(" · ")), t.audioBadge || "", () => {
+          playTracks([t], false, 0, "", q ? "search" : "");
           toast(`正在播放：${t.title}`, "i-play");
-        })
-      );
+        });
+        row.versionTrack = t;
+        return row;
+      });
 
       // Full-text Lyrics Hits
       addGroup("歌词全文命中", res.lyrics || [], t =>
@@ -360,7 +376,7 @@
           `<span class="qs-lyric-snippet">「${highlightSnippet(t.snippet, q)}」</span>`,
           "歌词",
           () => {
-            playTracks([t], false, 0);
+            playTracks([t], false, 0, "", "search");
             toast(`歌词命中 · 正在播放：${t.title}`, "i-lyrics");
           }
         )
@@ -416,10 +432,12 @@
         body.innerHTML = `<div class="qs-empty">没有找到与「${escapeHtml(q)}」匹配的本地曲目、专辑、拼音或歌词</div>`;
       } else {
         body.appendChild(frag);
-        quickSearchActiveIdx = 0;
+        quickSearchActiveIdx = keepPosition ? Math.min(quickSearchActiveIdx, quickSearchItems.length - 1) : 0;
         updateQuickSearchSelection();
+        if (keepPosition) body.scrollTop = previousScroll;
       }
     } catch (err) {
+      if (seq !== quickSearchSeq || keepPosition) return;
       body.innerHTML = `<div class="qs-empty">检索失败：${escapeHtml(err.message || "")}</div>`;
     }
   }
@@ -482,6 +500,8 @@
       return;
     }
     if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && modal.hidden) {
+      if (typeof vsOpen !== "undefined" && vsOpen) return;
+      if ($("customModalOverlay")?.classList.contains("active")) return;
       const tag = (document.activeElement?.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select" || document.activeElement?.isContentEditable) return;
       e.preventDefault();

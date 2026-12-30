@@ -9,6 +9,10 @@
 !server/build.rs
 !server/src/**
 !server/data/**
+!deploy/qnap/updater/Cargo.toml
+!deploy/qnap/updater/Cargo.lock
+!deploy/qnap/updater/src/**
+!deploy/qnap/update.pub
 !android/app/build.gradle
 !android/app/src/main/assets/remote/**
 !android/app/src/main/assets/classical/**

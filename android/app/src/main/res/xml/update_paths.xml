@@ -1,3 +1,4 @@
 <paths>
     <cache-path name="updates" path="updates/" />
+    <cache-path name="booklets" path="booklets/" />
 </paths>

@@ -16,6 +16,7 @@ import androidx.annotation.RequiresApi;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.exoplayer.audio.AudioSink;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -44,6 +45,14 @@ final class DirectOutput {
 
     static final String PREF_KEY = "direct_output_enabled";
     static final int AUTO_DEVICE_ID = -1;
+
+    /** Split callbacks so format negotiation never triggers a redundant stop/prepare/seek stutter. */
+    interface Listener {
+        /** USB DAC hotplug, toggle change, or user output-device selection: AudioTrack rebind needed. */
+        void onTopologyOrToggleChanged();
+        /** Per-track format negotiated or verified on AudioTrack init: UI &amp; DSP refresh only. */
+        void onFormatNegotiated();
+    }
 
     /** A selectable local hardware audio output device for the Now Playing output picker. */
     static final class OutputDeviceOption {
@@ -145,7 +154,7 @@ final class DirectOutput {
 
     private final Context appContext;
     private final AudioManager audioManager;
-    private final Runnable onChanged;
+    private final Listener listener;
     private final Object lock = new Object();
     private final AtomicLong revision = new AtomicLong(1);
 
@@ -158,6 +167,10 @@ final class DirectOutput {
     private boolean dacSupportsBitPerfect;
     private String supportedRatesSummary = "";
     private boolean active;
+    private boolean pendingBitPerfect;
+    private int negotiatedSampleRate;
+    private int negotiatedBitDepth;
+    private int negotiatedAndroidEncoding;
     private int activeSampleRate;
     private int activeBitDepth;
     private String activeEncodingLabel = "";
@@ -167,10 +180,10 @@ final class DirectOutput {
     private int lastRequestedChannels;
     private String fallbackReason = "";
 
-    DirectOutput(Context context, Runnable onChanged) {
+    DirectOutput(Context context, Listener listener) {
         this.appContext = context.getApplicationContext();
         this.audioManager = appContext.getSystemService(AudioManager.class);
-        this.onChanged = onChanged;
+        this.listener = listener;
         this.enabled = isEnabled(appContext);
         refreshUsbDeviceLocked();
         registerDeviceMonitor();
@@ -182,9 +195,46 @@ final class DirectOutput {
         return sp.getBoolean(PREF_KEY, false);
     }
 
-    /** True when Direct Output is switched on and DSP effects (like PEQ) must be bypassed. */
+    /**
+     * True ONLY when an active (or currently negotiating) Bit-Perfect USB DAC route is engaged,
+     * NOT whenever the preference toggle is merely checked on Bluetooth, 3.5mm, or built-in speaker.
+     */
     static boolean shouldBypassDsp(Context ctx) {
-        return isEnabled(ctx);
+        PlaybackService svc = PlaybackService.activeInstance;
+        if (svc != null && svc.directOutput != null) {
+            return svc.directOutput.isBypassingDsp();
+        }
+        return false;
+    }
+
+    /** Pure decision function for DSP bypass (unit-tested on JVM). */
+    static boolean shouldBypassDspForRoute(
+            boolean enabled,
+            boolean active,
+            boolean pendingBitPerfect,
+            boolean usbConnected,
+            boolean dacSupportsBitPerfect,
+            boolean pinnedNonUsb,
+            boolean hasFallback) {
+        if (!enabled || pinnedNonUsb) return false;
+        if (active || pendingBitPerfect) return true;
+        return usbConnected && dacSupportsBitPerfect && !hasFallback;
+    }
+
+    boolean isBypassingDsp() {
+        synchronized (lock) {
+            boolean pinnedNonUsb = selectedOutputDevice != null && !isUsbOutput(selectedOutputDevice);
+            return shouldBypassDspForRoute(
+                    enabled, active, pendingBitPerfect,
+                    currentUsbDevice != null, dacSupportsBitPerfect,
+                    pinnedNonUsb, !fallbackReason.isEmpty());
+        }
+    }
+
+    boolean isActiveOrPending() {
+        synchronized (lock) {
+            return active || pendingBitPerfect;
+        }
     }
 
     long revision() {
@@ -251,7 +301,7 @@ final class DirectOutput {
                 negotiateLocked(lastRequestedSampleRate, lastRequestedBitDepth, lastRequestedFloat, lastRequestedChannels);
             }
         }
-        bumpAndNotify();
+        notifyTopologyChanged();
     }
 
     /** Enumerates user-selectable media audio outputs connected to this Android device. */
@@ -307,7 +357,7 @@ final class DirectOutput {
                 negotiateLocked(lastRequestedSampleRate, lastRequestedBitDepth, lastRequestedFloat, lastRequestedChannels);
             }
         }
-        bumpAndNotify();
+        notifyTopologyChanged();
     }
 
     /**
@@ -315,19 +365,22 @@ final class DirectOutput {
      * right BEFORE ExoPlayer constructs the {@link android.media.AudioTrack}.
      *
      * <p>Negotiating {@code MIXER_BEHAVIOR_BIT_PERFECT} here ensures the very first AudioTrack created
-     * for each track / sample-rate switch opens directly in Bit-Perfect mode without SRC.
+     * for each track / sample-rate switch opens directly in Bit-Perfect mode without SRC, and returns
+     * the lossless packing encoding (if any) needed by {@link BitPackingAudioProcessor}.
      */
-    void prepareForFormat(Format inputFormat) {
-        if (inputFormat == null) return;
+    int prepareForFormat(Format inputFormat) {
+        if (inputFormat == null) return C.ENCODING_INVALID;
         int sampleRate = inputFormat.sampleRate;
         int channels = inputFormat.channelCount > 0 ? inputFormat.channelCount : 2;
         int bitDepth = bitDepthFromExoEncoding(inputFormat.pcmEncoding);
         boolean isFloat = inputFormat.pcmEncoding == C.ENCODING_PCM_FLOAT;
-        if (sampleRate <= 0) return;
+        if (sampleRate <= 0) return C.ENCODING_INVALID;
 
         boolean changedState;
+        int packingTarget;
         synchronized (lock) {
             boolean prevActive = active;
+            boolean prevPending = pendingBitPerfect;
             int prevRate = activeSampleRate;
             int prevDepth = activeBitDepth;
             String prevReason = fallbackReason;
@@ -344,12 +397,73 @@ final class DirectOutput {
                 clearAppliedMixerLocked();
                 fallbackReason = "";
             }
+            packingTarget = (pendingBitPerfect || active)
+                    ? resolvePackingTarget(inputFormat.pcmEncoding, negotiatedAndroidEncoding)
+                    : C.ENCODING_INVALID;
+            changedState = (prevActive != active)
+                    || (prevPending != pendingBitPerfect)
+                    || (prevRate != activeSampleRate)
+                    || (prevDepth != activeBitDepth)
+                    || !prevReason.equals(fallbackReason);
+        }
+        if (changedState) notifyFormatNegotiated();
+        return packingTarget;
+    }
+
+    /**
+     * Verifies the actual {@link AudioSink.AudioTrackConfig} created by ExoPlayer before reporting
+     * {@code active = true}, eliminating "false Bit-Perfect" when AudioFlinger silently falls back.
+     */
+    void onAudioTrackInitialized(AudioSink.AudioTrackConfig config) {
+        if (config == null) return;
+        boolean changedState;
+        synchronized (lock) {
+            boolean prevActive = active;
+            int prevRate = activeSampleRate;
+            int prevDepth = activeBitDepth;
+            String prevReason = fallbackReason;
+
+            if (pendingBitPerfect && negotiatedSampleRate > 0) {
+                if (verifyTrackMatchesNegotiated(config.sampleRate, config.encoding,
+                        negotiatedSampleRate, negotiatedAndroidEncoding)) {
+                    active = true;
+                    activeSampleRate = negotiatedSampleRate;
+                    activeBitDepth = negotiatedBitDepth;
+                    activeEncodingLabel = androidEncodingLabel(negotiatedAndroidEncoding);
+                    fallbackReason = "";
+                } else {
+                    active = false;
+                    pendingBitPerfect = false;
+                    activeSampleRate = 0;
+                    activeBitDepth = 0;
+                    activeEncodingLabel = "";
+                    fallbackReason = String.format(Locale.ROOT,
+                            "系统 AudioTrack 实际以 %s / %s 打开（期望 %s / %s），未进入 Bit-Perfect 直通，已回退系统音轨。",
+                            formatRate(config.sampleRate), exoEncodingLabel(config.encoding),
+                            formatRate(negotiatedSampleRate), androidEncodingLabel(negotiatedAndroidEncoding));
+                }
+            } else if (!enabled) {
+                active = false;
+            }
             changedState = (prevActive != active)
                     || (prevRate != activeSampleRate)
                     || (prevDepth != activeBitDepth)
                     || !prevReason.equals(fallbackReason);
         }
-        if (changedState) bumpAndNotify();
+        if (changedState) notifyFormatNegotiated();
+    }
+
+    void onAudioTrackReleased() {
+        boolean changedState;
+        synchronized (lock) {
+            changedState = active || pendingBitPerfect;
+            active = false;
+            pendingBitPerfect = false;
+            activeSampleRate = 0;
+            activeBitDepth = 0;
+            activeEncodingLabel = "";
+        }
+        if (changedState) notifyFormatNegotiated();
     }
 
     /** Resets per-track active negotiation when playback stops or audio track is released. */
@@ -361,9 +475,12 @@ final class DirectOutput {
             fallbackReason = "";
             if (!enabled) {
                 clearAppliedMixerLocked();
+            } else {
+                active = false;
+                pendingBitPerfect = false;
             }
         }
-        bumpAndNotify();
+        notifyFormatNegotiated();
     }
 
     void release() {
@@ -398,23 +515,23 @@ final class DirectOutput {
                     detail = "开启后接入 USB DAC 可绕过系统 48 kHz 重采样（需 Android 14+）。";
                 }
             } else if (!apiOk) {
-                headline = "已旁路 PEQ（需 Android 14+）";
-                detail = "当前为 Android " + Build.VERSION.RELEASE + "，系统未提供原生 USB Bit-Perfect API；已自动旁路 PEQ 音效，保持纯正音轨输出。";
+                headline = "需 Android 14+ 原生直通";
+                detail = "当前为 Android " + Build.VERSION.RELEASE + "，系统未提供原生 USB Bit-Perfect API；常规音轨与 PEQ 仍可正常使用。";
             } else if (selectedOutputDevice != null && !isUsbOutput(selectedOutputDevice)) {
                 headline = "已手动指定非 USB 输出";
-                detail = "当前已手动选择「" + deviceDisplayName(selectedOutputDevice) + "」输出；切回 USB DAC 或自动路由后恢复源码直通。";
+                detail = "当前已手动选择「" + deviceDisplayName(selectedOutputDevice) + "」输出（PEQ 正常生效）；切回 USB DAC 或自动路由后恢复源码直通。";
             } else if (!usb) {
                 headline = "等待接入 USB DAC";
-                detail = "已开启源码直通并旁路 PEQ；插入支持 Bit-Perfect 的 USB DAC/小尾巴 后将自动按原采样率锁定。";
+                detail = "当前使用非 USB 输出（PEQ 正常生效）；插入支持 Bit-Perfect 的 USB DAC/小尾巴 后将自动锁定原采样率并旁路 DSP。";
             } else if (!dacSupportsBitPerfect) {
                 headline = "设备未开放直通接口";
-                detail = "已连接 " + devName + "，但当前系统/DAC 未上报 Bit-Perfect Mixer 属性；已自动旁路 PEQ，使用原生音轨输出。";
+                detail = "已连接 " + devName + "，但当前系统/DAC 未上报 Bit-Perfect Mixer 属性；使用常规音轨输出（PEQ 可正常生效）。";
             } else if (active && activeSampleRate > 0) {
                 headline = "Bit-Perfect 源码直通";
                 String fmt = formatRate(activeSampleRate)
                         + (activeBitDepth > 0 ? " / " + activeBitDepth + "-bit" : "")
                         + (activeEncodingLabel.isEmpty() ? "" : " (" + activeEncodingLabel + ")");
-                detail = "已绕过 Android SRC · " + fmt + " → " + devName + "（PEQ 已自动旁路）";
+                detail = "已校验绕过 Android SRC · " + fmt + " → " + devName + "（PEQ/ReplayGain 已自动旁路）";
             } else if (!fallbackReason.isEmpty()) {
                 headline = "已回退系统音轨";
                 detail = fallbackReason;
@@ -422,7 +539,7 @@ final class DirectOutput {
                 headline = "USB DAC 直通就绪";
                 detail = "已锁定 " + devName
                         + (supportedRatesSummary.isEmpty() ? "" : "（支持 " + supportedRatesSummary + "）")
-                        + "，开始播放后按曲目原采样率自动切换。";
+                        + "，开始播放后按曲目原采样率自动校验切换。";
             }
 
             return new Status(
@@ -504,7 +621,7 @@ final class DirectOutput {
                 }
             }
         }
-        bumpAndNotify();
+        notifyTopologyChanged();
     }
 
     private void refreshUsbDeviceLocked() {
@@ -576,15 +693,26 @@ final class DirectOutput {
         }
         appliedUsbDevice = null;
         active = false;
+        pendingBitPerfect = false;
+        negotiatedSampleRate = 0;
+        negotiatedBitDepth = 0;
+        negotiatedAndroidEncoding = 0;
         activeSampleRate = 0;
         activeBitDepth = 0;
         activeEncodingLabel = "";
     }
 
-    private void bumpAndNotify() {
+    private void notifyTopologyChanged() {
         revision.incrementAndGet();
-        if (onChanged != null) {
-            onChanged.run();
+        if (listener != null) {
+            listener.onTopologyOrToggleChanged();
+        }
+    }
+
+    private void notifyFormatNegotiated() {
+        revision.incrementAndGet();
+        if (listener != null) {
+            listener.onFormatNegotiated();
         }
     }
 
@@ -676,10 +804,15 @@ final class DirectOutput {
             boolean ok = audioManager.setPreferredMixerAttributes(mediaAttrs, device, targetAttr);
             if (ok) {
                 appliedUsbDevice = device;
-                active = true;
-                activeSampleRate = chosen.sampleRate;
-                activeBitDepth = chosen.bitDepth;
-                activeEncodingLabel = androidEncodingLabel(chosen.androidEncoding);
+                // Wait for onAudioTrackInitialized to verify actual AudioTrackConfig before claiming active = true!
+                pendingBitPerfect = true;
+                active = false;
+                negotiatedSampleRate = chosen.sampleRate;
+                negotiatedBitDepth = chosen.bitDepth;
+                negotiatedAndroidEncoding = chosen.androidEncoding;
+                activeSampleRate = 0;
+                activeBitDepth = 0;
+                activeEncodingLabel = "";
                 fallbackReason = "";
             } else {
                 clearAppliedMixerLocked();
@@ -778,6 +911,50 @@ final class DirectOutput {
             }
         }
         return best;
+    }
+
+    /** Returns the wider ExoPlayer PCM encoding for lossless zero-padding, or {@link C#ENCODING_INVALID}. */
+    static int resolvePackingTarget(int inputExoEncoding, int negotiatedAndroidEncoding) {
+        if (negotiatedAndroidEncoding == 21 && inputExoEncoding == C.ENCODING_PCM_16BIT) {
+            return C.ENCODING_PCM_24BIT;
+        }
+        if (negotiatedAndroidEncoding == 22
+                && (inputExoEncoding == C.ENCODING_PCM_16BIT || inputExoEncoding == C.ENCODING_PCM_24BIT)) {
+            return C.ENCODING_PCM_32BIT;
+        }
+        return C.ENCODING_INVALID;
+    }
+
+    /** Verifies that the created AudioTrack's actual rate and encoding match the negotiated Bit-Perfect slot. */
+    static boolean verifyTrackMatchesNegotiated(
+            int actualSampleRate, int actualExoEncoding,
+            int expectedSampleRate, int expectedAndroidEncoding) {
+        if (expectedSampleRate <= 0 || actualSampleRate != expectedSampleRate) return false;
+        switch (expectedAndroidEncoding) {
+            case 2:  // ENCODING_PCM_16BIT
+                return actualExoEncoding == C.ENCODING_PCM_16BIT;
+            case 21: // ENCODING_PCM_24BIT_PACKED
+                return actualExoEncoding == C.ENCODING_PCM_24BIT;
+            case 22: // ENCODING_PCM_32BIT
+                return actualExoEncoding == C.ENCODING_PCM_32BIT;
+            case 4:  // ENCODING_PCM_FLOAT
+                return actualExoEncoding == C.ENCODING_PCM_FLOAT;
+            case 3:  // ENCODING_PCM_8BIT
+                return actualExoEncoding == C.ENCODING_PCM_8BIT;
+            default:
+                return false;
+        }
+    }
+
+    static String exoEncodingLabel(int exoEncoding) {
+        switch (exoEncoding) {
+            case C.ENCODING_PCM_16BIT: return "PCM 16-bit";
+            case C.ENCODING_PCM_24BIT: return "PCM 24-bit";
+            case C.ENCODING_PCM_32BIT: return "PCM 32-bit";
+            case C.ENCODING_PCM_FLOAT: return "PCM Float";
+            case C.ENCODING_PCM_8BIT: return "PCM 8-bit";
+            default: return "PCM";
+        }
     }
 
     static int bitDepthFromExoEncoding(int exoEncoding) {

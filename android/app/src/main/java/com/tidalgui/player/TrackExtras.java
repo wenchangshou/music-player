@@ -28,6 +28,7 @@ final class TrackExtras {
     private final Map<String, Integer> lyricEpoch = new HashMap<>();
     private final Set<String> lyricLoading = new HashSet<>();
     private static final int LYRIC_CACHE_LIMIT = 40;
+    private String displayedLyricKey;
 
     static final class LyricPayload {
         final JSONObject data;
@@ -46,9 +47,20 @@ final class TrackExtras {
     }
 
     static String lyricKey(TidalClient.Track track) {
+        if (track.isWebdav() && MediaServerClient.isMediaServerStreamUrl(null, track.webdavUrl))
+            return cloudLyricKey(track.id);
         String kind = track.isLocal() ? "local" : track.isNetease() ? "netease"
                 : track.isWebdav() ? "webdav" : track.isSmb() ? "smb" : "tidal";
         return kind + ":" + track.id;
+    }
+
+    private static String cloudLyricKey(long id) {
+        return "cloud:" + ServerProfiles.origin() + ":" + id;
+    }
+
+    static String remoteLyricKey(RemoteDevices.Track track, String target) {
+        if (track.cloud) return cloudLyricKey(track.id);
+        return "remote:" + ServerProfiles.origin() + ":" + target + ":" + track.source + ":" + track.id;
     }
 
     /** Drop a saved result so the next open reads the file again, after a lyric download. */
@@ -62,6 +74,10 @@ final class TrackExtras {
 
 
     void localTrackMenu(TidalClient.Track track) {
+        localTrackMenu(track, "");
+    }
+
+    void localTrackMenu(TidalClient.Track track, String reason) {
         if (ui.playback == null) return;
         String playlist = ui.page == Page.LOCAL ? ui.localPlaylist : null;
         String remove = playlist == null ? "从音乐库移除" : "从歌单移除";
@@ -81,6 +97,22 @@ final class TrackExtras {
             ui.toast(ui.remoteScreens.remoteMode() ? "已加入本机队列，本地歌曲只能在本机播放" : "已加入播放队列");
         });
         LocalLibrary owner = track.isLocal() ? ui.playback.localLibrary : ui.playback.mediaServerLibrary;
+        if (CloudPersonal.cloudTrack(track) && !CloudPersonal.account(ui).isEmpty()) {
+            if (ui.homeScreens.scene() != null) {
+                opts.add(reason.isEmpty() ? "调整这首歌的推荐" : "为什么推荐 · 调整偏好");
+                acts.add(MusicProfileDialog.feedback(ui, track, reason));
+            }
+            SoundMatches.addMenu(ui, track, opts, acts);
+            ui.versions.addMenu(track, opts, acts);
+            boolean liked = owner.liked(track.id);
+            boolean archived = MediaServerClient.state().feedback.archived.contains(track.id);
+            opts.add(liked ? "取消喜欢" : "加入我喜欢");
+            acts.add(() -> MediaServerClient.editPersonal(ui, track, false, !liked));
+            opts.add(archived ? "恢复推荐" : "仅收录，不再推荐");
+            acts.add(() -> MediaServerClient.editPersonal(ui, track, true, !archived));
+            if (MediaServerClient.state().feedback.extended)
+                PersonalFeedback.choices(ui, track, opts, acts);
+        }
         opts.add(track.isLocal() ? "加入本地歌单" : "加入云端歌单");
         acts.add(() -> {
             if (!track.isLocal()) {
@@ -421,7 +453,17 @@ final class TrackExtras {
         return view;
     }
 
+    void syncRemoteLyrics(RemoteDevices.Track playing, long elapsed) {
+        if (!ui.lyricsMode) return;
+        // Numeric ids alone are ambiguous between a phone's files and the shared catalogue.
+        if (playing != null && !remoteLyricKey(playing, ui.devices.target).equals(displayedLyricKey)) {
+            showLyrics();
+        }
+        if (ui.lyrics != null) ui.lyrics.sync(playing == null ? Long.MIN_VALUE : playing.id, elapsed);
+    }
+
     void showLyrics() {
+        displayedLyricKey = null;
         ui.lyrics = null;
         if (ui.lyricsPane == null) return;
         if (ui.remoteScreens.remoteMode()) {
@@ -430,27 +472,30 @@ final class TrackExtras {
         }
         if (ui.playback == null || ui.playback.current() == null) return;
         TidalClient.Track track = ui.playback.current();
-        TidalClient api = ui.playback.tidal();
-        LocalLibrary library = ui.playback.localLibrary;
-        if (track.needsTidal() && api == null && !PureLocal.on(ui)) return;
-        NeteaseClient netease = ui.playback.netease();
+        if (track.needsTidal() && ui.playback.tidal() == null && !PureLocal.on(ui)) return;
         LyricsDialog view = inlineLyrics(track, millis -> {
             if (ui.playback != null && ui.playback.current() != null && ui.playback.current().id == track.id
                     && !ui.playback.loading && ui.playback.player.isCurrentMediaItemSeekable()) {
                 ui.playback.player.seekTo(millis);
             }
         });
+        loadPlayerLyrics(track, view);
+    }
+
+    private void loadPlayerLyrics(TidalClient.Track track, LyricsDialog view) {
+        TidalClient api = ui.playback.tidal();
+        LocalLibrary library = ui.playback.localLibrary;
+        NeteaseClient netease = ui.playback.netease();
         String key = lyricKey(track);
         loadOnce(key, view, !track.isLocal(), () -> {
             JSONObject words;
             if (track.isLocal()) words = LocalMusicFiles.lyrics(ui.getContentResolver(), library.latest(track));
             else if (track.isWebdav()) words = WebDavClient.lyrics(ui, track);
             else if (track.isSmb()) words = SmbClient.lyrics(ui, track);
-            else words = track.isNetease() ? netease.lyrics(track.id) : api.lyrics(track.id);
+            else if (track.isNetease()) words = netease.lyrics(track.id);
+            else if (track.needsTidal() && api != null) words = api.lyrics(track.id);
+            else throw new IOException("这首歌暂无歌词");
             return withKeptTranslation(track, words);
-        }, (shown, payload) -> {
-            presentLyrics(shown, track, payload);
-            translateLater(key, track, payload);
         });
     }
 
@@ -531,11 +576,11 @@ final class TrackExtras {
      * Fetch lyrics for {@code key} at most once this session. A later player screen reuses the
      * stored text, including a failure, until {@link #dropLyrics} after a new file is saved.
      */
-    void loadOnce(String key, LyricsDialog view, boolean needsNetwork, LyricFetch fetch,
-            java.util.function.BiConsumer<LyricsDialog, LyricPayload> apply) {
+    private void loadOnce(String key, LyricsDialog view, boolean needsNetwork, LyricFetch fetch) {
+        if (view != null) displayedLyricKey = key;
         LyricPayload cached = lyricCache.get(key);
         if (cached != null) {
-            apply.accept(view, cached);
+            if (view != null) displayLyrics(view, cached);
             return;
         }
         if (!lyricLoading.add(key)) return;
@@ -558,13 +603,12 @@ final class TrackExtras {
                 payload = new LyricPayload(null, UiKit.readable(error));
             }
             LyricPayload ready = payload;
-            ui.runOnUiThread(() -> finishLoad(key, epoch, ready, apply));
+            ui.runOnUiThread(() -> finishLoad(key, epoch, ready));
         });
     }
 
     /** Store a result that arrived on the main thread, from a worker or a remote query. */
-    void finishLoad(String key, int epoch, LyricPayload payload,
-            java.util.function.BiConsumer<LyricsDialog, LyricPayload> apply) {
+    private void finishLoad(String key, int epoch, LyricPayload payload) {
         if (ui.isDestroyed() || lyricEpoch.getOrDefault(key, 0) != epoch) return;
         lyricLoading.remove(key);
         lyricCache.put(key, payload);
@@ -575,77 +619,67 @@ final class TrackExtras {
         }
         ui.screensaver.onLyricsReady();
         if (!ui.lyricsMode || ui.lyrics == null || !lyricsStillFor(key)) return;
-        apply.accept(ui.lyrics, payload);
+        displayLyrics(ui.lyrics, payload);
     }
 
-    /** Preloads the current song's lyrics into {@link #lyricCache} for the minimalist screensaver. */
+    private void displayLyrics(LyricsDialog shown, LyricPayload payload) {
+        if (ui.remoteScreens.remoteMode()) {
+            if (payload.data != null) shown.display(payload.data);
+            else shown.unavailable(payload.error);
+            return;
+        }
+        TidalClient.Track current = ui.playback == null ? null : ui.playback.current();
+        if (current == null) return;
+        presentLyrics(shown, current, payload);
+        translateLater(lyricKey(current), current, payload);
+    }
+
+    /** The player and screensaver use the same route, cache and in-flight request. */
+    void loadRemoteLyrics(RemoteDevices.Track track, LyricsDialog view) {
+        RemoteDevices link = ui.devices;
+        String target = link.target;
+        String key = remoteLyricKey(track, target);
+        if (view != null) displayedLyricKey = key;
+        if (track.cloud) {
+            loadOnce(key, view, true, () -> {
+                if (!MediaServerClient.isCloudAuthorized(ui)) throw new IOException("当前账号没有云端曲库权限");
+                TidalClient.Track shared = track.metadata();
+                return withKeptTranslation(shared, WebDavClient.lyrics(ui, shared));
+            });
+            return;
+        }
+        TidalClient api = track.tidalId > 0 ? ui.remoteScreens.tidalApi() : null;
+        if (api != null) {
+            loadOnce(key, view, true, () -> api.lyrics(track.tidalId));
+            return;
+        }
+        if (!ui.remoteScreens.remoteHasLibrary() || target == null) {
+            if (view != null) view.unavailable(link.targetName() + " 上的这首歌暂时无法读取歌词");
+            return;
+        }
+        loadOnce(key, view, true, () -> {
+            JSONObject result = link.call(target, new JSONObject()
+                    .put("op", "library").put("action", "lyrics").put("id", track.id));
+            String words = result.optString("lyrics");
+            return new JSONObject().put("subtitles", words).put("lyrics", words);
+        });
+    }
+
+    /** Preload for the screensaver, even if the player page isn't on screen. */
     void ensureCurrentLyricsCached() {
         if (ui.remoteScreens.remoteMode()) {
-            RemoteDevices.State state = ui.devices == null ? null : ui.devices.state;
-            RemoteDevices.Track track = state == null ? null : state.current();
-            if (track == null) return;
-            java.util.function.BiConsumer<LyricsDialog, LyricPayload> showRemote = (shown, payload) -> {
-                if (payload.data != null) shown.display(payload.data);
-                else shown.unavailable(payload.error);
-            };
-            TidalClient api = ui.remoteScreens.tidalApi();
-            if (track.tidalId > 0 && api != null) {
-                long id = track.tidalId;
-                loadOnce("tidal:" + id, null, true, () -> api.lyrics(id), showRemote);
-                return;
-            }
-            if (!ui.remoteScreens.remoteHasLibrary() || ui.devices.target == null) return;
-            String key = "remote:" + track.id;
-            if (!beginLyricLoad(key)) return;
-            int epoch = lyricEpoch(key);
-            try {
-                ui.devices.query(new JSONObject().put("op", "library").put("action", "lyrics").put("id", track.id),
-                        (result, error) -> {
-                            LyricPayload payload;
-                            if (!error.isEmpty()) payload = new LyricPayload(null, error);
-                            else {
-                                String words = result.optString("lyrics");
-                                try {
-                                    payload = new LyricPayload(
-                                            new JSONObject().put("subtitles", words).put("lyrics", words), null);
-                                } catch (org.json.JSONException ignored) {
-                                    payload = new LyricPayload(null, "歌词内容无法解析");
-                                }
-                            }
-                            finishLoad(key, epoch, payload, showRemote);
-                        });
-            } catch (org.json.JSONException ignored) {
-                finishLoad(key, epoch, new LyricPayload(null, "歌词内容无法解析"), showRemote);
-            }
+            RemoteDevices.State state = ui.devices.state;
+            if (state != null && state.current() != null) loadRemoteLyrics(state.current(), null);
             return;
         }
         if (ui.playback == null || ui.playback.current() == null) return;
         TidalClient.Track track = ui.playback.current();
-        String key = lyricKey(track);
-        if (lyricCache.containsKey(key)) return;
-        TidalClient api = ui.playback.tidal();
-        LocalLibrary library = ui.playback.localLibrary;
-        if (track.needsTidal() && api == null && !PureLocal.on(ui)) return;
-        NeteaseClient netease = ui.playback.netease();
-        loadOnce(key, null, !track.isLocal(), () -> {
-            JSONObject words;
-            if (track.isLocal()) words = LocalMusicFiles.lyrics(ui.getContentResolver(), library.latest(track));
-            else if (track.isWebdav()) words = WebDavClient.lyrics(ui, track);
-            else if (track.isSmb()) words = SmbClient.lyrics(ui, track);
-            else words = track.isNetease() ? netease.lyrics(track.id) : api.lyrics(track.id);
-            return withKeptTranslation(track, words);
-        }, (shown, payload) -> {
-            presentLyrics(shown, track, payload);
-            translateLater(key, track, payload);
-        });
+        if (track.needsTidal() && ui.playback.tidal() == null && !PureLocal.on(ui)) return;
+        loadPlayerLyrics(track, null);
     }
 
     int lyricEpoch(String key) {
         return lyricEpoch.getOrDefault(key, 0);
-    }
-
-    boolean beginLyricLoad(String key) {
-        return lyricCache.get(key) == null && lyricLoading.add(key);
     }
 
     LyricPayload cachedLyrics(String key) {
@@ -653,12 +687,12 @@ final class TrackExtras {
     }
 
     private boolean lyricsStillFor(String key) {
+        if (!key.equals(displayedLyricKey)) return false;
         if (ui.remoteScreens.remoteMode()) {
             RemoteDevices.State state = ui.devices == null ? null : ui.devices.state;
             RemoteDevices.Track playing = state == null ? null : state.current();
             if (playing == null) return false;
-            String now = playing.tidalId > 0 ? "tidal:" + playing.tidalId : "remote:" + playing.id;
-            return key.equals(now);
+            return key.equals(remoteLyricKey(playing, ui.devices.target));
         }
         TidalClient.Track current = ui.playback == null ? null : ui.playback.current();
         return current != null && key.equals(lyricKey(current));

@@ -79,7 +79,8 @@ impl Snapshot {
         raw.extend_from_slice(br#"],"playlists":"#);
         let lists_start = raw.len();
         raw.push(b'{');
-        for (i, (name, items)) in entry.playlists.iter().enumerate() {
+        // The snapshot is shared across accounts. Personal likes arrive through profile-sync.
+        for (i, (name, items)) in entry.playlists.iter().filter(|(name,_)|name!=crate::sources::LIKES).enumerate() {
             if i > 0 {
                 raw.push(b',')
             }

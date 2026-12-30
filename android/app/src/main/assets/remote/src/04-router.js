@@ -232,7 +232,7 @@
       if (snapshot.view && ["home", "player", "library", "search", "files", "downloads"].includes(snapshot.view)) {
         restoreFromSnapshot(snapshot);
       } else {
-        showView("player", false);
+        showView(webPlayerMode || unifiedPage ? "home" : "player", false);
         syncRouteToHash(true);
       }
       return;
@@ -404,6 +404,7 @@
       renderAiMoodRadioChips("aiMoodRadioChipsLib");
     }
     if (viewId === "search") {
+      if (typeof personalAccount === "function") personalAccount().deferredVersionSearch?.();
       renderAiMoodRadioChips("aiMoodRadioChipsSearch");
     }
     if (viewId === "files") loadFiles();

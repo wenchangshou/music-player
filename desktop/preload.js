@@ -70,6 +70,7 @@ function installUsbDecks() {
           paused = true;
           active = null;
           emit("pause");
+          emit("lr-usb-error");
           return;
         }
         if (m.duration > 0 && !Number.isFinite(duration)) {
@@ -192,6 +193,9 @@ function installUsbDecks() {
 if (["linux", "darwin"].includes(process.platform) && process.isMainFrame && /^https?:$/.test(location.protocol)) {
   const info = ipcRenderer.sendSync("hifi:init");
   if (info) {
+    // The shared UI sets this attribute after preload, as it restores the
+    // selected output. A controller's slider belongs to the remote player.
+    const controllingRemote = () => document.documentElement?.dataset.webPlayer !== "1";
     const idle = info.device ? "Hi-Fi · " + info.device : "输出 · 系统";
     let label = idle;
     let button, listener, format, level = "";
@@ -206,7 +210,7 @@ if (["linux", "darwin"].includes(process.platform) && process.isMainFrame && /^h
       if (mac) {
         // Only a local user interaction may raise the physical output.
         const adjust = (event) => {
-          if (!event.isTrusted || !sliders.includes(event.target.id)) return;
+          if (controllingRemote() || !event.isTrusted || !sliders.includes(event.target.id)) return;
           if (event.type === "change" && pendingVolume === event.target.valueAsNumber) return;
           pendingVolume = event.target.valueAsNumber;
           ipcRenderer.send("hifi:control", "volume", pendingVolume / 100);
@@ -215,8 +219,10 @@ if (["linux", "darwin"].includes(process.platform) && process.isMainFrame && /^h
         document.addEventListener("change", adjust, true);
       }
       contextBridge.exposeInMainWorld("listeningRoomUSB", {
-        hardwareVolume: process.platform === "darwin",
+        hardwareVolume: mac,
+        fixedVolume: !mac,
         command: (op, arg) => {
+          if (controllingRemote() && op !== "stop") return;
           if (mac && op === "volume") return;
           if (op === "play") { activeKey = arg.key; pendingVolume = undefined; format = ""; level = ""; display("Hi-Fi · 连接中"); }
           if (op === "stop") display(idle);
@@ -227,6 +233,7 @@ if (["linux", "darwin"].includes(process.platform) && process.isMainFrame && /^h
         },
       });
       ipcRenderer.on("hifi:state", (_, m) => {
+        if (controllingRemote()) return;
         if (mac && m.key !== activeKey) return;
         if (mac && Number.isInteger(m.position) && !m.adjusting &&
             (pendingVolume === undefined || pendingVolume === m.position)) {
@@ -260,11 +267,12 @@ if (["linux", "darwin"].includes(process.platform) && process.isMainFrame && /^h
       require("electron").webFrame.executeJavaScript("(" + installUsbDecks.toString() + ")()");
     }
     window.addEventListener("DOMContentLoaded", () => {
+      if (controllingRemote()) return;
       button = document.createElement("button");
       button.id = "lrUsbOutput";
       button.type = "button";
       button.textContent = label;
-      button.title = process.platform === "darwin" ? "独占时滑块调节 DAC 硬件音量，停止后保留。" : "音频输出 · USB 独占使用原盘流，绕过网页 EQ 和淡入淡出，保留音量控制。切换时刷新页面。";
+      button.title = process.platform === "darwin" ? "独占时滑块调节 DAC 硬件音量，停止后保留。" : "USB 独占使用固定 0 dB 输出，请在耳放或 DAC 上调节音量。切换时刷新页面。";
       button.style.cssText =
         "position:fixed;right:16px;bottom:104px;z-index:2147483600;background:#142524;color:#9de9d7;border:1px solid #42756c;border-radius:16px;padding:6px 12px;font:12px system-ui;cursor:pointer;-webkit-app-region:no-drag";
       button.onclick = (e) => {

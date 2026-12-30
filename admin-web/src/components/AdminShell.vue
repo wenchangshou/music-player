@@ -7,7 +7,6 @@
         class="shell-layout"
         content-style="height: 100%; overflow: hidden;"
       >
-        <!-- Desktop Sidebar (Strictly fixed, never scrolls on mouse wheel) -->
         <n-layout-sider
           v-if="!isMobile"
           bordered
@@ -24,45 +23,24 @@
           <div class="sider-inner">
             <div class="sider-brand" :class="{ compact: collapsed }">
               <div class="brand-badge">
-                <n-icon size="20">
-                  <MusicalNotesOutline v-if="activeWorkspace === 'listen'" />
-                  <ShieldCheckmarkOutline v-else />
-                </n-icon>
+                <n-icon size="20"><ShieldCheckmarkOutline /></n-icon>
               </div>
               <div v-if="!collapsed" class="brand-text">
                 <strong>听音室</strong>
-                <small>{{ activeWorkspace === "listen" ? "无损音乐听音室" : "统一管理控制台" }}</small>
+                <small>统一管理控制台</small>
               </div>
             </div>
 
-            <!-- Unified Workspace Mode Switcher (Zero-reload: music never stops!) -->
-            <div v-if="!collapsed && store.isAdmin" class="ws-switcher">
-              <n-button
-                size="small"
-                :type="activeWorkspace === 'listen' ? 'primary' : 'default'"
-                :secondary="activeWorkspace !== 'listen'"
-                style="flex: 1"
-                @click="switchWorkspace('listen')"
-              >
-                🎵 听音室
-              </n-button>
-              <n-button
-                size="small"
-                :type="activeWorkspace === 'admin' ? 'primary' : 'default'"
-                :secondary="activeWorkspace !== 'admin'"
-                style="flex: 1"
-                @click="switchWorkspace('admin')"
-              >
-                ⚙️ 管理台
+            <div v-if="!collapsed" class="ws-switcher">
+              <n-button tag="a" href="/" size="small" secondary style="flex: 1">
+                🎵 打开听音室 ↗
               </n-button>
             </div>
 
             <div v-if="!collapsed" class="user-card">
               <n-space align="center" justify="space-between" style="width: 100%">
-                <span class="user-name">👤 {{ store.username || "user" }}</span>
-                <n-tag size="small" :type="store.isAdmin ? 'warning' : 'info'" :bordered="false" round>
-                  {{ store.isAdmin ? "管理员" : "听众" }}
-                </n-tag>
+                <span class="user-name">👤 {{ store.username || "admin" }}</span>
+                <n-tag size="small" type="warning" :bordered="false" round>管理员</n-tag>
               </n-space>
             </div>
 
@@ -78,17 +56,6 @@
             </div>
 
             <div class="sider-footer">
-              <n-button
-                v-if="!collapsed"
-                tag="a"
-                href="/classic"
-                quaternary
-                size="tiny"
-                block
-                style="margin-bottom: 6px; opacity: 0.7"
-              >
-                切换经典版听音室 (/classic) ↗
-              </n-button>
               <n-space v-if="!collapsed" :size="8">
                 <n-button size="small" secondary style="flex: 1" @click="store.toggleTheme()">
                   <template #icon>
@@ -107,25 +74,10 @@
 
         <!-- Mobile Drawer Menu -->
         <n-drawer v-model:show="mobileDrawer" placement="left" :width="256">
-          <n-drawer-content title="听音室 · 统一平台" closable>
-            <div v-if="store.isAdmin" class="ws-switcher" style="margin-bottom: 10px">
-              <n-button
-                size="small"
-                :type="activeWorkspace === 'listen' ? 'primary' : 'default'"
-                :secondary="activeWorkspace !== 'listen'"
-                style="flex: 1"
-                @click="mobileDrawer = false; switchWorkspace('listen')"
-              >
-                🎵 听音室
-              </n-button>
-              <n-button
-                size="small"
-                :type="activeWorkspace === 'admin' ? 'primary' : 'default'"
-                :secondary="activeWorkspace !== 'admin'"
-                style="flex: 1"
-                @click="mobileDrawer = false; switchWorkspace('admin')"
-              >
-                ⚙️ 管理台
+          <n-drawer-content title="听音室 · 管理控制台" closable>
+            <div class="ws-switcher" style="margin-bottom: 10px">
+              <n-button tag="a" href="/" size="small" type="primary" secondary block>
+                🎵 返回听音室播放器 ↗
               </n-button>
             </div>
             <n-menu
@@ -134,34 +86,24 @@
               @update:value="(k: string) => { mobileDrawer = false; handleMenuSelect(k); }"
             />
             <template #footer>
-              <n-space vertical style="width: 100%">
-                <n-button tag="a" href="/classic" quaternary size="small" block>经典版听音室 (/classic) ↗</n-button>
-                <n-space justify="space-between">
-                  <n-button size="small" secondary @click="store.toggleTheme()">
-                    {{ store.darkMode ? "切换亮色" : "切换暗色" }}
-                  </n-button>
-                  <n-button size="small" type="error" secondary @click="handleLogout">退出登录</n-button>
-                </n-space>
+              <n-space justify="space-between" style="width: 100%">
+                <n-button size="small" secondary @click="store.toggleTheme()">
+                  {{ store.darkMode ? "切换亮色" : "切换暗色" }}
+                </n-button>
+                <n-button size="small" type="error" secondary @click="handleLogout">退出登录</n-button>
               </n-space>
             </template>
           </n-drawer-content>
         </n-drawer>
 
-        <!-- Main Workspace (ONLY .workspace-scroll scrolls!) -->
         <div class="workspace-col">
           <n-layout-header v-if="isMobile" bordered class="mobile-header">
             <n-button quaternary size="small" @click="mobileDrawer = true">
               <template #icon><n-icon size="20"><MenuOutline /></n-icon></template>
             </n-button>
-            <strong>{{ activeWorkspace === "listen" ? "听音室 · 无损音乐" : "听音室 · 管理后台" }}</strong>
-            <n-button
-              v-if="store.isAdmin"
-              size="tiny"
-              type="primary"
-              secondary
-              @click="switchWorkspace(activeWorkspace === 'listen' ? 'admin' : 'listen')"
-            >
-              {{ activeWorkspace === "listen" ? "⚙️ 管理台" : "🎵 听音室" }}
+            <strong>听音室 · 管理控制台</strong>
+            <n-button tag="a" href="/" size="tiny" type="primary" secondary>
+              🎵 听音室
             </n-button>
           </n-layout-header>
 
@@ -176,22 +118,27 @@
                 后台正在建立曲库索引，完成后页面数据将自动刷新。
               </n-alert>
 
+              <n-alert
+                v-if="currentRouteName === 'overview' && updates.ready && !updates.installing && !updates.offline"
+                type="success"
+                :bordered="false"
+                style="margin-bottom: 16px"
+              >
+                QNAP 更新 {{ updates.info?.version }} 已就绪。
+                <n-button text type="primary" @click="handleMenuSelect('system')">查看系统升级 →</n-button>
+              </n-alert>
+
               <router-view />
             </div>
           </main>
         </div>
       </n-layout>
     </div>
-
-    <!-- Mount PlayerBar only in the listen workspace so /admin never fetches queue/PEQ/lyrics -->
-    <PlayerBar v-if="activeWorkspace === 'listen'" />
-    <PeqModal v-if="activeWorkspace === 'listen'" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { PulseOutline } from "@vicons/ionicons5";
-import { computed, defineAsyncComponent, h, onMounted, onUnmounted, ref, watch, type Component } from "vue";
+import { computed, h, onMounted, onUnmounted, ref, watch, type Component } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   NAlert,
@@ -210,31 +157,26 @@ import {
   type MenuOption,
 } from "naive-ui";
 import {
-  CloudOutline,
   CloudDownloadOutline,
-  DiscOutline,
+  CloudOutline,
   GlobeOutline,
   GridOutline,
   LibraryOutline,
   LogOutOutline,
   MenuOutline,
   MoonOutline,
-  MusicalNotesOutline,
   PeopleOutline,
+  PulseOutline,
   RadioOutline,
-  SearchOutline,
   SettingsOutline,
   ShieldCheckmarkOutline,
   SunnyOutline,
 } from "@vicons/ionicons5";
 import { useAdminStore } from "../stores/admin";
-import { usePlayerStore } from "../stores/player";
-
-const PlayerBar = defineAsyncComponent(() => import("./PlayerBar.vue"));
-const PeqModal = defineAsyncComponent(() => import("./PeqModal.vue"));
+import { useQnapUpdate } from "../stores/qnapUpdate";
 
 const store = useAdminStore();
-const player = usePlayerStore();
+const updates = useQnapUpdate();
 const router = useRouter();
 const route = useRoute();
 const message = useMessage();
@@ -243,40 +185,25 @@ const collapsed = ref(false);
 const mobileDrawer = ref(false);
 const isMobile = ref(window.innerWidth < 880);
 const scrollPaneRef = ref<HTMLElement | null>(null);
-let playerHydrated = false;
 
 function onResize() {
   isMobile.value = window.innerWidth < 880;
 }
 
-function ensurePlayerHydrated() {
-  if (!playerHydrated && activeWorkspace.value === "listen") {
-    playerHydrated = true;
-    void player.hydrateFromServer();
-  }
-}
-
 onMounted(() => {
   window.addEventListener("resize", onResize);
-  if (!store.isAdmin && window.location.pathname.startsWith("/admin")) {
+  if (!store.isAdmin) {
     window.location.replace("/");
     return;
   }
-  ensurePlayerHydrated();
-  // Guard non-admin users away from admin routes
-  if (!store.isAdmin && route.meta?.adminOnly) {
-    void router.replace({ name: "listen-library" });
-  }
+  void updates.start();
 });
+onUnmounted(updates.stop);
 onUnmounted(() => window.removeEventListener("resize", onResize));
 
 watch(
   () => route.fullPath,
   () => {
-    if (!store.isAdmin && route.meta?.adminOnly) {
-      void router.replace({ name: "listen-library" });
-    }
-    ensurePlayerHydrated();
     if (scrollPaneRef.value) {
       scrollPaneRef.value.scrollTop = 0;
     }
@@ -296,45 +223,19 @@ function renderLabelWithBadge(text: string, count: number) {
     ]);
 }
 
-const activeWorkspace = computed<"listen" | "admin">(() => {
-  if (!store.isAdmin) return "listen";
-  return route.meta?.workspace === "admin" ? "admin" : "listen";
-});
+const currentRouteName = computed(() => String(route.name || "overview"));
 
-const currentRouteName = computed(() => String(route.name || "listen-library"));
-
-const menuOptions = computed<MenuOption[]>(() => {
-  if (activeWorkspace.value === "listen") {
-    return [
-      { label: "正在播放 & 歌词", key: "listen-now", icon: renderIcon(DiscOutline) },
-      { label: "标准无损曲库", key: "listen-library", icon: renderIcon(MusicalNotesOutline) },
-      { label: "古典音乐馆", key: "listen-classical", icon: renderIcon(LibraryOutline) },
-      { label: "全平台无损检索", key: "listen-search", icon: renderIcon(SearchOutline) },
-      { label: "多端云控 & OTA", key: "listen-devices", icon: renderIcon(RadioOutline) },
-    ];
-  }
-  return [
-    { label: "总览仪表盘", key: "overview", icon: renderIcon(GridOutline) },
-    { label: "曲库治理 & 体检", key: "library", icon: renderIcon(LibraryOutline) },
-    { label: renderLabelWithBadge("音源与存储", store.sourcesCount), key: "sources", icon: renderIcon(CloudOutline) },
-    { label: renderLabelWithBadge("下载与归档", store.activeDownloads), key: "downloads", icon: renderIcon(CloudDownloadOutline) },
-    { label: "流媒体与代理", key: "streaming", icon: renderIcon(GlobeOutline) },
-    { label: "用户与会话", key: "users", icon: renderIcon(PeopleOutline) },
-    { label: "系统性能", key: "performance", icon: renderIcon(PulseOutline) },
-    { label: "AI · 集成 · 日志", key: "system", icon: renderIcon(SettingsOutline) },
-  ];
-});
-
-function switchWorkspace(ws: "listen" | "admin") {
-  if (ws === "admin" && !store.isAdmin) return;
-  if (ws === "admin") {
-    if (!store.overview) void store.refreshOverview();
-    void router.push({ name: "overview" });
-  } else {
-    // Listening lives on the unified page at "/" (browser playback and device remote in one UI).
-    window.location.href = "/";
-  }
-}
+const menuOptions = computed<MenuOption[]>(() => [
+  { label: "总览仪表盘", key: "overview", icon: renderIcon(GridOutline) },
+  { label: "曲库治理 & 体检", key: "library", icon: renderIcon(LibraryOutline) },
+  { label: renderLabelWithBadge("音源与存储", store.sourcesCount), key: "sources", icon: renderIcon(CloudOutline) },
+  { label: renderLabelWithBadge("下载与归档", store.activeDownloads), key: "downloads", icon: renderIcon(CloudDownloadOutline) },
+  { label: "流媒体与代理", key: "streaming", icon: renderIcon(GlobeOutline) },
+  { label: "用户与会话", key: "users", icon: renderIcon(PeopleOutline) },
+  { label: "多端设备 & OTA", key: "devices", icon: renderIcon(RadioOutline) },
+  { label: "系统性能", key: "performance", icon: renderIcon(PulseOutline) },
+  { label: updates.info ? "系统升级 · AI · 日志" : "AI · 集成 · 日志", key: "system", icon: renderIcon(SettingsOutline) },
+]);
 
 function handleMenuSelect(key: string) {
   void router.push({ name: key });

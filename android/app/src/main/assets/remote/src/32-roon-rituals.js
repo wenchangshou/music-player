@@ -31,114 +31,14 @@
     return crossfadeSec;
   }
 
-  // --- 2. Sleep Timer with Smooth 10s Fade-Out ---
-  let sleepMode = "off"; // "off" | "timer" | "track" | "album"
-  let sleepEndAtMs = 0;
-  let sleepTargetAlbum = "";
-  let sleepTargetTrackId = null;
-  let sleepTickInterval = null;
-  let sleepSavedVol = null;
-
-  function restoreSleepVolumeIfNeeded() {
-    if (sleepSavedVol != null && typeof webAudioEl !== "undefined" && webAudioEl) {
-      try { webAudioEl.volume = sleepSavedVol; } catch {}
-      sleepSavedVol = null;
-    }
-  }
-
-  function cancelSleepTimer(silent = false) {
-    sleepMode = "off";
-    sleepEndAtMs = 0;
-    sleepTargetAlbum = "";
-    sleepTargetTrackId = null;
-    clearInterval(sleepTickInterval);
-    sleepTickInterval = null;
-    restoreSleepVolumeIfNeeded();
-    syncRitualsUi();
-    if (!silent) toast("已关闭睡眠定时");
-  }
-
-  function finishSleepAndPause() {
-    sleepMode = "off";
-    sleepEndAtMs = 0;
-    sleepTargetAlbum = "";
-    sleepTargetTrackId = null;
-    clearInterval(sleepTickInterval);
-    sleepTickInterval = null;
-    if (typeof webAudioEl !== "undefined" && webAudioEl && !webAudioEl.paused) {
-      try { webAudioEl.pause(); } catch {}
-    }
-    if (lastState?.playing) {
-      call("toggle").catch(() => {});
-    }
-    setTimeout(restoreSleepVolumeIfNeeded, 600);
-    syncRitualsUi();
-    toast("🌙 睡眠定时已到，播放已柔和暂停", "i-moon");
-  }
-
-  function startSleepTimer(mode, minutes = 0) {
-    cancelSleepTimer(true);
-    if (mode === "off") return;
-    sleepMode = mode;
-    if (mode === "timer") {
-      sleepEndAtMs = Date.now() + Math.max(1, minutes) * 60 * 1000;
-      toast(`🌙 已开启睡眠定时：${minutes} 分钟后渐弱暂停`, "i-moon");
-    } else if (mode === "track") {
-      sleepTargetTrackId = lastState?.nowPlaying?.id || null;
-      toast("🌙 将在当前曲目播完后自动暂停", "i-moon");
-    } else if (mode === "album") {
-      sleepTargetAlbum = String(lastState?.nowPlaying?.album || "").trim();
-      toast(sleepTargetAlbum ? `🌙 将在专辑《${sleepTargetAlbum}》播完后自动暂停` : "🌙 将在当前专辑播完后自动暂停", "i-moon");
-    }
-    sleepTickInterval = setInterval(tickSleepTimer, 500);
-    syncRitualsUi();
-  }
-
-  function tickSleepTimer() {
-    if (sleepMode === "off") return;
-    if (sleepMode === "timer") {
-      const remMs = sleepEndAtMs - Date.now();
-      if (remMs <= 0) {
-        finishSleepAndPause();
-        return;
-      }
-      // Smooth 10-second linear fade-out
-      if (remMs <= 10000 && typeof webAudioEl !== "undefined" && webAudioEl && !webAudioEl.paused) {
-        if (sleepSavedVol == null) sleepSavedVol = webAudioEl.volume;
-        webAudioEl.volume = Math.max(0.01, sleepSavedVol * (remMs / 10000));
-      }
-    } else if (sleepMode === "track") {
-      const curId = lastState?.nowPlaying?.id || null;
-      if (sleepTargetTrackId && curId && curId !== sleepTargetTrackId) {
-        finishSleepAndPause();
-        return;
-      }
-    } else if (sleepMode === "album") {
-      const curAlb = String(lastState?.nowPlaying?.album || "").trim();
-      if (sleepTargetAlbum && curAlb && curAlb !== sleepTargetAlbum) {
-        finishSleepAndPause();
-        return;
-      }
-    }
-    syncRitualsUi();
-  }
-
-  function formatSleepBadge() {
-    if (sleepMode === "off") return "";
-    if (sleepMode === "track") return "本曲后停";
-    if (sleepMode === "album") return "本专后停";
-    const sec = Math.max(0, Math.ceil((sleepEndAtMs - Date.now()) / 1000));
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m}:${String(s).padStart(2, "0")}`;
-  }
-
+  // --- 2. Sleep Timer UI Synchronization (unified controller lives in 05-stage-player-modal.js) ---
   function syncRitualsUi() {
-    const badge = formatSleepBadge();
+    const st = typeof getSleepTimerState === "function" ? getSleepTimerState() : { mode: "off" };
+    const badge = typeof formatSleepBadge === "function" ? formatSleepBadge() : "";
     for (const id of ["btnSleepTimer", "fsBtnSleepTimer"]) {
       const btn = $(id);
       if (!btn) continue;
-      btn.classList.toggle("active", sleepMode !== "off" || crossfadeSec > 0);
+      btn.classList.toggle("active", st.mode !== "off" || crossfadeSec > 0);
       const lbl = btn.querySelector(".ritual-lbl");
       if (lbl) {
         lbl.textContent = badge || (crossfadeSec > 0 ? `CF ${crossfadeSec}s` : "定时 / CF");
@@ -146,7 +46,7 @@
     }
     const trig = $("btnDeckAudioMenu");
     const dot = $("deckAudioDot");
-    const hasActive = sleepMode !== "off" || crossfadeSec > 0 || (typeof peqProfile !== "undefined" && !!peqProfile?.enabled);
+    const hasActive = st.mode !== "off" || crossfadeSec > 0 || (typeof peqProfile !== "undefined" && !!peqProfile?.enabled);
     if (trig) trig.classList.toggle("has-active", hasActive);
     if (dot) dot.hidden = !hasActive;
   }
@@ -202,6 +102,7 @@
             <button type="button" data-sleep="off">关闭</button>
             <button type="button" data-sleep="15">15 分钟</button>
             <button type="button" data-sleep="30">30 分钟</button>
+            <button type="button" data-sleep="45">45 分钟</button>
             <button type="button" data-sleep="60">60 分钟</button>
             <button type="button" data-sleep="track">播完本曲</button>
             <button type="button" data-sleep="album">播完本专辑</button>
@@ -228,9 +129,13 @@
     ov.querySelector(".output-close").onclick = () => ov.remove();
 
     const syncSheet = () => {
+      const st = typeof getSleepTimerState === "function" ? getSleepTimerState() : { mode: "off", minutes: 0 };
       ov.querySelectorAll("#ritualSleepPills button").forEach(b => {
         const v = b.dataset.sleep;
-        const active = (v === "off" && sleepMode === "off") || (v === sleepMode);
+        const active = (v === "off" && st.mode === "off")
+          || (v === "track" && st.mode === "track")
+          || (v === "album" && st.mode === "album")
+          || (st.mode === "timer" && Number(v) === st.minutes);
         b.classList.toggle("active", active);
       });
       ov.querySelectorAll("#ritualCfPills button").forEach(b => {
@@ -270,8 +175,11 @@
   let pipRenderTimer = null;
 
   function getActiveLyricLineText() {
-    if (typeof currentLyrics === "undefined" || !Array.isArray(currentLyrics) || !currentLyrics.length) return "";
     const curSec = typeof livePlaybackSeconds === "function" ? livePlaybackSeconds() : ((lastState?.position || 0) / 1000);
+    if (typeof getActiveLyricEntry === "function") {
+      return getActiveLyricEntry(curSec)?.text || "";
+    }
+    if (typeof currentLyrics === "undefined" || !Array.isArray(currentLyrics) || !currentLyrics.length) return "";
     let line = "";
     for (let i = 0; i < currentLyrics.length; i++) {
       if (currentLyrics[i].time <= curSec + 0.25) {
@@ -395,9 +303,9 @@
             </div>
           </div>
         `;
-        d.getElementById("pipPrevBtn").onclick = () => call("previous");
-        d.getElementById("pipPlayBtn").onclick = () => call("toggle");
-        d.getElementById("pipNextBtn").onclick = () => call("next");
+        d.getElementById("pipPrevBtn").onclick = () => runPlaybackControl("previous");
+        d.getElementById("pipPlayBtn").onclick = () => runPlaybackControl("toggle");
+        d.getElementById("pipNextBtn").onclick = () => runPlaybackControl("next");
         updateDocPipWindow();
         const iv = setInterval(() => {
           if (!docPipWin || docPipWin.closed) { clearInterval(iv); return; }
@@ -464,47 +372,8 @@
     });
   }
 
-  function syncEnhancedMediaSession() {
-    if (!("mediaSession" in navigator)) return;
-    try {
-      const tr = lastState?.nowPlaying;
-      if (!tr) return;
-      const dur = Math.max(0, Number(lastState?.duration || (tr.duration ? tr.duration * 1000 : 0)) / 1000);
-      const pos = Math.max(0, Math.min(dur || 1e9, (typeof livePlaybackSeconds === "function" ? livePlaybackSeconds() : Number(lastState?.position || 0) / 1000)));
-      if (dur > 0 && typeof navigator.mediaSession.setPositionState === "function") {
-        navigator.mediaSession.setPositionState({
-          duration: dur,
-          playbackRate: 1,
-          position: Math.min(pos, dur)
-        });
-      }
-    } catch (_) {}
-  }
-
-  if ("mediaSession" in navigator) {
-    try {
-      navigator.mediaSession.setActionHandler("seekto", d => {
-        if (d && typeof d.seekTime === "number") {
-          const ms = Math.max(0, Math.round(d.seekTime * 1000));
-          if (webPlayerMode && typeof seekWebAudioMs === "function") seekWebAudioMs(ms);
-          call("seek", { ms });
-        }
-      });
-      navigator.mediaSession.setActionHandler("seekbackward", d => {
-        const cur = typeof livePlaybackSeconds === "function" ? livePlaybackSeconds() : 0;
-        const ms = Math.max(0, Math.round((cur - (d?.seekOffset || 10)) * 1000));
-        if (webPlayerMode && typeof seekWebAudioMs === "function") seekWebAudioMs(ms);
-        call("seek", { ms });
-      });
-      navigator.mediaSession.setActionHandler("seekforward", d => {
-        const cur = typeof livePlaybackSeconds === "function" ? livePlaybackSeconds() : 0;
-        const ms = Math.max(0, Math.round((cur + (d?.seekOffset || 10)) * 1000));
-        if (webPlayerMode && typeof seekWebAudioMs === "function") seekWebAudioMs(ms);
-        call("seek", { ms });
-      });
-    } catch (_) {}
-    setInterval(syncEnhancedMediaSession, 2000);
-  }
+  // MediaSession action handlers & position sync are owned exclusively by 26-web-player.js
+  // (preserving fsPlaybackRate and avoiding duplicate play/pause/seek collisions).
 
   // Wire buttons
   for (const id of ["btnSleepTimer", "fsBtnSleepTimer"]) {

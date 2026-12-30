@@ -275,6 +275,8 @@ final class CentralRelay implements AutoCloseable {
 
     private JSONObject execute(JSONObject command) throws Exception {
         String operation = command.getString("op");
+        // A transfer needs the position at the time of the request, not the last heartbeat.
+        if ("state".equals(operation)) return onMain(() -> decorateSnapshot(playback.remoteSnapshot(-1, -1, 500)));
         if ("queue".equals(operation)) {
             int offset = command.optInt("offset", 0);
             int limit = command.optInt("limit", 100);
@@ -288,7 +290,11 @@ final class CentralRelay implements AutoCloseable {
             if (jpeg == null || jpeg.length == 0) return new JSONObject().put("none", true);
             return new JSONObject().put("jpeg", android.util.Base64.encodeToString(jpeg, android.util.Base64.NO_WRAP));
         }
-        if ("library".equals(operation)) return RemoteLibrary.execute(playback, this::onMain, command);
+        if ("library".equals(operation)) {
+            JSONObject result = RemoteLibrary.execute(playback, this::onMain, command);
+            // Library mutations return a playback snapshot just like transport controls.
+            return result.has("queueRevision") ? onMain(() -> decorateSnapshot(result)) : result;
+        }
         if (RemoteTidal.handles(operation)) return RemoteTidal.execute(playback, this::onMain, command);
         if ("files".equals(operation) || "file-directory".equals(operation)) return files(operation, command);
         if ("ai-config".equals(operation)) return RemoteAi.config(playback, command);
@@ -403,7 +409,8 @@ final class CentralRelay implements AutoCloseable {
     private JSONObject decorateSnapshot(JSONObject result) throws Exception {
         // Other devices of the account may always start and manage downloads here; browsing
         // TIDAL with this device's login needs the owner's consent in the settings.
-        JSONArray features = new JSONArray().put("downloads");
+        JSONArray features = new JSONArray().put("downloads").put("library").put("pause")
+                .put("state").put("volumePercent").put("orderedPlayList");
         if (playback.lendTidal && playback.client != null) features.put("tidal");
         if (playback.lendTidal && playback.netease().ownSignedIn()) features.put("netease");
         result.put("features", features);

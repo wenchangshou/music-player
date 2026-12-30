@@ -98,6 +98,30 @@
     return [a, b].every(t => t?.id && t.id !== "0") && String(a.id) !== String(b.id);
   }
 
+  function findAlignedSwitchTarget(rows, currentTrackId, currentPositionMs = 0) {
+    const curId = currentTrackId != null ? String(currentTrackId) : "";
+    const rawPosMs = Math.max(0, Math.round(Number(currentPositionMs) || 0));
+    const clampMs = track => {
+      const dur = Number(track?.duration || 0);
+      if (dur > 2) return Math.min(rawPosMs, Math.round((dur - 1.5) * 1000));
+      return rawPosMs;
+    };
+    if (curId) {
+      for (const row of rows || []) {
+        if (!canAuditionPair(row.a, row.b)) continue;
+        if (String(row.a.id) === curId) {
+          return { fromSide: "A", toSide: "B", track: row.b, title: row.title, seekMs: clampMs(row.b) };
+        }
+        if (String(row.b.id) === curId) {
+          return { fromSide: "B", toSide: "A", track: row.a, title: row.title, seekMs: clampMs(row.a) };
+        }
+      }
+    }
+    const firstPair = (rows || []).find(r => canAuditionPair(r.a, r.b));
+    if (!firstPair) return null;
+    return { fromSide: "", toSide: "A", track: firstPair.a, title: firstPair.title, seekMs: 0 };
+  }
+
   function chooseComparisonB(performances) {
     const code = p => String(p.guideCode || "").normalize("NFKC").toLowerCase().replace(/[.\s]+/g, "");
     const a = performances[0];
@@ -148,11 +172,16 @@
     section.innerHTML = `
       <div class="mc-head">
         <h3>乐章对照</h3>
-        <small>点时长试听单版，点 A → B 连听两版</small>
-        <button type="button" class="ghost mc-swap" aria-label="互换 A 和 B 的录音">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17l-4-4M21 17H4l4 4"/></svg>
-          互换 A/B
-        </button>
+        <small>点时长试听单版，点 A → B 连听两版，或同秒瞬切实时盲听对比</small>
+        <div class="mc-head-actions">
+          <button type="button" class="subtle mc-instant-ab" title="保留当前乐章播放秒数，瞬间切换至另一版本的对应乐章同秒位置">
+            ⚡ 同秒瞬切 A↔B
+          </button>
+          <button type="button" class="ghost mc-swap" aria-label="互换 A 和 B 的录音">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17l-4-4M21 17H4l4 4"/></svg>
+            互换 A/B
+          </button>
+        </div>
       </div>
       <div class="mc-picks"></div>
       <div class="mc-list"></div>
@@ -165,6 +194,52 @@
     const selected = initialComparison(performances, previous);
     const remember = () => onSelection?.(selected.map(i => comparisonIdentity(performances[i])));
     let expanded = false;
+    let currentRows = [];
+    const instantBtn = section.querySelector(".mc-instant-ab");
+    instantBtn.onclick = async () => {
+      const [aPerf, bPerf] = selected.map(index => performances[index]);
+      const curTrack = lastState?.nowPlaying || lastState?.queue?.[lastState?.index] || null;
+      const live = (typeof webPlayerMode !== "undefined" && webPlayerMode && typeof getWebAudioProgress === "function")
+        ? getWebAudioProgress()
+        : null;
+      const curSec = live
+        ? live.pos
+        : (typeof livePlaybackSeconds === "function" ? livePlaybackSeconds() : (Number(lastState?.position || 0) / 1000));
+      const curPosMs = Math.max(0, Math.round((Number.isFinite(curSec) ? curSec : 0) * 1000));
+      const plan = findAlignedSwitchTarget(currentRows, curTrack?.id, curPosMs);
+      if (!plan) {
+        toast("当前 A/B 录音没有可同秒瞬切的配对乐章", "i-info");
+        return;
+      }
+      const targetPerf = plan.toSide === "B" ? bPerf : aPerf;
+      const perfTracks = Array.isArray(targetPerf?.tracks) && targetPerf.tracks.length ? targetPerf.tracks : [plan.track];
+      const targetIdx = Math.max(0, perfTracks.findIndex(t => String(t?.id) === String(plan.track.id)));
+      instantBtn.disabled = true;
+      try {
+        await playTracks(perfTracks, false, targetIdx);
+        if (plan.seekMs > 400) {
+          if (typeof webPlayerMode !== "undefined" && webPlayerMode && typeof seekWebAudioMs === "function") {
+            const el = typeof webAudioEl !== "undefined" ? webAudioEl : $("webLosslessAudio");
+            if (el && el.readyState < 1) {
+              el.addEventListener("loadedmetadata", function onInstantSeekMeta() {
+                el.removeEventListener("loadedmetadata", onInstantSeekMeta);
+                seekWebAudioMs(plan.seekMs);
+              }, { once: true });
+            } else {
+              seekWebAudioMs(plan.seekMs);
+            }
+          }
+          call("seek", { ms: plan.seekMs }).catch(() => {});
+          toast(`⚡ 已同秒瞬切至版本 ${plan.toSide}（${plan.title} · ${clock(Math.round(plan.seekMs / 1000))}）`, "i-sparkles");
+        } else if (!plan.fromSide) {
+          toast(`⚡ 已开始播放版本 A（${plan.title}）· 再次点击即可同秒瞬切到版本 B`, "i-sparkles");
+        } else {
+          toast(`⚡ 已切换至版本 ${plan.toSide}（${plan.title}）`, "i-sparkles");
+        }
+      } finally {
+        instantBtn.disabled = false;
+      }
+    };
     section.querySelector(".mc-swap").onclick = () => {
       selected.reverse();
       remember();
@@ -226,6 +301,9 @@
         caption.textContent = [perf.preferred && "首选", perf.rehearsal ? "排练" : perf.coverage?.label, recordingDateText(perf), classicalDuration(perf.duration), perf.audioBadge, perf.label].filter(Boolean).join(" · ");
       });
       const rows = compareMovements(a.tracks || [], b.tracks || []);
+      currentRows = rows;
+      const hasAnyPair = rows.some(row => canAuditionPair(row.a, row.b));
+      instantBtn.hidden = !hasAnyPair;
       const missing = rows.filter(row => !row.a || !row.b).length;
       note.hidden = !missing;
       note.textContent = missing ? `${missing} 条音轨无法按乐章编号或名称配对，已单独列出。` : "";

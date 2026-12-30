@@ -47,6 +47,7 @@ import static com.tidalgui.player.ListeningRoomColors.SURFACE;
 @UnstableApi
 public final class MainActivity extends UiKit {
     final HomeScreens homeScreens = new HomeScreens(this);
+    final VersionPicker versions = new VersionPicker(this);
     final NeteaseScreens neteaseScreens = new NeteaseScreens(this);
     final WebDavScreens webdavScreens = new WebDavScreens(this);
     final SmbScreens smbScreens = new SmbScreens(this);
@@ -357,6 +358,7 @@ public final class MainActivity extends UiKit {
     private int lastSafeLeft, lastSafeTop, lastSafeRight, lastSafeBottom;
     private final Runnable reapplyRootPadding = this::applyRootSafePadding;
     private LinearLayout queueStrip;
+    private long shownQueueRevision = -1;
     private TextView queueSong, queueCount;
     private android.widget.ProgressBar queueProgress;
 
@@ -381,9 +383,16 @@ public final class MainActivity extends UiKit {
     private void updateQueueStrip() {
         if (queueStrip == null) return;
         CloudQueue queue = CloudOfflineCache.state().QUEUE;
-        queueStrip.setVisibility(queue.busy() ? View.VISIBLE : View.GONE);
-        if (!queue.busy()) return;
+        if (shownQueueRevision != queue.revision) {
+            shownQueueRevision = queue.revision;
+            // Background playback saves have no Activity callback. Only update the marks.
+            for (Runnable update : new ArrayList<>(markUpdates)) update.run();
+        }
         CloudQueue.Job job = queue.active;
+        // Do not shift the song list up and down for every background save.
+        boolean show = queue.busy() && (queue.paused || job == null || job.playedBy == null);
+        queueStrip.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
         int percent = job == null ? -1 : job.percent();
         String value = job == null ? "" : percent < 0
                 ? android.text.format.Formatter.formatShortFileSize(this, job.bytes) : percent + "%";
@@ -403,6 +412,8 @@ public final class MainActivity extends UiKit {
                 if (!TextUtils.equals(relayStatus.getText(), status)) relayStatus.setText(status);
             }
             long now = android.os.SystemClock.uptimeMillis();
+            if (page == Page.HOME) homeScreens.checkPersonal(now);
+            if (page == Page.SEARCH) versions.checkSearch(now);
             if (page == Page.DOWNLOADS && now >= downloadNextRefresh) {
                 downloadNextRefresh = now + (visibleRemoteDownloads ? 2000 : 1000);
                 downloadScreens.refreshDownloads();
@@ -620,6 +631,8 @@ public final class MainActivity extends UiKit {
         }
         remoteScreens.syncDevices();
         MediaServerClient.backgroundRefreshIfStale(this);
+        if (page == Page.HOME) homeScreens.refreshPersonal();
+        if (page == Page.SEARCH) versions.onForeground();
         if (devices != null) devices.resume();
         handler.post(tick);
         if (page == Page.PLAYER && spectrumMode && !screensaver.isShowing()) nowPlaying.spectrum.start();
@@ -703,6 +716,7 @@ public final class MainActivity extends UiKit {
             remoteLibTab = entry.remoteTab;
             entry.filters.restore(localScreens);
         } else if (entry.page == Page.SEARCH) {
+            remoteLibTab = entry.remoteTab;
             searchSource = PureLocal.on(this) ? SearchSource.LOCAL : entry.source;
             term = entry.term;
             input = entry.input;
@@ -819,7 +833,7 @@ public final class MainActivity extends UiKit {
             remoteScreens.remoteLibLeave();
             return;
         }
-        if (page == Page.LOCAL && !remoteScreens.remoteMode() && playback != null
+        if (page == Page.LOCAL && !remoteScreens.browsingPeerLibrary() && playback != null
                 && localGroup == null && localPlaylist == null && localSmart == null) {
             boolean cloud = !PureLocal.on(this) && MediaServerClient.isActive(this);
             LocalLibrary lib = activeLibrary();
@@ -1037,7 +1051,7 @@ public final class MainActivity extends UiKit {
         pendingScroll = -1;
         pendingRecyclerScroll = null;
         boolean libraryRoot = page == Page.LOCAL && localPlaylist == null && localGroup == null
-                && localSmart == null && localFolder == null && !remoteScreens.remoteMode();
+                && localSmart == null && localFolder == null && !remoteScreens.browsingPeerLibrary();
         RecyclerListKit.ScrollPos remembered = samePage || returning || libraryRoot ? scrollMemory.get(key) : null;
         if (!samePage && !returning && !libraryRoot) scrollMemory.remove(key);
         renderedKey = key;
@@ -1166,7 +1180,7 @@ public final class MainActivity extends UiKit {
         classicalScreens.resetDetail();
         int stageIndex = root.indexOfChild(listStage);
         boolean folderDetail = localFolder != null && (previous == LibraryScreens.FOLDER_TAB || tab == LibraryScreens.FOLDER_TAB);
-        if (stageIndex < 0 || page != Page.LOCAL || playback == null || remoteScreens.remoteMode() || folderDetail
+        if (stageIndex < 0 || page != Page.LOCAL || playback == null || remoteScreens.browsingPeerLibrary() || folderDetail
                 || localScreens.localTabs == null || localScreens.localTabs.getParent() != root) {
             render();
             return;
@@ -1265,7 +1279,17 @@ public final class MainActivity extends UiKit {
                 rv.addItemDecoration(new RecyclerListKit.GridSpacingDecoration(spanCount, dp(hGapDp), dp(vGapDp)));
             }
         } else {
-            rv.setLayoutManager(new androidx.recyclerview.widget.LinearLayoutManager(this));
+            rv.setLayoutManager(new androidx.recyclerview.widget.LinearLayoutManager(this) {
+                @Override protected void calculateExtraLayoutSpace(
+                        androidx.recyclerview.widget.RecyclerView.State state, int[] extra) {
+                    super.calculateExtraLayoutSpace(state, extra);
+                    // Attach a small strip on both sides so the viewport can warm the next
+                    // songs while scrolling and a change of direction doesn't churn holders.
+                    int buffer = Math.min(getHeight() / 2, dp(256));
+                    extra[0] = Math.max(extra[0], buffer);
+                    extra[1] = Math.max(extra[1], buffer);
+                }
+            });
         }
         rv.setAdapter(stage);
         rv.setOnTouchListener((view, event) -> {
@@ -1456,7 +1480,7 @@ public final class MainActivity extends UiKit {
 
     private void buildHeader() {
         boolean pure = PureLocal.on(this);
-        boolean localDetail = page == Page.LOCAL && (remoteScreens.remoteMode() ? remoteScreens.remoteLibInside()
+        boolean localDetail = page == Page.LOCAL && (remoteScreens.browsingPeerLibrary() ? remoteScreens.remoteLibInside()
                 : localPlaylist != null || localGroup != null || localSmart != null
                 || (localTab == LibraryScreens.FOLDER_TAB && localFolder != null));
         boolean classicalDetail = page == Page.CLASSICAL && classicalScreens.insideDetail();
@@ -1491,7 +1515,7 @@ public final class MainActivity extends UiKit {
         }
         header.addView(titleWrap, new LinearLayout.LayoutParams(0, -2, 1));
 
-        if (page == Page.SEARCH && searchSource == SearchSource.LOCAL && !remoteScreens.remoteMode()) {
+        if (page == Page.SEARCH && searchSource == SearchSource.LOCAL && !remoteScreens.browsingPeerLibrary()) {
             // Keep the first song visible even while the keyboard is up on a small player.
             boolean narrow = config.screenWidthDp < 345 || config.fontScale > 1.12f;
             header.addView(action(narrow ? "条件" : "添加条件", "添加条件", localScreens::chooseSearchField));
@@ -1549,7 +1573,7 @@ public final class MainActivity extends UiKit {
             hairline.setBackgroundColor(ListeningRoomColors.BORDER);
             root.addView(hairline, new LinearLayout.LayoutParams(-1, 1));
         }
-        if (!detail && !remoteScreens.remoteMode() && !pure && MediaServerClient.isActive(this)
+        if (!detail && !remoteScreens.browsingPeerLibrary() && !pure && MediaServerClient.isActive(this)
                 && (page == Page.HOME || page == Page.LOCAL || page == Page.CLASSICAL
                 || page == Page.SEARCH || page == Page.SOURCES)) {
             LinearLayout cloudStrip = MediaServerClient.globalCloudStrip(this);
@@ -1592,13 +1616,14 @@ public final class MainActivity extends UiKit {
         switch (page) {
             case HOME: return homeSource.homeTitle();
             case SEARCH: return "搜索";
-            case LOCAL: if (remoteScreens.remoteMode()) return remoteScreens.remoteLibInside()
+            case LOCAL: if (remoteScreens.browsingPeerLibrary()) return remoteScreens.remoteLibInside()
                     ? (remoteLibGroup.isEmpty() ? remoteLibPlaylist : remoteLibGroupTitle)
                     : devices.targetName() + " 的音乐库";
                 return localSmart != null ? localSmart.title : localPlaylist != null ? localPlaylist
                         : localGroup != null ? localGroup.label
                         : (localTab == LibraryScreens.FOLDER_TAB && localFolder != null)
-                        ? LibraryInsights.folderName(localFolder) : localTab == 2 && !PureLocal.on(this) && MediaServerClient.isActive(this) ? "云端歌单" : "音乐库";
+                        ? LibraryInsights.folderName(localFolder) : localTab == 2 && !PureLocal.on(this) && MediaServerClient.isActive(this) ? "云端歌单"
+                        : remoteScreens.remoteMode() ? "云端曲库" : "音乐库";
             case CLASSICAL: return classicalScreens.insideDetail()
                     ? classicalScreens.detailTitle(activeLibrary()) : "古典音乐馆";
             case SOURCES: return "音源";
@@ -1624,14 +1649,14 @@ public final class MainActivity extends UiKit {
     void buildSearch() {
         LinearLayout bar = row();
         bar.setPadding(dp(16), 0, dp(16), dp(8));
-        boolean cloudMode = !PureLocal.on(this) && !remoteScreens.remoteMode() && MediaServerClient.isActive(this);
+        boolean cloudMode = !PureLocal.on(this) && !remoteScreens.browsingPeerLibrary() && MediaServerClient.isActive(this);
         String hint = searchSource == SearchSource.LOCAL
-                ? (remoteScreens.remoteMode() ? "搜索 " + devices.targetName() + " 的音乐"
+                ? (remoteScreens.browsingPeerLibrary() ? "搜索 " + devices.targetName() + " 的音乐"
                 : (cloudMode ? "搜索云端歌曲、专辑、流派或国家" : "搜索本地歌曲、专辑、流派或国家"))
                 : "搜索 " + searchSource.label + " 的歌曲、专辑或艺人";
         LinearLayout box = searchField(hint, input, this::searchTextChanged, () -> submitSearch(input), () -> {
             input = "";
-            if (searchSource == SearchSource.LOCAL && !remoteScreens.remoteMode()) applyLocalSearch();
+            if (searchSource == SearchSource.LOCAL && !remoteScreens.browsingPeerLibrary()) applyLocalSearch();
             else if (!term.isEmpty()) submitSearch("");
         });
         EditText search = (EditText) box.getTag();
@@ -1673,7 +1698,7 @@ public final class MainActivity extends UiKit {
     void searchTextChanged(String text) {
         input = text;
         handler.removeCallbacks(delayedLocalSearch);
-        if (page != Page.SEARCH || searchSource != SearchSource.LOCAL || remoteScreens.remoteMode()) return;
+        if (page != Page.SEARCH || searchSource != SearchSource.LOCAL || remoteScreens.browsingPeerLibrary()) return;
         if (localScreens.waitingForContent() && !text.trim().equals(term)) {
             localScreens.cancelSearch();
             invalidSearch = true;
@@ -1683,7 +1708,7 @@ public final class MainActivity extends UiKit {
 
     private void applyLocalSearch() {
         handler.removeCallbacks(delayedLocalSearch);
-        if (!started || page != Page.SEARCH || searchSource != SearchSource.LOCAL || remoteScreens.remoteMode()) return;
+        if (!started || page != Page.SEARCH || searchSource != SearchSource.LOCAL || remoteScreens.browsingPeerLibrary()) return;
         String next = input.trim();
         if (next.equals(term) && !invalidSearch) return;
         invalidSearch = false;
@@ -1867,7 +1892,7 @@ public final class MainActivity extends UiKit {
         List<SearchSource> allowed = allowedSearchSources();
         if (!allowed.contains(homeSource)) homeSource = SearchSource.LOCAL;
         if (allowed.size() <= 1) return;
-        boolean cloudMode = !PureLocal.on(this) && !remoteScreens.remoteMode() && MediaServerClient.isActive(this);
+        boolean cloudMode = !PureLocal.on(this) && !remoteScreens.browsingPeerLibrary() && MediaServerClient.isActive(this);
         String[] names = new String[allowed.size()];
         int current = 0;
         for (int i = 0; i < allowed.size(); i++) {
@@ -1995,7 +2020,7 @@ public final class MainActivity extends UiKit {
             @Override public String titleAt(int index) { return displayTitle(snapshot.get(index)); }
             @Override public String artistAt(int index) { return snapshot.get(index).artist; }
             @Override public void loadArt(ImageView image, int index) { artwork.load(image, snapshot.get(index), 160); }
-            @Override public void onPlay(int index) { if (playback != null) playback.playAt(index, 0, true); }
+            @Override public void onPlay(int index) { if (playback != null) playback.playChosen(index); }
             @Override public void onMore(int index) { remoteScreens.editQueue(index, snapshot.get(index)); }
         }, playback.index);
         RecyclerListKit.StageAdapter stage = mountRecycler(adapter);
@@ -2062,6 +2087,18 @@ public final class MainActivity extends UiKit {
         int code = event.getKeyCode();
         boolean volumeKey = code == android.view.KeyEvent.KEYCODE_VOLUME_UP || code == android.view.KeyEvent.KEYCODE_VOLUME_DOWN;
         RemoteDevices.State state = remoteScreens.remoteMode() ? devices.state : null;
+        if (volumeKey && remoteScreens.remoteMode() && devices.reconnecting) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                toast(devices.sendProblem());
+            }
+            return true;
+        }
+        if (volumeKey && state != null && state.fixedVolume) {
+            if (event.getAction() == android.view.KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                toast("请在「" + devices.targetName() + "」调节硬件音量");
+            }
+            return true;
+        }
         if (!volumeKey || state == null || state.volume < 0) return super.dispatchKeyEvent(event);
         if (event.getAction() == android.view.KeyEvent.ACTION_DOWN) {
             int step = code == android.view.KeyEvent.KEYCODE_VOLUME_UP ? 7 : -7;

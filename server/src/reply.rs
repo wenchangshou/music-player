@@ -56,7 +56,10 @@ impl Reply {
     /// `_send_json`: compact JSON, gzip when large and accepted, `no-store`.
     pub fn json(status: u16, data: &Value, accept_gzip: bool) -> Self {
         let raw = serde_json::to_vec(data).unwrap_or_else(|_| b"{}".to_vec());
-        let mut r = Self::new(status).header("Content-Type", "application/json; charset=utf-8").header("Cache-Control", "no-store");
+        let mut r = Self::new(status)
+            .header("Content-Type", "application/json; charset=utf-8")
+            .header("Cache-Control", "no-store")
+            .header("Vary", "Accept-Encoding");
         let body = if raw.len() > 1024 && accept_gzip {
             r = r.header("Content-Encoding", "gzip");
             crate::util::gzip_bytes(&raw)

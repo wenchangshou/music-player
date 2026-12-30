@@ -42,12 +42,19 @@ jobs:
           node build.js
           git diff --exit-code app.js
           npm test
-      - name: Syntax check Desktop and Python scripts
+      - name: Syntax check and run Desktop tests
         run: |
           node -c desktop/main.js
           node -c desktop/preload.js
           node -c desktop/lyrics-preload.js
-          python3 -m py_compile scripts/publish_android.py
+          node -c desktop/mini-preload.js
+          node -c desktop/hifi.js
+          node -c desktop/mac-player.js
+          node -c desktop/mac-stream.js
+          node -c desktop/mac-desktop.js
+          cd desktop && node --test *.test.js
+          g++ -std=c++17 -O2 mac-volume.test.cpp -o /tmp/mac-volume-test && /tmp/mac-volume-test && rm -f /tmp/mac-volume-test
+          cd .. && python3 -m py_compile scripts/publish_android.py
 
   admin-web:
     name: Admin Web (Vue 3 + TS)
@@ -67,7 +74,7 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-          node --experimental-strip-types --test test/download-progress.test.mjs
+          node --experimental-strip-types --test test/*.test.mjs
 
   android-unit-tests:
     name: Android Unit Tests (JVM)

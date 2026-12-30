@@ -43,10 +43,14 @@
     $("dlEditionPicker")?.remove();
     $("dlPreviewSkip")?.remove();
     $("dlTargetPicker")?.remove();
+    $("peqAutoeqTextarea")?.remove();
+    $("btnLyricsFillNewOnly")?.remove();
+    $("btnHandoffPushAlt")?.remove();
     $("btnCustomModalConfirm").disabled = false;
     $("cloudPlaylistCoverInput")?.remove();
     $("customModalOverlay").classList.remove("active");
     $("customModalInput").style.display = "";
+    $("customModalInput").placeholder = "";
     modalCallback = null;
   }
   $("btnCustomModalCancel").addEventListener("click", closeCustomModal);
@@ -55,8 +59,20 @@
     if (modalCallback) modalCallback(val);
     closeCustomModal();
   });
+  $("customModalInput").addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.isComposing && $("customModalOverlay").classList.contains("active")) {
+      e.preventDefault();
+      $("btnCustomModalConfirm").click();
+    }
+  });
   $("customModalOverlay").addEventListener("click", e => {
     if (e.target === $("customModalOverlay")) closeCustomModal();
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && $("customModalOverlay")?.classList.contains("active")) {
+      e.preventDefault();
+      closeCustomModal();
+    }
   });
 
   // --- Library Delete Confirmation Modal (with optional file deletion) ---

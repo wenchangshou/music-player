@@ -1,5 +1,7 @@
 # 听音室 · QNAP 安装
 
+已有 Home 容器的用户请先看[后台检查、验签和一键升级](UPDATES.md)。首次切换到带升级程序的基础镜像后，兼容的应用更新可直接在管理后台安装。
+
 TS-551 选 listening-room-amd64.tar。ARM 64 位机型选 listening-room-arm64.tar。每台机器只导入一个文件。
 
 1. 在 File Station 建立 Container/listening-room/data 专用目录，确认实际音乐共享文件夹的位置。

@@ -9,6 +9,7 @@
 pub mod heur;
 mod ingest;
 mod releases;
+pub mod versions;
 
 use crate::catalogue;
 use crate::labels;
@@ -974,6 +975,7 @@ impl LibraryMirror {
         device_id: &str,
         seed_track_id: i64,
         exclude_ids: &HashSet<i64>,
+        archived_ids: &HashSet<i64>,
         preferred: &HashMap<String, String>,
         force: bool,
     ) -> Option<Value> {
@@ -1008,7 +1010,7 @@ impl LibraryMirror {
             if perf.tracks.is_empty() || perf.tracks.len() > 24 {
                 continue;
             }
-            if perf.tracks.iter().any(|(t, _)| exclude_ids.contains(&t.id)) {
+            if perf.tracks.iter().any(|(t, _)| exclude_ids.contains(&t.id) || archived_ids.contains(&t.id)) {
                 continue;
             }
             let mut score = 0i32;
@@ -1033,7 +1035,7 @@ impl LibraryMirror {
                     continue;
                 }
                 if let Some(perf) = choose_perf(w, preferred) {
-                    if !perf.tracks.is_empty() && perf.tracks.len() <= 24 {
+                    if !perf.tracks.is_empty() && perf.tracks.len() <= 24 && !perf.tracks.iter().any(|(t, _)| archived_ids.contains(&t.id)) {
                         scored.push((0, w, perf));
                     }
                 }
@@ -1249,6 +1251,8 @@ fn standard_hay(t: &MTrack) -> String {
 
 #[derive(Default)]
 pub struct LocalFocusExtra {
+    pub versions: Option<Arc<versions::VersionView>>,
+    pub favorite_ids: Option<Vec<i64>>,
     pub played_ids: Option<HashSet<i64>>,
     pub include_tag_entities: Option<HashSet<String>>,
     pub exclude_tag_entities: Option<HashSet<String>>,
@@ -1474,10 +1478,9 @@ pub fn query_local_entry_with_fts<'a>(
     };
 
     let mut tracks: Vec<&'a Arc<MTrack>> = if !playlist.is_empty() {
-        let base: Vec<&'a Arc<MTrack>> = match entry.playlists.iter().find(|p| p.0 == playlist) {
-            None => vec![],
-            Some((_, ids)) => ids.iter().filter_map(|id| entry.track(*id)).collect(),
-        };
+        let personal = extra.favorite_ids.as_deref().filter(|_| playlist == crate::sources::LIKES);
+        let ids = personal.or_else(|| entry.playlists.iter().find(|p| p.0 == playlist).map(|p| p.1.as_slice())).unwrap_or_default();
+        let base: Vec<&'a Arc<MTrack>> = ids.iter().filter_map(|id| entry.track(*id)).collect();
         let matched = if bq.is_empty() {
             base
         } else {
@@ -1804,6 +1807,12 @@ pub fn query_local_entry_with_fts<'a>(
             return Value::Object(resp);
     }
 
+    let version_search = if category == 0 && !bq.is_empty() && group_key.is_empty() && playlist.is_empty() {
+        extra.versions.as_ref()
+    } else { None };
+    if let Some(view) = version_search {
+        view.rank(&mut tracks, &query, &bq, util::b(command, "groupVersions"), sort.is_empty() || sort == "added");
+    }
     if !sort.is_empty() && sort != "added" {
         match sort.as_str() {
             "artist" => tracks.sort_by_cached_key(|t| (sort_key_pinyin(&t.artist), sort_key_pinyin(&t.title))),
@@ -1823,7 +1832,7 @@ pub fn query_local_entry_with_fts<'a>(
             }),
             _ => tracks.sort_by_cached_key(|t| sort_key_pinyin(&t.title)),
         }
-    } else if !bq.is_empty() && group_key.is_empty() && tracks.len() > 1 {
+    } else if version_search.is_none() && !bq.is_empty() && group_key.is_empty() && tracks.len() > 1 {
         // Rank direct song-title matches first, then artist/album matches, preserving relative order on ties.
         tracks.sort_by_cached_key(|t| {
             let tn = crate::text::search_norm(&t.title);
@@ -2093,7 +2102,7 @@ pub struct Work {
 impl Work {
     // Legacy preferences contain a release key. Use it only as a fallback:
     // boxed sets can include multiple recordings of one work on one release.
-    fn preferred(&self, preferences: &HashMap<String, String>) -> Option<&Perf> {
+    pub(crate) fn preferred(&self, preferences: &HashMap<String, String>) -> Option<&Perf> {
         let key = preferences.get(&self.key)?;
         self.perf_list.iter().find(|p| p.recording_key == *key)
             .or_else(|| self.perf_list.iter().find(|p| p.album_key == *key))
@@ -3668,9 +3677,15 @@ mod roon_classical_tests {
 
         // 4. Classical Radio picks another complete work
         let radio = mirror
-            .next_classical_radio_work("dev1", -101, &HashSet::new(), &HashMap::new(), false)
+            .next_classical_radio_work("dev1", -101, &HashSet::new(), &HashSet::new(), &HashMap::new(), false)
             .expect("radio next work");
         assert!(radio["workTitle"].as_str().unwrap().contains("弥撒"));
+
+        // A queue cycle can play the work again, but must never revive an
+        // archived work even when that is the only available alternative.
+        let last_work: HashSet<_> = radio["tracks"].as_array().unwrap().iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert!(mirror.next_classical_radio_work("dev1", -101, &last_work, &HashSet::new(), &HashMap::new(), false).is_some());
+        assert!(mirror.next_classical_radio_work("dev1", -101, &HashSet::new(), &last_work, &HashMap::new(), false).is_none());
 
         // 5. Artwork reuse across album rename
         let entry = mirror.load("dev1").unwrap();

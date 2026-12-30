@@ -172,8 +172,202 @@ fn parse_ai_eq_json(text: &str) -> Option<(String, String, f64, [f64; 10])> {
     Some((style, reason, preamp, gains))
 }
 
+fn default_band_type(idx: usize, total: usize) -> &'static str {
+    if idx == 0 {
+        "lowshelf"
+    } else if idx + 1 == total {
+        "highshelf"
+    } else {
+        "peaking"
+    }
+}
+
+fn normalize_band_type(raw: &str, idx: usize, total: usize) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "lowshelf" | "ls" | "lsc" | "lsq" => "lowshelf",
+        "highshelf" | "hs" | "hsc" | "hsq" => "highshelf",
+        "lowpass" | "lp" | "lpq" => "lowpass",
+        "highpass" | "hp" | "hpq" => "highpass",
+        "peaking" | "pk" | "peak" => "peaking",
+        _ => default_band_type(idx, total),
+    }
+}
+
+fn biquad_mag_db(filter_type: &str, fc: f64, gain_db: f64, q: f64, freq: f64, fs: f64) -> f64 {
+    if gain_db.abs() < 1e-4 && matches!(filter_type, "peaking" | "lowshelf" | "highshelf") {
+        return 0.0;
+    }
+    let fc = fc.clamp(10.0, fs * 0.48);
+    let q = q.clamp(0.1, 20.0);
+    let w0 = 2.0 * std::f64::consts::PI * fc / fs;
+    let cw0 = w0.cos();
+    let sw0 = w0.sin();
+    let a = 10.0f64.powf(gain_db / 40.0);
+    let alpha = sw0 / (2.0 * q);
+    let (b0, b1, b2, a0, a1, a2) = match filter_type {
+        "lowshelf" => {
+            let s = 2.0 * a.sqrt() * alpha;
+            (
+                a * ((a + 1.0) - (a - 1.0) * cw0 + s),
+                2.0 * a * ((a - 1.0) - (a + 1.0) * cw0),
+                a * ((a + 1.0) - (a - 1.0) * cw0 - s),
+                (a + 1.0) + (a - 1.0) * cw0 + s,
+                -2.0 * ((a - 1.0) + (a + 1.0) * cw0),
+                (a + 1.0) + (a - 1.0) * cw0 - s,
+            )
+        }
+        "highshelf" => {
+            let s = 2.0 * a.sqrt() * alpha;
+            (
+                a * ((a + 1.0) + (a - 1.0) * cw0 + s),
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cw0),
+                a * ((a + 1.0) + (a - 1.0) * cw0 - s),
+                (a + 1.0) - (a - 1.0) * cw0 + s,
+                2.0 * ((a - 1.0) - (a + 1.0) * cw0),
+                (a + 1.0) - (a - 1.0) * cw0 - s,
+            )
+        }
+        "lowpass" => {
+            let c = (1.0 - cw0) * 0.5;
+            (c, 1.0 - cw0, c, 1.0 + alpha, -2.0 * cw0, 1.0 - alpha)
+        }
+        "highpass" => {
+            let c = (1.0 + cw0) * 0.5;
+            (c, -(1.0 + cw0), c, 1.0 + alpha, -2.0 * cw0, 1.0 - alpha)
+        }
+        _ => (
+            1.0 + alpha * a,
+            -2.0 * cw0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cw0,
+            1.0 - alpha / a,
+        ),
+    };
+    let w = 2.0 * std::f64::consts::PI * freq / fs;
+    let cw = w.cos();
+    let sw = w.sin();
+    let c2w = (2.0 * w).cos();
+    let s2w = (2.0 * w).sin();
+    let num_re = b0 + b1 * cw + b2 * c2w;
+    let num_im = -(b1 * sw + b2 * s2w);
+    let den_re = a0 + a1 * cw + a2 * c2w;
+    let den_im = -(a1 * sw + a2 * s2w);
+    let mag2 = (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im).max(1e-18);
+    10.0 * mag2.max(1e-18).log10()
+}
+
+/// Evaluate exact worst-case cascaded biquad peak gain (in dB) across 20 Hz–20 kHz,
+/// preventing inter-band summation clipping (e.g. adjacent 31Hz + 62Hz boosts).
+pub fn compute_peq_peak_db(bands: &[Value]) -> f64 {
+    if bands.is_empty() {
+        return 0.0;
+    }
+    let total = bands.len();
+    let mut parsed: Vec<(&str, f64, f64, f64)> = Vec::with_capacity(total);
+    for (i, b) in bands.iter().enumerate() {
+        let f = num(b.get("freq")).unwrap_or_else(|| PEQ_FREQS.get(i).copied().unwrap_or(1000) as f64);
+        let g = num(b.get("gainDb").or(b.get("gain"))).unwrap_or(0.0);
+        let q = num(b.get("q")).unwrap_or(1.41);
+        let ft = normalize_band_type(&util::s(b, "type"), i, total);
+        parsed.push((ft, f, g, q));
+    }
+    let mut max_db = 0.0f64;
+    let steps = 200usize;
+    let log_min = 20.0f64.ln();
+    let log_max = 20000.0f64.ln();
+    for s in 0..=steps {
+        let freq = (log_min + (log_max - log_min) * (s as f64 / steps as f64)).exp();
+        let mut sum = 0.0f64;
+        for &(ft, fc, g, q) in &parsed {
+            sum += biquad_mag_db(ft, fc, g, q, freq, 48000.0);
+        }
+        if sum > max_db {
+            max_db = sum;
+        }
+    }
+    util::py_round_n(max_db, 1)
+}
+
+/// Parse standard EqualizerAPO / AutoEQ `.txt` format into parametric bands + preamp.
+pub fn parse_autoeq_txt(text: &str) -> Result<(f64, Vec<Value>), String> {
+    static PREAMP_RE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)preamp\s*:\s*([+-]?\d+(?:\.\d+)?)\s*db"));
+    static FILTER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        rx(r"(?i)filter\s+\d+\s*:\s*(on|off)\s+(pk|lsc|hsc|lsq|hsq|ls|hs|lpq|hpq|lp|hp)\s+fc\s+(\d+(?:\.\d+)?)\s*hz(?:\s+gain\s+([+-]?\d+(?:\.\d+)?)\s*db)?(?:\s+q\s+(\d+(?:\.\d+)?))?")
+    });
+    let mut preamp: Option<f64> = None;
+    let mut bands: Vec<Value> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(c) = PREAMP_RE.captures(trimmed) {
+            if let Ok(v) = c[1].parse::<f64>() {
+                preamp = Some(util::py_round_n(v, 1).clamp(-18.0, 6.0));
+            }
+            continue;
+        }
+        if let Some(c) = FILTER_RE.captures(trimmed) {
+            if !c[1].eq_ignore_ascii_case("on") {
+                continue;
+            }
+            let ftype = normalize_band_type(&c[2], bands.len(), 10);
+            let fc = c[3].parse::<f64>().unwrap_or(1000.0).clamp(20.0, 20000.0);
+            let gain = c.get(4).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0).clamp(-18.0, 18.0);
+            let q = c.get(5).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.71).clamp(0.1, 20.0);
+            bands.push(json!({
+                "type": ftype,
+                "freq": util::jf(util::py_round_n(fc, 1)),
+                "gainDb": util::jf(util::py_round_n(gain, 1)),
+                "q": util::jf(util::py_round_n(q, 2)),
+            }));
+            if bands.len() >= 20 {
+                break;
+            }
+        }
+    }
+    if bands.is_empty() {
+        return Err("未解析到有效的 EqualizerAPO / AutoEQ 滤波器行（示例：Filter 1: ON PK Fc 105 Hz Gain 3.4 dB Q 0.71）".into());
+    }
+    let peak = compute_peq_peak_db(&bands);
+    let safe_pre = util::py_round_n((-peak - 0.2).clamp(-18.0, 0.0), 1);
+    let final_pre = preamp.map(|p| p.min(safe_pre)).unwrap_or(safe_pre);
+    Ok((final_pre, bands))
+}
+
 fn flat_bands() -> Value {
-    Value::Array(PEQ_FREQS.iter().map(|f| json!({"freq": f, "gainDb": 0.0, "q": 1.41})).collect())
+    Value::Array(
+        PEQ_FREQS
+            .iter()
+            .enumerate()
+            .map(|(i, f)| json!({"type": default_band_type(i, PEQ_FREQS.len()), "freq": f, "gainDb": 0.0, "q": 1.41}))
+            .collect(),
+    )
+}
+
+fn normalize_bands_array(raw: &[Value]) -> Value {
+    let total = raw.len().clamp(1, 20);
+    Value::Array(
+        raw.iter()
+            .take(20)
+            .enumerate()
+            .map(|(i, item)| {
+                let bi = if item.is_object() { item.clone() } else { json!({}) };
+                let default_f = PEQ_FREQS.get(i).copied().unwrap_or(1000) as f64;
+                let freq = num(bi.get("freq")).unwrap_or(default_f).clamp(20.0, 20000.0);
+                let g = num(bi.get("gainDb").or(bi.get("gain"))).unwrap_or(0.0).clamp(-18.0, 18.0);
+                let q = num(bi.get("q")).unwrap_or(1.41).clamp(0.1, 20.0);
+                let ft = normalize_band_type(&util::s(&bi, "type"), i, total);
+                json!({
+                    "type": ft,
+                    "freq": util::jf(util::py_round_n(freq, 1)),
+                    "gainDb": util::jf(util::py_round_n(g, 1)),
+                    "q": util::jf(util::py_round_n(q, 2)),
+                })
+            })
+            .collect(),
+    )
 }
 
 fn num(v: Option<&Value>) -> Option<f64> {
@@ -196,7 +390,7 @@ pub fn peq_handle(store: &Store, ai: Option<&crate::ai::Ai>, body: &Value, usern
             cur[k] = v;
         }
     }
-    if !matches!(cur.get("bands"), Some(Value::Array(b)) if b.len() == PEQ_FREQS.len()) {
+    if !matches!(cur.get("bands"), Some(Value::Array(b)) if !b.is_empty() && b.len() <= 20) {
         cur["bands"] = flat_bands();
     }
     if !cur.get("customPresets").map(Value::is_array).unwrap_or(false) {
@@ -211,29 +405,32 @@ pub fn peq_handle(store: &Store, ai: Option<&crate::ai::Ai>, body: &Value, usern
                 let p = if p.is_empty() { util::s(&cur, "presetId") } else { p };
                 util::clip(if p.is_empty() { "custom" } else { &p }, 48)
             };
-            let preamp = num(body.get("preampDb").or(cur.get("preampDb"))).map(|v| util::py_round_n(v, 1).clamp(-12.0, 6.0)).unwrap_or(0.0);
             let bands: Value = match (body.get("bands"), body.get("gains")) {
-                (Some(Value::Array(b)), _) if b.len() == PEQ_FREQS.len() => Value::Array(
-                    PEQ_FREQS
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| {
-                            let bi = if b[i].is_object() { b[i].clone() } else { json!({}) };
-                            let g = num(bi.get("gainDb").or(bi.get("gain"))).or(if bi.get("gainDb").is_none() && bi.get("gain").is_none() { Some(0.0) } else { None });
-                            let g = g.map(|g| util::py_round_n(g, 1).clamp(-12.0, 12.0)).unwrap_or(0.0);
-                            let q = num(bi.get("q")).or(if bi.get("q").is_none() { Some(1.41) } else { None }).map(|q| util::py_round_n(q, 2).clamp(0.3, 8.0)).unwrap_or(1.41);
-                            json!({"freq": f, "gainDb": util::jf(g), "q": util::jf(q)})
-                        })
-                        .collect(),
-                ),
+                (Some(Value::Array(b)), _) if !b.is_empty() && b.len() <= 20 => normalize_bands_array(b),
                 (_, Some(Value::Array(g))) if g.len() == PEQ_FREQS.len() => Value::Array(
                     PEQ_FREQS
                         .iter()
                         .enumerate()
-                        .map(|(i, f)| json!({"freq": f, "gainDb": util::jf(num(Some(&g[i])).map(|v| util::py_round_n(v, 1).clamp(-12.0, 12.0)).unwrap_or(0.0)), "q": 1.41}))
+                        .map(|(i, f)| {
+                            json!({
+                                "type": default_band_type(i, PEQ_FREQS.len()),
+                                "freq": f,
+                                "gainDb": util::jf(num(Some(&g[i])).map(|v| util::py_round_n(v, 1).clamp(-18.0, 18.0)).unwrap_or(0.0)),
+                                "q": 1.41,
+                            })
+                        })
                         .collect(),
                 ),
                 _ => cur["bands"].clone(),
+            };
+            let auto_preamp = util::b(body, "autoPreamp");
+            let peak_db = compute_peq_peak_db(util::as_arr(Some(&bands)));
+            let preamp = if auto_preamp {
+                util::py_round_n((-peak_db - 0.2).clamp(-18.0, 0.0), 1)
+            } else {
+                num(body.get("preampDb").or(cur.get("preampDb")))
+                    .map(|v| util::py_round_n(v, 1).clamp(-18.0, 6.0))
+                    .unwrap_or(0.0)
             };
             cur["enabled"] = json!(enabled);
             cur["presetId"] = json!(preset);
@@ -241,9 +438,30 @@ pub fn peq_handle(store: &Store, ai: Option<&crate::ai::Ai>, body: &Value, usern
             cur["bands"] = bands;
             cur["updatedAt"] = json!(util::now_secs());
             save(&cur);
-            if uname != "default" {
-                store.set_kv("peq_v1:default", &util::to_json(&cur));
-            }
+        }
+        "import-autoeq" => {
+            let txt = util::s(body, "text");
+            let (preamp, bands) = parse_autoeq_txt(&txt).map_err(ApiError::bad)?;
+            let pname = util::clip(&util::or(util::st(body, "name"), "AutoEQ 导入曲线"), 40);
+            let pid = format!("autoeq_imp_{}", util::now_secs());
+            let gains: Vec<Value> = bands.iter().map(|b| util::jf(util::f(b, "gainDb", 0.0))).collect();
+            let mut customs: Vec<Value> = util::as_arr(cur.get("customPresets")).iter().filter(|p| util::s(p, "name") != pname).cloned().collect();
+            customs.push(json!({
+                "id": pid,
+                "name": pname,
+                "desc": format!("AutoEQ 导入 · {} 段参数均衡", bands.len()),
+                "preampDb": util::jf(preamp),
+                "gains": gains,
+                "bands": bands,
+            }));
+            let start = customs.len().saturating_sub(24);
+            cur["customPresets"] = Value::Array(customs[start..].to_vec());
+            cur["enabled"] = json!(true);
+            cur["presetId"] = json!(pid);
+            cur["preampDb"] = util::jf(preamp);
+            cur["bands"] = Value::Array(bands);
+            cur["updatedAt"] = json!(util::now_secs());
+            save(&cur);
         }
         "save-preset" => {
             let pname = util::clip(&util::st(body, "name"), 40);
@@ -251,16 +469,23 @@ pub fn peq_handle(store: &Store, ai: Option<&crate::ai::Ai>, body: &Value, usern
                 return util::fail(400, "预设名称不能为空");
             }
             let pid = format!("custom_{}", util::now_secs());
-            let mut gains: Vec<Value> = util::as_arr(cur.get("bands")).iter().map(|b| util::jf(util::f(b, "gainDb", 0.0))).collect();
+            let saved_bands: Value = match body.get("bands") {
+                Some(Value::Array(b)) if !b.is_empty() && b.len() <= 20 => normalize_bands_array(b),
+                _ => cur["bands"].clone(),
+            };
+            let mut gains: Vec<Value> = util::as_arr(Some(&saved_bands)).iter().map(|b| util::jf(util::f(b, "gainDb", 0.0))).collect();
             if let Some(Value::Array(g)) = body.get("gains") {
                 if g.len() == PEQ_FREQS.len() {
-                    gains = g.iter().map(|x| util::jf(util::py_round_n(num(Some(x)).unwrap_or(0.0), 1).clamp(-12.0, 12.0))).collect();
+                    gains = g.iter().map(|x| util::jf(util::py_round_n(num(Some(x)).unwrap_or(0.0), 1).clamp(-18.0, 18.0))).collect();
                 }
             }
-            let preamp = util::py_round_n(num(body.get("preampDb").or(cur.get("preampDb"))).unwrap_or(0.0), 1).clamp(-12.0, 6.0);
+            let peak_db = compute_peq_peak_db(util::as_arr(Some(&saved_bands)));
+            let preamp = num(body.get("preampDb").or(cur.get("preampDb")))
+                .map(|v| util::py_round_n(v, 1).clamp(-18.0, 6.0))
+                .unwrap_or_else(|| util::py_round_n((-peak_db - 0.2).clamp(-18.0, 0.0), 1));
             let mut customs: Vec<Value> = util::as_arr(cur.get("customPresets")).iter().filter(|p| util::s(p, "name") != pname).cloned().collect();
-            customs.push(json!({"id": pid, "name": pname, "desc": "用户自定义曲线", "preampDb": util::jf(preamp), "gains": gains}));
-            let start = customs.len().saturating_sub(16);
+            customs.push(json!({"id": pid, "name": pname, "desc": "用户自定义参数均衡", "preampDb": util::jf(preamp), "gains": gains, "bands": saved_bands}));
+            let start = customs.len().saturating_sub(24);
             cur["customPresets"] = Value::Array(customs[start..].to_vec());
             cur["presetId"] = json!(pid);
             cur["updatedAt"] = json!(util::now_secs());
@@ -327,35 +552,35 @@ pub fn peq_handle(store: &Store, ai: Option<&crate::ai::Ai>, body: &Value, usern
             }
             let (style, reason, preamp, gains) = ai_result
                 .unwrap_or_else(|| acoustic_blend_eq(&base_id, &genre, classical, &preference));
-            let bands: Value = Value::Array(
-                PEQ_FREQS
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| json!({"freq": f, "gainDb": util::jf(gains[i]), "q": 1.41}))
-                    .collect(),
-            );
+            let bands_vec: Vec<Value> = PEQ_FREQS
+                .iter()
+                .enumerate()
+                .map(|(i, f)| json!({"type": default_band_type(i, PEQ_FREQS.len()), "freq": f, "gainDb": util::jf(gains[i]), "q": 1.41}))
+                .collect();
+            let cascaded_peak = compute_peq_peak_db(&bands_vec);
+            let safe_preamp = preamp.min(util::py_round_n((-cascaded_peak - 0.2).clamp(-18.0, 0.0), 1));
             cur["enabled"] = json!(true);
             cur["presetId"] = json!("ai_smart");
-            cur["preampDb"] = util::jf(preamp);
-            cur["bands"] = bands;
+            cur["preampDb"] = util::jf(safe_preamp);
+            cur["bands"] = Value::Array(bands_vec);
             cur["aiStyle"] = json!(style);
             cur["aiReason"] = json!(reason);
             cur["aiBaseHeadphoneId"] = json!(base_id);
             cur["updatedAt"] = json!(util::now_secs());
             save(&cur);
-            if uname != "default" {
-                store.set_kv("peq_v1:default", &util::to_json(&cur));
-            }
             return Ok(json!({
                 "ok": true,
                 "profile": cur,
+                "recommendedPreampDb": util::jf(util::py_round_n((-cascaded_peak - 0.2).clamp(-18.0, 0.0), 1)),
                 "presets": peq_presets(),
                 "ai": {"style": style, "reason": reason, "source": source}
             }));
         }
         _ => {}
     }
-    Ok(json!({"ok": true, "profile": cur, "presets": peq_presets()}))
+    let rec_peak = compute_peq_peak_db(util::as_arr(cur.get("bands")));
+    let rec_pre = util::py_round_n((-rec_peak - 0.2).clamp(-18.0, 0.0), 1);
+    Ok(json!({"ok": true, "profile": cur, "recommendedPreampDb": util::jf(rec_pre), "presets": peq_presets()}))
 }
 
 // ==========================================================================================
@@ -675,5 +900,18 @@ mod tests {
         assert!(reason.contains("NiceHCK Rockies"));
         assert!(preamp <= 0.0);
         assert!(gains.iter().all(|g| *g >= -10.0 && *g <= 10.0));
+    }
+
+    #[test]
+    fn autoeq_txt_import_and_cascaded_peak_preamp() {
+        let sample = "Preamp: -4.0 dB\nFilter 1: ON LSC Fc 105 Hz Gain 5.5 dB Q 0.71\nFilter 2: ON PK Fc 60 Hz Gain 3.2 dB Q 1.41\nFilter 3: OFF PK Fc 500 Hz Gain 9.0 dB Q 1.00\nFilter 4: ON HSC Fc 8000 Hz Gain -2.0 dB Q 0.71\n";
+        let (pre, bands) = parse_autoeq_txt(sample).expect("parse autoeq");
+        assert_eq!(bands.len(), 3);
+        assert_eq!(bands[0]["type"], "lowshelf");
+        assert_eq!(bands[1]["freq"].as_f64(), Some(60.0));
+        assert_eq!(bands[2]["type"], "highshelf");
+        let peak = compute_peq_peak_db(&bands);
+        assert!(peak > 7.0, "overlapping 105Hz lowshelf + 60Hz peaking boost must sum well above 5.5dB: {peak}");
+        assert!(pre <= -peak, "preamp {pre} must guard against cascaded peak {peak}");
     }
 }

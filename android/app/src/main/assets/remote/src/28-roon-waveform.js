@@ -217,8 +217,7 @@
       drawAllWaveforms();
       if (dur > 0) {
         const ms = Math.round(pct * dur * 1000);
-        if (webPlayerMode && typeof seekWebAudioMs === "function") seekWebAudioMs(ms);
-        call("seek", { ms });
+        runPlaybackControl("seek", { ms });
       }
     };
 

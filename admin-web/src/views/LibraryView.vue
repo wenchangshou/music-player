@@ -15,6 +15,9 @@
         <n-button type="primary" secondary @click="openArtistMerge">
           👥 歌手合并
         </n-button>
+        <n-button type="primary" secondary @click="guideEditorRef?.show()">
+          📖 古典图鉴编辑
+        </n-button>
         <n-button type="primary" secondary :loading="healthLoading" @click="runHealthScan">
           🩺 曲库体检（去重 / 缺轨 / 补全）
         </n-button>
@@ -314,6 +317,9 @@
             <n-button size="small" type="info" secondary :disabled="enrichStatus.running" @click="startBatchEnrich('classical')">
               批量补齐古典作曲家/作品标签 (≤200首)
             </n-button>
+            <n-button size="small" type="success" secondary :disabled="enrichStatus.running" @click="startBatchEnrich('replaygain')">
+              📊 批量 ReplayGain / 专辑响度扫描 (≤1500首)
+            </n-button>
             <n-button size="small" secondary :disabled="enrichStatus.running" @click="startBatchEnrich('all')">
               全项混合补全 (≤120首)
             </n-button>
@@ -343,6 +349,7 @@
 
     <AlbumGovernancePanel ref="albumGovRef" :sources="store.overview?.sources ?? []" @changed="reloadAll" />
     <ArtistMergePanel ref="artistMergeRef" @changed="reloadAll" />
+    <ClassicalGuideEditorModal ref="guideEditorRef" />
 
     <ZhNamesPanel />
 
@@ -644,6 +651,7 @@ import {
 import { callAdmin, callControl } from "../api/client";
 import AlbumGovernancePanel from "../components/AlbumGovernancePanel.vue";
 import ArtistMergePanel from "../components/ArtistMergePanel.vue";
+import ClassicalGuideEditorModal from "../components/ClassicalGuideEditorModal.vue";
 import ZhNamesPanel from "../components/ZhNamesPanel.vue";
 import { useAdminStore } from "../stores/admin";
 import type { AdminTrack, LibraryStats, LyricsCandidate } from "../types/api";
@@ -653,6 +661,7 @@ const store = useAdminStore();
 const router = useRouter();
 const message = useMessage();
 const dialog = useDialog();
+const guideEditorRef = ref<InstanceType<typeof ClassicalGuideEditorModal> | null>(null);
 
 interface HealthCopy {
   id: number;
@@ -795,9 +804,9 @@ function startEnrichPoll() {
   }, 2000);
 }
 
-async function startBatchEnrich(mode: "lyrics" | "classical" | "metadata" | "all") {
+async function startBatchEnrich(mode: "lyrics" | "classical" | "metadata" | "replaygain" | "all") {
   try {
-    const limit = mode === "metadata" ? 1500 : mode === "classical" ? 200 : mode === "all" ? 120 : 100;
+    const limit = mode === "metadata" || mode === "replaygain" ? 1500 : mode === "classical" ? 200 : mode === "all" ? 120 : 100;
     const st = await callAdmin<EnrichStatus>("library-batch-enrich", { mode, limit });
     enrichStatus.value = st;
     startEnrichPoll();

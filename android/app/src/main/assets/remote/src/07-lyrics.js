@@ -1,7 +1,82 @@
   // --- Lyrics Parser & Engine ---
+  const LYRIC_OFFSET_STORAGE_KEY = "lr_lyrics_offset_v1";
+  let lyricUserOffsets = (() => {
+    try {
+      const raw = localStorage.getItem(LYRIC_OFFSET_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  })();
+  let currentLyricUserOffsetSec = 0;
+
+  function lyricOffsetKey(track) {
+    if (!track) return "";
+    if (track.id != null && track.id !== 0 && track.id !== "") return String(track.id);
+    return `${track.title || ""}|${track.artist || ""}`;
+  }
+
+  function getLyricOffsetSecForTrack(track) {
+    const k = lyricOffsetKey(track);
+    if (!k) return 0;
+    const v = Number(lyricUserOffsets[k]);
+    return Number.isFinite(v) ? Math.max(-30, Math.min(30, Math.round(v * 10) / 10)) : 0;
+  }
+
+  function setLyricOffsetSecForTrack(track, nextSec) {
+    const k = lyricOffsetKey(track);
+    const clamped = Math.max(-30, Math.min(30, Math.round((Number(nextSec) || 0) * 10) / 10));
+    currentLyricUserOffsetSec = clamped;
+    if (k) {
+      if (Math.abs(clamped) < 0.05) {
+        delete lyricUserOffsets[k];
+      } else {
+        lyricUserOffsets[k] = clamped;
+        const keys = Object.keys(lyricUserOffsets);
+        if (keys.length > 200) {
+          for (const oldKey of keys.slice(0, keys.length - 200)) delete lyricUserOffsets[oldKey];
+        }
+      }
+      try { localStorage.setItem(LYRIC_OFFSET_STORAGE_KEY, JSON.stringify(lyricUserOffsets)); } catch (_) {}
+    }
+    updateGuideControls();
+    activeLyricIndex = -1;
+    const curSec = typeof livePlaybackSeconds === "function"
+      ? livePlaybackSeconds()
+      : (Number(lastState?.position || 0) / 1000);
+    syncLyricsPosition(curSec);
+  }
+
+  function getCurrentLyricOffsetSec() {
+    return currentLyricUserOffsetSec;
+  }
+
+  function getActiveLyricEntry(currentTime, tolerance = 0.25) {
+    if (!Array.isArray(currentLyrics) || !currentLyrics.length) return null;
+    const offset = currentLyricUserOffsetSec || 0;
+    let idx = -1;
+    for (let i = 0; i < currentLyrics.length; i++) {
+      if (currentLyrics[i].time + offset <= currentTime + tolerance) idx = i;
+      else break;
+    }
+    return idx >= 0 ? { index: idx, ...currentLyrics[idx] } : null;
+  }
+
   function parseLrc(text) {
     if (!text) return [];
-    const lines = text.split("\n");
+    const lines = String(text).split(/\r?\n/);
+    // Parse standard LRC [offset:ms] header (+ms shifts lyrics earlier, -ms delays lyrics)
+    let offsetMs = 0;
+    const offsetRegex = /\[offset\s*:\s*([+-]?\d+(?:\.\d+)?)\s*\]/i;
+    for (const raw of lines) {
+      const m = raw.match(offsetRegex);
+      if (m) {
+        const parsed = parseFloat(m[1]);
+        if (Number.isFinite(parsed)) offsetMs = Math.max(-60000, Math.min(60000, parsed));
+      }
+    }
+    const offsetSec = offsetMs / 1000;
     const result = [];
     const timeRegex = /\[(\d{1,4}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
     for (const raw of lines) {
@@ -13,7 +88,7 @@
         const min = parseInt(match[1], 10);
         const sec = parseInt(match[2], 10);
         const ms = match[3] ? parseFloat("0." + match[3]) : 0;
-        times.push(min * 60 + sec + ms);
+        times.push(Math.max(0, min * 60 + sec + ms - offsetSec));
         lastIndex = timeRegex.lastIndex;
       }
       const content = raw.slice(lastIndex).trim();
@@ -49,9 +124,8 @@
         div.appendChild(translation);
       }
       div.addEventListener("click", () => {
-        const ms = Math.max(0, Math.round(item.time * 1000));
-        if (webPlayerMode && typeof seekWebAudioMs === "function") seekWebAudioMs(ms);
-        call("seek", { ms });
+        const ms = Math.max(0, Math.round((item.time + (currentLyricUserOffsetSec || 0)) * 1000));
+        runPlaybackControl("seek", { ms });
       });
       frag.appendChild(div);
     });
@@ -110,6 +184,16 @@
       button.hidden = !canReplace;
       button.textContent = currentLyrics.length ? "更换歌词" : "匹配歌词";
     });
+    const offVal = currentLyricUserOffsetSec || 0;
+    const offLabel = Math.abs(offVal) < 0.05 ? "同步" : `${offVal > 0 ? "+" : ""}${offVal.toFixed(1)}s`;
+    document.querySelectorAll("[data-lyrics-offset-group]").forEach(group => {
+      group.hidden = !hasLyrics;
+    });
+    document.querySelectorAll("[data-lyrics-offset-reset]").forEach(btn => {
+      btn.textContent = offLabel;
+      btn.classList.toggle("active", Math.abs(offVal) >= 0.05);
+      btn.title = Math.abs(offVal) >= 0.05 ? `当前偏移 ${offLabel}（点击重置为 0）` : "歌词同步偏移（0.0s）";
+    });
     applyLyricTranslationVisibility();
   }
 
@@ -143,6 +227,30 @@
   document.querySelectorAll("[data-lyrics-replace]").forEach(button => {
     button.addEventListener("click", () => {
       if (lyricsTrack) openLyricsPicker(lyricsTrack);
+    });
+  });
+
+  document.querySelectorAll("[data-lyrics-offset-minus]").forEach(button => {
+    button.addEventListener("click", () => {
+      if (!lyricsTrack) return;
+      const next = (currentLyricUserOffsetSec || 0) - 0.5;
+      setLyricOffsetSecForTrack(lyricsTrack, next);
+      toast(`歌词提前：${next > 0 ? "+" : ""}${next.toFixed(1)}s`, "i-lyrics");
+    });
+  });
+  document.querySelectorAll("[data-lyrics-offset-plus]").forEach(button => {
+    button.addEventListener("click", () => {
+      if (!lyricsTrack) return;
+      const next = (currentLyricUserOffsetSec || 0) + 0.5;
+      setLyricOffsetSecForTrack(lyricsTrack, next);
+      toast(`歌词延后：${next > 0 ? "+" : ""}${next.toFixed(1)}s`, "i-lyrics");
+    });
+  });
+  document.querySelectorAll("[data-lyrics-offset-reset]").forEach(button => {
+    button.addEventListener("click", () => {
+      if (!lyricsTrack) return;
+      setLyricOffsetSecForTrack(lyricsTrack, 0);
+      toast("歌词时间偏移已重置", "i-lyrics");
     });
   });
 
@@ -248,6 +356,7 @@
         currentLyricsTrackId = null;
         lyricsTrack = null;
         currentLyrics = [];
+        currentLyricUserOffsetSec = 0;
         currentRawLyricsText = "";
         currentLyricsHasTr = false;
         currentLyricsTrSource = "";
@@ -280,6 +389,7 @@
     }
     currentLyricsTrackId = track.id;
     lyricsTrack = track;
+    currentLyricUserOffsetSec = getLyricOffsetSecForTrack(track);
     activeLyricIndex = -1;
 
     const revision = ++lyricsRequest;
@@ -392,15 +502,16 @@
     const isSideVisible = document.body.classList.contains("right-drawer-open") && $("sideLyricsContent") && !$("sideLyricsContent").hidden;
     const stageVisible = isStageLyricsVisible();
     if (!stageVisible && !isLyricsViewFs && !isSideVisible) return;
+    const offset = currentLyricUserOffsetSec || 0;
     let newIndex = -1;
     for (let i = 0; i < currentLyrics.length; i++) {
-      if (currentLyrics[i].time <= currentTime + 0.25) newIndex = i;
+      if (currentLyrics[i].time + offset <= currentTime + 0.25) newIndex = i;
       else break;
     }
     // Asymmetric hysteresis: prevent jittering back to previous line due to small network jitter or polling latency.
     // Only allow stepping backward if currentTime rewound significantly (> 0.45s before active line's start).
     if (activeLyricIndex >= 0 && newIndex < activeLyricIndex) {
-      const activeLineTime = currentLyrics[activeLyricIndex]?.time ?? 0;
+      const activeLineTime = (currentLyrics[activeLyricIndex]?.time ?? 0) + offset;
       if (currentTime + 0.25 >= activeLineTime - 0.45) {
         return;
       }

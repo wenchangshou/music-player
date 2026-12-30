@@ -177,6 +177,9 @@ fn pack(dir: &Path, config: &serde_json::Value, qnap: bool, out: impl Write) -> 
         if name == "web_accounts.sqlite3" {
             dst.execute("DELETE FROM sessions", [])?;
         }
+        if name == "web_player.sqlite3" {
+            crate::sources::Store::strip_personal_sync(&dst)?;
+        }
         if qnap && name == "web_player.sqlite3" {
             convert(&mut dst)?;
         }

@@ -50,8 +50,16 @@ final class MobileSqlite {
     void cancelLoad() { reads.cancel(); discardPreview(); }
 
     private SQLiteDatabase open(int mode) {
-        return SQLiteDatabase.openDatabase(file.getPath(), null,
+        SQLiteDatabase db = SQLiteDatabase.openDatabase(file.getPath(), null,
                 mode | SQLiteDatabase.NO_LOCALIZED_COLLATORS);
+        if ((mode & SQLiteDatabase.OPEN_READONLY) == 0) {
+            try {
+                db.enableWriteAheadLogging();
+            } catch (RuntimeException ignored) {
+                // Keep rollback journal if WAL cannot be enabled on this filesystem.
+            }
+        }
+        return db;
     }
 
     private static void create(SQLiteDatabase db) {

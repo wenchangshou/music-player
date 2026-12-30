@@ -33,6 +33,24 @@ final class HomeScreens {
     private String rowAccount;
     private final java.util.Map<String, Integer> rowOffsets = new java.util.HashMap<>();
     private HomeCards readyRows, pendingRows;
+    private CloudPersonal.Home personal;
+    private final RecommendationExposure exposure = new RecommendationExposure();
+    private java.lang.ref.WeakReference<RadioControls> radioControls;
+
+    void refreshRadio() {
+        RadioControls controls = radioControls == null ? null : radioControls.get();
+        if (controls != null && controls.isAttachedToWindow()) controls.refresh();
+    }
+
+    private long personalSeed;
+    private int personalRequest;
+    private long nextPersonalCheck;
+    private boolean personalFailed;
+    private int personalMode = 1, smartIndex, excludedOffset;
+    private boolean manageExcluded;
+    private static final int EXCLUDED_PAGE = 30;
+    private static final String[] MODE_NAMES = {"听我喜欢的", "随心听", "探索我的曲库"};
+    private java.lang.ref.WeakReference<LinearLayout> personalTarget;
     private java.lang.ref.WeakReference<LinearLayout> rowsTarget;
 
     private static final class HomeCards {
@@ -64,15 +82,31 @@ final class HomeScreens {
             rowLibrary = library;
             rowAccount = account;
             readyRows = pendingRows = null;
+            personal = null;
+            personalTarget = null;
+            personalMode = 1;
+            smartIndex = excludedOffset = 0;
+            manageExcluded = false;
             rowOffsets.clear();
+            exposure.reset("", "");
+            personalSeed = 0;
         }
         List<TidalClient.Track> recent = new ArrayList<>();
-        if (ui.playback != null) {
+        if (ui.playback != null && account.isEmpty()) {
             for (TidalClient.Track t : ui.playback.history) {
                 if (SearchSource.LOCAL.includes(t)) recent.add(t);
             }
         }
         searchLink(SearchSource.LOCAL);
+        boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
+        if (cloudMode && !account.isEmpty()) {
+            LinearLayout target = ui.column();
+            ui.content.addView(target);
+            personalTarget = new java.lang.ref.WeakReference<>(target);
+            if (personal != null) drawPersonal(target, personal);
+            else target.addView(ui.text("正在同步你的收听记录…", 13, MUTED, false));
+            refreshPersonal();
+        }
         if (library == null || !library.isReady()) {
             // History is already restored from this profile and can play while
             // SQLite is loading the full catalogue in the background.
@@ -84,7 +118,6 @@ final class HomeScreens {
             }
             return;
         }
-        boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
         int songs = library.popularSize();
         if (songs == 0) {
             if (cloudMode) {
@@ -100,11 +133,12 @@ final class HomeScreens {
             }
         }
 
-        trackShelf("最近播放", recent.isEmpty() ? null : "播放全部",
-                recent.isEmpty() ? null : () -> ui.catalogueScreens.playList(recent, 0, false), recent);
-        // Put the cached albums above late recommendations so their tap targets do not move.
+        if (!cloudMode || account.isEmpty()) {
+            trackShelf("最近播放", recent.isEmpty() ? null : "播放全部",
+                    recent.isEmpty() ? null : () -> ui.catalogueScreens.playList(recent, 0, false), recent);
+        }
         if (songs > 0) showHomeCards(library, recent);
-        ui.forYou.homeShelves(library, account);
+        if (!cloudMode) ui.forYou.homeShelves(library, account);
         if (songs > 0 && !PureLocal.on(ui) && MediaServerClient.isCloudAuthorized(ui)) {
             LinearLayout moodCard = ui.panel("✨ 心情 / 场景生成歌单", "输入此刻心情或生活场景，结合曲库与 AI 即刻编排专属可播歌单。");
             moodCard.addView(ui.toolbar(
@@ -118,6 +152,434 @@ final class HomeScreens {
             sync.addView(ui.toolbar(ui.withIcon(ui.secondary("登录播放器账号", ui.settingsScreens::playerAccountLogin),
                     "devices", ACCENT)));
         }
+    }
+
+    /** Called by the Activity's foreground-only tick. Only an unchanged version
+     * token crosses the wire on quiet homes, no periodic cover or view rebinding. */
+    void checkPersonal(long now) {
+        if (personalTarget == null || !ui.started || !ui.hasWindowFocus()
+                || ui.screensaver.isShowing() || ui.homeSource != SearchSource.LOCAL || !owner.active()) return;
+        if (personal != null && personal.learning && personal.tuning != null
+                && !personal.tuning.paused(System.currentTimeMillis() / 1000L)) exposure.sample(ui, now);
+        if (now < nextPersonalCheck) return;
+        nextPersonalCheck = now + 25_000;
+        refreshPersonal(true);
+    }
+
+    boolean learningSupported() {
+        return personal != null && personal.learning && owner.active() && ui.playback != null
+                && rowLibrary == ui.playback.mediaServerLibrary && rowAccount != null
+                && !rowAccount.isEmpty() && rowAccount.equals(CloudPersonal.account(ui));
+    }
+
+    DeepProfile.Scene scene() {
+        return learningSupported() ? personal.scene : null;
+    }
+
+    SoundProfile sound() {
+        return learningSupported() ? personal.sound : null;
+    }
+
+    SoundProfile.Recording recording(TidalClient.Track track) {
+        if (sound() == null || !CloudPersonal.cloudTrack(track)) return null;
+        RadioSession.Song current = ui.playback.radio.song();
+        return current != null && current.track.id == track.id && current.recording != null
+                ? current.recording : personal.recordings.get(track.id);
+    }
+
+    void startSoundRadio(long id) {
+        if (sound() == null || personal.radio == null || id >= 0 || ui.remoteScreens.remoteMode()) return;
+        if (ui.playback.radio.loading()) { ui.toast("正在加载电台，请稍后再试"); return; }
+        ui.playback.radio.start(rowAccount, 0, personal.tuning == null ? 0 : personal.tuning.pauseUntil, id);
+    }
+
+    boolean dnaSupported() {
+        return learningSupported() && personal.dnaSupported;
+    }
+
+    String enhancedTags(TidalClient.Track track) {
+        if (!dnaSupported() || !CloudPersonal.cloudTrack(track)) return "";
+        RadioSession.Song current = ui.playback.radio.song();
+        return current != null && current.track.id == track.id && !current.enhanced.isEmpty()
+                ? current.enhanced : personal.enhancedTags.getOrDefault(track.id, "");
+    }
+
+    boolean startDnaRadio(MusicDna.Group group) {
+        if (!dnaSupported() || personal.radio == null || ui.remoteScreens.remoteMode()) return false;
+        if (ui.playback.radio.loading()) { ui.toast("正在加载电台，请稍后再试"); return false; }
+        ui.playback.radio.start(rowAccount, 0, personal.tuning == null ? 0 : personal.tuning.pauseUntil, 0, group.key);
+        return true;
+    }
+
+    void updateScene(DeepProfile.Scene value) {
+        // A settings dialog can return a newer preference while Home is off screen.
+        if (learningSupported()) personal.scene = value;
+    }
+
+    void refreshPersonal() { refreshPersonal(false); }
+
+    void invalidatePersonal() {
+        personalRequest++;
+        personalFailed = true;
+    }
+
+    /** A slow response may update only the signed-in account and page that initiated it. */
+    private void refreshPersonal(boolean poll) {
+        LinearLayout target = personalTarget == null ? null : personalTarget.get();
+        LocalLibrary library = rowLibrary;
+        String user = rowAccount;
+        if (target == null || target.getParent() != ui.content || !currentHome(library, ui.content)
+                || user == null || user.isEmpty() || !user.equals(CloudPersonal.account(ui))) return;
+        int request = ++personalRequest;
+        nextPersonalCheck = android.os.SystemClock.uptimeMillis() + 25_000;
+        String section = manageExcluded ? "excluded" : "";
+        int offset = excludedOffset;
+        long seed = ui.playback == null ? 0 : ui.playback.recommendationSeed(user);
+        String revision = section.isEmpty() && poll && !personalFailed && personal != null && personalSeed == seed
+                && owner.media.pendingLikes.isEmpty() ? personal.revision : "";
+        android.content.Context app = ui.getApplicationContext();
+        ui.worker.execute(() -> {
+            CloudPersonal.Home loaded = null;
+            try {
+                org.json.JSONObject query = new org.json.JSONObject().put("op", "library").put("action", "personal-home");
+                if (!revision.isEmpty()) query.put("ifRevision", revision);
+                if (seed < 0) query.put("seedId", seed);
+                if (!section.isEmpty()) query.put("section", section).put("limit", EXCLUDED_PAGE).put("offset", offset);
+                org.json.JSONObject data = CloudPersonal.request(app, user, query);
+                if (!revision.isEmpty() && data.optBoolean("unchanged")) return;
+                loaded = new CloudPersonal.Home(data, library, section);
+            } catch (Exception ignored) { /* The local mirror remains usable while offline. */ }
+            CloudPersonal.Home result = loaded;
+            ui.handler.post(() -> {
+                if (request != personalRequest || target.getParent() != ui.content || !currentHome(library, ui.content)
+                        || !user.equals(CloudPersonal.account(ui))) return;
+                if (result == null && poll && personal != null) return;
+                personalFailed = result == null;
+                target.removeAllViews();
+                if (result == null) {
+                    sectionLink(target, "暂时无法同步听歌记录", "重试", this::refreshPersonal);
+                    if (personal != null) drawPersonal(target, personal);
+                    return;
+                }
+                // Full IDs power the existing virtualized playlist, including songs outside
+                // the short home preview. Keep in-flight likes until the server confirms them.
+                for (java.util.Map.Entry<Long, Boolean> edit : owner.media.pendingLikes.entrySet()) {
+                    if (edit.getValue()) {
+                        result.favorites.add(edit.getKey());
+                        result.feedback.archived.remove(edit.getKey());
+                        result.feedback.disliked.remove(edit.getKey());
+                    } else result.favorites.remove(edit.getKey());
+                }
+                if (manageExcluded && excludedOffset > 0 && excludedOffset >= result.excludedCount) {
+                    excludedOffset = Math.max(0, excludedOffset - EXCLUDED_PAGE);
+                    refreshPersonal();
+                    return;
+                }
+                owner.media.acceptFeedback(result.feedback);
+                ui.versions.accept(library, result.versions, result.revision);
+                if (library.isReady()) library.mergeSyncedProfile(new ArrayList<>(result.favorites), null);
+                smartIndex = result.selectionFrom(personal, smartIndex);
+                personal = result;
+                if (ui.playback != null) ui.playback.radio.acceptHome(user, result);
+                personalSeed = seed;
+                drawPersonal(target, result);
+            });
+        });
+    }
+
+    private void drawPersonal(LinearLayout target, CloudPersonal.Home home) {
+        exposure.reset(rowAccount, home.batch);
+        if (home.scene != null && !manageExcluded) {
+            LinearLayout scene = ui.row();
+            scene.setGravity(Gravity.CENTER_VERTICAL);
+            scene.setMinimumHeight(ui.dp(44));
+            scene.setPadding(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(6));
+            scene.addView(ui.text(home.scene.label, 12, ACCENT, true));
+            String hint = home.scene.hint.isEmpty() ? "查看场景与反馈" : home.scene.hint;
+            TextView explanation = ui.lines(hint, 12, MUTED, false, 2);
+            explanation.setPadding(ui.dp(10), 0, ui.dp(6), 0);
+            scene.addView(explanation, new LinearLayout.LayoutParams(0, -2, 1));
+            scene.addView(ui.text("›", 18, ACCENT, false));
+            scene.setContentDescription(home.scene.label + "，" + hint + "，查看场景与反馈");
+            scene.setOnClickListener(v -> {
+                if (personal == home && scene() != null) MusicProfileDialog.showDeep(ui);
+            });
+            target.addView(scene);
+        }
+        if (home.radio != null && ui.playback != null) {
+            RadioControls controls = new RadioControls(ui, home);
+            radioControls = new java.lang.ref.WeakReference<>(controls);
+            target.addView(controls);
+        }
+        if (home.extended) {
+            if (smartIndex >= home.smartTitles.length) smartIndex = 0;
+            LinearLayout modes = ui.row();
+            for (int i = 0; i < MODE_NAMES.length; i++) {
+                final int choice = i;
+                Runnable play = () -> {
+                    personalMode = choice;
+                    if (manageExcluded) {
+                        manageExcluded = false;
+                        excludedOffset = 0;
+                        personalRequest++;
+                    }
+                    CloudPersonal.Shelf selected = modeShelf(home);
+                    target.removeAllViews();
+                    drawPersonal(target, home);
+                    if (!selected.tracks.isEmpty()) playShelf(home, selected, selected.tracks, 0, false);
+                };
+                Button mode = i == personalMode && !manageExcluded && home.radio == null ? ui.primary(MODE_NAMES[i], play) : ui.secondary(MODE_NAMES[i], play);
+                mode.setContentDescription("播放 · " + MODE_NAMES[i]);
+                mode.setPadding(ui.dp(2), 0, ui.dp(2), 0);
+                mode.setTextSize(13);
+                LinearLayout.LayoutParams cell = new LinearLayout.LayoutParams(0, -2, i == 1 ? 0.8f : 1.1f);
+                if (i > 0) cell.setMarginStart(ui.dp(5));
+                modes.addView(mode, cell);
+            }
+            target.addView(modes);
+            Button smart = ui.action("智能歌单 ▾", "选择智能歌单", () ->
+                    ActionSheet.choose(ui, "智能歌单", home.smartTitles, smartIndex, i -> {
+                        if (target.getParent() != ui.content || personal != home) return;
+                        smartIndex = i;
+                        manageExcluded = false;
+                        excludedOffset = 0;
+                        personalRequest++;
+                        target.removeAllViews();
+                        drawPersonal(target, home);
+                        if ("fromTrack".equals(home.smartKeys[i]) && seedChanged()) refreshPersonal();
+                    }));
+            Button manage = ui.action(manageExcluded ? "返回推荐" : "排除管理", "查看仅收录、暂停和不喜欢的歌曲", () -> {
+                manageExcluded = !manageExcluded;
+                excludedOffset = 0;
+                if (manageExcluded) loadExcluded(target);
+                else {
+                    personalRequest++;
+                    target.removeAllViews();
+                    drawPersonal(target, home);
+                }
+            });
+            Button refresh = ui.action("刷新", "更新个人推荐", this::refreshPersonal);
+            if (home.tuning == null) target.addView(ui.toolbar(smart, manage, refresh));
+            else {
+                RecommendationControls controls = new RecommendationControls(ui, owner, rowAccount, rowLibrary,
+                        home.tuning, home.effective, home.learning, null);
+                Button update = ui.iconButton("refresh", "更新个人推荐", this::refreshPersonal);
+                if (home.learning) {
+                    Button profile = ui.action("音乐画像", "我的音乐画像", () -> MusicProfileDialog.show(ui));
+                    if (home.radio != null && !manageExcluded) {
+                        Button more = ui.iconButton("more", "更多推荐设置", () ->
+                                ActionSheet.show(ui, "推荐设置",
+                                        home.personalSyncSupported ? new String[]{"排除管理", "跨服同步"} : new String[]{"排除管理"},
+                                        selected -> {
+                                            if (personal != home || target.getParent() != ui.content) return;
+                                            if (selected == 0) manage.performClick();
+                                            else PersonalSyncDialog.show(ui);
+                                        }));
+                        target.addView(ui.toolbar(smart, profile, controls.adjustButton(), update, more));
+                    } else {
+                        target.addView(ui.toolbar(smart, profile, controls.adjustButton(), update));
+                        if (home.personalSyncSupported) {
+                            Button sync = ui.action("跨服同步", "跨服同步", () -> PersonalSyncDialog.show(ui));
+                            target.addView(ui.toolbar(sync, manage));
+                        } else target.addView(ui.toolbar(manage));
+                    }
+                } else if (home.personalSyncSupported) {
+                    Button sync = ui.action("跨服同步", "跨服同步", () -> PersonalSyncDialog.show(ui));
+                    target.addView(ui.toolbar(smart, controls.adjustButton(), sync, manage, update));
+                } else target.addView(ui.toolbar(smart, controls.adjustButton(), manage, update));
+                target.addView(controls.summary());
+            }
+            if (manageExcluded) {
+                drawExcluded(target, home);
+                return;
+            }
+        } else {
+            Button mix = ui.withIcon(ui.primary("随心听", () -> ui.catalogueScreens.playList(home.mix.tracks, 0, false)), "play", BG);
+            mix.setEnabled(!home.mix.tracks.isEmpty());
+            target.addView(ui.toolbar(mix, ui.withIcon(ui.secondary("刷新", this::refreshPersonal), "refresh", ACCENT)));
+        }
+        if (home.dnaSupported) {
+            LinearLayout dna = ui.row();
+            dna.setGravity(Gravity.CENTER_VERTICAL);
+            dna.setPadding(ui.dp(5), 0, ui.dp(6), 0);
+            dna.setMinimumHeight(ui.dp(48));
+            dna.addView(ui.text("私人音乐 DNA", 15, ACCENT, true));
+            TextView link = ui.lines("查看偏好组合与学习效果  ›", 12, MUTED, false, 2);
+            link.setGravity(Gravity.END);
+            dna.addView(link, new LinearLayout.LayoutParams(0, -2, 1));
+            dna.setOnClickListener(v -> {
+                if (personal == home && dnaSupported()) MusicProfileDialog.showDna(ui);
+            });
+            target.addView(dna);
+        }
+        CloudPersonal.Shelf mode = modeShelf(home);
+        if (mode.tracks.isEmpty()) {
+            String hint = home.extended && personalMode == 2 ? "暂无符合偏好的新发现，可以先给喜欢的歌点红心。"
+                    : "给熟悉的歌点个红心，或先听几首，推荐会根据你的喜好更新。";
+            target.addView(ui.text(hint, 13, MUTED, false));
+        } else {
+            personalShelf(target, home, MODE_NAMES[home.extended ? personalMode : 1], mode, false);
+        }
+        if (home.extended) {
+            String label = home.smartTitles[smartIndex];
+            String kind = home.smartKeys[smartIndex];
+            CloudPersonal.Shelf list = home.lists.get(kind);
+            if (home.dnaSupported && !"potential".equals(kind))
+                personalShelf(target, home, "你的潜在最爱", home.lists.get("potential"), false);
+            if ("fromTrack".equals(kind) && seedChanged()) {
+                sectionLink(target, label, "刷新", this::refreshPersonal);
+                target.addView(ui.text("当前歌曲已更换，刷新后查看相似曲目。", 13, MUTED, false));
+            } else if (list.tracks.isEmpty()) {
+                sectionLink(target, label, null, null);
+                String empty;
+                switch (kind) {
+                    case "memories": empty = "约半年前或一年前常听、近 60 天没听的歌曲会出现在这里。"; break;
+                    case "now": empty = "主动听几首歌，逐步了解你在这个时段的偏好。"; break;
+                    case "rising": empty = "最近一周比过去更常听的歌曲会出现在这里。"; break;
+                    case "forYou": empty = "给喜欢的歌点红心，再来发现曲库里的新歌。"; break;
+                    case "potential": empty = "继续听歌或标记喜欢，有合适的发现时会在这里推荐。"; break;
+                    case "years": empty = "过去常听、最近很少播放的歌曲会出现在这里。"; break;
+                    case "secondChance": empty = "等有值得重听的歌时再来看看。"; break;
+                    case "fromTrack": empty = "播放一首曲库里的歌，再刷新寻找相似曲目。"; break;
+                    default: empty = "暂时没有匹配歌曲，可切换其他智能歌单。";
+                }
+                target.addView(ui.text(empty, 13, MUTED, false));
+            } else if ("oldAlbums".equals(kind)) {
+                showOldAlbums(target, home, label, list);
+            } else personalShelf(target, home, label, list, false);
+        }
+        personalShelf(target, home, "藏在曲库里的好歌", home.soundGems, false);
+        personalShelf(target, home, "最近常听", home.frequent, false);
+        personalShelf(target, home, "我喜欢", home.liked, true);
+        personalShelf(target, home, "好久没听", home.rediscover, false);
+        personalShelf(target, home, "最近播放", home.recent, false);
+    }
+
+    private CloudPersonal.Shelf modeShelf(CloudPersonal.Home home) {
+        if (!home.extended) return home.mix;
+        return personalMode == 0 ? home.familiar : personalMode == 2 ? home.explore : home.mix;
+    }
+
+    private void loadExcluded(LinearLayout target) {
+        target.removeAllViews();
+        target.addView(ui.text("正在整理排除项…", 13, MUTED, false));
+        refreshPersonal();
+    }
+
+    private void drawExcluded(LinearLayout target, CloudPersonal.Home home) {
+        CloudPersonal.Shelf list = home.lists.get("excluded");
+        sectionLink(target, "排除管理 · " + home.excludedCount + " 首", null, null);
+        if (list.tracks.isEmpty()) {
+            target.addView(ui.text("暂无仅收录、暂停推荐、不喜欢或已屏蔽歌手的歌曲。", 13, MUTED, false));
+            return;
+        }
+        target.addView(ui.text("点「更多」可逐项恢复推荐，点歌曲可单独播放。", 13, MUTED, false));
+        if (home.excludedCount > EXCLUDED_PAGE) {
+            Button previous = ui.secondary("上一页", () -> {
+                excludedOffset = Math.max(0, excludedOffset - EXCLUDED_PAGE);
+                loadExcluded(target);
+            });
+            Button next = ui.secondary("下一页", () -> {
+                excludedOffset += EXCLUDED_PAGE;
+                loadExcluded(target);
+            });
+            previous.setEnabled(excludedOffset > 0);
+            next.setEnabled(excludedOffset + EXCLUDED_PAGE < home.excludedCount);
+            target.addView(ui.toolbar(previous, next));
+        }
+        personalShelf(target, home, "排除项 " + excludedOffset, list, false);
+    }
+
+    private boolean seedChanged() {
+        return ui.playback != null && personalSeed != ui.playback.recommendationSeed(rowAccount);
+    }
+
+    private void playShelf(CloudPersonal.Home home, CloudPersonal.Shelf shelf, List<TidalClient.Track> tracks,
+                           int index, boolean exact) {
+        if (ui.playback == null || personal != home || !owner.active() || !rowAccount.equals(CloudPersonal.account(ui))) return;
+        if (shelf == home.lists.get("fromTrack") && seedChanged()) {
+            ui.toast("当前歌曲已更换，正在刷新相似曲目");
+            refreshPersonal();
+            return;
+        }
+        if (shelf.origins.isEmpty() || ui.remoteScreens.remoteMode()) {
+            if (exact) ui.catalogueScreens.playTrackInList(tracks, index);
+            else ui.catalogueScreens.playList(tracks, index, false);
+            return;
+        }
+        ui.playback.playShelf(rowAccount, shelf, tracks, index, exact);
+        ui.nowPlaying.updatePlayer();
+    }
+
+    private void showOldAlbums(LinearLayout target, CloudPersonal.Home home, String heading, CloudPersonal.Shelf shelf) {
+        List<List<TidalClient.Track>> albums = CloudPersonal.albumGroups(shelf);
+        sectionLink(target, heading, "播放全部", () -> playShelf(home, shelf, shelf.tracks, 0, false));
+        shelfRow(target, albums.size(), "personal-old-albums", (card, index) -> {
+            List<TidalClient.Track> tracks = albums.get(index);
+            TidalClient.Track first = tracks.get(0);
+            ImageView cover = shelfCover();
+            ui.artwork.load(cover, first, 320);
+            addShelfCard(card, cover, first.album, AutoDj.albumArtist(first) + " · " + tracks.size() + " 首",
+                    () -> playShelf(home, shelf, tracks, 0, false));
+            exposure.watch(card, shelf, first);
+            card.addView(ui.action("专辑推荐设置", "专辑推荐设置 · " + first.album,
+                    () -> PersonalFeedback.album(ui, first)));
+        });
+    }
+
+    private void personalShelf(LinearLayout target, CloudPersonal.Home home, String heading,
+                               CloudPersonal.Shelf shelf, boolean likes) {
+        List<TidalClient.Track> tracks = shelf.tracks;
+        if (tracks.isEmpty()) return;
+        if (likes) {
+            sectionLink(target, heading, "全部 " + home.favorites.size() + " 首", () -> {
+                ui.pushCurrentForBack();
+                ui.localPlaylist = CloudPlaylists.LIKES;
+                ui.localGroup = null;
+                ui.localFolder = null;
+                ui.localSmart = null;
+                ui.localTab = 2;
+                ui.openLocalDetail();
+            });
+        } else if (shelf != modeShelf(home) && !manageExcluded) {
+            sectionLink(target, heading, "播放全部", () -> playShelf(home, shelf, tracks, 0, false));
+        }
+        shelfRow(target, tracks.size(), "personal-" + heading, (card, index) -> {
+            TidalClient.Track track = tracks.get(index);
+            ImageView cover = shelfCover();
+            ui.artwork.load(cover, track, 320);
+            String reason = shelf.reasons.get(index);
+            boolean excluded = shelf == home.lists.get("excluded");
+            TextView artist = addShelfCard(card, cover, UiKit.displayTitle(track), track.artist, () -> {
+                if (excluded) ui.catalogueScreens.playTrackInList(java.util.Collections.singletonList(track), 0);
+                else playShelf(home, shelf, tracks, index, true);
+            });
+            exposure.watch(card, shelf, track);
+            artist.setMaxLines(1);
+            ui.versions.addBadge(card, track);
+            if (!reason.isEmpty()) card.addView(ui.lines(reason, 11, MUTED, false,
+                    home.learning || shelf == home.lists.get("memories") ? 2 : 1));
+            boolean liked = home.favorites.contains(track.id);
+            boolean archived = home.feedback.archived.contains(track.id);
+            LinearLayout controls = ui.row();
+            controls.addView(ui.glyph(liked ? "heart-filled" : "heart", liked ? 0xffff7a90 : MUTED, 18,
+                    (liked ? "取消喜欢 " : "喜欢 ") + track.title,
+                    () -> MediaServerClient.editPersonal(ui, track, false, !liked)),
+                    new LinearLayout.LayoutParams(ui.dp(home.extended ? 34 : 44), ui.dp(48)));
+            Button archive = ui.action(archived ? (home.extended ? "恢复" : "恢复推荐") : "仅收录",
+                    (archived ? "恢复推荐 " : "仅收录，不再推荐 ") + track.title,
+                    () -> MediaServerClient.editPersonal(ui, track, true, !archived));
+            archive.setTextSize(home.extended ? 11 : 12);
+            archive.setTextColor(archived ? ACCENT : MUTED);
+            archive.setPadding(0, 0, 0, 0);
+            controls.addView(archive, new LinearLayout.LayoutParams(0, ui.dp(48), 1));
+            if (home.extended) controls.addView(ui.glyph("more", MUTED, 17, "更多 · " + track.title,
+                    () -> {
+                        if (personal == home && rowAccount.equals(CloudPersonal.account(ui)))
+                            ui.trackExtras.localTrackMenu(track, reason);
+                    }), new LinearLayout.LayoutParams(ui.dp(34), ui.dp(48)));
+            card.addView(controls);
+        });
     }
 
     void searchLink(SearchSource source) {

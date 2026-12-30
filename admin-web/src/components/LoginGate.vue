@@ -25,7 +25,7 @@
             ? "首次部署请创建首位管理员账号，完成后即可畅听无损曲库并管理音源与流媒体。"
             : mode === "register"
               ? "创建独立听音室账号：填写邀请码可立即激活登录，无邀请码可提交申请等待管理员审核。"
-              : "统一单点登录（SSO）：登录后自动进入无损听音室，管理员可一键无缝切至管理后台且不中断播放。"
+              : "统一单点登录（SSO）：登录后可访问听音室无损播放器，管理员可进入管理控制台治理曲库与设备。"
         }}
       </p>
 
@@ -58,7 +58,7 @@
             v-model:value="formPass"
             type="password"
             show-password-on="click"
-            :placeholder="mode === 'register' ? '至少 4 位密码' : '请输入密码'"
+            :placeholder="mode === 'register' || store.needsSetup ? '至少 8 位密码' : '请输入密码'"
             :autocomplete="mode === 'register' ? 'new-password' : 'current-password'"
             @keyup.enter="mode === 'login' ? handleSubmit() : undefined"
           />
@@ -104,7 +104,7 @@
       </n-form>
 
       <div class="gate-footer">
-        <a href="/classic">经典版听音室 (/classic) ↗</a>
+        <a href="/">返回听音室播放器 (/) ↗</a>
       </div>
     </n-card>
   </div>
@@ -157,8 +157,8 @@ async function handleSubmit() {
   okMsg.value = "";
 
   if (mode.value === "register" && !store.needsSetup) {
-    if (formPass.value.length < 4) {
-      errMsg.value = "密码长度至少需要 4 位";
+    if (formPass.value.length < 8) {
+      errMsg.value = "密码长度至少需要 8 位";
       return;
     }
     if (formPass.value !== formPass2.value) {

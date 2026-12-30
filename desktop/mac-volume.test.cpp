@@ -1,19 +1,39 @@
-// clang++ -std=c++17 mac-volume.test.cpp -o /tmp/lr-volume-test && /tmp/lr-volume-test
-// Model a DAC which reports the old setting for the first two polls.
+// g++ -std=c++17 -O2 mac-volume.test.cpp -o /tmp/mac-volume-test && /tmp/mac-volume-test
+// Model a DAC which reports the old setting for the first two polls, plus a pure
+// audiophile DAC with no writable CoreAudio hardware volume (Chord/Schiit/Denafrips/Holo).
+#ifdef __APPLE__
 #include <CoreAudio/CoreAudio.h>
+#else
+#include <cstdint>
+using AudioObjectID = uint32_t;
+using UInt32 = uint32_t;
+using OSStatus = int32_t;
+using Boolean = unsigned char;
+struct AudioObjectPropertyAddress {
+    UInt32 mSelector;
+    UInt32 mScope;
+    UInt32 mElement;
+};
+constexpr UInt32 kAudioDevicePropertyScopeOutput = 0x6f757470;
+constexpr UInt32 kAudioDevicePropertyVolumeScalar = 0x766f6c6d;
+constexpr UInt32 kAudioDevicePropertyVolumeDecibels = 0x766f6c64;
+#endif
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <vector>
 using namespace std;
 using ID=AudioObjectID;
 constexpr auto output=kAudioDevicePropertyScopeOutput;
-static float levels[]={0,0.27,0.27}, pending[3];
+static float levels[]={0,0.27f,0.27f}, pending[3];
 static int delays[3];
 static int writes=0;
+static bool dacHasHardwareVolume=true;
 static OSStatus mockWritable(ID,const AudioObjectPropertyAddress *a,Boolean *v){
-    *v=a->mElement!=0;
+    *v=dacHasHardwareVolume && a->mElement!=0;
     return 0;
 }
 static OSStatus query(ID,const AudioObjectPropertyAddress *a,int,void*,UInt32*,void *data){
@@ -39,8 +59,11 @@ static OSStatus writeLevel(ID,const AudioObjectPropertyAddress *a,int,void*,UInt
 #define usleep(x) ((void)0)
 #include "mac-volume.hpp"
 int main(){
+    // 1. Hardware-volume DAC: delayed readback, full scale, all positions, hardware override
+    dacHasHardwareVolume=true;
     HardwareVolume v;
     v.apply(1,1);
+    assert(!v.isFixed && string(v.volumeMode())=="hardware");
     assert(v.sliderPosition()==27 && !v.rising && !writes);
     auto slide=[&](int position){
         int steps=0;
@@ -66,5 +89,41 @@ int main(){
     levels[1]=levels[2]=0.10f;
     v.apply(1,1,true);
     assert(!v.rising && v.sliderPosition()==10);
-    puts("passed: delayed readback, full scale, all positions, hardware override");
+
+    // 2. Pure DAC without writable volume: default (fixedVolume=false) MUST refuse safely
+    dacHasHardwareVolume=false;
+    int writesBefore=writes;
+    HardwareVolume refuseDac;
+    assert(!refuseDac.fixedVolume);
+    bool threw=false;
+    string errMsg;
+    try {
+        refuseDac.apply(2,0.5,true);
+    } catch(const char *msg) {
+        threw=true;
+        errMsg=msg;
+    }
+    assert(threw);
+    assert(errMsg.find("Fixed 0 dB")!=string::npos);
+    assert(!refuseDac.isFixed);
+    assert(writes==writesBefore);
+
+    // 3. Pure DAC without writable volume: opt-in fixedVolume=true enters Fixed 0 dB passthrough
+    HardwareVolume fixedDac;
+    fixedDac.fixedVolume=true;
+    fixedDac.apply(2,0.35,false);
+    assert(fixedDac.isFixed);
+    assert(string(fixedDac.volumeMode())=="fixed");
+    assert(fixedDac.level==0.0f);
+    assert(fixedDac.scalar==1.0f);
+    assert(fixedDac.sliderPosition()==100);
+    assert(!fixedDac.rising);
+    assert(writes==writesBefore);
+    // Subsequent volume updates remain in Fixed 0 dB passthrough without writing hardware registers
+    fixedDac.apply(2,0.8,true);
+    fixedDac.apply(2,0.1,true);
+    assert(fixedDac.isFixed && fixedDac.level==0.0f && fixedDac.scalar==1.0f && writes==writesBefore);
+
+    puts("passed: delayed readback, full scale, all positions, hardware override, fixed-volume refusal & opt-in 0 dB passthrough");
+    return 0;
 }

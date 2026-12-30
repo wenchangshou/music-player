@@ -1,5 +1,6 @@
   // --- Network API ---
   async function fetchJson(path, options = {}, timeout = 22000) {
+    const account = key;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
     const headers = { ...options.headers };
@@ -15,7 +16,7 @@
       if (res.status === 401) {
         const error = new Error(json.error || "配对链接已过期或未授权");
         error.status = 401;
-        requireLanPair(error.message);
+        if (key === account) requireLanPair(error.message);
         throw error;
       }
       if (!res.ok) {
@@ -33,12 +34,13 @@
   }
 
   /** 等播放器执行完中转指令并取回结果；服务器每次最多挂起约 5 秒，这里反复等待，最长约 65 秒。 */
-  async function cloudReceipt(command, suffix) {
+  async function cloudReceipt(command, suffix, account = key) {
     if (!command) throw new Error("中转服务器未返回指令编号");
     const deadline = Date.now() + 65000;
     const sep = suffix ? "&" : "?";
     let transientErrors = 0;
     while (Date.now() < deadline) {
+      if (account !== key) throw new Error("登录已切换，已停止等待原设备");
       let res;
       try {
         res = await fetchJson(`/api/receipt${suffix}${sep}command=${encodeURIComponent(command)}&wait=1`, {}, 15000);
@@ -61,8 +63,8 @@
   }
 
   const SLIM_CONTROL_OPS = new Set([
-    "toggle", "next", "previous", "seek", "shuffle", "repeat",
-    "play", "remove", "move", "volume", "clear", "quality"
+    "toggle", "pause", "resume", "next", "previous", "seek", "shuffle", "repeat",
+    "play", "remove", "move", "volume", "clear", "clear-upcoming", "quality"
   ]);
 
   // =========================================================================
@@ -87,7 +89,7 @@
   ]);
   const MUTATING_LIBRARY_ACTIONS = new Set([
     "create", "delete", "delete-tracks", "delete-album", "playlist-add", "playlist-remove",
-    "local-favorite", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-recording-note", "classical-bookmarks", "local-bookmarks"
+    "local-favorite", "personal-preference", "personal-tuning", "preferred-version", "genre-update", "lyrics-save", "lyrics-fill", "classical-prefer", "classical-recording-note", "classical-bookmarks", "local-bookmarks"
   ]);
 
   const remoteCacheMem = new Map();
@@ -116,8 +118,14 @@
   }
 
   function remoteCacheNs() {
-    if (central) return device ? "cloud:" + device : "";
-    if (webPlayerMode) return "web:" + (location.host || "local");
+    if (central || webPlayerMode) {
+      const account = central
+        ? (typeof cloudAccountUsername === "string" && cloudAccountUsername)
+        : (typeof webAuthUsername === "string" && webAuthUsername);
+      const scope = encodeURIComponent(account || "");
+      if (central) return device ? "cloud:" + scope + ":" + device : "";
+      return "web:" + (location.host || "local") + ":" + scope;
+    }
     return "lan:" + (location.host || "local");
   }
 
@@ -282,8 +290,9 @@
       const aroundBucket = fields.aroundCurrent ? Math.floor(Math.max(0, lastState?.rawIndex ?? 0) / 50) : null;
       return {
         ns, group: "queue", rev: queueRev, ttl: 0,
-        key: `${ns}|queue|${stableCacheKey({ offset: fields.offset || 0, limit: fields.limit || 100, aroundBucket })}`,
+        key: `${ns}|queue|${stableCacheKey({ client: webPlayerMode ? webClientId : undefined, offset: fields.offset || 0, limit: fields.limit || 100, aroundBucket })}`,
         validateHit(hit) {
+          if (hit.revision != null && String(hit.revision) !== queueRev) return false;
           if (!fields.aroundCurrent) return true;
           const idx = lastState?.rawIndex ?? -1;
           return idx < 0 || !hit.total || (idx >= (hit.offset || 0) && idx < (hit.offset || 0) + (hit.items?.length || 0));
@@ -306,11 +315,20 @@
     }
     if (op === "library") {
       const action = fields.action || "";
+      // Per-account likes and listening activity can change on another player
+      // without changing the library's file revision.
+      if (webPlayerMode && (action === "recent" ||
+          (action === "local" && (!fields.category || fields.group || fields.sort === "most_played" || fields.playedFilter)))) return null;
       if (LOCAL_READ_LIBRARY_ACTIONS.has(action)) {
         if (!filesRev) return null;
+        let rev = filesRev;
+        if (webPlayerMode && action === "local") {
+          if (typeof webAuthUsername !== "string" || !webAuthUsername || !lastState?.personalRevision) return null;
+          rev += "|" + lastState.personalRevision;
+        }
         const libPrefix = action === "classical" ? "classical-v24|" : (fields.category === 1 ? "album-v8|" : "");
         return {
-          ns, group: "files", rev: filesRev, ttl: 0,
+          ns, group: "files", rev, ttl: 0,
           key: `${ns}|files|lib|${libPrefix}${stableCacheKey(fields)}`,
           shouldStore(res) {
             if (action === "local" && fields.group && (!Array.isArray(res?.tracks) || res.tracks.length === 0)) {
@@ -376,12 +394,43 @@
       invalidateRemoteCacheGroup("config");
       return;
     }
-    if (op === "add" || op === "remove" || op === "move" || op === "clear" || op === "shuffle" || op === "tracks") {
+    if (op === "add" || op === "remove" || op === "move" || op === "clear" || op === "clear-upcoming" || op === "shuffle" || op === "tracks") {
       invalidateRemoteCacheGroup("queue");
     }
   }
 
+  // Serialize mutations from the transport, keyboard, playlist and desktop
+  // bridge. Reads and receiver heartbeats must not wait on a relay receipt.
+  let playbackCommand = null;
   async function callNetwork(op, fields) {
+    const mutation = SLIM_CONTROL_OPS.has(op) || op === "add" || op === "tracks" ||
+      (op === "library" && ["song", "play-list", "autodj"].includes(fields.action));
+    if (!mutation) return requestControl(op, fields);
+    return withPlaybackCommand(() => requestControl(op, fields));
+  }
+
+  async function withPlaybackCommand(send) {
+    if (central && !ready) throw new Error("播放设备未连接，请重新选择或等待重连");
+    const account = key, target = device;
+    const previous = playbackCommand;
+    const current = (async () => {
+      if (previous && previous.account === account && previous.target === target) {
+        await previous.promise.catch(() => {});
+        if (key !== account || device !== target || (central && !ready)) throw new Error("播放设备已切换或离线");
+      }
+      return send();
+    })();
+    playbackCommand = { account, target, promise: current };
+    try { return await current; }
+    finally { if (playbackCommand?.promise === current) playbackCommand = null; }
+  }
+
+  async function requestControl(op, fields) {
+    const target = device, account = key;
+    // Capture before the request, confirm only on a successful transition.
+    // Device transfers, unrelated state polls and an ended deck never vote.
+    const confirmSkip = !central && webPlayerMode && typeof prepareWebSkip === "function"
+      ? prepareWebSkip(op, fields) : null;
     const headers = { "Content-Type": "application/json" };
     const suffix = central && device ? "?device=" + encodeURIComponent(device) : "";
     const payload = SLIM_CONTROL_OPS.has(op) && fields.slim === undefined
@@ -394,9 +443,16 @@
       if (!device) throw new Error("请先选择要遥控的终端");
       // 中转服务器若已从云端镜像直接返回 result，则跳过 /api/receipt 长轮询。
       const queued = await fetchJson("/api/control" + suffix, { method: "POST", headers, body: JSON.stringify(payload) });
-      res = queued && queued.result !== undefined ? queued.result : await cloudReceipt(queued.command, suffix);
+      if (target !== device || account !== key) throw new Error("已切换播放设备");
+      if (queued?.ok === false || queued?.error) throw new Error(queued.error || "设备未接受操作");
+      res = queued?.result !== undefined ? queued.result : await cloudReceipt(queued?.command || queued?.id, suffix, account);
+    }
+    if (account !== key || target !== device) throw new Error("已切换播放设备");
+    if (res?.ok === false || (res?.error && !res.slim && !Array.isArray(res.queue))) {
+      throw new Error(res.error || "设备未确认操作");
     }
     if (res && (res.slim || Array.isArray(res.queue))) {
+      if (confirmSkip) confirmSkip(res);
       renderPlayback(res);
     }
     return res;
@@ -415,6 +471,8 @@
     "album-credits", "credit-works", "album-versions"
   ]);
   const SERVER_ONLY_LIBRARY_ACTIONS = new Set([
+    "personal-home", "personal-preference", "personal-tuning", "personal-profile", "personal-seen", "personal-radio",
+    "track-versions", "preferred-version",
     "classical-insights", "classical-bookmarks", "classical-prefer", "classical-recording-note",
     "classical-guide-introductions", "album-booklets", "classical-notes-list",
     "classical-compare-ai", "classical-radio", "local-bookmarks",
@@ -452,12 +510,15 @@
 
   /** A read of the server's own library (the cloud library), regardless of the chosen output. */
   async function callCloud(op, fields = {}) {
+    const account = key;
     const res = await fetchJson("/api/control", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ op, ...fields })
-    });
-    return tagCloudTracks(res && res.result !== undefined && res.ok !== undefined ? res.result : res);
+    }, op === "zones" && fields.action === "transfer" ? 45000 : 22000);
+    if (key !== account) throw new Error("已切换登录账号");
+    const result = res && res.result !== undefined && res.ok !== undefined ? res.result : res;
+    return op === "zones" ? result : tagCloudTracks(result);
   }
 
   // A cloud-library song playing on a remote device: its lyrics, listening guide and AI work
@@ -491,6 +552,7 @@
     }
     if (spec) {
       const hit = await readRemoteCacheEntry(spec.key, spec.rev);
+      if (spec.ns !== remoteCacheNs()) throw new Error("已切换登录账号或设备");
       if (hit !== undefined && (!spec.validateHit || spec.validateHit(hit))) {
         return hit;
       }

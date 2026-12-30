@@ -108,10 +108,16 @@
   let fsPanelVisible = true;
   let fsShowRemaining = true;
   let fsPlaybackRate = 1;
-  let fsSleepMode = 0; // 0=off, >0=minutes, -1=end of track
-  let fsSleepEndsAt = 0;
-  let fsSleepTrackId = null;
-  let fsSleepTicker = null;
+  // Unified Sleep Timer Controller shared by Fullscreen & Rituals Deck
+  const sleepTimerState = {
+    mode: "off", // "off" | "timer" | "track" | "album"
+    minutes: 0,
+    endAtMs: 0,
+    targetTrackId: null,
+    targetAlbum: "",
+    tickInterval: null,
+    savedVol: null
+  };
   let fsPaletteUrl = "";
 
   function applyFsPaletteRgb(bgRgb, accentRgb) {
@@ -259,8 +265,11 @@
     const dockText = $("fsDockStatusText");
     if (dockBtn && dockText) {
       const parts = [];
-      if (fsSleepMode === -1) parts.push("播完本首暂停");
-      else if (fsSleepMode > 0 && fsSleepEndsAt > Date.now()) parts.push(`睡眠 ${formatTime((fsSleepEndsAt - Date.now()) / 1000)}`);
+      if (sleepTimerState.mode === "track") parts.push("播完本首暂停");
+      else if (sleepTimerState.mode === "album") parts.push("播完本专暂停");
+      else if (sleepTimerState.mode === "timer" && sleepTimerState.endAtMs > Date.now()) {
+        parts.push(`睡眠 ${formatTime((sleepTimerState.endAtMs - Date.now()) / 1000)}`);
+      }
       if (showWeb) {
         if (peqOn) parts.push(`PEQ · ${peqShort}`);
         if (rgOn) parts.push(`RG ${rgText.replace(/^均衡:\s*/, "")}`);
@@ -269,7 +278,7 @@
         parts.push(cloudDeviceName ? `遥控 · ${cloudDeviceName}` : "远端播放");
       }
       dockText.textContent = parts.join(" · ");
-      dockBtn.classList.toggle("active", Boolean(peqOn || rgOn || fsSleepMode !== 0));
+      dockBtn.classList.toggle("active", Boolean(peqOn || rgOn || sleepTimerState.mode !== "off"));
     }
   }
 
@@ -301,14 +310,9 @@
     // Favorite button (local tracks)
     const favBtn = $("fsBtnFavorite");
     if (favBtn) {
-      const canFav = Boolean(track && Number(track.id) < 0);
+      const canFav = Boolean(track && (Number(track.id) < 0 || personalTrackId(track)));
       favBtn.hidden = !canFav;
-      if (canFav) {
-        const liked = Boolean(track.favorite);
-        favBtn.classList.toggle("is-fav", liked);
-        $("fsFavIcon")?.setAttribute("href", liked ? "#i-heart-fill" : "#i-heart");
-        favBtn.title = liked ? "已收藏（点击取消）" : "加入「我喜欢」";
-      }
+      if (canFav) paintPersonalControls(favBtn, null, track);
     }
 
     const fmt = (track?.audioFormat || (track?.lossless === false ? "AAC" : "FLAC")).toUpperCase();
@@ -317,17 +321,33 @@
     const srcName = track?.source || (track?.isLocal ? "本地无损曲库" : "网络流媒体");
     const qVal = (webPlayerMode && typeof getWebStreamQuality === "function") ? getWebStreamQuality() : String(state?.quality ?? "3");
 
-    let transport = "远端播放器原生解码";
+    const desktopUsb = typeof getDesktopExclusiveUsbStatus === "function" ? getDesktopExclusiveUsbStatus() : null;
+    const sr = Number(track?.sampleRate || 0);
+    const q0TargetSr = sr > 0 && sr % 44100 === 0 ? "44.1kHz" : "48kHz";
+    let transport = state?.remotePlayer ? "由播放设备解码输出" : "远端播放器原生解码";
     let output = state?.deviceName || cloudDeviceName || "远端音频输出";
     if (webPlayerMode) {
-      if (qVal === "2") transport = "96k AAC 极速省流转码";
-      else if (qVal === "1") transport = "320k AAC 弱网畅听转码";
-      else if (qVal === "0") transport = "48kHz FLAC 稳流重采样";
-      else transport = "原盘直通 · 302 网盘直连";
-      output = "本机浏览器无损解码输出";
+      if (desktopUsb) {
+        transport = desktopUsb.dop
+          ? `USB 独占源码直通 · DSD${desktopUsb.dop} DoP`
+          : "USB 独占原盘直通（WebAudio DSP 已旁路）";
+        output = `${desktopUsb.deviceName || "USB DAC"} · 硬件独占输出`;
+      } else if (qVal === "2") {
+        transport = "128k AAC 省流有损转码";
+        output = "本机浏览器音频管线";
+      } else if (qVal === "1") {
+        transport = "320k AAC 弱网有损转码";
+        output = "本机浏览器音频管线";
+      } else if (qVal === "0") {
+        transport = `${q0TargetSr} SoX 28-bit 重采样 FLAC`;
+        output = "本机浏览器无损解码输出";
+      } else {
+        transport = "原盘直通 · 302/HTTP 无损流";
+        output = "本机浏览器无损解码输出";
+      }
     }
 
-    const codecBadge = track ? ((qVal === "1" || qVal === "2") && webPlayerMode ? "AAC" : fmt) : "IDLE";
+    const codecBadge = track ? ((!desktopUsb && (qVal === "1" || qVal === "2") && webPlayerMode) ? "AAC" : fmt) : "IDLE";
     if ($("fsSignalCodec")) $("fsSignalCodec").textContent = codecBadge;
     if ($("fsSignalChain")) {
       $("fsSignalChain").textContent = track
@@ -381,15 +401,8 @@
 
     syncFsAudiophileControls();
 
-    // Sleep-after-current-track trigger check
-    if (fsSleepMode === -1 && fsSleepTrackId != null && track?.id && track.id !== fsSleepTrackId) {
-      setFsSleepTimer(0);
-      if (state?.playing) {
-        if (webPlayerMode && typeof toggleWebAudioImmediate === "function") toggleWebAudioImmediate();
-        call("toggle");
-        toast("睡眠定时：本首已播完，自动暂停播放", "i-moon");
-      }
-    }
+    // Unified sleep-after-track / sleep-after-album trigger check
+    checkSleepTimerOnState(state);
   }
 
   function syncFsRightColumnUI() {
@@ -476,6 +489,10 @@
     if (lastState) {
       updateFsSignalInfo(lastState);
       const tr = lastState.nowPlaying || lastState.queue?.[lastState.index];
+      if (personalTrackId(tr)) {
+        const state = personalAccount();
+        if (!state.reading && !state.pending.size) readPersonalHome(state).catch(() => {});
+      }
       extractFsPaletteFromImg($("fsArtworkImg"), tr?.album || tr?.title || "");
       if (typeof fetchWaveformForTrack === "function") fetchWaveformForTrack(tr);
     }
@@ -541,46 +558,164 @@
     $("fsNativeIcon")?.setAttribute("href", isNative ? "#i-fs-exit" : "#i-fs-enter");
   });
 
-  function setFsSleepTimer(minutes) {
-    if (fsSleepTicker) {
-      clearInterval(fsSleepTicker);
-      fsSleepTicker = null;
+  function restoreSleepVolumeIfNeeded() {
+    if (sleepTimerState.savedVol != null && typeof webAudioEl !== "undefined" && webAudioEl) {
+      try { webAudioEl.volume = sleepTimerState.savedVol; } catch (_) {}
+      sleepTimerState.savedVol = null;
     }
-    fsSleepMode = Number(minutes) || 0;
-    fsSleepEndsAt = fsSleepMode > 0 ? Date.now() + fsSleepMode * 60 * 1000 : 0;
-    fsSleepTrackId = fsSleepMode === -1 ? (lastState?.nowPlaying?.id ?? null) : null;
+  }
+
+  function getSleepTimerState() {
+    return {
+      mode: sleepTimerState.mode,
+      minutes: sleepTimerState.minutes,
+      endAtMs: sleepTimerState.endAtMs,
+      targetTrackId: sleepTimerState.targetTrackId,
+      targetAlbum: sleepTimerState.targetAlbum,
+    };
+  }
+
+  function formatSleepBadge() {
+    if (sleepTimerState.mode === "off") return "";
+    if (sleepTimerState.mode === "track") return "本曲后停";
+    if (sleepTimerState.mode === "album") return "本专后停";
+    const sec = Math.max(0, Math.ceil((sleepTimerState.endAtMs - Date.now()) / 1000));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function syncSleepTimerUi() {
+    const mode = sleepTimerState.mode;
+    const mins = sleepTimerState.minutes;
     document.querySelectorAll("[data-fs-sleep]").forEach(btn => {
-      btn.classList.toggle("active", Number(btn.dataset.fsSleep) === fsSleepMode);
+      const v = Number(btn.dataset.fsSleep);
+      const isAct = (v === 0 && mode === "off")
+        || (v === -1 && mode === "track")
+        || (v === -2 && mode === "album")
+        || (v > 0 && mode === "timer" && mins === v);
+      btn.classList.toggle("active", isAct);
     });
     const statusEl = $("fsSleepStatus");
-    if (fsSleepMode === 0) {
-      if (statusEl) statusEl.textContent = "";
-      syncFsAudiophileControls();
-      return;
+    if (statusEl) {
+      if (mode === "off") statusEl.textContent = "";
+      else if (mode === "track") statusEl.textContent = "本首播完后自动暂停";
+      else if (mode === "album") statusEl.textContent = sleepTimerState.targetAlbum ? `《${sleepTimerState.targetAlbum}》播完后暂停` : "本专辑播完后自动暂停";
+      else if (mode === "timer") statusEl.textContent = `剩余 ${formatTime(Math.max(0, sleepTimerState.endAtMs - Date.now()) / 1000)}`;
     }
-    if (fsSleepMode === -1) {
-      if (statusEl) statusEl.textContent = "本首播完后自动暂停";
-      syncFsAudiophileControls();
-      toast("睡眠定时：当前曲目播完后自动暂停", "i-moon");
-      return;
+    const ritualsOverlay = $("ritualsOverlay");
+    if (ritualsOverlay) {
+      ritualsOverlay.querySelectorAll("#ritualSleepPills button").forEach(b => {
+        const v = b.dataset.sleep;
+        const active = (v === "off" && mode === "off")
+          || (v === "track" && mode === "track")
+          || (v === "album" && mode === "album")
+          || (mode === "timer" && Number(v) === mins);
+        b.classList.toggle("active", active);
+      });
     }
-    const tick = () => {
-      const leftMs = fsSleepEndsAt - Date.now();
-      if (leftMs <= 0) {
-        setFsSleepTimer(0);
-        if (lastState?.playing) {
-          if (webPlayerMode && typeof toggleWebAudioImmediate === "function") toggleWebAudioImmediate();
-          call("toggle");
-        }
-        toast("睡眠定时时间到，已自动暂停播放", "i-moon");
+    syncFsAudiophileControls();
+    if (typeof syncRitualsUi === "function") syncRitualsUi();
+  }
+
+  function cancelSleepTimer(silent = false) {
+    sleepTimerState.mode = "off";
+    sleepTimerState.minutes = 0;
+    sleepTimerState.endAtMs = 0;
+    sleepTimerState.targetTrackId = null;
+    sleepTimerState.targetAlbum = "";
+    if (sleepTimerState.tickInterval) {
+      clearInterval(sleepTimerState.tickInterval);
+      sleepTimerState.tickInterval = null;
+    }
+    restoreSleepVolumeIfNeeded();
+    syncSleepTimerUi();
+    if (!silent) toast("已关闭睡眠定时");
+  }
+
+  function finishSleepAndPause(message = "🌙 睡眠定时已到，播放已柔和暂停") {
+    sleepTimerState.mode = "off";
+    sleepTimerState.minutes = 0;
+    sleepTimerState.endAtMs = 0;
+    sleepTimerState.targetTrackId = null;
+    sleepTimerState.targetAlbum = "";
+    if (sleepTimerState.tickInterval) {
+      clearInterval(sleepTimerState.tickInterval);
+      sleepTimerState.tickInterval = null;
+    }
+    if (typeof webAudioEl !== "undefined" && webAudioEl && !webAudioEl.paused) {
+      try { webAudioEl.pause(); } catch (_) {}
+    }
+    if (lastState?.playing) {
+      runPlaybackControl("pause");
+    }
+    setTimeout(restoreSleepVolumeIfNeeded, 600);
+    syncSleepTimerUi();
+    toast(message, "i-moon");
+  }
+
+  function checkSleepTimerOnState(state) {
+    if (sleepTimerState.mode === "off") return;
+    const track = state?.nowPlaying || state?.queue?.[state?.index] || null;
+    if (sleepTimerState.mode === "track") {
+      const curId = track?.id ?? null;
+      if (sleepTimerState.targetTrackId != null && curId != null && curId !== sleepTimerState.targetTrackId) {
+        finishSleepAndPause("🌙 睡眠定时：本首已播完，播放已柔和暂停");
+      }
+    } else if (sleepTimerState.mode === "album") {
+      const curAlb = String(track?.album || "").trim();
+      if (sleepTimerState.targetAlbum && curAlb && curAlb !== sleepTimerState.targetAlbum) {
+        finishSleepAndPause("🌙 睡眠定时：本专辑已播完，播放已柔和暂停");
+      }
+    }
+  }
+
+  function tickSleepTimer() {
+    if (sleepTimerState.mode === "off") return;
+    if (sleepTimerState.mode === "timer") {
+      const remMs = sleepTimerState.endAtMs - Date.now();
+      if (remMs <= 0) {
+        finishSleepAndPause("🌙 睡眠定时已到，播放已柔和暂停");
         return;
       }
-      if (statusEl) statusEl.textContent = `剩余 ${formatTime(leftMs / 1000)}`;
-      syncFsAudiophileControls();
-    };
-    tick();
-    fsSleepTicker = setInterval(tick, 1000);
-    toast(`睡眠定时已设为 ${fsSleepMode} 分钟`, "i-moon");
+      // Smooth 10-second linear fade-out before pausing
+      if (remMs <= 10000 && typeof webAudioEl !== "undefined" && webAudioEl && !webAudioEl.paused) {
+        if (sleepTimerState.savedVol == null) sleepTimerState.savedVol = webAudioEl.volume;
+        webAudioEl.volume = Math.max(0.01, sleepTimerState.savedVol * (remMs / 10000));
+      }
+    } else {
+      checkSleepTimerOnState(lastState);
+    }
+    syncSleepTimerUi();
+  }
+
+  function startSleepTimer(mode, minutes = 0) {
+    cancelSleepTimer(true);
+    if (mode === "off") return;
+    sleepTimerState.mode = mode;
+    const curTrack = lastState?.nowPlaying || lastState?.queue?.[lastState?.index] || null;
+    if (mode === "timer") {
+      const mins = Math.max(1, Number(minutes) || 15);
+      sleepTimerState.minutes = mins;
+      sleepTimerState.endAtMs = Date.now() + mins * 60 * 1000;
+      toast(`🌙 已开启睡眠定时：${mins} 分钟后渐弱暂停`, "i-moon");
+    } else if (mode === "track") {
+      sleepTimerState.targetTrackId = curTrack?.id ?? null;
+      toast("🌙 将在当前曲目播完后自动暂停", "i-moon");
+    } else if (mode === "album") {
+      sleepTimerState.targetAlbum = String(curTrack?.album || "").trim();
+      toast(sleepTimerState.targetAlbum ? `🌙 将在专辑《${sleepTimerState.targetAlbum}》播完后自动暂停` : "🌙 将在当前专辑播完后自动暂停", "i-moon");
+    }
+    sleepTimerState.tickInterval = setInterval(tickSleepTimer, 500);
+    syncSleepTimerUi();
+  }
+
+  function setFsSleepTimer(val) {
+    const n = Number(val) || 0;
+    if (n === 0) cancelSleepTimer(false);
+    else if (n === -1) startSleepTimer("track");
+    else if (n === -2) startSleepTimer("album");
+    else startSleepTimer("timer", n);
   }
 
   // Bind all Fullscreen buttons, unified nav strip & audiophile shortcuts
@@ -617,25 +752,22 @@
   $("fsBtnHandoffCard")?.addEventListener("click", () => $("btnHandoff")?.click());
   $("fsBtnGapless")?.addEventListener("click", () => $("btnGaplessToggle")?.click());
   $("fsBtnReplayGain")?.addEventListener("click", () => $("btnReplayGainToggle")?.click());
-  $("fsVerifyPill")?.addEventListener("click", () => $("qualityBadge")?.click());
-  $("fsBtnVerifyLossless")?.addEventListener("click", () => $("qualityBadge")?.click());
+  $("fsVerifyPill")?.addEventListener("click", e => {
+    e.stopPropagation();
+    if (typeof window.verifyCurrentTrackLossless === "function") window.verifyCurrentTrackLossless();
+  });
+  $("fsBtnVerifyLossless")?.addEventListener("click", e => {
+    e.stopPropagation();
+    if (typeof window.verifyCurrentTrackLossless === "function") window.verifyCurrentTrackLossless();
+  });
   $("btnFsGenerateNotes")?.addEventListener("click", () => {
     if (typeof renderSideNotes === "function") renderSideNotes();
   });
 
   $("fsBtnFavorite")?.addEventListener("click", async () => {
     const track = lastState?.nowPlaying || lastState?.queue?.[lastState?.index];
-    if (!track || Number(track.id) >= 0) return;
-    try {
-      const res = await call("library", { action: "local-favorite", id: track.id });
-      const liked = Boolean(res?.favorite);
-      track.favorite = liked;
-      if (lastState?.nowPlaying?.id === track.id) lastState.nowPlaying.favorite = liked;
-      updateFsSignalInfo(lastState);
-      toast(liked ? "已加入「我喜欢」" : "已取消收藏", "i-heart");
-    } catch (err) {
-      toast(`操作失败：${err.message || "无法收藏"}`);
-    }
+    if (!track || !(Number(track.id) < 0 || personalTrackId(track))) return;
+    await changePersonalPreference(track, "favorite");
   });
 
   $("fsArtworkBox")?.addEventListener("dblclick", () => {
@@ -690,10 +822,10 @@
       reset();
       if (axis === "x" && Math.abs(dx) >= 56 && Math.abs(dx) > Math.abs(dy) * 1.3) {
         if (dx < 0) {
-          call("next");
+          runPlaybackControl("next");
           toast("下一首", "i-next");
         } else {
-          call("previous");
+          runPlaybackControl("previous");
           toast("上一首", "i-prev");
         }
       } else if (axis === "y" && dy >= 76 && dy > Math.abs(dx) * 1.4) {
@@ -710,8 +842,7 @@
   $("fsBtnNativeFs")?.addEventListener("click", toggleNativeBrowserFullscreen);
   $("fsQueueClose")?.addEventListener("click", () => toggleFullscreenQueue(false));
   $("btnFsClearQueue")?.addEventListener("click", () => {
-    call("clear");
-    toast("已清空后续队列");
+    clearUpcomingQueue();
   });
 
   document.querySelectorAll("[data-fs-q]").forEach(btn => {
@@ -731,6 +862,7 @@
       const audB = $("webLosslessAudioB");
       if (audB) audB.playbackRate = rate;
       document.querySelectorAll("[data-fs-speed]").forEach(b => b.classList.toggle("active", Number(b.dataset.fsSpeed) === rate));
+      if (typeof updateMediaSessionPosition === "function") updateMediaSessionPosition(true);
       toast(`播放倍速：${rate}×`);
     });
   });
@@ -755,12 +887,11 @@
       const curSec = live ? live.pos : ((lastState?.position || 0) / 1000);
       const durSec = live && live.dur > 0 ? live.dur : ((lastState?.duration || 0) / 1000);
       const nextMs = Math.max(0, Math.min(durSec > 0 ? durSec : curSec + 60, curSec + delta)) * 1000;
-      if (webPlayerMode && typeof seekWebAudioMs === "function") seekWebAudioMs(nextMs);
-      call("seek", { ms: Math.round(nextMs) });
+      runPlaybackControl("seek", { ms: Math.round(nextMs) });
       return;
     }
-    if (keyLow === "n") { event.preventDefault(); call("next"); return; }
-    if (keyLow === "p") { event.preventDefault(); call("previous"); return; }
+    if (keyLow === "n") { event.preventDefault(); runPlaybackControl("next"); return; }
+    if (keyLow === "p") { event.preventDefault(); runPlaybackControl("previous"); return; }
     if (keyLow === "m") { event.preventDefault(); $("fsBtnMute")?.click(); return; }
     if (keyLow === "q") { event.preventDefault(); setFsPanelTab("queue", true); return; }
     if (keyLow === "y") { event.preventDefault(); setFsPanelTab("lyrics", true); return; }

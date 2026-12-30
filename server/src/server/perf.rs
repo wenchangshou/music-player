@@ -197,15 +197,22 @@ impl Perf {
             "640" => 640,
             "1200" => 1200,
             _ => {
+                let etag = format!("W/\"{}\"", cover_fingerprint(token, &original));
+                if r.h("if-none-match") == etag {
+                    return Reply::new(304)
+                        .header("ETag", etag)
+                        .header("Cache-Control", "public, max-age=604800, immutable");
+                }
                 return Reply::bytes(
                     200,
                     "image/jpeg",
                     original,
                     "public, max-age=604800, immutable",
                 )
+                .header("ETag", etag);
             }
         };
-        let want_webp = w <= 320 && r.h("accept").contains("image/webp");
+        let want_webp = w <= 1200 && r.h("accept").contains("image/webp");
         let fmt_tag = if want_webp { "w" } else { "j" };
         let key = format!("{}-{w}-{fmt_tag}", cover_fingerprint(token, &original));
         let etag = format!("W/\"{key}\"");

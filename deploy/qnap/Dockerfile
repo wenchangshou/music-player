@@ -22,6 +22,15 @@ COPY android/app/build.gradle /android/app/build.gradle
 COPY android/app/src/main/assets/classical/releases.json /android/app/src/main/assets/classical/releases.json
 COPY android/app/src/main/assets/classical/guide.json /android/app/src/main/assets/classical/guide.json
 RUN cargo build --release --locked --bin listening-room
+RUN awk -F"['\"]" '/^[[:space:]]*versionName[[:space:]]/ { print $2; exit }' \
+      /android/app/build.gradle > builtin.version \
+    && grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$' builtin.version
+
+FROM rust:1.95-bookworm AS updater
+WORKDIR /build
+COPY deploy/qnap/updater/Cargo.toml deploy/qnap/updater/Cargo.lock ./
+COPY deploy/qnap/updater/src src
+RUN cargo build --release --locked --bin lr-qnap-updater
 
 # Minimal audio-only FFmpeg/FFprobe (with libsoxr + OpenSSL HTTPS), avoiding ~450MB of
 # Debian desktop/video/X11/Mesa/Vulkan/x264/x265 dependencies in the runtime image.
@@ -74,6 +83,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* && mkdir /data /music
 COPY --from=ffmpeg /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /usr/local/bin/
 COPY --from=rust /build/target/release/listening-room /usr/local/bin/listening-room
+COPY --from=updater /build/target/release/lr-qnap-updater /usr/local/bin/lr-qnap-updater
+COPY --from=rust /build/builtin.version /etc/listening-room/builtin.version
+COPY deploy/qnap/update.pub /etc/listening-room/update.pub
 COPY --from=web /build/backend/admin_ui/dist /app/admin/dist
 COPY --from=web /build/remote/index.html /build/remote/app.js /build/remote/room.webp /app/assets/
 COPY --from=web /build/classical/portraits /app/assets/portraits
@@ -82,4 +94,4 @@ EXPOSE 8880
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/8880 && printf "GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3 && grep -q "\"ok\":true" <&3'
-ENTRYPOINT ["/usr/local/bin/listening-room"]
+ENTRYPOINT ["/usr/local/bin/lr-qnap-updater"]

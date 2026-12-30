@@ -8,7 +8,7 @@ const srcDir = path.join(remoteDir, 'src');
 const outAppJs = path.join(remoteDir, 'app.js');
 
 const guidePath = path.join(remoteDir, '../classical/guide.json');
-
+const artistsPath = path.join(remoteDir, '../classical/artists.json');
 const releasesPath = path.join(remoteDir, '../classical/releases.json');
 
 function build() {
@@ -23,7 +23,7 @@ function build() {
     .sort((a, b) => {
       const numA = parseInt(a.match(/^(\d+)/)[1], 10);
       const numB = parseInt(b.match(/^(\d+)/)[1], 10);
-      return numA - numB;
+      return numA - numB || a.localeCompare(b);
     });
 
   if (files.length === 0) {
@@ -45,7 +45,7 @@ function build() {
       const { composers, cycles } = JSON.parse(fs.readFileSync(guidePath, 'utf8'));
       chunks.push(`  const composerGuide = ${JSON.stringify(composers)};`);
       chunks.push(`  const guideCycles = ${JSON.stringify(cycles)};`);
-      const artists = JSON.parse(fs.readFileSync(path.join(remoteDir, '../classical/artists.json'), 'utf8'));
+      const artists = JSON.parse(fs.readFileSync(artistsPath, 'utf8'));
       const releases = JSON.parse(fs.readFileSync(releasesPath, 'utf8'));
       chunks.push(`  const classicalReleases = ${JSON.stringify(releases)};`);
       chunks.push(`  const classicalArtists = ${JSON.stringify(artists)};`);
@@ -73,6 +73,7 @@ build();
 if (process.argv.includes('--watch')) {
   console.log(`Watching ${srcDir} for changes...`);
   fs.watch(guidePath, build);
+  fs.watch(artistsPath, build);
   fs.watch(releasesPath, build);
   fs.watch(srcDir, { recursive: true }, (eventType, filename) => {
     if (filename && filename.endsWith('.js')) {

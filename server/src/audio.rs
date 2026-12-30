@@ -56,6 +56,7 @@ pub struct JobState {
     pub completed: bool,
     pub finished: bool,
     pub error: String,
+    pub flac_patch: Option<FlacPatch>,
 }
 
 pub struct RawJob {
@@ -869,6 +870,7 @@ impl AudioCache {
                     let mut body = sr.body;
                     let mut head: Vec<u8> = Vec::new();
                     let mut enriched = rec.tags_enriched != 0;
+                    let mut flac_probed = ext != ".flac";
                     let mut buf = vec![0u8; 262_144];
                     loop {
                         let n = body.read(&mut buf)?;
@@ -886,7 +888,23 @@ impl AudioCache {
                                 std::thread::spawn(move || st.enrich_from_header_bytes(tid, &snap));
                             }
                         }
-                        job.update(|s| s.written += n as i64);
+                        let new_written = {
+                            let mut s = job.state.lock();
+                            s.written += n as i64;
+                            s.written
+                        };
+                        if !flac_probed && new_written >= 65536 {
+                            if let Some(patch) = probe_flac_patch_file(&job.part_path) {
+                                flac_probed = true;
+                                job.update(|s| s.flac_patch = Some(patch));
+                            } else if new_written >= 8 * 1024 * 1024 {
+                                flac_probed = true;
+                            } else {
+                                job.cv.notify_all();
+                            }
+                        } else {
+                            job.cv.notify_all();
+                        }
                     }
                     if !enriched && head.len() >= 64 {
                         let (st, snap) = (me.store.clone(), head.clone());
@@ -1300,7 +1318,33 @@ fn header_of<'a>(h: &'a [(String, String)], k: &str) -> Option<&'a str> {
 }
 
 pub const Q0_FILTER: &str = "volume=-0.6dB,aresample=resampler=soxr:precision=28:osr=48000:dither_method=triangular";
+pub const Q0_FILTER_44K: &str = "volume=-0.6dB,aresample=resampler=soxr:precision=28:osr=44100:dither_method=triangular";
 const AAC_FILTER: &str = "volume=-0.6dB,aresample=resampler=soxr:precision=24:osr=48000";
+
+/// Choose an integer-family Q0 filter: preserve 44.1 kHz multiples (44.1/88.2/176.4/352.8 kHz)
+/// at 44.1 kHz without irrational 44.1→48 resampling; use 48 kHz for 48k-family sources.
+pub fn q0_filter_for(sample_rate: i64) -> &'static str {
+    if sample_rate > 0 && sample_rate % 44100 == 0 {
+        Q0_FILTER_44K
+    } else {
+        Q0_FILTER
+    }
+}
+
+/// Build an audiophile DSD→PCM SoX filter chain with 30 kHz ultrasonic noise suppression and
+/// integer-family output rate (176.4/192 kHz, or 88.2/96 kHz when `max_sr <= 96000`), preventing
+/// DSD128/256 FFmpeg FLAC >655,350 Hz protocol crashes and browser 352.8 kHz failures.
+pub fn dsd_pcm_filter(sample_rate: i64, max_sr: i64) -> String {
+    let is_48k_family = sample_rate > 0 && sample_rate % 48000 == 0 && sample_rate % 44100 != 0;
+    let target = if max_sr > 0 && max_sr <= 96000 {
+        if is_48k_family { 96000 } else { 88200 }
+    } else if is_48k_family {
+        192000
+    } else {
+        176400
+    };
+    format!("lowpass=f=30000,volume=-0.6dB,aresample=resampler=soxr:precision=28:osr={target}:dither_method=triangular")
+}
 
 // ==========================================================================================
 // Reply builders
@@ -1621,6 +1665,11 @@ fn tail_job(job: Arc<RawJob>, ctype: &str, ctx: &StreamCtx, tag: &str) -> Reply 
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
+            if !on_final {
+                if let Some(patch) = job.state.lock().flac_patch {
+                    apply_flac_patch_slice(&mut buf[..n], pos as u64, patch);
+                }
+            }
             if !tx.send(&buf[..n]) {
                 break;
             }
@@ -1703,11 +1752,32 @@ fn stream_transcoded(store: &Arc<Store>, cache: &Arc<AudioCache>, drv: Arc<dyn D
         Some(p) => cmd.arg(p),
         None => cmd.arg("pipe:0"),
     };
+    let is_dsd = ext == ".dsf" || ext == ".dff";
+    let rec_sr = rec.meta.get("sampleRate").and_then(Value::as_i64).unwrap_or(0);
+    let max_sr = ctx.q("maxSr").parse::<i64>().unwrap_or(0);
+    let dsd_filter = if is_dsd { Some(dsd_pcm_filter(rec_sr, max_sr)) } else { None };
+    let q0_filter = q0_filter_for(rec_sr);
     cmd.arg("-vn");
     match mode {
-        "q0" => cmd.args(["-af", Q0_FILTER, "-sample_fmt", "s16", "-c:a", "flac", "-compression_level", "4", "-f", "flac", "pipe:1"]),
-        "q1" | "q2" => cmd.args(["-af", AAC_FILTER, "-c:a", "aac", "-b:a", if mode == "q1" { "320k" } else { "128k" }, "-f", "adts", "pipe:1"]),
-        _ => cmd.args(["-c:a", "flac", "-compression_level", "3", "-f", "flac", "pipe:1"]),
+        "q0" => {
+            let filt = if is_dsd {
+                format!("lowpass=f=22000,{q0_filter}")
+            } else {
+                q0_filter.to_string()
+            };
+            cmd.args(["-af", &filt, "-sample_fmt", "s16", "-c:a", "flac", "-compression_level", "4", "-f", "flac", "pipe:1"]);
+        }
+        "q1" | "q2" => {
+            let filt = if is_dsd { format!("lowpass=f=22000,{AAC_FILTER}") } else { AAC_FILTER.to_string() };
+            cmd.args(["-af", &filt, "-c:a", "aac", "-b:a", if mode == "q1" { "320k" } else { "128k" }, "-f", "adts", "pipe:1"]);
+        }
+        _ if is_dsd => {
+            let filt = dsd_filter.as_deref().unwrap_or(Q0_FILTER_44K);
+            cmd.args(["-af", filt, "-sample_fmt", "s32", "-bits_per_raw_sample", "24", "-c:a", "flac", "-compression_level", "3", "-f", "flac", "pipe:1"]);
+        }
+        _ => {
+            cmd.args(["-c:a", "flac", "-compression_level", "3", "-f", "flac", "pipe:1"]);
+        }
     };
     let feeder: Option<(Box<dyn Read + Send>, Option<StreamGuardOwned>)> = if local_src.is_none() {
         let guard = ctx.is_playback().then(|| StreamGuardOwned::acquire(store.clone()));
@@ -2010,23 +2080,59 @@ pub fn cue_output_spec(rec: &TrackRecord, ext: &str, q_tier: i64, raw_override: 
     }
 }
 
-fn append_cue_codec_args(cmd: &mut Command, mode: &str, target_arg: &std::ffi::OsStr) {
+fn append_cue_codec_args_with_trim(
+    cmd: &mut Command,
+    mode: &str,
+    trim_filter: Option<&str>,
+    target_arg: &std::ffi::OsStr,
+) {
     cmd.arg("-vn");
+    let chain = |base: &str| match trim_filter {
+        Some(t) if !t.is_empty() => format!("{t},{base}"),
+        _ => base.to_string(),
+    };
     match mode {
         "cue_q0" => {
-            cmd.args(["-af", Q0_FILTER, "-sample_fmt", "s16", "-c:a", "flac", "-compression_level", "3", "-f", "flac"]);
+            let af = chain(Q0_FILTER_44K);
+            cmd.args(["-af", &af, "-sample_fmt", "s16", "-c:a", "flac", "-compression_level", "3", "-f", "flac"]);
         }
         "cue_q1" => {
-            cmd.args(["-af", AAC_FILTER, "-c:a", "aac", "-b:a", "320k", "-f", "adts"]);
+            let af = chain(AAC_FILTER);
+            cmd.args(["-af", &af, "-c:a", "aac", "-b:a", "320k", "-f", "adts"]);
         }
         "cue_q2" => {
-            cmd.args(["-af", AAC_FILTER, "-c:a", "aac", "-b:a", "128k", "-f", "adts"]);
+            let af = chain(AAC_FILTER);
+            cmd.args(["-af", &af, "-c:a", "aac", "-b:a", "128k", "-f", "adts"]);
         }
         _ => {
+            if let Some(t) = trim_filter.filter(|s| !s.is_empty()) {
+                cmd.args(["-af", t]);
+            }
             cmd.args(["-c:a", "flac", "-compression_level", "2", "-f", "flac"]);
         }
     }
     cmd.arg(target_arg);
+}
+
+fn append_cue_codec_args(cmd: &mut Command, mode: &str, target_arg: &std::ffi::OsStr) {
+    append_cue_codec_args_with_trim(cmd, mode, None, target_arg);
+}
+
+fn build_exact_cue_trim(cue_start: f64, cue_end: Option<f64>) -> (f64, Option<String>) {
+    // Seek coarsely up to 2.0s before the CUE boundary so compressed FLAC/APE/WV frame
+    // alignment never clips the attack, then sample-accurately trim post-decode with atrim.
+    let coarse = (cue_start - 2.0).max(0.0);
+    let fine_start = (cue_start - coarse).max(0.0);
+    let trim = match cue_end {
+        Some(end) => {
+            let dur = (end - cue_start).max(0.05);
+            let fine_end = fine_start + dur;
+            Some(format!("atrim=start={fine_start:.6}:end={fine_end:.6},asetpts=PTS-STARTPTS"))
+        }
+        None if fine_start > 1e-6 => Some(format!("atrim=start={fine_start:.6},asetpts=PTS-STARTPTS")),
+        None => None,
+    };
+    (coarse, trim)
 }
 
 fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> anyhow::Result<std::process::Output> {
@@ -2069,17 +2175,14 @@ pub fn extract_cue_slice_to_file(
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = final_cache.with_extension(format!("{}.tmp", util::token_hex(4)));
+    let (coarse_ss, trim_af) = build_exact_cue_trim(cue_start, cue_end);
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    if cue_start > 0.0 {
-        cmd.args(["-ss", &format!("{cue_start:.3}")]);
+    if coarse_ss > 0.0 {
+        cmd.args(["-ss", &format!("{coarse_ss:.6}")]);
     }
     cmd.arg("-i").arg(local_image);
-    if let Some(end) = cue_end {
-        let dur = (end - cue_start).max(0.1);
-        cmd.args(["-t", &format!("{dur:.3}")]);
-    }
-    append_cue_codec_args(&mut cmd, mode, tmp.as_os_str());
+    append_cue_codec_args_with_trim(&mut cmd, mode, trim_af.as_deref(), tmp.as_os_str());
     let status = match run_command_with_timeout(cmd, Duration::from_secs(90)) {
         Ok(o) => o,
         Err(e) => {
@@ -2110,20 +2213,17 @@ pub fn extract_cue_slice_from_url(
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = final_cache.with_extension(format!("{}.tmp", util::token_hex(4)));
+    let (coarse_ss, trim_af) = build_exact_cue_trim(cue_start, cue_end);
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"]);
     if !user_agent.trim().is_empty() {
         cmd.args(["-user_agent", user_agent.trim()]);
     }
-    if cue_start > 0.0 {
-        cmd.args(["-ss", &format!("{cue_start:.3}")]);
+    if coarse_ss > 0.0 {
+        cmd.args(["-ss", &format!("{coarse_ss:.6}")]);
     }
     cmd.args(["-i", direct_url]);
-    if let Some(end) = cue_end {
-        let dur = (end - cue_start).max(0.1);
-        cmd.args(["-t", &format!("{dur:.3}")]);
-    }
-    append_cue_codec_args(&mut cmd, mode, tmp.as_os_str());
+    append_cue_codec_args_with_trim(&mut cmd, mode, trim_af.as_deref(), tmp.as_os_str());
     let status = match run_command_with_timeout(cmd, Duration::from_secs(180)) {
         Ok(o) => o,
         Err(e) => {
@@ -2374,8 +2474,16 @@ pub(crate) fn stream_record(
     }
     let raw_override = ctx.q("raw") == "1";
     let proxy_forced = ctx.q("proxy") == "1";
-    // The Android app decodes DSF/DFF itself ("dsd=1"): honor native DSD even under q=0!
+    // The Android app / macOS CoreAudio decodes DSF/DFF natively ("dsd=1").
     let client_dsd = ctx.q("dsd") == "1" && (ext == ".dsf" || ext == ".dff");
+    // Clients capable of native container decoding (e.g. macOS ExtAudioFile for ALAC/AIFF)
+    // can pass ?native=alac,aiff,aif to bypass unnecessary FFmpeg remux and retain Content-Length.
+    let ext_bare = ext.trim_start_matches('.');
+    let client_native = !ext_bare.is_empty()
+        && ctx
+            .q("native")
+            .split(',')
+            .any(|s| s.trim().eq_ignore_ascii_case(ext_bare));
     if !raw_override && (q_tier == 1 || q_tier == 2) && !local_track_fits_lossy_tier(&rec, &ext, q_tier) {
         let p = cache.transcoded_cache_path(tid, &format!("q{q_tier}"), ".aac");
         if nonempty_file(&p) {
@@ -2390,12 +2498,18 @@ pub(crate) fn stream_record(
         }
         return stream_transcoded(store, cache, drv, &rec, ctx, "q0", "audio/flac", ".flac");
     }
-    if !raw_override && !client_dsd && probe::TRANSCODE_FLAC_EXTENSIONS.contains(&ext.as_str()) {
-        let p = cache.transcoded_cache_path(tid, "remux", ".flac");
+    if !raw_override && !client_dsd && !client_native && probe::TRANSCODE_FLAC_EXTENSIONS.contains(&ext.as_str()) {
+        let max_sr = ctx.q("maxSr").parse::<i64>().unwrap_or(0);
+        let tier_key = if (ext == ".dsf" || ext == ".dff") && max_sr > 0 && max_sr <= 96000 {
+            "remux96"
+        } else {
+            "remux"
+        };
+        let p = cache.transcoded_cache_path(tid, tier_key, ".flac");
         if nonempty_file(&p) {
             return serve_local_file_range(&p, "audio/flac", ctx, "HIT-REMUX");
         }
-        return stream_transcoded(store, cache, drv, &rec, ctx, "remux", "audio/flac", ".flac");
+        return stream_transcoded(store, cache, drv, &rec, ctx, tier_key, "audio/flac", ".flac");
     }
     if rec.source_kind == "webdav" && !raw_override && !proxy_forced {
         if let Some(url) = drv.resolve_direct_redirect(&rec.rel_path, &ctx.user_agent, ctx.https) {

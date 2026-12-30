@@ -218,8 +218,35 @@
         toast("所有歌曲都已有歌词", "i-lyrics");
         return;
       }
-      const retry = confirm(`${status.without} 首歌曲没有歌词文件。将在 TIDAL、LRCLIB 和网易云中按歌名、艺人和时长查找，保存为同名 .lrc。\n\n之前没找到的歌曲也再找一次吗？（取消 = 只找新的）`);
-      showFillStatus(await call("library", { action: "lyrics-fill", retry }));
+      openConfirmModal(
+        "补全缺失歌词",
+        `${status.without} 首歌曲没有歌词文件。将在 TIDAL、LRCLIB 和网易云中按歌名、艺人和时长查找，保存为同名 .lrc。\n\n点「确定」将重试此前未找到的歌曲；点「仅找新曲」则跳过此前未找到的歌曲。`,
+        async () => {
+          try {
+            showFillStatus(await call("library", { action: "lyrics-fill", retry: true }));
+          } catch (err) {
+            toast(err.message, "i-trash");
+          }
+        }
+      );
+      const cancelBtn = $("btnCustomModalCancel");
+      const actionsRow = cancelBtn?.parentElement;
+      if (actionsRow && !actionsRow.querySelector("#btnLyricsFillNewOnly")) {
+        const onlyNewBtn = document.createElement("button");
+        onlyNewBtn.id = "btnLyricsFillNewOnly";
+        onlyNewBtn.type = "button";
+        onlyNewBtn.className = "subtle";
+        onlyNewBtn.textContent = "仅找新曲";
+        onlyNewBtn.addEventListener("click", async () => {
+          closeCustomModal();
+          try {
+            showFillStatus(await call("library", { action: "lyrics-fill", retry: false }));
+          } catch (err) {
+            toast(err.message, "i-trash");
+          }
+        });
+        actionsRow.insertBefore(onlyNewBtn, cancelBtn);
+      }
     } catch (err) {
       toast(err.message, "i-trash");
     }

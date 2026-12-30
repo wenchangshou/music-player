@@ -107,6 +107,7 @@ final class DashFlacDownload {
                 connection.setRequestProperty("Range", "bytes=" + range.start + "-" + end);
             }
             int status = connection.getResponseCode();
+            progress.event("分段传输","HTTP "+status);
             if (status != (ranged ? 206 : 200)) throw new IOException("音频分段下载失败（HTTP " + status + "）");
             long expected = range.length;
             if (expected == C.LENGTH_UNSET) {

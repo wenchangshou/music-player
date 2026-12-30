@@ -395,6 +395,7 @@ impl Engine {
     pub fn generate_mood_playlist(
         self: &Arc<Self>,
         body: &Value,
+        username: &str,
         allow_ai: bool,
         allow_cloud: bool,
         allow_netease: bool,
@@ -436,21 +437,20 @@ impl Engine {
         let mut local_by_id: HashMap<i64, Arc<MTrack>> = HashMap::new();
         let mut scored_local: Vec<(i32, Arc<MTrack>, String)> = Vec::new();
         if let Some(entry) = &entry_opt {
-            let fav_ids: HashSet<i64> = entry
-                .playlists
-                .iter()
-                .find(|(n, _)| {
-                    n == "♥ 我喜欢的音乐"
-                        || n == "我喜欢"
-                        || n == "我的最爱"
-                        || n.eq_ignore_ascii_case("favorites")
-                })
-                .map(|(_, ids)| ids.iter().copied().collect())
-                .unwrap_or_default();
+            let prefs = self.store.preferences(username)?;
+            let versions = self.store.version_view(&prefs)?;
+            let mut seen = HashSet::new();
+            let previous: HashSet<_> = exclude_ids.iter().map(|&id| versions.key(id)).collect();
+            let mut downrank = HashSet::new();
+            let fav_ids = prefs.favorites.into_iter().collect();
             let mut rng = rand::thread_rng();
             for t in &entry.tracks {
+                if prefs.excluded.contains(&t.id) || !seen.insert(versions.key(t.id)) { continue; }
+                let choice = versions.recommend(t.id, |id| !prefs.excluded.contains(&id));
+                let t = entry.track(choice).unwrap_or(t);
+                if previous.contains(&versions.key(t.id)) { downrank.insert(t.id); }
                 local_by_id.insert(t.id, t.clone());
-                let (base_score, reason) = score_track_for_mood(t, &rules, &tokens, &fav_ids, &exclude_ids);
+                let (base_score, reason) = score_track_for_mood(t, &rules, &tokens, &fav_ids, &downrank);
                 // Small jitter for variety across "换一批" regenerations
                 let jitter: i32 = (rand::Rng::gen_range(&mut rng, 0..=5)) as i32;
                 scored_local.push((base_score + jitter, t.clone(), reason));

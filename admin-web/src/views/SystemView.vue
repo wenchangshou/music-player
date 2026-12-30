@@ -2,11 +2,13 @@
   <div>
     <div class="page-header">
       <div>
-        <h2>AI · 扩展集成 · 系统日志</h2>
+        <h2>{{ updates.info ? "系统升级 · AI · 集成 · 日志" : "AI · 扩展集成 · 系统日志" }}</h2>
         <p>集中管理 AI 音乐助理大模型、云控中枢、MCP 智能体接口、缓存治理与实时运行日志。</p>
       </div>
       <n-button secondary :loading="store.loadingOverview" @click="refreshAll">刷新全部</n-button>
     </div>
+
+    <QnapUpdate />
 
     <div class="two-col-grid" style="margin-bottom: 16px">
       <!-- AI Config -->
@@ -334,6 +336,8 @@
 
 <script setup lang="ts">
 import FullBackup from "../components/FullBackup.vue";
+import QnapUpdate from "../components/QnapUpdate.vue";
+import { useQnapUpdate } from "../stores/qnapUpdate";
 import FullRestore from "../components/FullRestore.vue";
 import { computed, h, onMounted, reactive, ref, watch } from "vue";
 import {
@@ -364,6 +368,7 @@ import type { CentralRelayStatus, LogEvent, McpBatchDetail, McpBatchItem } from 
 import { fmtBytes, fmtDateTime } from "../utils/format";
 
 const store = useAdminStore();
+const updates = useQnapUpdate();
 const message = useMessage();
 const dialog = useDialog();
 
@@ -888,7 +893,7 @@ async function unpinTrack(tid: number) {
 }
 
 async function refreshAll() {
-  await Promise.all([store.refreshOverview(), loadMcpBatches(), loadLogs(), loadSafetyState()]);
+  await Promise.all([updates.refresh(), store.refreshOverview(), loadMcpBatches(), loadLogs(), loadSafetyState()]);
 }
 
 onMounted(() => {

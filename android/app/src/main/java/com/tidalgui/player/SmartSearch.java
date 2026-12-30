@@ -48,7 +48,7 @@ final class SmartSearch {
     }
 
     static Result search(LocalLibrary library, String query) {
-        return finish(library, query, songs(library, query));
+        return finish(library, query, prepare(library, query, null));
     }
 
     static List<Track> songs(LocalLibrary library, String query) {
@@ -56,21 +56,44 @@ final class SmartSearch {
     }
 
     static List<Track> songs(LocalLibrary library, String query, Consumer<List<Track>> orderTies) {
+        return prepare(library, query, orderTies).tracks;
+    }
+
+    // Display one song per version group, but retain every matching album and
+    // credit for the other tabs. Both lists share a single index/filter pass.
+    static final class Prepared {
+        final List<Track> tracks;
+        private final List<Track> matches;
+
+        private Prepared(List<Track> matches, CloudVersionSearch versions) {
+            this.matches = matches;
+            tracks = versions == null ? matches : versions.representatives(matches);
+        }
+    }
+
+    static Prepared prepare(LocalLibrary library, String query, Consumer<List<Track>> orderTies) {
         Query parsed = new Query(query);
+        CloudVersionSearch versions = library.versionSearch();
         // Older mirrors don't index every credit, and the server's combined pinyin
         // excludes composers and original names. Never prune a scoped match using it.
         List<Track> candidates = parsed.structured || parsed.indexText.isEmpty()
                 ? library.popularView() : library.searchPopular(parsed.indexText);
-        return parsed.select(candidates, orderTies);
+        return parsed.prepare(candidates, orderTies, versions);
     }
 
     static Result finish(LocalLibrary library, String query, List<Track> songs) {
+        return finish(library, query, new Prepared(songs, null));
+    }
+
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
+    static Result finish(LocalLibrary library, String query, Prepared prepared) {
+        List<Track> songs = prepared.tracks;
         if (structured(query)) {
             // Never expose the other tracks of a matching album, artist or unrelated playlist.
             List<LocalGroup> albums = Thread.currentThread().isInterrupted()
-                    ? Collections.emptyList() : LocalLibraryScreens.groupTracks(songs, 1);
+                    ? Collections.emptyList() : LocalLibraryScreens.groupTracks(prepared.matches, 1);
             List<LocalGroup> artists = Thread.currentThread().isInterrupted()
-                    ? Collections.emptyList() : LocalLibraryScreens.groupTracks(songs, 3);
+                    ? Collections.emptyList() : LocalLibraryScreens.groupTracks(prepared.matches, 3);
             return new Result(songs, albums, artists, Collections.emptyList(), true);
         }
         String term = LocalLibrary.normalizeSearchText(query).trim();
@@ -119,17 +142,20 @@ final class SmartSearch {
         return text.contains(term) ? 2 : 3;
     }
 
-    private static int relevance(Track track, String term) {
+    private static int relevance(Track track, String term, boolean cloud) {
         if (term.isEmpty()) return 0;
         int title = match(track.title, term);
         if (title < 2) return title;
+        // The server ranks a current title substring above every alias-only
+        // hit. Keep the phone's existing order within each title tier.
+        int base = cloud && title == 3 ? 5 : 2;
         int original = match(track.rawOrigTitle(), term);
-        if (original < 2) return 2 + original;
-        if (title == 2 || original == 2) return 4;
+        if (original < 2) return base + original;
+        if (title == 2 || original == 2) return base + 2;
         int artist = Math.min(match(track.artist, term), match(track.rawOrigArtist(), term));
         artist = Math.min(artist, match(track.payload.optString("album_artist"), term));
-        if (artist < 3) return 5 + artist;
-        return 8 + Math.min(match(track.album, term), match(track.rawOrigAlbum(), term));
+        if (artist < 3) return base + 3 + artist;
+        return base + 6 + Math.min(match(track.album, term), match(track.rawOrigAlbum(), term));
     }
 
     private enum Field {
@@ -203,7 +229,17 @@ final class SmartSearch {
         }
 
         List<Track> select(List<Track> candidates, Consumer<List<Track>> orderTies) {
-            return ranked(candidates, track -> accepts(track) ? relevance(track, term) : -1, orderTies);
+            return prepare(candidates, orderTies, null).tracks;
+        }
+
+        Prepared prepare(List<Track> candidates, Consumer<List<Track>> orderTies, CloudVersionSearch versions) {
+            boolean cloud = versions != null && (structured || !indexText.isEmpty());
+            Consumer<List<Track>> sort = !cloud ? orderTies : ties -> {
+                if (orderTies != null) orderTies.accept(ties);
+                versions.orderByWeight(ties);
+            };
+            List<Track> matches = ranked(candidates, track -> accepts(track) ? relevance(track, term, cloud) : -1, sort);
+            return new Prepared(matches, cloud ? versions : null);
         }
 
         private boolean accepts(Track track) {

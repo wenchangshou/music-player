@@ -25,13 +25,18 @@
       close: svgIcon(`<line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>`, "0 0 24 24", 13),
     };
 
+    const isMacPlatform = desk.platform === "darwin";
+    const lyricsShortcutText = isMacPlatform ? "Cmd + Alt + L" : "Ctrl + Shift + Alt + L";
+    const vinylShortcutText = isMacPlatform ? "Cmd + Alt + V" : "Ctrl + Alt + V";
+    const showShortcutText = isMacPlatform ? "Cmd + Alt + S" : "Ctrl + Alt + S";
+
     const bar = document.createElement("header");
     bar.id = "desktopTitlebar";
     bar.className = "desktop-titlebar";
     bar.innerHTML = `
       <div class="dtb-left">
         <span class="dtb-brand">${ICONS.emblem}<span>听音室</span></span>
-        <button type="button" id="dtbServerBtn" class="dtb-server-pill" title="切换云端 / 局域网服务器地址">
+        <button type="button" id="dtbServerBtn" class="dtb-server-pill" title="切换云端 / 家庭 NAS / 局域网服务器地址">
           <i class="dtb-status-dot"></i>
           <span id="dtbServerLabel">连接中</span>
           ${ICONS.chevron}
@@ -42,7 +47,8 @@
         <span id="dtbNowPlaying" class="dtb-now-text">Listening Room · Hi-Res Lossless</span>
       </div>
       <div class="dtb-right">
-        <button type="button" id="dtbLyricsBtn" class="dtb-tool-btn" title="桌面置顶透明歌词窗 (Ctrl/Cmd+Alt+L)">
+        <div id="desktopUsbSlot" class="dtb-usb-slot"></div>
+        <button type="button" id="dtbLyricsBtn" class="dtb-tool-btn" title="桌面置顶透明歌词窗 (${lyricsShortcutText})">
           ${ICONS.lyrics}<span>歌词窗</span>
         </button>
         <button type="button" id="dtbVinylBtn" class="dtb-tool-btn" title="黑胶唱片机与仪表屏保 (V)">
@@ -57,13 +63,34 @@
     `;
     document.body.prepend(bar);
 
+    // Mount Electron's #lrUsbOutput button cleanly inside #desktopUsbSlot (follows theme vars & never floats over overlays)
+    function adoptDesktopUsbButton() {
+      const slot = $("desktopUsbSlot");
+      const btn = $("lrUsbOutput");
+      if (!slot || !btn || btn.parentElement === slot) return;
+      btn.style.cssText = "";
+      slot.appendChild(btn);
+    }
+    adoptDesktopUsbButton();
+    window.addEventListener("DOMContentLoaded", () => setTimeout(adoptDesktopUsbButton, 0));
+    if (typeof MutationObserver === "function") {
+      const usbObserver = new MutationObserver(() => {
+        if ($("lrUsbOutput") && $("lrUsbOutput").parentElement !== $("desktopUsbSlot")) {
+          adoptDesktopUsbButton();
+        }
+      });
+      usbObserver.observe(document.body, { childList: true });
+    }
+
     let deskCfg = null;
     const syncDesktopUi = (patch = {}) => {
       if (deskCfg) deskCfg = { ...deskCfg, ...patch };
+      else deskCfg = { ...patch };
       const srvLbl = $("dtbServerLabel");
       if (srvLbl && deskCfg?.serverOrigin) {
         const isLocal = /127\.0\.0\.1|localhost/i.test(deskCfg.serverOrigin);
-        srvLbl.textContent = isLocal ? "本机 8880" : deskCfg.serverOrigin.replace(/^https?:\/\//, "");
+        const isHome = /home\.wcs\.icu/i.test(deskCfg.serverOrigin);
+        srvLbl.textContent = isLocal ? "本机 8880" : (isHome ? "家庭 NAS" : deskCfg.serverOrigin.replace(/^https?:\/\//, ""));
       }
       const lyrBtn = $("dtbLyricsBtn");
       if (lyrBtn && deskCfg) {
@@ -75,11 +102,13 @@
       if (maxBtn && deskCfg) {
         maxBtn.innerHTML = deskCfg.maximized ? ICONS.restore : ICONS.max;
       }
+      syncBridgeTimer();
     };
 
     desk.getConfig().then(c => {
       deskCfg = c || {};
       syncDesktopUi();
+      pushLiveDesktopState();
     }).catch(() => {});
 
     $("dtbMinBtn").onclick = () => desk.windowControl("minimize");
@@ -102,9 +131,14 @@
       ov.className = "output-overlay";
       const cur = deskCfg?.serverOrigin || location.origin;
       const defProd = deskCfg?.defaultOrigin || "https://stream.5ifly.art";
+      const defHome = deskCfg?.homeOrigin || "http://home.wcs.icu:8880";
       const defLocal = deskCfg?.localOrigin || "http://127.0.0.1:8880";
+      const modalIsMac = (deskCfg?.platform || desk.platform) === "darwin";
+      const modalLyrKbd = modalIsMac ? "Cmd + Alt + L" : "Ctrl + Shift + Alt + L";
+      const modalVinKbd = modalIsMac ? "Cmd + Alt + V" : "Ctrl + Alt + V";
+      const modalShowKbd = modalIsMac ? "Cmd + Alt + S" : "Ctrl + Alt + S";
       ov.innerHTML = `
-        <div class="output-sheet" role="dialog" aria-label="切换听音室服务器" style="max-width:460px;">
+        <div class="output-sheet" role="dialog" aria-label="切换听音室服务器" style="max-width:480px;">
           <div class="output-head">
             <div>
               <strong>服务器与桌面快捷键</strong>
@@ -116,6 +150,7 @@
             <div class="ritual-sec-title">快速切换服务器</div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
               <button type="button" class="${cur === defProd ? "primary" : "subtle"}" id="dtbPickProd">线上云端 · stream.5ifly.art</button>
+              <button type="button" class="${cur === defHome ? "primary" : "subtle"}" id="dtbPickHome">家庭 NAS · home.wcs.icu:8880</button>
               <button type="button" class="${cur === defLocal ? "primary" : "subtle"}" id="dtbPickLocal">本机服务 · 127.0.0.1:8880</button>
             </div>
             <div style="display:flex;gap:8px;">
@@ -125,9 +160,9 @@
           </div>
           <div class="ritual-sec" style="font-size:12px;color:var(--muted);line-height:1.75;">
             <div class="ritual-sec-title">全局快捷键</div>
-            <div><kbd>Ctrl/Cmd + Alt + L</kbd> 开关置顶透明桌面歌词窗</div>
-            <div><kbd>Ctrl/Cmd + Alt + V</kbd> 呼出窗口并切换黑胶屏保</div>
-            <div><kbd>Ctrl/Cmd + Alt + S</kbd> 一键显示 / 隐藏到系统托盘</div>
+            <div><kbd>${modalLyrKbd}</kbd> 开关置顶透明桌面歌词窗</div>
+            <div><kbd>${modalVinKbd}</kbd> 呼出窗口并切换黑胶屏保</div>
+            <div><kbd>${modalShowKbd}</kbd> 一键显示 / 隐藏到系统托盘</div>
             <div><kbd>媒体键</kbd> 全局播放 / 暂停 / 上下曲</div>
           </div>
         </div>
@@ -135,6 +170,7 @@
       ov.addEventListener("click", e => { if (e.target === ov) ov.remove(); });
       ov.querySelector(".output-close").onclick = () => ov.remove();
       ov.querySelector("#dtbPickProd").onclick = () => desk.setServerOrigin(defProd);
+      ov.querySelector("#dtbPickHome").onclick = () => desk.setServerOrigin(defHome);
       ov.querySelector("#dtbPickLocal").onclick = () => desk.setServerOrigin(defLocal);
       ov.querySelector("#dtbApplyUrl").onclick = () => {
         const v = ov.querySelector("#dtbCustomUrl").value.trim();
@@ -143,32 +179,96 @@
       document.body.appendChild(ov);
     }
 
+    const accountRemote = typeof central !== "undefined" && central;
+    const remote = accountRemote || (typeof webPlayerMode !== "undefined" && !webPlayerMode);
+    function desktopState() {
+      if ((typeof ready !== "undefined" && !ready) || (accountRemote && !device)) return null;
+      return lastState;
+    }
+
+    function desktopTrackKey(state) {
+      const tr = state?.nowPlaying || state?.queue?.[state?.index];
+      const index = state?.rawIndex ?? ((state?.queueOffset || 0) + (state?.index ?? -1));
+      return JSON.stringify([accountRemote ? device : remote ? "lan" : "browser", index, tr?.id ?? tr?.title]);
+    }
+
     desk.onDesktopCommand(msg => {
       if (!msg || !msg.cmd) return;
-      if (msg.cmd === "toggle") call("toggle");
-      else if (msg.cmd === "next") call("next");
-      else if (msg.cmd === "previous") call("previous");
-      else if (msg.cmd === "vinyl-screensaver") {
+      if (msg.cmd === "vinyl-screensaver") {
         if (typeof toggleVinylScreensaver === "function") toggleVinylScreensaver();
       } else if (msg.cmd === "lyrics-state") {
         syncDesktopUi({ lyricsVisible: !!msg.visible, lyricsLocked: !!msg.locked });
+      } else {
+        // A delayed menu click or drag must not reach a newly selected output.
+        const state = desktopState();
+        if (!state || (msg.trackKey && msg.trackKey !== desktopTrackKey(state))) return;
+        if (msg.cmd === "seek") {
+          if (!Number.isFinite(msg.seconds) || msg.seconds < 0 || state.seekable === false) return;
+          return runPlaybackControl("seek", { ms: Math.round(msg.seconds * 1000) });
+        }
+        if (["toggle", "play", "resume", "pause", "next", "previous"].includes(msg.cmd)) {
+          return runPlaybackControl(msg.cmd === "play" ? "resume" : msg.cmd);
+        }
       }
     });
     desk.onWindowState(st => syncDesktopUi(st || {}));
 
     let lastPushSig = "";
+    let bridgeInterval = null;
+
+    function isDesktopBridgePlaying() {
+      if (!desktopState()) return false;
+      return typeof isLiveAudioPlaying === "function" ? isLiveAudioPlaying() : !!lastState?.playing;
+    }
+
+    function syncBridgeTimer() {
+      const needFastPoll = Boolean(isDesktopBridgePlaying() || deskCfg?.lyricsVisible);
+      if (needFastPoll && !bridgeInterval) {
+        bridgeInterval = setInterval(pushLiveDesktopState, 160);
+      } else if (!needFastPoll && bridgeInterval) {
+        clearInterval(bridgeInterval);
+        bridgeInterval = null;
+      }
+    }
+
     function pushLiveDesktopState() {
-      const tr = lastState?.nowPlaying || lastState?.queue?.[lastState?.index] || null;
-      const playing = typeof isLiveAudioPlaying === "function" ? isLiveAudioPlaying() : !!lastState?.playing;
+      const state = desktopState();
+      const tr = state?.nowPlaying || state?.queue?.[state?.index] || null;
+      const trackKey = desktopTrackKey(state);
+      const deviceName = remote ? ((accountRemote && cloudDeviceName) || state?.deviceName || "远程设备") : "";
+      const playing = isDesktopBridgePlaying();
+      const live = (tr && typeof webPlayerMode !== "undefined" && webPlayerMode && typeof getWebAudioProgress === "function")
+        ? getWebAudioProgress()
+        : null;
+      const curSec = !tr ? 0 : live
+        ? live.pos
+        : (typeof livePlaybackSeconds === "function"
+          ? livePlaybackSeconds()
+          : (Number(state?.position || 0) / 1000));
+      const durSec = (live && live.dur > 0)
+        ? live.dur
+        : (Number(state?.duration || 0) / 1000) || Number(tr?.duration || 0) || 0;
+      const position = Number.isFinite(curSec) ? Math.max(0, Math.round(curSec * 100) / 100) : 0;
+      const duration = Number.isFinite(durSec) && durSec > 0 ? Math.round(durSec * 100) / 100 : 0;
+      const seekable = Boolean(tr && duration && state.seekable !== false);
+      const volume = Number.isFinite(state?.volume) ? state.volume : null;
+      const volumeControllable = state?.volumeControllable !== false;
+
       let lyric = "";
       let translation = "";
-      if (typeof currentLyrics !== "undefined" && Array.isArray(currentLyrics) && currentLyrics.length) {
-        const curSec = typeof livePlaybackSeconds === "function"
-          ? livePlaybackSeconds()
-          : (Number(lastState?.position || 0) / 1000);
+      if (tr && typeof currentLyricsTrackId !== "undefined" && currentLyricsTrackId !== tr.id) {
+        // The main player's lyrics view may be closed while the overlay is visible.
+        if (deskCfg?.lyricsVisible) void fetchAndRenderLyrics(tr);
+      } else if (tr && typeof getActiveLyricEntry === "function") {
+        const activeLyr = getActiveLyricEntry(position, 0.22);
+        if (activeLyr) {
+          lyric = activeLyr.text || "";
+          translation = activeLyr.translation || "";
+        }
+      } else if (tr && typeof currentLyrics !== "undefined" && Array.isArray(currentLyrics) && currentLyrics.length) {
         let idx = -1;
         for (let i = 0; i < currentLyrics.length; i++) {
-          if (currentLyrics[i].time <= curSec + 0.22) idx = i;
+          if (currentLyrics[i].time <= position + 0.22) idx = i;
           else break;
         }
         if (idx >= 0) {
@@ -181,24 +281,63 @@
       if (eqEl) eqEl.hidden = !playing;
       const centerEl = $("dtbNowPlaying");
       if (centerEl) {
-        centerEl.textContent = tr
+        const now = tr
           ? `${tr.title}${tr.artist ? " — " + tr.artist : ""}`
           : "Listening Room · Hi-Res Lossless";
+        centerEl.textContent = remote ? `遥控 · ${deviceName}${tr ? " · " + now : ""}` : now;
       }
 
-      const sig = `${tr?.id || 0}|${playing ? 1 : 0}|${lyric}|${translation}`;
+      const rawCover = tr
+        ? (typeof getArtworkUrl === "function" ? getArtworkUrl(tr, 480) : (tr.coverUrl || tr.cover || ""))
+        : "";
+      const coverUrl = rawCover && typeof artworkHref === "function" ? artworkHref(rawCover) : (rawCover || "");
+      const qualityBadgeEl = $("qualityBadge");
+      const qualityBadge = (tr && qualityBadgeEl && !qualityBadgeEl.hidden && qualityBadgeEl.textContent.trim())
+        ? qualityBadgeEl.textContent.trim()
+        : (tr?.audioBadge || "");
+      const audioSummary = state?.audioSummary || tr?.audioSummary || tr?.audioBadge || "";
+
+      const posBucket = playing ? Math.floor(position) : Math.round(position);
+      const sig = JSON.stringify([trackKey, deviceName, Boolean(state), tr?.title, tr?.artist, tr?.album, playing, seekable, volume, volumeControllable,
+        posBucket, duration, coverUrl, qualityBadge, audioSummary, lyric, translation]);
+      syncBridgeTimer();
       if (sig === lastPushSig) return;
       lastPushSig = sig;
       desk.pushPlaybackState({
+        trackKey,
+        remote,
+        deviceName,
+        canControl: Boolean(state),
+        seekable,
+        volume,
+        volumeControllable,
         title: tr?.title || "",
         artist: tr?.artist || "",
         album: tr?.album || "",
         audioBadge: tr?.audioBadge || "",
+        qualityBadge,
+        audioSummary,
+        coverUrl,
+        position,
+        duration,
         playing,
         lyric,
         translation,
       });
     }
 
-    setInterval(pushLiveDesktopState, 160);
+    window.__notifyDesktopBridge = () => {
+      pushLiveDesktopState();
+    };
+    window.addEventListener("DOMContentLoaded", () => {
+      for (const id of ["webLosslessAudio", "webLosslessAudioB"]) {
+        const el = $(id);
+        if (!el) continue;
+        for (const ev of ["play", "pause", "loadedmetadata", "ended", "seeked"]) {
+          el.addEventListener(ev, pushLiveDesktopState);
+        }
+      }
+      pushLiveDesktopState();
+    });
+    pushLiveDesktopState();
   })();

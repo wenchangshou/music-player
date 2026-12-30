@@ -40,7 +40,7 @@ pub fn show(app: &App, st: &mut UiState, ui: &mut egui::Ui, acts: &mut Vec<Actio
     };
     let username = app.player_account.as_ref().map(|account| account.username.as_str()).unwrap_or_default();
     ui.label(
-        RichText::new(format!("登录播放器账号「{username}」的电脑和手机。选择一台设备后，底部播放条和播放队列会改为控制它。"))
+        RichText::new(format!("浏览器、桌面端和安卓设备登录「{username}」后，可在这里选择播放端。底部播放条和队列将控制所选设备。"))
             .color(TEXT_WEAK),
     );
     ui.add_space(8.0);
@@ -65,7 +65,7 @@ pub fn show(app: &App, st: &mut UiState, ui: &mut egui::Ui, acts: &mut Vec<Actio
         }
         if remote.devices.iter().all(|device| device.is_self) {
             ui.add_space(12.0);
-            ui.label(RichText::new("其他电脑或手机登录同一个播放器账号后会出现在这里。").color(TEXT_WEAK));
+            ui.label(RichText::new("在其他浏览器、电脑或安卓设备上登录同一账号并打开播放器。").color(TEXT_WEAK));
         }
     });
 }
@@ -138,7 +138,7 @@ fn card(ui: &mut egui::Ui, app: &App, st: &mut UiState, device: &DeviceInfo, sel
 }
 
 fn buttons(ui: &mut egui::Ui, app: &App, st: &mut UiState, device: &DeviceInfo, selected: bool, acts: &mut Vec<Action>) {
-    if !device.is_self {
+    if !device.is_self && !device.session_player() {
         if st.device_remove_confirm.as_deref() == Some(device.id.as_str()) {
             if ui.button("取消").clicked() {
                 st.device_remove_confirm = None;
@@ -170,10 +170,8 @@ fn buttons(ui: &mut egui::Ui, app: &App, st: &mut UiState, device: &DeviceInfo, 
         }
         // Hand this computer's playback over: same queue, same position, paused here.
         let local = app.remote_target().is_none()
-            && app.pb.current().is_some_and(|track| crate::netease::native_id(track.id).is_none());
-        if local && device.online
-            && ui.button("⇢ 转到此设备").on_hover_text("把本机的队列和进度转到这台设备，并暂停本机").clicked()
-        {
+            && app.pb.current().is_some_and(|track| crate::relay::is_tidal_id(track.id));
+        if local && device.online && crate::ui::transfer_button(ui, app, Some(device)) {
             acts.push(Action::TransferTo(device.id.clone()));
         }
     }

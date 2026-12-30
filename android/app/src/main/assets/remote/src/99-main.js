@@ -91,19 +91,14 @@
       });
     }
 
-    // Global keyboard shortcuts ('/' focuses search, Space toggles play when not typing)
+    // Global keyboard shortcuts (Space toggles play when not typing; '/' & Ctrl/Cmd+K owned by 30-roon-discovery.js)
     document.addEventListener("keydown", e => {
-      if (typeof vsOpen !== "undefined" && vsOpen) return;
+      if (e.defaultPrevented || $("outputSwitcher") || (typeof vsOpen !== "undefined" && vsOpen)) return;
       const tag = document.activeElement?.tagName;
       const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable;
-      if (e.key === "/" && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === " " && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey && document.activeElement?.tagName !== "BUTTON") {
         e.preventDefault();
-        showView("search");
-        setTimeout(() => $("globalSearchInput")?.focus(), 50);
-      } else if (e.key === " " && !inInput && !e.metaKey && !e.ctrlKey && !e.altKey && document.activeElement?.tagName !== "BUTTON") {
-        e.preventDefault();
-        if (webPlayerMode && typeof toggleWebAudioImmediate === "function") toggleWebAudioImmediate();
-        call("toggle");
+        runPlaybackControl("toggle");
       } else if (e.key === "Escape") {
         closeMoodModal();
         $("sourcesModal")?.classList.remove("active");

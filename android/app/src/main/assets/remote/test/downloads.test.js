@@ -101,3 +101,32 @@ test("multi-spec albums pick matching edition per strategy and artist downloads 
   assert.equal(items[0].quality, "LOSSLESS");
   assert.equal(items[44].id, "alb-44-cd");
 });
+
+test("album checks retry transient reads twice and never replay a permission error", async () => {
+  const ui = player();
+  let attempts = 0;
+  Object.assign(ui, {key:"demo", device:"local", setTimeout: f=>f(),
+    call:async (op,payload)=>{
+      assert.equal(op,"downloads");
+      assert.equal(payload.action,"album-check");
+      if (++attempts < 3) throw new Error("timeout");
+      return {albums:[]};
+    }});
+  await ui.readAlbumAudit({all:true});
+  assert.equal(attempts,3);
+  attempts = 0;
+  ui.call = async ()=>{ attempts++; throw new Error("HTTP 403"); };
+  await assert.rejects(ui.readAlbumAudit({all:true}), /403/);
+  assert.equal(attempts,1);
+});
+
+test("download log preserves response order and byte positions", () => {
+  const rows = player().historyLines({events:[
+    {at:1000,stage:"传输",event:"HTTP 206",count:3,bytes:128,total:500},
+    {at:1500,stage:"传输",event:"HTTP 403",bytes:250,total:500},
+    {at:1750,stage:"传输",event:"重新解析失败",bytes:250,total:500}
+  ]});
+  assert.equal(rows[0][2],"HTTP 206 ×3");
+  assert.equal(rows[1][2],"HTTP 403");
+  assert.equal(rows[2][3],"250 / 500 B");
+});

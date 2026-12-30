@@ -326,7 +326,7 @@
   $("btnMoodPlayNow")?.addEventListener("click", async () => {
     const cur = moodStudioState.current;
     if (!cur || !cur.tracks?.length) return;
-    await playTracks(cur.tracks, false, 0);
+    await playTracks(cur.tracks, false, 0, "", "auto");
     $("moodRadioModal")?.classList.remove("active");
     toast(`开始播放「${cur.playlistName}」（${cur.tracks.length} 首）`, "i-play");
   });
@@ -334,7 +334,7 @@
   $("btnMoodShuffleNow")?.addEventListener("click", async () => {
     const cur = moodStudioState.current;
     if (!cur || !cur.tracks?.length) return;
-    await playTracks(cur.tracks, true, 0);
+    await playTracks(cur.tracks, true, 0, "", "auto");
     $("moodRadioModal")?.classList.remove("active");
     toast(`随机播放「${cur.playlistName}」（${cur.tracks.length} 首）`, "i-shuffle");
   });

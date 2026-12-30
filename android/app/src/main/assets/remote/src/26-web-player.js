@@ -24,6 +24,10 @@
     if (savedRg === "album" || savedRg === "track" || savedRg === "off") replayGainMode = savedRg;
   } catch (_) {}
   let lastLocalSeekAt = 0;
+  let appliedRemoteSeekRevision;
+  let pendingWebStartMs = null;
+  let previousWebSample = null;
+  let confirmedWebRevision;
   let autoplayBlockedTrackId = null;
   let webAudioGestureUnlocked = false;
   let lastMediaSessionKey = "";
@@ -146,15 +150,48 @@
     return webStreamQuality;
   }
 
+  function isDesktopExclusiveUsbDeck() {
+    return Boolean(webAudioDeckA?.__usbDeck || webAudioDeckB?.__usbDeck);
+  }
+
   function buildWebStreamUrl(trackId, startSec = 0, forceProxy = false) {
     let url = `/api/stream/${trackId}?q=${encodeURIComponent(webStreamQuality)}&cid=${encodeURIComponent(webClientId || "")}`;
     if (startSec > 0.2) {
       url += `&start=${startSec.toFixed(2)}`;
     }
-    if (forceProxy || (typeof peqProfile === "object" && peqProfile && peqProfile.enabled)) {
+    const rgNeedsWebAudio = !isDesktopExclusiveUsbDeck() && computeReplayGainInfo(loadedWebTrackObj).needsWebAudioBoost;
+    const webAudioAttached = !isDesktopExclusiveUsbDeck() && (
+      (typeof peqProfile === "object" && peqProfile && peqProfile.enabled) ||
+      peqAudioCtx !== null ||
+      rgNeedsWebAudio
+    );
+    if (forceProxy || webAudioAttached) {
       url += `&proxy=1`;
     }
     return url;
+  }
+
+  function ensureSameOriginProxyForWebAudio() {
+    if (!webPlayerMode || isDesktopExclusiveUsbDeck()) return;
+    if (standbyTrackId && webAudioStandbyEl) {
+      const sbSrc = webAudioStandbyEl.getAttribute("src") || "";
+      if (sbSrc && sbSrc.includes("/api/stream/") && !sbSrc.includes("proxy=1")) {
+        resetStandbyDeck();
+      }
+    }
+    if (!webAudioEl || !loadedWebTrackId) return;
+    const curSrc = webAudioEl.getAttribute("src") || "";
+    if (!curSrc || !curSrc.includes("/api/stream/") || curSrc.includes("proxy=1")) return;
+    const live = getWebAudioProgress();
+    const resumeSec = live ? Math.max(0, live.pos) : 0;
+    const wasPlaying = !webAudioEl.paused || Boolean(lastState?.playing);
+    streamStartOffsetSec = 0;
+    lastLocalSeekAt = Date.now();
+    webAudioProxyFallbackTried = true;
+    suspendListenClock();
+    webAudioEl.src = buildWebStreamUrl(loadedWebTrackId, 0, true);
+    pendingWebStartMs = pendingWebStartMs ?? (resumeSec > 0.3 ? Math.round(resumeSec * 1000) : null);
+    if (wasPlaying) playWebDeck(loadedWebTrackId);
   }
 
   function setWebStreamQuality(qVal) {
@@ -168,9 +205,9 @@
 
     const labelMap = {
       "3": "已切换：原盘直通 · 302 网盘直连（客户端直连网盘 CDN，不占服务器流量）",
-      "0": "已切换：无损稳流 · 48k FLAC（服务端实时重采样）",
+      "0": "已切换：无损稳流 · 44.1/48kHz SoX 28-bit FLAC（服务端高精度重采样）",
       "1": "已切换：弱网畅听 · 320k AAC",
-      "2": "已切换：极速省流 · 96k AAC",
+      "2": "已切换：极速省流 · 128k AAC",
     };
     toast(labelMap[clean] || "音质档位已切换", "i-check");
 
@@ -180,15 +217,11 @@
       const wasPlaying = !webAudioEl.paused;
       loadedWebTrackQuality = clean;
       streamStartOffsetSec = 0;
+      suspendListenClock();
       webAudioEl.src = buildWebStreamUrl(loadedWebTrackId, 0);
-      if (resumePosSec > 0.5) {
-        webAudioEl.addEventListener("loadedmetadata", function onSwitchMeta() {
-          webAudioEl.removeEventListener("loadedmetadata", onSwitchMeta);
-          seekWebAudioMs(Math.round(resumePosSec * 1000));
-          if (wasPlaying) webAudioEl.play().catch(() => {});
-        });
-      }
-      if (wasPlaying) webAudioEl.play().catch(() => {});
+      pendingWebStartMs = pendingWebStartMs ?? (resumePosSec > 0.5 ? Math.round(resumePosSec * 1000) : null);
+      if (pendingWebStartMs !== null && webAudioEl.__usbDeck) seekWebAudioMs(pendingWebStartMs);
+      if (wasPlaying) playWebDeck(loadedWebTrackId);
     }
   }
 
@@ -212,11 +245,11 @@
     unlockDeck(webAudioDeckB, () => Boolean((loadedWebTrackId && webAudioEl === webAudioDeckB) || (standbyTrackId && webAudioStandbyEl === webAudioDeckB)));
   }
 
-  function toggleWebAudioImmediate() {
+  function setWebPlaybackImmediate(play) {
     if (!webAudioEl || !loadedWebTrackId) return;
     autoplayBlockedTrackId = null;
-    if (webAudioEl.paused) {
-      webAudioEl.play().catch(() => {});
+    if (play) {
+      if (webAudioEl.paused) playWebDeck(loadedWebTrackId);
     } else {
       webAudioEl.pause();
     }
@@ -242,7 +275,7 @@
 
   function computeReplayGainInfo(track) {
     if (replayGainMode === "off" || !track) {
-      return { mult: 1.0, db: null, active: false };
+      return { mult: 1.0, db: null, peak: 0, active: false, needsWebAudioBoost: false };
     }
     let db = null;
     let peak = 0;
@@ -264,15 +297,25 @@
       }
     }
     if (db === null || !Number.isFinite(db)) {
-      return { mult: 1.0, db: null, active: false };
+      return { mult: 1.0, db: null, peak: 0, active: false, needsWebAudioBoost: false };
     }
-    // Convert ReplayGain dB to linear multiplier with anti-clipping true-peak limiter
-    let mult = Math.pow(10, Math.max(-18, Math.min(6, db)) / 20);
-    if (peak > 0 && mult * peak > 0.99) {
-      mult = 0.99 / peak;
+    // Convert ReplayGain dB to linear multiplier with true-peak safety cap: min(rgMult, 0.96 / rgPeak)
+    let mult = Math.pow(10, Math.max(-18, Math.min(12, db)) / 20);
+    if (peak > 0) {
+      mult = Math.min(mult, 0.96 / peak);
+    } else if (mult > 1.0) {
+      // Without peak metadata, cap positive gain conservatively at +6 dB (2.0x)
+      mult = Math.min(mult, 2.0);
     }
-    mult = Math.max(0.15, Math.min(1.08, mult));
-    return { mult, db: Math.round(db * 10) / 10, active: true };
+    mult = Math.max(0.12, Math.min(4.0, mult));
+    const roundedDb = Math.round(db * 10) / 10;
+    return {
+      mult,
+      db: roundedDb,
+      peak,
+      active: true,
+      needsWebAudioBoost: roundedDb > 0.5 && mult > 1.0
+    };
   }
 
   function syncAudiophileControlButtons() {
@@ -295,19 +338,21 @@
     const peqBtn = $("btnPeq");
     if (peqBtn) {
       peqBtn.hidden = !webPlayerMode;
-      const pName = peqProfile?.enabled ? (peqFindPresetName(peqProfile.presetId) || "开") : "关";
+      const pName = peqAbBypassed ? "旁路" : (peqProfile?.enabled ? (peqFindPresetName(peqProfile.presetId) || "开") : "关");
       peqBtn.textContent = peqProfile?.enabled ? `PEQ: ${pName}` : "PEQ: 关";
-      peqBtn.style.opacity = peqProfile?.enabled ? "1" : "0.62";
+      peqBtn.style.opacity = (peqProfile?.enabled && !peqAbBypassed) ? "1" : "0.62";
     }
     const hoBtn = $("btnHandoff");
     if (hoBtn) hoBtn.hidden = !webPlayerMode;
     if (typeof syncFsAudiophileControls === "function") syncFsAudiophileControls();
   }
 
-  // ─── 10-Band Web Audio Parametric Equalizer (PEQ) + Stereo Analyser ────
+  // ─── True Parametric Equalizer (PEQ, 1–20 Bands) + ReplayGain + Stereo Analyser ────
   const PEQ_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
   let peqAudioCtx = null;
+  let peqRgGainNode = null;
   let peqPreampNode = null;
+  let peqOutputTapNode = null;
   let peqFilterNodes = [];
   let peqAnalyserFft = null;
   let peqAnalyserL = null;
@@ -316,15 +361,147 @@
   let peqPresets = [];
   let peqCategoryFilter = "all";
   let peqSearchQuery = "";
+  let peqAbBypassed = false;
+  let peqShowParams = false;
+  let peqServerRecommendedPreampDb = null;
   let peqAiAutoMode = (() => { try { return localStorage.getItem("lr_peq_ai_auto") === "1"; } catch (_) { return false; } })();
   let peqBaseHeadphoneId = (() => { try { return localStorage.getItem("lr_peq_base_hp") || ""; } catch (_) { return ""; } })();
   const peqAiTrackCache = new Map();
   let peqAiTuning = false;
+
+  function defaultPeqBandType(idx, total) {
+    if (idx === 0) return "lowshelf";
+    if (idx + 1 === total) return "highshelf";
+    return "peaking";
+  }
+
+  function normalizePeqBandType(raw, idx, total) {
+    const t = String(raw || "").trim().toLowerCase();
+    if (t === "lowshelf" || t === "ls" || t === "lsc" || t === "lsq") return "lowshelf";
+    if (t === "highshelf" || t === "hs" || t === "hsc" || t === "hsq") return "highshelf";
+    if (t === "lowpass" || t === "lp" || t === "lpq") return "lowpass";
+    if (t === "highpass" || t === "hp" || t === "hpq") return "highpass";
+    if (t === "peaking" || t === "pk" || t === "peak") return "peaking";
+    return defaultPeqBandType(idx, total);
+  }
+
+  function normalizePeqBands(rawBands) {
+    const src = Array.isArray(rawBands) && rawBands.length ? rawBands.slice(0, 20) : PEQ_FREQS.map((f, i) => ({
+      type: defaultPeqBandType(i, PEQ_FREQS.length),
+      freq: f,
+      gainDb: 0,
+      q: 1.41,
+    }));
+    const total = src.length;
+    return src.map((b, i) => {
+      const defF = PEQ_FREQS[i] || 1000;
+      const freq = Math.max(20, Math.min(20000, Number(b?.freq ?? defF) || defF));
+      const gainDb = Math.max(-18, Math.min(18, Number(b?.gainDb ?? b?.gain ?? 0) || 0));
+      const q = Math.max(0.1, Math.min(20, Number(b?.q ?? 1.41) || 1.41));
+      return {
+        type: normalizePeqBandType(b?.type, i, total),
+        freq: Math.round(freq * 10) / 10,
+        gainDb: Math.round(gainDb * 10) / 10,
+        q: Math.round(q * 100) / 100,
+      };
+    });
+  }
+
+  function peqHasCustomBandParams(bands) {
+    if (!Array.isArray(bands) || bands.length !== PEQ_FREQS.length) return true;
+    return bands.some((b, i) =>
+      Math.abs(Number(b.freq) - PEQ_FREQS[i]) > 0.5 ||
+      Math.abs(Number(b.q || 1.41) - 1.41) > 0.05 ||
+      normalizePeqBandType(b.type, i, bands.length) !== defaultPeqBandType(i, bands.length)
+    );
+  }
+
+  // Exact RBJ Audio EQ Cookbook biquad magnitude response (matches server/src/services.rs)
+  function evalPeqBandMagDb(filterType, fc, gainDb, q, freq, fs = 48000) {
+    if (Math.abs(gainDb) < 1e-4 && (filterType === "peaking" || filterType === "lowshelf" || filterType === "highshelf")) {
+      return 0;
+    }
+    const clampedFc = Math.max(10, Math.min(fs * 0.48, fc));
+    const clampedQ = Math.max(0.1, Math.min(20, q));
+    const w0 = (2 * Math.PI * clampedFc) / fs;
+    const cw0 = Math.cos(w0);
+    const sw0 = Math.sin(w0);
+    const A = Math.pow(10, gainDb / 40);
+    const alpha = sw0 / (2 * clampedQ);
+    let b0, b1, b2, a0, a1, a2;
+    if (filterType === "lowshelf") {
+      const s = 2 * Math.sqrt(A) * alpha;
+      b0 = A * ((A + 1) - (A - 1) * cw0 + s);
+      b1 = 2 * A * ((A - 1) - (A + 1) * cw0);
+      b2 = A * ((A + 1) - (A - 1) * cw0 - s);
+      a0 = (A + 1) + (A - 1) * cw0 + s;
+      a1 = -2 * ((A - 1) + (A + 1) * cw0);
+      a2 = (A + 1) + (A - 1) * cw0 - s;
+    } else if (filterType === "highshelf") {
+      const s = 2 * Math.sqrt(A) * alpha;
+      b0 = A * ((A + 1) + (A - 1) * cw0 + s);
+      b1 = -2 * A * ((A - 1) + (A + 1) * cw0);
+      b2 = A * ((A + 1) + (A - 1) * cw0 - s);
+      a0 = (A + 1) - (A - 1) * cw0 + s;
+      a1 = 2 * ((A - 1) - (A + 1) * cw0);
+      a2 = (A + 1) - (A - 1) * cw0 - s;
+    } else if (filterType === "lowpass") {
+      const c = (1 - cw0) * 0.5;
+      b0 = c; b1 = 1 - cw0; b2 = c;
+      a0 = 1 + alpha; a1 = -2 * cw0; a2 = 1 - alpha;
+    } else if (filterType === "highpass") {
+      const c = (1 + cw0) * 0.5;
+      b0 = c; b1 = -(1 + cw0); b2 = c;
+      a0 = 1 + alpha; a1 = -2 * cw0; a2 = 1 - alpha;
+    } else {
+      b0 = 1 + alpha * A;
+      b1 = -2 * cw0;
+      b2 = 1 - alpha * A;
+      a0 = 1 + alpha / A;
+      a1 = -2 * cw0;
+      a2 = 1 - alpha / A;
+    }
+    const w = (2 * Math.PI * freq) / fs;
+    const cw = Math.cos(w);
+    const sw = Math.sin(w);
+    const c2w = Math.cos(2 * w);
+    const s2w = Math.sin(2 * w);
+    const numRe = b0 + b1 * cw + b2 * c2w;
+    const numIm = -(b1 * sw + b2 * s2w);
+    const denRe = a0 + a1 * cw + a2 * c2w;
+    const denIm = -(a1 * sw + a2 * s2w);
+    const mag2 = (numRe * numRe + numIm * numIm) / Math.max(1e-18, denRe * denRe + denIm * denIm);
+    return 10 * Math.log10(Math.max(1e-18, mag2));
+  }
+
+  function computePeqPeakDb(bands) {
+    const norm = normalizePeqBands(bands);
+    if (!norm.length) return 0;
+    let maxDb = 0;
+    const steps = 180;
+    const logMin = Math.log(20);
+    const logMax = Math.log(20000);
+    for (let s = 0; s <= steps; s++) {
+      const freq = Math.exp(logMin + ((logMax - logMin) * s) / steps);
+      let sum = 0;
+      for (const b of norm) {
+        sum += evalPeqBandMagDb(b.type, b.freq, b.gainDb, b.q, freq, 48000);
+      }
+      if (sum > maxDb) maxDb = sum;
+    }
+    return Math.round(maxDb * 10) / 10;
+  }
+
+  function computeRecommendedPreampDb(bands) {
+    const peak = computePeqPeakDb(bands);
+    return Math.max(-18, Math.min(0, Math.round((-peak - 0.2) * 10) / 10));
+  }
+
   let peqProfile = {
     enabled: false,
     presetId: "flat",
     preampDb: 0,
-    bands: PEQ_FREQS.map(f => ({ freq: f, gainDb: 0, q: 1.41 })),
+    bands: normalizePeqBands(null),
     customPresets: [],
     aiStyle: "",
     aiReason: "",
@@ -370,8 +547,9 @@
         preference: pref,
       });
       if (res?.presets) peqPresets = res.presets;
+      if (typeof res?.recommendedPreampDb === "number") peqServerRecommendedPreampDb = res.recommendedPreampDb;
       if (res?.profile) {
-        peqProfile = { ...peqProfile, ...res.profile };
+        peqProfile = { ...peqProfile, ...res.profile, bands: normalizePeqBands(res.profile.bands) };
         if (res.profile.aiBaseHeadphoneId) {
           peqBaseHeadphoneId = res.profile.aiBaseHeadphoneId;
           try { localStorage.setItem("lr_peq_base_hp", peqBaseHeadphoneId); } catch (_) {}
@@ -403,27 +581,46 @@
     }
   }
 
-  function ensureWebPeqGraph() {
-    if (!peqProfile.enabled) return;
+  function rebuildWebPeqFilterChain() {
+    if (!peqAudioCtx || !peqPreampNode || !peqOutputTapNode) return;
+    try { peqPreampNode.disconnect(); } catch (_) {}
+    for (const node of peqFilterNodes) {
+      try { node.disconnect(); } catch (_) {}
+    }
+    const bands = normalizePeqBands(peqProfile.bands);
+    peqFilterNodes = bands.map(b => {
+      const bq = peqAudioCtx.createBiquadFilter();
+      bq.type = b.type;
+      bq.frequency.value = b.freq;
+      bq.Q.value = b.q;
+      bq.gain.value = 0;
+      return bq;
+    });
+    let prev = peqPreampNode;
+    for (const node of peqFilterNodes) {
+      prev.connect(node);
+      prev = node;
+    }
+    prev.connect(peqOutputTapNode);
+  }
+
+  function ensureWebPeqGraph(forceAttach = false) {
+    if (!forceAttach && !peqProfile.enabled) return;
+    if (isDesktopExclusiveUsbDeck()) return;
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
     try {
+      const wasUnattached = !peqAudioCtx;
       if (!peqAudioCtx) {
         peqAudioCtx = new AC();
+        peqRgGainNode = peqAudioCtx.createGain();
+        peqRgGainNode.gain.value = 1.0;
         peqPreampNode = peqAudioCtx.createGain();
-        peqFilterNodes = PEQ_FREQS.map((freq, idx) => {
-          const bq = peqAudioCtx.createBiquadFilter();
-          bq.type = idx === 0 ? "lowshelf" : idx === PEQ_FREQS.length - 1 ? "highshelf" : "peaking";
-          bq.frequency.value = freq;
-          bq.Q.value = 1.41;
-          bq.gain.value = 0;
-          return bq;
-        });
-        let prev = peqPreampNode;
-        for (const node of peqFilterNodes) {
-          prev.connect(node);
-          prev = node;
-        }
+        peqPreampNode.gain.value = 1.0;
+        peqOutputTapNode = peqAudioCtx.createGain();
+        peqOutputTapNode.gain.value = 1.0;
+        peqRgGainNode.connect(peqPreampNode);
+        rebuildWebPeqFilterChain();
         // Tap stereo L/R + FFT analysers for Hi-Fi VU Meter & Spectrum Visualizer
         try {
           peqAnalyserFft = peqAudioCtx.createAnalyser();
@@ -434,49 +631,174 @@
           peqAnalyserR = peqAudioCtx.createAnalyser();
           peqAnalyserL.fftSize = 256;
           peqAnalyserR.fftSize = 256;
-          prev.connect(peqAnalyserFft);
-          prev.connect(splitter);
+          peqOutputTapNode.connect(peqAnalyserFft);
+          peqOutputTapNode.connect(splitter);
           splitter.connect(peqAnalyserL, 0);
           splitter.connect(peqAnalyserR, 1);
         } catch (_) {}
-        prev.connect(peqAudioCtx.destination);
+        peqOutputTapNode.connect(peqAudioCtx.destination);
       }
       if (peqAudioCtx.state === "suspended") {
         peqAudioCtx.resume().catch(() => {});
       }
       for (const el of [webAudioDeckA, webAudioDeckB]) {
-        if (el && !peqConnectedEls.has(el)) {
+        if (el && !el.__usbDeck && !peqConnectedEls.has(el)) {
           try {
             const src = peqAudioCtx.createMediaElementSource(el);
-            src.connect(peqPreampNode);
+            src.connect(peqRgGainNode);
             peqConnectedEls.add(el);
           } catch (_) {}
         }
+      }
+      // Prevent 302 cross-origin CORS taint silence when attaching WebAudio mid-track
+      if (wasUnattached || peqProfile.enabled) {
+        ensureSameOriginProxyForWebAudio();
       }
     } catch (_) {}
   }
 
   function applyWebPeqNodes() {
-    if (peqProfile.enabled) ensureWebPeqGraph();
-    if (!peqAudioCtx || !peqPreampNode || !peqFilterNodes.length) {
+    peqProfile.bands = normalizePeqBands(peqProfile.bands);
+    if (peqProfile.enabled) ensureWebPeqGraph(false);
+    if (!peqAudioCtx || !peqPreampNode || !peqOutputTapNode) {
+      renderPeqCurveSvg();
       syncAudiophileControlButtons();
       return;
     }
+    if (peqFilterNodes.length !== peqProfile.bands.length) {
+      rebuildWebPeqFilterChain();
+    }
+    const effectiveOn = Boolean(peqProfile.enabled && !peqAbBypassed);
     const now = peqAudioCtx.currentTime;
-    const preDb = peqProfile.enabled ? Number(peqProfile.preampDb || 0) : 0;
+    const preDb = effectiveOn ? Number(peqProfile.preampDb || 0) : 0;
     const preGain = Math.pow(10, preDb / 20);
     peqPreampNode.gain.setTargetAtTime(preGain, now, 0.02);
     peqFilterNodes.forEach((node, idx) => {
-      const b = peqProfile.bands[idx] || { gainDb: 0, q: 1.41 };
-      node.gain.setTargetAtTime(peqProfile.enabled ? Number(b.gainDb || 0) : 0, now, 0.02);
-      if (node.type === "peaking") node.Q.setTargetAtTime(Number(b.q || 1.41), now, 0.02);
+      const b = peqProfile.bands[idx] || { type: "peaking", freq: 1000, gainDb: 0, q: 1.41 };
+      if (node.type !== b.type) node.type = b.type;
+      node.frequency.setTargetAtTime(Math.max(20, Math.min(20000, Number(b.freq || 1000))), now, 0.02);
+      node.Q.setTargetAtTime(Math.max(0.1, Math.min(20, Number(b.q || 1.41))), now, 0.02);
+      node.gain.setTargetAtTime(effectiveOn ? Number(b.gainDb || 0) : 0, now, 0.02);
     });
+    renderPeqCurveSvg();
     syncAudiophileControlButtons();
   }
 
+  function renderPeqCurveSvg() {
+    const svg = $("peqCurveSvg");
+    const badge = $("peqPeakBadge");
+    const bands = normalizePeqBands(peqProfile.bands);
+    const preampDb = Number(peqProfile.preampDb || 0);
+    const rawPeak = computePeqPeakDb(bands);
+    const effPeak = Math.round((rawPeak + preampDb) * 10) / 10;
+    const effectiveOn = Boolean(peqProfile.enabled && !peqAbBypassed);
+    const isClipping = effectiveOn && effPeak > 0.1;
+
+    if (badge) {
+      badge.classList.toggle("is-clip", isClipping);
+      badge.classList.toggle("is-bypass", !effectiveOn);
+      if (peqAbBypassed) {
+        badge.textContent = "B · 直通对比中 (BYPASS)";
+      } else if (!peqProfile.enabled) {
+        badge.textContent = "PEQ 已关闭（直通）";
+      } else if (isClipping) {
+        badge.textContent = `⚠ 峰值 +${effPeak.toFixed(1)} dB（建议点 Auto Preamp）`;
+      } else {
+        badge.textContent = `峰值 ${effPeak >= 0 ? "+" : ""}${effPeak.toFixed(1)} dB · 安全余量`;
+      }
+    }
+
+    if (!svg) return;
+    const W = 600, H = 156;
+    const padL = 34, padR = 14, padT = 14, padB = 24;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const minDb = -15, maxDb = 15;
+    const logMin = Math.log(20), logMax = Math.log(20000);
+    const xOf = f => padL + plotW * ((Math.log(Math.max(20, Math.min(20000, f))) - logMin) / (logMax - logMin));
+    const yOf = db => padT + plotH * ((maxDb - Math.max(minDb, Math.min(maxDb, db))) / (maxDb - minDb));
+    const yZero = yOf(0);
+
+    const gridFreqs = [
+      [20, "20"], [50, "50"], [100, "100"], [200, "200"], [500, "500"],
+      [1000, "1k"], [2000, "2k"], [5000, "5k"], [10000, "10k"], [20000, "20k"]
+    ];
+    const gridDbs = [12, 6, 0, -6, -12];
+
+    const parts = [];
+    // Danger zone above 0 dB (subtle red tint)
+    parts.push(`<rect x="${padL}" y="${padT}" width="${plotW}" height="${Math.max(0, yZero - padT).toFixed(1)}" fill="rgba(239,68,68,0.045)"/>`);
+
+    // Horizontal dB lines
+    for (const db of gridDbs) {
+      const y = yOf(db).toFixed(1);
+      const isZero = db === 0;
+      parts.push(`<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${isZero ? "rgba(255,255,255,0.28)" : "rgba(255,255,255,0.08)"}" stroke-width="${isZero ? 1.2 : 1}"${isZero ? "" : ' stroke-dasharray="3 3"'}/>`);
+      parts.push(`<text x="${padL - 5}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end" fill="currentColor" opacity="${isZero ? "0.75" : "0.45"}" font-size="9.5" font-family="monospace">${db > 0 ? `+${db}` : db}</text>`);
+    }
+
+    // Vertical log-frequency lines
+    for (const [f, lbl] of gridFreqs) {
+      const x = xOf(f).toFixed(1);
+      parts.push(`<line x1="${x}" y1="${padT}" x2="${x}" y2="${H - padB}" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>`);
+      parts.push(`<text x="${x}" y="${H - 7}" text-anchor="middle" fill="currentColor" opacity="0.5" font-size="9.5" font-family="monospace">${lbl}</text>`);
+    }
+
+    // Evaluate frequency response across 120 log-spaced points
+    const samples = 120;
+    const rawPts = [];
+    const effPts = [];
+    for (let s = 0; s <= samples; s++) {
+      const freq = Math.exp(logMin + ((logMax - logMin) * s) / samples);
+      let sum = 0;
+      for (const b of bands) {
+        sum += evalPeqBandMagDb(b.type, b.freq, b.gainDb, b.q, freq, 48000);
+      }
+      const x = xOf(freq).toFixed(1);
+      rawPts.push(`${x},${yOf(sum).toFixed(1)}`);
+      effPts.push(`${x},${yOf(sum + preampDb).toFixed(1)}`);
+    }
+
+    const strokeColor = !effectiveOn ? "rgba(154,163,178,0.55)" : (isClipping ? "#ef4444" : "#d4a359");
+    const fillColor = !effectiveOn ? "rgba(154,163,178,0.08)" : (isClipping ? "rgba(239,68,68,0.16)" : "rgba(212,163,89,0.18)");
+
+    if (Math.abs(preampDb) >= 0.05 && effectiveOn) {
+      parts.push(`<polyline fill="none" stroke="rgba(148,163,184,0.35)" stroke-width="1.2" stroke-dasharray="4 3" points="${rawPts.join(" ")}"/>`);
+    }
+    const areaPath = `M ${padL},${yZero.toFixed(1)} L ${effPts.join(" L ")} L ${(W - padR).toFixed(1)},${yZero.toFixed(1)} Z`;
+    parts.push(`<path d="${areaPath}" fill="${fillColor}"/>`);
+    parts.push(`<polyline fill="none" stroke="${strokeColor}" stroke-width="2.1" stroke-linejoin="round"${!effectiveOn ? ' stroke-dasharray="5 4"' : ""} points="${effPts.join(" ")}"/>`);
+
+    // Band control dots
+    bands.forEach((b, i) => {
+      const cx = xOf(b.freq).toFixed(1);
+      const cy = yOf(b.gainDb + preampDb).toFixed(1);
+      const activeDot = Math.abs(b.gainDb) >= 0.05;
+      parts.push(`<circle cx="${cx}" cy="${cy}" r="${activeDot ? 3.5 : 2.3}" fill="${strokeColor}" opacity="${effectiveOn ? (activeDot ? 0.95 : 0.5) : 0.35}"><title>#${i + 1} ${b.type.toUpperCase()} ${b.freq}Hz ${b.gainDb > 0 ? "+" : ""}${b.gainDb}dB Q=${b.q}</title></circle>`);
+    });
+
+    if (peqAbBypassed) {
+      parts.push(`<text x="${(W / 2).toFixed(1)}" y="${(padT + 22).toFixed(1)}" text-anchor="middle" fill="#eab308" font-size="11" font-weight="700" letter-spacing="0.12em">A/B BYPASS · 原始直通</text>`);
+    }
+
+    svg.innerHTML = parts.join("");
+  }
+
   function renderPeqModal() {
+    peqProfile.bands = normalizePeqBands(peqProfile.bands);
     const toggle = $("peqEnableToggle");
     if (toggle) toggle.checked = !!peqProfile.enabled;
+    const abBtn = $("btnPeqAbBypass");
+    if (abBtn) {
+      abBtn.classList.toggle("active", peqAbBypassed);
+      abBtn.textContent = peqAbBypassed ? "B · 直通 (切回 EQ)" : "A/B 对比: EQ";
+      abBtn.disabled = !peqProfile.enabled;
+    }
+    const paramBtn = $("btnPeqToggleParams");
+    if (paramBtn) {
+      paramBtn.classList.toggle("active", peqShowParams);
+      paramBtn.textContent = peqShowParams ? "收起 Type/Hz/Q" : "展开 Type/Hz/Q";
+    }
     const preSlider = $("peqPreampSlider");
     const preVal = $("peqPreampVal");
     const preDb = Number(peqProfile.preampDb || 0);
@@ -494,9 +816,9 @@
       if (peqProfile.presetId === "ai_smart") {
         descEl.textContent = `✨ ${peqProfile.aiStyle || "AI 智能调音"}${peqBaseHeadphoneId ? ` · 耳机基准：${peqFindPresetName(peqBaseHeadphoneId) || peqBaseHeadphoneId}` : ""}`;
       } else if (activeP) {
-        descEl.textContent = activeP.desc || "10 段参数均衡曲线";
+        descEl.textContent = activeP.desc || `${peqProfile.bands.length} 段参数均衡曲线`;
       } else {
-        descEl.textContent = "自定义 10 段参数均衡曲线";
+        descEl.textContent = `自定义 ${peqProfile.bands.length} 段参数均衡曲线`;
       }
     }
     const aiAutoEl = $("peqAiAutoToggle");
@@ -550,7 +872,7 @@
       if (!filtered.length) {
         const empty = document.createElement("span");
         empty.style.cssText = "font-size:12px;color:var(--muted);padding:4px 0;";
-        empty.textContent = "未匹配到耳机曲线，可手动调节下方 10 段滑杆并另存为预设。";
+        empty.textContent = "未匹配到耳机曲线，可手动调节下方滑杆或导入 AutoEQ .txt 曲线。";
         pills.appendChild(empty);
       }
       filtered.forEach(p => {
@@ -563,11 +885,19 @@
         btn.addEventListener("click", () => {
           peqProfile.presetId = p.id;
           peqProfile.preampDb = Number(p.preampDb || 0);
-          peqProfile.bands = PEQ_FREQS.map((f, i) => ({
-            freq: f,
-            gainDb: Number((p.gains || [])[i] || 0),
-            q: 1.41,
-          }));
+          peqServerRecommendedPreampDb = null;
+          peqAbBypassed = false;
+          if (Array.isArray(p.bands) && p.bands.length) {
+            peqProfile.bands = normalizePeqBands(p.bands);
+            if (peqHasCustomBandParams(peqProfile.bands)) peqShowParams = true;
+          } else {
+            peqProfile.bands = normalizePeqBands(PEQ_FREQS.map((f, i) => ({
+              type: defaultPeqBandType(i, PEQ_FREQS.length),
+              freq: f,
+              gainDb: Number((p.gains || [])[i] || 0),
+              q: 1.41,
+            })));
+          }
           if (p.category === "over-ear" || p.category === "iem" || p.id === "flat") {
             peqBaseHeadphoneId = p.id;
             try { localStorage.setItem("lr_peq_base_hp", peqBaseHeadphoneId); } catch (_) {}
@@ -585,42 +915,109 @@
       grid.replaceChildren();
       peqProfile.bands.forEach((b, idx) => {
         const col = document.createElement("div");
-        col.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:6px;";
+        col.className = "peq-band-col";
         const valEl = document.createElement("span");
-        valEl.style.cssText = "font-size:11px;font-family:monospace;color:var(--accent);min-height:14px;";
+        valEl.className = "peq-band-gain";
         const g = Number(b.gainDb || 0);
         valEl.textContent = `${g > 0 ? "+" : ""}${g.toFixed(1)}`;
         const slider = document.createElement("input");
         slider.type = "range";
-        slider.min = "-12";
-        slider.max = "12";
-        slider.step = "0.5";
+        slider.min = "-15";
+        slider.max = "15";
+        slider.step = "0.1";
         slider.value = String(g);
-        slider.style.cssText = "writing-mode:vertical-lr;direction:rtl;height:126px;width:24px;cursor:pointer;";
+        slider.className = "peq-band-slider";
         slider.addEventListener("input", () => {
-          const nv = parseFloat(slider.value) || 0;
+          const nv = Math.round((parseFloat(slider.value) || 0) * 10) / 10;
           peqProfile.bands[idx].gainDb = nv;
           peqProfile.presetId = "custom";
           peqProfile.enabled = true;
+          peqAbBypassed = false;
+          peqServerRecommendedPreampDb = null;
           valEl.textContent = `${nv > 0 ? "+" : ""}${nv.toFixed(1)}`;
           if ($("peqEnableToggle")) $("peqEnableToggle").checked = true;
+          if ($("btnPeqAbBypass")) {
+            $("btnPeqAbBypass").disabled = false;
+            $("btnPeqAbBypass").classList.remove("active");
+            $("btnPeqAbBypass").textContent = "A/B 对比: EQ";
+          }
           applyWebPeqNodes();
         });
         const fEl = document.createElement("span");
-        fEl.style.cssText = "font-size:10px;color:var(--muted);";
-        fEl.textContent = b.freq >= 1000 ? `${b.freq / 1000}k` : `${b.freq}`;
+        fEl.className = "peq-band-freq";
+        const fVal = Number(b.freq || 1000);
+        fEl.textContent = fVal >= 1000 ? `${(fVal / 1000).toFixed(fVal % 1000 === 0 ? 0 : 1)}k` : `${Math.round(fVal)}`;
         col.append(valEl, slider, fEl);
+
+        if (peqShowParams) {
+          const paramsBox = document.createElement("div");
+          paramsBox.className = "peq-band-params";
+          const typeSel = document.createElement("select");
+          typeSel.className = "peq-param-input";
+          typeSel.title = "滤波器类型 (PK 峰值 / LS 低架 / HS 高架)";
+          [["peaking", "PK"], ["lowshelf", "LS"], ["highshelf", "HS"]].forEach(([val, lbl]) => {
+            typeSel.add(new Option(lbl, val, false, b.type === val));
+          });
+          typeSel.addEventListener("change", () => {
+            peqProfile.bands[idx].type = typeSel.value;
+            peqProfile.presetId = "custom";
+            peqServerRecommendedPreampDb = null;
+            applyWebPeqNodes();
+          });
+
+          const freqInp = document.createElement("input");
+          freqInp.type = "number";
+          freqInp.className = "peq-param-input";
+          freqInp.min = "20";
+          freqInp.max = "20000";
+          freqInp.step = "1";
+          freqInp.value = String(Math.round(fVal));
+          freqInp.title = "中心频率 Fc (20–20000 Hz)";
+          freqInp.addEventListener("change", () => {
+            const nf = Math.max(20, Math.min(20000, parseFloat(freqInp.value) || fVal));
+            peqProfile.bands[idx].freq = Math.round(nf * 10) / 10;
+            freqInp.value = String(Math.round(nf));
+            fEl.textContent = nf >= 1000 ? `${(nf / 1000).toFixed(nf % 1000 === 0 ? 0 : 1)}k` : `${Math.round(nf)}`;
+            peqProfile.presetId = "custom";
+            peqServerRecommendedPreampDb = null;
+            applyWebPeqNodes();
+          });
+
+          const qInp = document.createElement("input");
+          qInp.type = "number";
+          qInp.className = "peq-param-input";
+          qInp.min = "0.1";
+          qInp.max = "20";
+          qInp.step = "0.05";
+          qInp.value = String(Number(b.q || 1.41).toFixed(2));
+          qInp.title = "品质因数 Q (0.1–20)";
+          qInp.addEventListener("change", () => {
+            const nq = Math.max(0.1, Math.min(20, parseFloat(qInp.value) || 1.41));
+            peqProfile.bands[idx].q = Math.round(nq * 100) / 100;
+            qInp.value = peqProfile.bands[idx].q.toFixed(2);
+            peqProfile.presetId = "custom";
+            peqServerRecommendedPreampDb = null;
+            applyWebPeqNodes();
+          });
+
+          paramsBox.append(typeSel, freqInp, qInp);
+          col.appendChild(paramsBox);
+        }
+
         grid.appendChild(col);
       });
     }
+    renderPeqCurveSvg();
   }
 
   async function loadCloudPeqProfile(openModal = false) {
     try {
       const res = await call("peq", { action: "get" });
       if (res?.presets) peqPresets = res.presets;
+      if (typeof res?.recommendedPreampDb === "number") peqServerRecommendedPreampDb = res.recommendedPreampDb;
       if (res?.profile) {
-        peqProfile = { ...peqProfile, ...res.profile };
+        peqProfile = { ...peqProfile, ...res.profile, bands: normalizePeqBands(res.profile.bands) };
+        if (peqHasCustomBandParams(peqProfile.bands)) peqShowParams = true;
         if (peqProfile.enabled) applyWebPeqNodes();
         else syncAudiophileControlButtons();
       }
@@ -638,13 +1035,32 @@
     if (!webAudioEl) return;
     const rounded = Math.max(0, Math.min(100, Math.round(Number(vol0to100))));
     const rg = computeReplayGainInfo(loadedWebTrackObj);
-    const rgKey = `${replayGainMode}:${rg.db}:${loadedWebTrackId || ""}`;
+    const rgKey = `${replayGainMode}:${rg.db}:${rg.mult.toFixed(3)}:${loadedWebTrackId || ""}`;
     if (!force && rounded === lastAppliedAudioVol && rgKey === lastAppliedRgKey) return;
     lastAppliedAudioVol = rounded;
     lastAppliedRgKey = rgKey;
-    // -0.6 dB (0.93x) anti-ISP headroom + optional ReplayGain multiplier (works across 302 CDN without CORS issues)
-    const gain = Math.max(0, Math.min(1, (rounded / 100) * 0.93 * rg.mult));
-    webAudioEl.volume = gain;
+
+    // When positive ReplayGain > +0.5 dB on a quiet track (or WebAudio graph is already attached),
+    // route ReplayGain through WebAudio GainNode with true-peak cap instead of clipping at HTMLMediaElement.volume <= 1.0
+    if (rg.active && rg.needsWebAudioBoost && !isDesktopExclusiveUsbDeck()) {
+      ensureWebPeqGraph(true);
+    }
+
+    const baseVol = Math.max(0, Math.min(1, (rounded / 100) * 0.93));
+    if (peqAudioCtx && peqRgGainNode && peqConnectedEls.has(webAudioEl) && !isDesktopExclusiveUsbDeck()) {
+      const rgTarget = rg.active ? rg.mult : 1.0;
+      try {
+        peqRgGainNode.gain.setTargetAtTime(rgTarget, peqAudioCtx.currentTime, 0.02);
+      } catch (_) {
+        peqRgGainNode.gain.value = rgTarget;
+      }
+      webAudioEl.volume = baseVol;
+    } else {
+      if (peqAudioCtx && peqRgGainNode) {
+        try { peqRgGainNode.gain.setTargetAtTime(1.0, peqAudioCtx.currentTime, 0.02); } catch (_) {}
+      }
+      webAudioEl.volume = Math.max(0, Math.min(1, baseVol * rg.mult));
+    }
     webAudioEl.muted = rounded <= 0;
     syncAudiophileControlButtons();
   }
@@ -663,6 +1079,22 @@
     }
   }
 
+  function clearWebDecks() {
+    finishWebListen();
+    pendingWebStartMs = null;
+    if (loadedWebTrackId === null) return;
+    loadedWebTrackId = null;
+    loadedWebTrackObj = null;
+    loadedWebTrackQuality = "";
+    streamStartOffsetSec = 0;
+    warmedNextTrackKey = "";
+    stopActiveCrossfade();
+    resetStandbyDeck();
+    webAudioEl.pause();
+    webAudioEl.removeAttribute("src");
+    webAudioEl.load();
+  }
+
   function isTargetWithinSeekable(el, targetSec) {
     try {
       const ranges = el.seekable;
@@ -678,12 +1110,16 @@
 
   function seekWebAudioMs(ms) {
     if (!webAudioEl || !loadedWebTrackId) return;
+    suspendListenClock();
+    pendingWebStartMs = null;
     lastLocalSeekAt = Date.now();
     const targetSec = Math.max(0, ms / 1000);
     const relTarget = targetSec - streamStartOffsetSec;
     if (relTarget >= 0 && (webAudioEl.readyState < 1 || isTargetWithinSeekable(webAudioEl, relTarget))) {
       try {
         webAudioEl.currentTime = relTarget;
+        // USB decks apply the new position synchronously without a seeking event.
+        anchorListenClock(webAudioEl);
         return;
       } catch (_) {}
     }
@@ -691,9 +1127,207 @@
     const shouldPlay = !webAudioEl.paused || Boolean(lastState?.playing);
     streamStartOffsetSec = targetSec;
     webAudioEl.src = buildWebStreamUrl(loadedWebTrackId, targetSec);
-    if (shouldPlay) {
-      webAudioEl.play().catch(() => {});
+    if (shouldPlay) playWebDeck(loadedWebTrackId);
+  }
+
+  // Send the revision actually applied by this deck. An old timer or an ended
+  // event must not undo a newer remote seek, even if it targets the same song.
+  function syncWebDeckState(trackId, changes) {
+    return fetchJson("/api/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "client-sync", trackId, remoteSeekRevision: appliedRemoteSeekRevision, ...changes }),
+    });
+  }
+
+  // Only the active audio deck can accrue listening time. The transport clock
+  // also moves while waiting for a stream, and can jump on seek or transfer.
+  let webListen = null;
+
+  function listenUuid() {
+    if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+    // Plain HTTP on a LAN only exposes getRandomValues.
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    return Array.from(bytes, (v, i) => ([4, 6, 8, 10].includes(i) ? "-" : "") + v.toString(16).padStart(2, "0")).join("");
+  }
+
+  function selectWebListen(track, revision, username, playIntent) {
+    const owner = (username || webAuthUsername).trim().toLowerCase();
+    // Only the server knows which command selected a remote receiver's
+    // current song. Never infer intent from the receiver's active screen.
+    const intent = ["manual", "search", "replay", "auto"].includes(playIntent) ? playIntent : undefined;
+    const s = webListen;
+    if (s && (s.account !== key || s.owner !== owner)) webListen = null;
+    if (webListen && s.track.id === track.id &&
+        (s.revision == null || revision == null || s.revision === revision)) {
+      // The gapless deck can be playing before its server reply arrives.
+      s.revision = revision ?? s.revision;
+      if (!s.intent) s.intent = intent;
+      s.track = track;
+      return;
     }
+    finishWebListen();
+    webListen = {
+      account: key, owner, track, revision, intent, sample: null, radioSession: lastState?.radioSession,
+      playedMs: 0, sentMs: 0, playedAt: 0, playId: null,
+    };
+    if (loadedWebTrackId === track.id) anchorListenClock(webAudioEl);
+  }
+
+  function anchorListenClock(deck) {
+    if (!webListen || deck !== webAudioEl) return;
+    webListen.sample = (!deck.paused && !deck.ended && !deck.seeking && pendingWebStartMs === null)
+      ? { time: performance.now(), pos: deck.currentTime, rate: deck.__usbDeck ? 1 : (deck.playbackRate || 1) }
+      : null;
+  }
+
+  const webRecommendationShelves = new Set([
+    "mix", "familiar", "explore", "frequent", "rediscover", "memories", "daily", "repeat", "gems",
+    "newPicks", "night", "hifi", "oldAlbums", "now", "rising", "forYou", "fromTrack", "radio"
+  ]);
+
+  function webRecommendation(track) {
+    const { recSection, recBucket, recBatch } = track;
+    if (Number(track.id) < 0 && webRecommendationShelves.has(recSection) &&
+        ["familiar", "rediscover", "explore"].includes(recBucket) &&
+        typeof recBatch === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(recBatch)) {
+      return { recSection, recBucket, recBatch };
+    }
+  }
+
+  function prepareWebSkip(op, fields) {
+    const selected = op === "library" && (fields.action === "play-list" ||
+      (fields.action === "song" && (!fields.mode || fields.mode === "play")));
+    if (!selected && op !== "next" && op !== "previous" && !(op === "play" && fields.index != null)) return;
+    const s = webListen;
+    const audible = () => s && s === webListen && s.track.id === loadedWebTrackId &&
+      Number(s.track.id) < 0 && webAudioEl && !webAudioEl.paused && !webAudioEl.ended &&
+      !webAudioEl.seeking && pendingWebStartMs === null && !gaplessSwitching;
+    if (!audible()) return;
+    return state => {
+      const next = state.nowPlaying || state.queue?.[state.index];
+      if (!next?.id || Number(next.id) === Number(s.track.id) || !audible()) return;
+      if (state.username && s.owner !== state.username.trim().toLowerCase()) return;
+      sampleWebListen(webAudioEl, true, true);
+    };
+  }
+
+  function sampleWebListen(deck, flush = false, skip = false) {
+    const s = webListen;
+    if (!s || deck !== webAudioEl || s.track.id !== loadedWebTrackId || central || !webPlayerMode) return;
+    if (s.account !== key || (!key && !webAuthOk) || (webAuthUsername && s.owner !== webAuthUsername.trim().toLowerCase())) {
+      webListen = null;
+      return;
+    }
+    const prev = s.sample;
+    if (prev && !deck.seeking && pendingWebStartMs === null) {
+      const elapsed = performance.now() - prev.time;
+      const advanced = 1000 * (deck.currentTime - prev.pos) / prev.rate;
+      // Accept delayed background events and small audio clock jitter, but
+      // reject discontinuities (including seek acknowledgements from USB).
+      if (advanced > 0 && advanced <= elapsed + 500) {
+        if (!s.playedAt) s.playedAt = Math.floor((Date.now() - advanced) / 1000);
+        s.playedMs += advanced;
+        s.progressed = true;
+      } else if (advanced !== 0) {
+        s.progressed = false;
+      }
+    }
+    anchorListenClock(deck);
+    const playedMs = Math.round(s.playedMs);
+    // An ended event can follow a checkpoint at exactly the final millisecond.
+    // Update that same play once. A seek directly to EOF is not a natural finish.
+    const ended = deck.ended && s.progressed && !deck.seeking && pendingWebStartMs === null;
+    if (playedMs < (skip ? 1 : 3000) || s.sentSkip || (s.sentEnded && !s.retry)) return;
+    if (playedMs <= s.sentMs && !ended && !skip && !(flush && s.retry)) return;
+    const durationMs = (streamStartOffsetSec === 0 && Number.isFinite(deck.duration) && deck.duration > 0)
+      ? Math.round(deck.duration * 1000) : Math.round((s.track.duration || 0) * 1000);
+    const threshold = durationMs > 0 ? Math.min(durationMs / 2, 30000) : 30000;
+    // Keep the old half-song/30 s checkpoint for earlier servers. A long
+    // piece also needs a checkpoint when its longer learning threshold is met.
+    const longThreshold = Math.min(120000, Math.ceil(durationMs / 10));
+    if (!flush && !ended && s.sentMs && playedMs - s.sentMs < 30000 &&
+        !(s.sentMs < threshold && playedMs >= threshold) &&
+        !(longThreshold > 30000 && s.sentMs < longThreshold && playedMs >= longThreshold)) return;
+    const trackId = Number(s.track.id);
+    if (!Number.isSafeInteger(trackId) || !trackId || !globalThis.crypto?.getRandomValues) return;
+    if (!s.playId) s.playId = listenUuid();
+    s.sentMs = playedMs;
+    if (ended) s.sentEnded = true;
+    if (skip && !ended) s.sentSkip = true;
+    s.retry = false;
+    const body = {
+      op: "listening-stats", action: "record", trackId, durationMs, playedMs,
+      device: window.listeningRoomDesktop?.isDesktop ? "desktop" : "web",
+      playId: s.playId, playedAt: s.playedAt, expectedUsername: s.owner,
+      utcOffset: -new Date(s.playedAt * 1000).getTimezoneOffset(),
+    };
+    if (s.intent) body.intent = s.intent;
+    if (ended) body.ended = true;
+    if (s.sentSkip) body.endReason = "skip";
+    if (trackId < 0) Object.assign(body, webRecommendation(s.track));
+    if (trackId < 0 && s.radioSession && typeof noteRadioListen === "function") noteRadioListen(s, body);
+    if (trackId > 0) {
+      // Do not include stream links, temporary credentials or artwork data.
+      const { source, kind, title, artist, album, composer, genre, sampleRate, bitDepth, audioFormat, qualityLabel } = s.track;
+      body.track = { id: trackId, source, kind, title, artist, album, composer, genre,
+        duration: Math.round(durationMs / 1000), sampleRate, bitDepth, audioFormat, qualityLabel };
+    }
+    fetchJson("/api/control", {
+      method: "POST", keepalive: true, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).catch(() => {
+      // A later checkpoint still carries the full total under the same ID.
+      if (s.sentMs === playedMs) s.retry = true;
+    });
+  }
+
+  function suspendListenClock(seeking = false) {
+    if (!seeking) sampleWebListen(webAudioEl);
+    if (webListen) {
+      webListen.sample = null;
+      webListen.progressed = false;
+    }
+  }
+
+  function finishWebListen() {
+    sampleWebListen(webAudioEl, true);
+    webListen = null;
+  }
+
+  function webPlaybackReceipt() {
+    if (!Number.isSafeInteger(confirmedWebRevision) || confirmedWebRevision !== lastState?.remoteSeekRevision ||
+        !lastState?.playing || !webAudioEl || webAudioEl.paused || webAudioEl.ended ||
+        webAudioEl.seeking || pendingWebStartMs !== null || gaplessSwitching ||
+        loadedWebTrackId !== (lastState.nowPlaying || lastState.queue?.[lastState.index])?.id) return null;
+    return String(confirmedWebRevision);
+  }
+
+  // A play() promise alone can resolve before native USB output has opened.
+  // Confirm a transfer only after the active media clock really advances.
+  function observeWebPlayback(deck) {
+    if (deck !== webAudioEl || deck.paused || deck.ended || deck.seeking || pendingWebStartMs !== null ||
+        !Number.isSafeInteger(appliedRemoteSeekRevision) || confirmedWebRevision === appliedRemoteSeekRevision) return;
+    const sample = deck.currentTime;
+    if (previousWebSample !== null && sample > previousWebSample) {
+      confirmedWebRevision = appliedRemoteSeekRevision;
+      if (webPlaybackReceipt() !== null) pollNow();
+    }
+    previousWebSample = sample;
+  }
+
+  function playWebDeck(trackId) {
+    const deck = webAudioEl;
+    const revision = appliedRemoteSeekRevision;
+    deck.play()?.catch(err => {
+      if (err?.name !== "NotAllowedError" || deck !== webAudioEl || trackId !== loadedWebTrackId ||
+          revision !== appliedRemoteSeekRevision || autoplayBlockedTrackId === trackId || !deck.paused) return;
+      autoplayBlockedTrackId = trackId;
+      toast("请在本机点击播放，允许此设备输出音频后再遥控", "i-play");
+      syncWebDeckState(trackId, { playing: false }).catch(() => {});
+    });
   }
 
   let lastMediaSessionPosAt = 0;
@@ -708,7 +1342,7 @@
     const pos = Math.max(0, Math.min(dur, Number.isFinite(live.pos) ? live.pos : 0));
     const rate = (webAudioEl && Number.isFinite(webAudioEl.playbackRate) && webAudioEl.playbackRate > 0)
       ? webAudioEl.playbackRate
-      : 1;
+      : (typeof fsPlaybackRate === "number" && fsPlaybackRate > 0 ? fsPlaybackRate : 1);
     try {
       navigator.mediaSession.setPositionState({ duration: dur, playbackRate: rate, position: pos });
       lastMediaSessionPosAt = now;
@@ -743,7 +1377,7 @@
   }
 
   function syncWebPlayerAudio(state) {
-    if (!webAudioEl) return;
+    if (central || !webPlayerMode || (!key && !webAuthOk) || !webAudioEl) return;
 
     if (typeof state.isAdmin === "boolean") {
       syncAdminConsoleEntry(state.isAdmin);
@@ -769,26 +1403,28 @@
 
     const track = state.nowPlaying || state.queue?.[state.index] || null;
     if (gaplessSwitching) return;
-    if (track && track.id === gaplessSwappedFromId && Date.now() < gaplessSwappedUntil && loadedWebTrackId && loadedWebTrackId !== gaplessSwappedFromId) {
+    const newRevision = Number.isSafeInteger(state.remoteSeekRevision) && state.remoteSeekRevision !== appliedRemoteSeekRevision;
+    if (!newRevision && track && track.id === gaplessSwappedFromId && Date.now() < gaplessSwappedUntil && loadedWebTrackId && loadedWebTrackId !== gaplessSwappedFromId) {
       // Ignore stale in-flight /api/state poll returning the previous track right after gapless swap.
       return;
     }
+    if (newRevision || loadedWebTrackId !== track?.id || !state.playing) {
+      previousWebSample = null;
+      confirmedWebRevision = undefined;
+      autoplayBlockedTrackId = null;
+    }
+    appliedRemoteSeekRevision = state.remoteSeekRevision;
     if (!track || !track.id) {
-      if (loadedWebTrackId !== null) {
-        loadedWebTrackId = null;
-        loadedWebTrackObj = null;
-        loadedWebTrackQuality = "";
-        streamStartOffsetSec = 0;
-        warmedNextTrackKey = "";
-        resetStandbyDeck();
-        webAudioEl.pause();
-        webAudioEl.removeAttribute("src");
-        webAudioEl.load();
-      }
+      clearWebDecks();
       syncAudiophileControlButtons();
       return;
     }
 
+    if (activeCrossfadeTimer && (!state.playing || loadedWebTrackId !== track.id)) {
+      stopActiveCrossfade(webAudioStandbyEl);
+      lastAppliedAudioVol = -1;
+    }
+    selectWebListen(track, state.playRevision, state.username, state.playIntent);
     loadedWebTrackObj = track;
     if (!volumeDragging && typeof state.volume === "number") {
       setWebAudioVolume(state.volume);
@@ -819,46 +1455,26 @@
       if (typeof fsPlaybackRate === "number" && fsPlaybackRate > 0) {
         webAudioEl.playbackRate = fsPlaybackRate;
       }
-      if ((state.position || 0) > 1500) {
-        const startMs = state.position;
-        webAudioEl.addEventListener("loadedmetadata", function onMeta() {
-          webAudioEl.removeEventListener("loadedmetadata", onMeta);
-          seekWebAudioMs(startMs);
-        });
-      }
-      if (state.playing) {
-        const p = webAudioEl.play();
-        if (p && typeof p.catch === "function") {
-          p.catch(err => {
-            if (err && err.name === "NotAllowedError") {
-              autoplayBlockedTrackId = track.id;
-              toast("请点击下方播放键以启用浏览器本机无损音频输出", "i-play");
-              fetchJson("/api/control", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ op: "client-sync", trackId: track.id, playing: false }),
-              }).catch(() => {});
-            }
-          });
-        }
-      }
+      pendingWebStartMs = state.position > 0 ? state.position : null;
+      if (pendingWebStartMs !== null && webAudioEl.__usbDeck) seekWebAudioMs(pendingWebStartMs);
+      if (state.playing) playWebDeck(track.id);
       return;
     }
 
-    // Same track: sync play / pause & large external seeks without disturbing continuous playback
-    if (state.playing && webAudioEl.paused && autoplayBlockedTrackId !== track.id) {
-      webAudioEl.play().catch(() => {});
-    } else if (!state.playing && !webAudioEl.paused) {
-      webAudioEl.pause();
-    }
-
-    if (!seeking && Date.now() - lastLocalSeekAt > 2500 && Number.isFinite(webAudioEl.currentTime)) {
+    // Follow explicit remote changes once. Normal polling drift must never
+    // repeatedly seek a continuously playing stream.
+    if (!state.playing && !webAudioEl.paused) webAudioEl.pause();
+    if (Number.isFinite(webAudioEl.currentTime)) {
       const localMs = (streamStartOffsetSec + webAudioEl.currentTime) * 1000;
-      const remoteMs = state.position || 0;
-      if (!state.playing && Math.abs(localMs - remoteMs) > 2000) {
-        seekWebAudioMs(remoteMs);
+      const remoteMs = Math.max(0, state.position || 0);
+      const drift = Math.abs(localMs - remoteMs);
+      if ((newRevision && (drift > 150 || pendingWebStartMs !== null)) ||
+          (!state.playing && !seeking && Date.now() - lastLocalSeekAt > 2500 && drift > 2000)) {
+        if (webAudioEl.readyState < 1 && !webAudioEl.__usbDeck) pendingWebStartMs = remoteMs;
+        else seekWebAudioMs(remoteMs);
       }
     }
+    if (state.playing && webAudioEl.paused && autoplayBlockedTrackId !== track.id) playWebDeck(track.id);
   }
 
   function maybeWarmNextTrackOnServer() {
@@ -937,6 +1553,7 @@
 
   async function performGaplessOrEndedHandoff(finishedId, proactive = false, crossfadeDurSec = 0) {
     if (!finishedId || gaplessSwitching) return;
+    const session = key;
     gaplessSwitching = true;
     try {
       const canGaplessSwap =
@@ -949,6 +1566,7 @@
         webAudioStandbyEl.readyState >= 2;
 
       if (canGaplessSwap) {
+        finishWebListen();
         stopActiveCrossfade();
         const oldEl = webAudioEl;
         const newEl = webAudioStandbyEl;
@@ -961,8 +1579,12 @@
         gaplessSwappedUntil = Date.now() + 3000;
         webAudioEl = newEl;
         webAudioStandbyEl = oldEl;
+        previousWebSample = null;
+        confirmedWebRevision = undefined;
+        pendingWebStartMs = null;
         loadedWebTrackId = newTrackId;
         loadedWebTrackObj = newTrackObj;
+        if (newTrackObj) selectWebListen(newTrackObj, undefined, lastState?.username, "auto");
         if (peqAiAutoMode && newTrackObj) triggerWebAiPeqTune(newTrackObj, "", true);
         loadedWebTrackQuality = webStreamQuality;
         streamStartOffsetSec = 0;
@@ -1008,23 +1630,21 @@
           } catch (_) {}
         }
 
-        const nextState = await fetchJson("/api/control", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ op: "client-sync", trackId: finishedId, ended: true }),
-        });
+        const nextState = await syncWebDeckState(finishedId, { ended: true });
+        if (key !== session || !loadedWebTrackId) return;
+        gaplessSwitching = false;
         if (nextState) renderPlayback(nextState);
         return;
       }
 
       if (proactive) return;
 
-      const nextState = await fetchJson("/api/control", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ op: "client-sync", trackId: finishedId, ended: true }),
-      });
-      if (lastState?.repeat === 2 && nextState?.nowPlaying?.id === finishedId) {
+      finishWebListen();
+      const nextState = await syncWebDeckState(finishedId, { ended: true });
+      if (key !== session || !loadedWebTrackId) return;
+      gaplessSwitching = false;
+      if (lastState?.repeat === 2 && nextState?.playing && nextState?.nowPlaying?.id === finishedId &&
+          !(nextState.position > 200)) {
         seekWebAudioMs(0);
         webAudioEl.play().catch(() => {});
       }
@@ -1942,8 +2562,20 @@
     }
   }
 
+  function stopWebReceiver() {
+    if (typeof personalSession !== "undefined" && personalSession?.radio) detachPersonalRadio(personalSession);
+    lastState = null;
+    window.__notifyDesktopBridge?.();
+    appliedRemoteSeekRevision = undefined;
+    previousWebSample = null;
+    confirmedWebRevision = undefined;
+    clearWebDecks();
+  }
+
   async function webRequireLogin(message = "") {
     if (!webPlayerMode) return;
+    if (typeof personalSession !== "undefined") personalSession?.dialog?.close();
+    stopWebReceiver();
     ready = false;
     key = "";
     webAuthOk = false;
@@ -1993,12 +2625,12 @@
     if (!webPlayerMode) return;
     const oldKey = key;
     ready = false;
+    stopWebReceiver();
     key = "";
     webAuthOk = false;
     webAuthUsername = "";
     syncAdminConsoleEntry(false);
     applyWebUserPermissions({});
-    lastState = null;
     saveLanPair("");
     try { localStorage.removeItem("tidal-central-device"); } catch {}
     if (typeof saveOutputTarget === "function") saveOutputTarget("browser");
@@ -2112,7 +2744,7 @@
         const payload = {
           username: uname,
           password: pw,
-          name: `${navigator.platform || "Web"} · ${webClientId}`,
+          name: `${cloudClientName()} · ${webClientId.slice(-4)}`,
         };
         if (isRegister) {
           payload.inviteCode = ($("accountInviteCode")?.value || "").trim().toUpperCase();
@@ -2257,7 +2889,7 @@
       sel.appendChild(new Option("尚未添加存储源（请点击右侧按钮添加目录/WebDAV/SMB）", ""));
     } else {
       sources.forEach(s => {
-        const tag = s.kind === "webdav" ? "WebDAV" : s.kind === "smb" ? "Samba" : "本地文件夹";
+        const tag = s.kind === "webdav" ? "WebDAV" : s.kind === "smb" ? "Samba" : "服务器文件夹";
         const cls = s.libraryType === "classical" ? " · 古典馆" : "";
         sel.appendChild(new Option(`[${tag}${cls}] ${s.name}`, s.id));
       });
@@ -2317,9 +2949,9 @@
         qSel.title = "切换音频传输档位（默认「原盘直通 · 302网盘直连」不消耗流媒体服务器带宽）";
         qSel.innerHTML = [
           `<option value="3">原盘直通 · 302网盘直连</option>`,
-          `<option value="0">无损稳流 · 48k FLAC</option>`,
+          `<option value="0">无损稳流 · 44.1/48k SoX FLAC</option>`,
           `<option value="1">弱网畅听 · 320k AAC</option>`,
-          `<option value="2">极速省流 · 96k AAC</option>`,
+          `<option value="2">极速省流 · 128k AAC</option>`,
         ].join("");
         qSel.value = webStreamQuality;
       }
@@ -2339,19 +2971,98 @@
         const label = replayGainMode === "album" ? "专辑响度均衡（保留专辑内动态差）" : replayGainMode === "track" ? "单曲响度均衡" : "关闭响度均衡";
         toast(`ReplayGain：${label}`, "i-sparkles");
       });
+      const closePeqModal = () => {
+        const modal = $("peqModal");
+        if (!modal || modal.hidden) return;
+        modal.hidden = true;
+        if (peqAbBypassed) {
+          peqAbBypassed = false;
+          applyWebPeqNodes();
+        }
+      };
       $("btnPeq")?.addEventListener("click", () => loadCloudPeqProfile(true));
-      $("btnClosePeq")?.addEventListener("click", () => {
-        if ($("peqModal")) $("peqModal").hidden = true;
-      });
+      $("btnClosePeq")?.addEventListener("click", closePeqModal);
       $("peqModal")?.addEventListener("click", e => {
-        if (e.target === $("peqModal")) $("peqModal").hidden = true;
+        if (e.target === $("peqModal")) closePeqModal();
+      });
+      document.addEventListener("keydown", e => {
+        if (e.key === "Escape" && $("peqModal") && !$("peqModal").hidden && !$("customModalOverlay")?.classList.contains("active")) {
+          e.preventDefault();
+          closePeqModal();
+        }
       });
       $("peqEnableToggle")?.addEventListener("change", () => {
         peqProfile.enabled = !!$("peqEnableToggle").checked;
+        if (!peqProfile.enabled) peqAbBypassed = false;
         applyWebPeqNodes();
+        renderPeqModal();
+      });
+      $("btnPeqAbBypass")?.addEventListener("click", () => {
+        if (!peqProfile.enabled) return;
+        peqAbBypassed = !peqAbBypassed;
+        applyWebPeqNodes();
+        renderPeqModal();
+        toast(peqAbBypassed ? "A/B 对比：已切至原始直通（Bypass）" : "A/B 对比：已切回 PEQ 生效", "i-sliders");
+      });
+      $("btnPeqAutoPreamp")?.addEventListener("click", () => {
+        const rec = peqServerRecommendedPreampDb != null
+          ? peqServerRecommendedPreampDb
+          : computeRecommendedPreampDb(peqProfile.bands);
+        peqProfile.preampDb = rec;
+        if ($("peqPreampSlider")) $("peqPreampSlider").value = String(rec);
+        if ($("peqPreampVal")) $("peqPreampVal").textContent = `${rec > 0 ? "+" : ""}${rec.toFixed(1)} dB`;
+        applyWebPeqNodes();
+        toast(`已应用推荐防削波前级：${rec.toFixed(1)} dB`, "i-check");
+      });
+      $("btnPeqToggleParams")?.addEventListener("click", () => {
+        peqShowParams = !peqShowParams;
+        renderPeqModal();
+      });
+      $("btnPeqImportAutoeq")?.addEventListener("click", () => {
+        openCustomModal(
+          "导入 AutoEQ / EqualizerAPO (.txt)",
+          "在下方粘贴标准 AutoEQ 参数文本（含 Preamp 与 Filter 行），上方输入框可命名预设：",
+          "",
+          async nameVal => {
+            const rawTxt = ($("peqAutoeqTextarea")?.value || "").trim();
+            if (!rawTxt) {
+              toast("请粘贴 AutoEQ 参数文本内容", "i-trash");
+              return;
+            }
+            try {
+              const res = await call("peq", {
+                action: "import-autoeq",
+                name: (nameVal || "").trim() || "AutoEQ 导入曲线",
+                text: rawTxt,
+              });
+              if (res?.presets) peqPresets = res.presets;
+              if (typeof res?.recommendedPreampDb === "number") peqServerRecommendedPreampDb = res.recommendedPreampDb;
+              if (res?.profile) {
+                peqProfile = { ...peqProfile, ...res.profile, bands: normalizePeqBands(res.profile.bands) };
+                peqAbBypassed = false;
+                peqShowParams = true;
+                applyWebPeqNodes();
+                renderPeqModal();
+                toast(`已导入 AutoEQ 曲线（${peqProfile.bands.length} 段 · 前级 ${Number(peqProfile.preampDb || 0).toFixed(1)} dB）`, "i-check");
+              }
+            } catch (err) {
+              toast(`导入 AutoEQ 失败：${err.message}`, "i-trash");
+            }
+          }
+        );
+        const inp = $("customModalInput");
+        if (inp) inp.placeholder = "预设名称（可选，如：HD650 Harman）";
+        $("peqAutoeqTextarea")?.remove();
+        const ta = document.createElement("textarea");
+        ta.id = "peqAutoeqTextarea";
+        ta.rows = 8;
+        ta.placeholder = "Preamp: -4.2 dB\nFilter 1: ON LSC Fc 105 Hz Gain 3.4 dB Q 0.71\nFilter 2: ON PK Fc 240 Hz Gain -1.8 dB Q 1.40";
+        ta.style.cssText = "width:100%;margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--ink);font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;resize:vertical;";
+        inp?.after(ta);
+        setTimeout(() => ta.focus(), 30);
       });
       $("peqPreampSlider")?.addEventListener("input", () => {
-        const v = parseFloat($("peqPreampSlider").value) || 0;
+        const v = Math.round((parseFloat($("peqPreampSlider").value) || 0) * 10) / 10;
         peqProfile.preampDb = v;
         if ($("peqPreampVal")) $("peqPreampVal").textContent = `${v > 0 ? "+" : ""}${v.toFixed(1)} dB`;
         applyWebPeqNodes();
@@ -2359,9 +3070,11 @@
       $("btnPeqReset")?.addEventListener("click", () => {
         peqProfile.presetId = "flat";
         peqProfile.preampDb = 0;
-        peqProfile.bands = PEQ_FREQS.map(f => ({ freq: f, gainDb: 0, q: 1.41 }));
+        peqProfile.bands = normalizePeqBands(null);
         peqProfile.aiStyle = "";
         peqProfile.aiReason = "";
+        peqAbBypassed = false;
+        peqServerRecommendedPreampDb = 0;
         applyWebPeqNodes();
         renderPeqModal();
       });
@@ -2379,22 +3092,25 @@
         const pref = $("peqAiPrefInput")?.value || "";
         triggerWebAiPeqTune(loadedWebTrackObj || lastState?.track || null, pref, false);
       });
-      $("btnPeqSaveCustom")?.addEventListener("click", async () => {
-        const name = window.prompt("为当前 10 段均衡曲线输入预设名称：", "我的耳机调音");
-        if (!name || !name.trim()) return;
-        try {
-          const res = await call("peq", {
-            action: "save-preset",
-            name: name.trim(),
-            preampDb: peqProfile.preampDb,
-            gains: peqProfile.bands.map(b => b.gainDb),
-          });
-          if (res?.profile) peqProfile = res.profile;
-          renderPeqModal();
-          toast(`已保存自定义 PEQ 预设「${name.trim()}」`, "i-check");
-        } catch (err) {
-          toast(`保存预设失败：${err.message}`, "i-trash");
-        }
+      $("btnPeqSaveCustom")?.addEventListener("click", () => {
+        openCustomModal("另存为自定义 PEQ 预设", "为当前参数均衡曲线输入预设名称：", "我的耳机调音", async name => {
+          if (!name || !name.trim()) return;
+          try {
+            const res = await call("peq", {
+              action: "save-preset",
+              name: name.trim(),
+              preampDb: peqProfile.preampDb,
+              bands: peqProfile.bands,
+              gains: peqProfile.bands.map(b => b.gainDb),
+            });
+            if (typeof res?.recommendedPreampDb === "number") peqServerRecommendedPreampDb = res.recommendedPreampDb;
+            if (res?.profile) peqProfile = { ...peqProfile, ...res.profile, bands: normalizePeqBands(res.profile.bands) };
+            renderPeqModal();
+            toast(`已保存自定义 PEQ 预设「${name.trim()}」`, "i-check");
+          } catch (err) {
+            toast(`保存预设失败：${err.message}`, "i-trash");
+          }
+        });
       });
       $("btnPeqSaveCloud")?.addEventListener("click", async () => {
         try {
@@ -2405,7 +3121,8 @@
             preampDb: peqProfile.preampDb,
             bands: peqProfile.bands,
           });
-          if (res?.profile) peqProfile = res.profile;
+          if (typeof res?.recommendedPreampDb === "number") peqServerRecommendedPreampDb = res.recommendedPreampDb;
+          if (res?.profile) peqProfile = { ...peqProfile, ...res.profile, bands: normalizePeqBands(res.profile.bands) };
           syncAudiophileControlButtons();
           if ($("peqSyncStatus")) $("peqSyncStatus").textContent = "已同步至云端 ✓";
           toast("PEQ 均衡配置已同步至云端（手机 APK 可直接同步）", "i-check");
@@ -2477,9 +3194,13 @@
           toast(`跨端接力失败：${err.message}`, "i-trash");
         }
       });
-      $("qualityBadge")?.addEventListener("click", async () => {
-        if (!webPlayerMode || !loadedWebTrackObj || Number(loadedWebTrackObj.id) >= 0) return;
-        const tid = loadedWebTrackObj.id;
+      window.verifyCurrentTrackLossless = async function verifyCurrentTrackLossless() {
+        const tr = loadedWebTrackObj || lastState?.nowPlaying || lastState?.queue?.[lastState?.index] || null;
+        if (!webPlayerMode || !tr || Number(tr.id) >= 0) {
+          toast("仅本地无损曲目支持 FFmpeg 频谱验真", "i-info");
+          return;
+        }
+        const tid = tr.id;
         toast("正在进行 FFmpeg 真假无损频谱验真与响度分析…", "i-sparkles");
         try {
           const res = await call("library", { action: "verify-lossless", id: tid });
@@ -2494,11 +3215,15 @@
             if (typeof item.lufs === "number") loadedWebTrackObj.lufs = item.lufs;
             if (typeof item.dr === "number") loadedWebTrackObj.dr = item.dr;
             if (typeof item.rgTrackGain === "number") loadedWebTrackObj.rgTrackGain = item.rgTrackGain;
+            if (typeof item.rgTrackPeak === "number") loadedWebTrackObj.rgTrackPeak = item.rgTrackPeak;
             if (lastState?.nowPlaying?.id === tid) {
               lastState.nowPlaying = { ...lastState.nowPlaying, ...loadedWebTrackObj };
               renderPlayback(lastState);
             }
             setWebAudioVolume(typeof lastState?.volume === "number" ? lastState.volume : 100, true);
+          }
+          if ($("signalPathModal") && !$("signalPathModal").hidden && typeof openSignalPathModal === "function") {
+            openSignalPathModal();
           }
           const msg = [
             lc.label || "已校验",
@@ -2510,7 +3235,7 @@
         } catch (err) {
           toast(`频谱验真失败：${err.message}`, "i-trash");
         }
-      });
+      };
 
       // Default landing to Library Albums if nothing specified in hash
       if (!location.hash) {
@@ -2524,6 +3249,14 @@
 
     const bindDeckEvents = deck => {
       if (!deck) return;
+      for (const event of ["play", "playing", "seeked"]) {
+        deck.addEventListener(event, () => anchorListenClock(deck));
+      }
+      deck.addEventListener("seeking", () => {
+        if (deck === webAudioEl) suspendListenClock(true);
+      });
+      deck.addEventListener("pause", () => sampleWebListen(deck, true));
+      deck.addEventListener("ratechange", () => sampleWebListen(deck));
       deck.addEventListener("canplay", () => {
         if (deck === webAudioStandbyEl && standbyTrackId) {
           standbyReady = true;
@@ -2531,29 +3264,34 @@
       });
       deck.addEventListener("timeupdate", () => {
         if (deck !== webAudioEl) return;
+        sampleWebListen(deck);
+        observeWebPlayback(deck);
         maybeWarmNextTrackOnServer();
       });
       deck.addEventListener("loadedmetadata", () => {
         if (deck !== webAudioEl) return;
         if (!loadedWebTrackId || streamStartOffsetSec > 0) return;
+        if (pendingWebStartMs !== null) {
+          seekWebAudioMs(pendingWebStartMs);
+          if (streamStartOffsetSec > 0) return;
+        }
         if (!Number.isFinite(deck.duration) || deck.duration <= 0) return;
         const durMs = Math.round(deck.duration * 1000);
         if (lastState) lastState.duration = durMs;
-        fetchJson("/api/control", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            op: "client-sync",
-            trackId: loadedWebTrackId,
-            duration: durMs,
-            position: Math.round((deck.currentTime || 0) * 1000),
-          }),
-        }).catch(() => {});
+        syncWebDeckState(loadedWebTrackId, { duration: durMs }).catch(() => {});
       });
       deck.addEventListener("ended", () => {
         if (deck !== webAudioEl || !loadedWebTrackId) return;
         void performGaplessOrEndedHandoff(loadedWebTrackId, false);
       });
+      const stopFailedDeck = () => {
+        if (deck !== webAudioEl || !deck.paused || !loadedWebTrackId || !lastState?.playing ||
+            autoplayBlockedTrackId === loadedWebTrackId) return;
+        confirmedWebRevision = undefined;
+        autoplayBlockedTrackId = loadedWebTrackId;
+        syncWebDeckState(loadedWebTrackId, { playing: false }).catch(() => {});
+      };
+      deck.addEventListener("lr-usb-error", stopFailedDeck);
       deck.addEventListener("error", () => {
         if (deck === webAudioStandbyEl) {
           standbyReady = false;
@@ -2565,10 +3303,12 @@
           // Automatic seamless fallback to server proxy if client network blocks direct 302 CDN
           webAudioProxyFallbackTried = true;
           const shouldPlay = Boolean(lastState?.playing);
+          suspendListenClock();
           deck.src = buildWebStreamUrl(loadedWebTrackId, streamStartOffsetSec, true);
-          if (shouldPlay) deck.play().catch(() => {});
+          if (shouldPlay) playWebDeck(loadedWebTrackId);
           return;
         }
+        stopFailedDeck();
         const probeUrl = buildWebStreamUrl(loadedWebTrackId, streamStartOffsetSec, true);
         fetch(probeUrl, { headers: { Range: "bytes=0-0" }, credentials: "same-origin" })
           .then(async r => {
@@ -2587,44 +3327,43 @@
       });
     };
 
-    if (webAudioDeckA) {
+    if (webPlayerMode && !central && webAudioDeckA) {
       document.addEventListener("pointerdown", unlockWebAudioOnGesture, { once: true, capture: true });
       document.addEventListener("keydown", unlockWebAudioOnGesture, { once: true, capture: true });
       bindDeckEvents(webAudioDeckA);
       bindDeckEvents(webAudioDeckB);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) sampleWebListen(webAudioEl, true);
+      });
+      window.addEventListener("pagehide", () => sampleWebListen(webAudioEl, true));
 
       // Sync position to server periodically while playing
       setInterval(() => {
-        if (!webPlayerMode || !webAudioEl || webAudioEl.paused || !loadedWebTrackId) return;
+        if (!webPlayerMode || central || !webAudioEl || webAudioEl.paused || !loadedWebTrackId ||
+            pendingWebStartMs !== null || webAudioEl.seeking || gaplessSwitching) return;
+        sampleWebListen(webAudioEl);
         const live = getWebAudioProgress();
-        fetchJson("/api/control", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            op: "client-sync",
-            trackId: loadedWebTrackId,
-            position: Math.round((live ? live.pos : 0) * 1000),
-            duration: (streamStartOffsetSec === 0 && Number.isFinite(webAudioEl.duration) && webAudioEl.duration > 0)
-              ? Math.round(webAudioEl.duration * 1000) : 0,
-          }),
+        syncWebDeckState(loadedWebTrackId, {
+          position: Math.round((live ? live.pos : 0) * 1000),
+          duration: (streamStartOffsetSec === 0 && Number.isFinite(webAudioEl.duration) && webAudioEl.duration > 0)
+            ? Math.round(webAudioEl.duration * 1000) : 0,
         }).catch(() => {});
       }, 5000);
     }
 
-    // Bind macOS / OS Hardware Media Keys
+    // Bind macOS / OS Hardware Media Keys (single source of truth, preserving fsPlaybackRate)
     if (webPlayerMode && "mediaSession" in navigator) {
       const safeHandler = (action, fn) => {
         try { navigator.mediaSession.setActionHandler(action, fn); } catch (_) {}
       };
-      safeHandler("play", () => call("toggle"));
-      safeHandler("pause", () => call("toggle"));
-      safeHandler("previoustrack", () => call("previous"));
-      safeHandler("nexttrack", () => call("next"));
+      safeHandler("play", () => runPlaybackControl("resume"));
+      safeHandler("pause", () => runPlaybackControl("pause"));
+      safeHandler("previoustrack", () => runPlaybackControl("previous"));
+      safeHandler("nexttrack", () => runPlaybackControl("next"));
       safeHandler("seekto", details => {
         if (details && typeof details.seekTime === "number") {
           const ms = Math.round(details.seekTime * 1000);
-          seekWebAudioMs(ms);
-          call("seek", { ms });
+          runPlaybackControl("seek", { ms });
           updateMediaSessionPosition(true);
         }
       });
@@ -2633,8 +3372,7 @@
         if (!live) return;
         const step = (details && details.seekOffset) || 10;
         const ms = Math.max(0, Math.round((live.pos - step) * 1000));
-        seekWebAudioMs(ms);
-        call("seek", { ms });
+        runPlaybackControl("seek", { ms });
         updateMediaSessionPosition(true);
       });
       safeHandler("seekforward", details => {
@@ -2643,8 +3381,7 @@
         const step = (details && details.seekOffset) || 10;
         const maxMs = live.dur > 0 ? live.dur * 1000 : (live.pos + step) * 1000;
         const ms = Math.min(Math.round(maxMs), Math.round((live.pos + step) * 1000));
-        seekWebAudioMs(ms);
-        call("seek", { ms });
+        runPlaybackControl("seek", { ms });
         updateMediaSessionPosition(true);
       });
     }

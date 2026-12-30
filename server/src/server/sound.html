@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>听感分析 · 听音室</title>
+<style>
+:root{color-scheme:dark;--ink:#f1f4f1;--dim:#a9b9bc;--tone:#9ce3ce;--line:#334549}
+*{box-sizing:border-box}
+body{background:#10181b;color:var(--ink);font:15px/1.7 system-ui,sans-serif;margin:0}
+main{max-width:730px;margin:auto;padding:clamp(20px,5vw,50px) 20px}
+nav,.head,.foot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+nav{font-size:14px;margin-bottom:38px}
+a{color:var(--tone);text-decoration:none}
+h1{font-size:26px;letter-spacing:1px;margin:0}
+h2{font-size:17px;margin:30px 0 8px}
+p,li,small{color:var(--dim);margin:6px 0 12px}
+section{background:#192529;border:1px solid var(--line);border-radius:20px;padding:clamp(18px,4vw,30px);margin:22px 0}
+strong{font-size:32px;font-weight:600;font-variant-numeric:tabular-nums}
+progress{width:100%;height:10px;border:0;border-radius:8px;overflow:hidden;background:var(--line);accent-color:var(--tone)}
+progress::-webkit-progress-bar{background:var(--line)}
+progress::-webkit-progress-value{background:var(--tone)}
+.foot{border-top:1px solid var(--line);padding-top:18px;margin-top:22px}
+button{font:inherit;font-weight:600;cursor:pointer;border:0;border-radius:22px;background:var(--tone);color:#102528;padding:9px 18px}
+button:disabled{opacity:.6;cursor:wait}
+#status{color:var(--tone)}
+ul{padding-left:20px}
+</style>
+<main>
+<nav><a href="/admin/">‹ 管理后台</a><a href="/">返回播放器</a></nav>
+<div class="head"><h1>听感分析</h1><span id="status" role="status">读取状态中…</span></div>
+<p>增强分析会补算温暖度、起音和音色变化。人声感、乐器感和氛围均为估计。设置只影响这台服务器。</p>
+<section>
+<div>本机曲库可用的分析结果</div>
+<strong id="count">—</strong> <small id="total"></small>
+<progress value="0" max="1" aria-label="曲库覆盖率"></progress>
+<p id="stats"></p>
+<div class="foot"><span id="hint">需要管理员权限</span><button type="button" disabled>请稍候</button></div>
+</section>
+<h2>选择在哪台服务器分析</h2>
+<p>推荐在性能较好的服务器启用。QNAP 可以保持关闭，继续接收并使用共享结果。两端的管理员账号完成绑定后，可自动交换录音标识和分析数值，音频文件留在原处。</p>
+<h2>运行方式</h2>
+<ul>
+<li>优先分析红心和听过的歌。使用未限速的本地音源和已有的完整原曲缓存，不会主动从 WebDAV 或 SMB 拉取音频。</li>
+<li>每次处理一首，播放、扫描、缓存或下载时暂缓。暂停或重启会保留已有结果，失败的任务会在 24 小时后重试。</li>
+<li>曲库中的不同版本会分别匹配。缺少必要信息或时长不足的歌曲，仍可按原有信息推荐。</li>
+</ul>
+</main>
+<script>
+const el=id=>document.getElementById(id),button=document.querySelector('button'),bar=document.querySelector('progress')
+let enabled=false,pending=false
+async function update(toggle=false){
+ if(pending)return
+ pending=true
+ if(toggle)button.disabled=true
+ try{
+  const response=await fetch('/admin/api/sound',toggle?{method:'POST',headers:{'Content-Type':'application/json','X-Sound-Analysis':'1'},body:JSON.stringify({enabled:!enabled})}:{cache:'no-store'})
+  const data=await response.json()
+  if(!response.ok)throw new Error(data.error||'无法获取分析状态')
+  enabled=data.enabled
+  el('status').textContent=!enabled?'仅接收共享结果':data.busy?'等待空闲':data.active?'正在分析':'已启用'
+  el('count').textContent=data.analyzed.toLocaleString()
+  el('total').textContent=' / '+data.total.toLocaleString()+' 首'
+  el('stats').textContent='增强分析 '+(data.enhanced||0).toLocaleString()+' 首 · 已接收 '+data.received.toLocaleString()+' 条共享结果（含待匹配） · '+data.failed+' 首待重试'
+  bar.max=data.total||1
+  bar.value=data.analyzed
+  el('hint').textContent=enabled?'后台分析已开启':'本机不执行音频解码'
+  button.textContent=enabled?'暂停本机分析':'开启本机分析'
+  button.disabled=false
+ }catch(e){el('status').textContent=e.message;button.textContent='状态未知';button.disabled=true}
+ finally{pending=false}
+}
+button.onclick=()=>update(true)
+update()
+setInterval(()=>{if(!document.hidden)update()},5000)
+</script>
+</html>

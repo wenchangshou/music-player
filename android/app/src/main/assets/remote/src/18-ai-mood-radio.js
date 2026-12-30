@@ -66,39 +66,65 @@
     }
   ];
 
-  let activeMoodRadioId = null;
-  let cachedLocalTracksForMood = null;
+  let activeMoodRadio = null;
+  let moodLibraryCache = null;
 
-  let cachedLocalTracksRevision = null;
-  let localTracksPromise = null;
+  function moodScope() {
+    return { account: personalAccount(), device, cloud: cloudScopeActive() };
+  }
 
-  // 整个本地曲库（分页拉全，最多 5000 首）；曲库文件变化后自动失效。
-  async function getLocalTracksCache() {
-    const revision = lastState?.filesRevision ?? null;
-    if (cachedLocalTracksForMood && cachedLocalTracksForMood.length > 0 && revision === cachedLocalTracksRevision) {
-      return cachedLocalTracksForMood;
+  function sameMoodScope(scope) {
+    return scope.account === personalAccount() && scope.device === device && scope.cloud === cloudScopeActive();
+  }
+
+  function moodLibraryRevision(account) {
+    return JSON.stringify([lastState?.filesRevision, lastState?.personalRevision, account.version, account.revision]);
+  }
+
+  // 主动搜索也使用这份曲库，不能在缓存里删去不参与推荐的歌。
+  async function getLocalTracksCache(retry = true) {
+    const scope = moodScope();
+    const revision = moodLibraryRevision(scope.account);
+    if (moodLibraryCache && sameMoodScope(moodLibraryCache) && moodLibraryCache.revision === revision) {
+      return moodLibraryCache.promise;
     }
-    if (localTracksPromise) return localTracksPromise;
-    localTracksPromise = (async () => {
+    const entry = { ...scope, revision };
+    moodLibraryCache = entry;
+    entry.promise = (async () => {
       const all = [];
       let offset = 0;
       try {
         while (offset >= 0 && all.length < 5000) {
           const res = await call("library", { action: "local", query: "", offset, limit: 500 });
-          if (!res || !Array.isArray(res.tracks)) break;
+          if (!sameMoodScope(entry) || moodLibraryCache !== entry) return [];
+          // 分页时别的设备也能改偏好。只重读一次，避免持续变化时无限重试。
+          if (revision !== moodLibraryRevision(entry.account)) return retry ? getLocalTracksCache(false) : [];
+          if (!Array.isArray(res?.tracks)) break;
           all.push(...res.tracks);
-          offset = typeof res.next === "number" ? res.next : -1;
+          offset = typeof res.next === "number" && res.next > offset ? res.next : -1;
         }
       } catch (e) {
         console.warn("Fetch local tracks err", e);
       }
-      if (all.length) {
-        cachedLocalTracksForMood = all;
-        cachedLocalTracksRevision = revision;
-      }
-      return all.length ? all : (cachedLocalTracksForMood || []);
-    })().finally(() => { localTracksPromise = null; });
-    return localTracksPromise;
+      if (!sameMoodScope(entry) || moodLibraryCache !== entry || revision !== moodLibraryRevision(entry.account)) return [];
+      // 失败或未拉完的结果不复用，也不能回退到上一个账号或设备的缓存。
+      if (!all.length || (offset >= 0 && all.length < 5000)) moodLibraryCache = null;
+      return all;
+    })();
+    return entry.promise;
+  }
+
+  function moodExcluded(flags) {
+    return flags.archiveOnly || flags.disliked || flags.artistMuted || flags.snoozedUntil > Date.now() / 1000;
+  }
+
+  function moodTrackAllowed(track) {
+    if (moodExcluded(track)) return false;
+    const state = personalAccount();
+    // 其他终端解除屏蔽后，较旧的首页快照不能覆盖新曲库结果。
+    if (typeof track.archiveOnly === "boolean" && state.revision && lastState?.personalRevision &&
+        state.revision !== lastState.personalRevision && !state.changes.has(personalTrackId(track))) return true;
+    return !moodExcluded(personalFlags(track));
   }
 
   // 时段感知：按当前时段的预设偏好 + 听众在这个时段实际点过的心境排序。
@@ -108,7 +134,12 @@
     evening: ["deep_jazz", "soundtrack_peace", "live_vocal", "piano"],
     night: ["deep_jazz", "ambient_nordic", "piano", "soundtrack_peace"]
   };
-  const MOOD_HISTORY_KEY = "tidal_mood_hours";
+  function moodHistoryKey() {
+    // 首次渲染早于账号初始化。旧的全局记录没有归属，不能分配给新账号。
+    if (!ready || ((central || webPlayerMode) && !personalAccount().username)) return "";
+    const ns = remoteCacheNs();
+    return ns && "tidal_mood_hours:" + ns;
+  }
 
   function moodTimeBucket(hour = new Date().getHours()) {
     if (hour >= 5 && hour < 11) return "morning";
@@ -117,16 +148,19 @@
     return "night";
   }
 
-  function moodHistory() {
-    try { return JSON.parse(localStorage.getItem(MOOD_HISTORY_KEY) || "{}") || {}; } catch { return {}; }
+  function moodHistory(historyKey = moodHistoryKey()) {
+    if (!historyKey) return {};
+    try { return JSON.parse(localStorage.getItem(historyKey) || "{}") || {}; } catch { return {}; }
   }
 
   function recordMoodLaunch(moodId) {
-    const history = moodHistory();
+    const historyKey = moodHistoryKey();
+    if (!historyKey) return;
+    const history = moodHistory(historyKey);
     const bucket = moodTimeBucket();
     history[bucket] = history[bucket] || {};
     history[bucket][moodId] = (history[bucket][moodId] || 0) + 1;
-    try { localStorage.setItem(MOOD_HISTORY_KEY, JSON.stringify(history)); } catch {}
+    try { localStorage.setItem(historyKey, JSON.stringify(history)); } catch {}
   }
 
   function orderedMoodPresets() {
@@ -162,7 +196,7 @@
       btn.type = "button";
       btn.className = "ai-mood-chip";
       btn.dataset.moodId = mood.id;
-      if (activeMoodRadioId === mood.id) btn.classList.add("active");
+      if (activeMoodRadio?.id === mood.id && sameMoodScope(activeMoodRadio)) btn.classList.add("active");
       btn.innerHTML = `<span>${mood.icon}</span> <span>${escapeHtml(mood.title.split("·")[1] || mood.title)}</span>`;
       btn.title = mood.quickGuide;
       btn.addEventListener("click", () => {
@@ -178,7 +212,10 @@
     const mood = AI_MOOD_PRESETS.find(m => m.id === moodId);
     if (!mood) return;
 
-    activeMoodRadioId = moodId;
+    const launch = { ...moodScope(), id: moodId };
+    activeMoodRadio = launch;
+    const rev = ++searchRevision;
+    const current = () => activeMoodRadio === launch && sameMoodScope(launch) && rev === searchRevision;
     $("moodRadioModal")?.classList.remove("active");
     recordMoodLaunch(moodId);
     document.querySelectorAll(".ai-mood-chip").forEach(btn => {
@@ -187,17 +224,18 @@
 
     // 1. 本地曲库毫秒级穿透与秒起播 (Zero-Latency Local Penetration)
     const localTracks = await getLocalTracksCache();
+    if (!current()) return;
     let localMatches = [];
     if (localTracks.length > 0) {
       localMatches = localTracks.filter(t => {
         const text = `${t.title || ""} ${t.artist || ""} ${t.album || ""} ${t.genre || ""}`.toLowerCase();
-        return mood.keywords.some(kw => text.includes(kw));
+        return mood.keywords.some(kw => text.includes(kw)) && moodTrackAllowed(t);
       });
     }
 
     if (localMatches.length > 0) {
       toast(`🎵 已唤醒本机 ${localMatches.length} 首【${mood.title}】无损音频，正在即刻起播！`);
-      playTracks(localMatches, false, 0);
+      playTracks(localMatches, false, 0, "", "auto");
     } else {
       toast(`正在启动【${mood.title}】并全网调度同频发烧母带…`);
     }
@@ -211,7 +249,6 @@
     if ($("aiInspirationChips")) $("aiInspirationChips").hidden = false;
     if ($("globalSearchInput")) $("globalSearchInput").value = mood.query;
 
-    const rev = ++searchRevision;
     resetSearchLayout();
 
     if ($("aiCuratorBanner")) {
@@ -262,7 +299,7 @@
         temperature: 0.65,
         scene: "mood"
       });
-      if (rev !== searchRevision) return;
+      if (!current()) return;
 
       const parsed = extractJson(aiReply);
       const recs = parsed?.recommendations || [];
@@ -274,15 +311,17 @@
           $("aiCuratorGearFocus").hidden = false;
         }
 
-        const matchedCards = await Promise.all(recs.map(resolveRecommendationItem));
-        if (rev !== searchRevision) return;
+        const cards = await Promise.all(recs.map(resolveRecommendationItem));
+        if (!current()) return;
+        // 匹配器会优先返回机内已收录的歌曲，不能通过补选再次推荐已排除的曲目。
+        const matchedCards = cards.filter(c => !c.trackObj || moodTrackAllowed(c.trackObj));
 
         lastAiRecommendations = matchedCards;
         const downloadableCards = matchedCards.filter(c => c.canDownload && c.rawAlbum);
         selectedAiCardIds = new Set(downloadableCards.map(c => c.id));
         updateAiSelectedCount();
 
-        $("searchCardsTitle").textContent = `云端同频发烧唱片推荐 (${matchedCards.length}) · 支持一键勾选下载至机身`;
+        $("searchCardsTitle").textContent = `云端同频发烧唱片推荐 (${matchedCards.length}) · 可勾选专辑并选择下载位置`;
         $("searchCardsTitle").hidden = false;
         $("searchCardsGrid").hidden = false;
         $("searchTrackList").hidden = true;
@@ -292,10 +331,11 @@
         // 将云端匹配的高光单曲追加在播放队列后面，达成连绵不绝的沉浸听音
         const cloudTracks = matchedCards.map(c => c.trackObj).filter(Boolean);
         if (localMatches.length === 0 && cloudTracks.length > 0) {
-          playTracks(cloudTracks, false, 0);
+          playTracks(cloudTracks, false, 0, "", "auto");
         }
       }
     } catch (err) {
+      if (!current()) return;
       console.warn("Mood background enrich err", err);
       if (localMatches.length > 0) {
         $("searchCardsTitle").textContent = `机内已唤醒无损音频 (${localMatches.length})`;

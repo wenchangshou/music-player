@@ -48,7 +48,7 @@ fn remote_banner(ctx: &egui::Context, app: &App, acts: &mut Vec<Action>) {
     let device = remote.target_device();
     let icon = device.map_or("📡", crate::remote::DeviceInfo::icon);
     let name = remote.target_name();
-    let library = if device.is_some_and(|device| device.platform == "android") { "播放、队列和音乐库" } else { "播放和队列" };
+    let library = if remote.target_has_library() { "播放、队列和音乐库" } else { "播放和队列" };
     egui::TopBottomPanel::top("remote_banner")
         .exact_height(38.0)
         .show_separator_line(false)
@@ -62,13 +62,36 @@ fn remote_banner(ctx: &egui::Context, app: &App, acts: &mut Vec<Action>) {
                         acts.push(Action::SelectDevice(None));
                     }
                     if remote.state.as_ref().and_then(crate::remote::RemoteState::current).is_some_and(|track| track.tidal_id.is_some())
-                        && ui.button("在本机继续").on_hover_text("把队列和进度转到这台电脑").clicked()
-                    {
+                        && transfer_button(ui, app, None) {
                         acts.push(Action::TransferHere);
                     }
                 });
             });
         });
+}
+
+/// Only the native player's TIDAL tracks can be handed to another player or received here.
+fn transfer_button(ui: &mut egui::Ui, app: &App, target: Option<&crate::remote::DeviceInfo>) -> bool {
+    let (label, name, replaces) = match target {
+        Some(device) => ("转移播放", device.name.as_str(), device.has_queue),
+        None => ("接到本机", "本机", !app.pb.queue.is_empty()),
+    };
+    if app.transfer_busy {
+        ui.add_enabled(false, egui::Button::new("转移中…"));
+        return false;
+    }
+    if !replaces {
+        return ui.button(label).on_hover_text("接续当前 TIDAL 曲目和播放进度").clicked();
+    }
+    let mut confirmed = false;
+    ui.menu_button(label, |ui| {
+        ui.label(format!("将替换「{name}」的播放队列并接续进度。"));
+        if ui.button("确认转移").clicked() {
+            confirmed = true;
+            ui.close_menu();
+        }
+    });
+    confirmed
 }
 
 fn toast(ctx: &egui::Context, app: &App) {

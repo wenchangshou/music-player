@@ -753,20 +753,26 @@
   }
 
   function closeUploadFolderModal() {
-    if (isUploading) {
-      if (!confirm("上传仍在进行中，确定要终止并关闭吗？")) return;
-      if (uploadAbortController) {
-        uploadAbortController.abort = true;
-        if (uploadAbortController.xhr) {
-          try { uploadAbortController.xhr.abort(); } catch (_) {}
-        }
+    const finishClose = () => {
+      $("uploadFolderModal").classList.remove("active");
+      if (uploadAnySuccess) {
+        uploadAnySuccess = false;
+        loadCurrentDirectory();
       }
+    };
+    if (isUploading) {
+      openConfirmModal("终止上传", "上传仍在进行中，确定要终止并关闭吗？", () => {
+        if (uploadAbortController) {
+          uploadAbortController.abort = true;
+          if (uploadAbortController.xhr) {
+            try { uploadAbortController.xhr.abort(); } catch (_) {}
+          }
+        }
+        finishClose();
+      });
+      return;
     }
-    $("uploadFolderModal").classList.remove("active");
-    if (uploadAnySuccess) {
-      uploadAnySuccess = false;
-      loadCurrentDirectory();
-    }
+    finishClose();
   }
 
   // 解析选择的文件集合，智能归纳上级目录与子目录
@@ -1226,14 +1232,14 @@
   $("btnUploadFolderStart").addEventListener("click", startBatchUpload);
 
   $("btnUploadAbort").addEventListener("click", () => {
-    if (confirm("确定要终止正在进行的上传任务吗？")) {
+    openConfirmModal("终止上传任务", "确定要终止正在进行的上传任务吗？", () => {
       if (uploadAbortController) {
         uploadAbortController.abort = true;
         if (uploadAbortController.xhr) {
           try { uploadAbortController.xhr.abort(); } catch (_) {}
         }
       }
-    }
+    });
   });
 
   $("btnUploadFinish").addEventListener("click", closeUploadFolderModal);

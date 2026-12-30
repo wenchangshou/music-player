@@ -1,13 +1,18 @@
 version: "3.8"
 services:
   listening-room:
-    image: listening-room:0.7.94-amd64
+    image: listening-room:qnap-amd64
     restart: unless-stopped
+    # For DLNA/UPnP discovery on QNAP LAN, prefer `network_mode: host` instead of bridge `ports:`.
     ports:
       - "8880:8880"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1024m
     environment:
-      LR_ALLOW_RESTORE: "1"
+      # Enable LR_ALLOW_RESTORE=1 temporarily ONLY while performing an active full-backup restore.
+      LR_ALLOW_RESTORE: "0"
       LR_WATCH_SOURCES: "1"
     volumes:
       - "/share/Container/listening-room/data:/data:rw"
-      - "/share/CACHEDEV3_DATA/music:/music/music:rw"
+      - "/share/CACHEDEV3_DATA/music:/music/music:ro"

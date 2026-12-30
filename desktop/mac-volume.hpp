@@ -1,16 +1,35 @@
 // Use the device's normalized volume, just like the macOS volume slider.
 // Decibels are read back for display only. DoP samples are never scaled.
+// Opt-in fixedVolume mode enables bit-perfect 0 dB passthrough for pure DACs
+// without CoreAudio writable volume (Chord, Schiit, Denafrips, Holo, RME Fixed).
 struct HardwareVolume {
     struct Channel { UInt32 id; float previous; };
     vector<Channel> channels;
     ID dev=0;
     double last=0;
     bool rising=false;
+    bool fixedVolume=false;
+    bool isFixed=false;
     float level=-INFINITY;
     float scalar=0;
 
+    const char *volumeMode() const {
+        return isFixed ? "fixed" : "hardware";
+    }
+
     int sliderPosition() const {
+        if(isFixed) return 100;
         return clamp(int(lround(scalar*100)),1,100);
+    }
+
+    void reset() {
+        channels.clear();
+        dev=0;
+        last=0;
+        rising=false;
+        isFixed=false;
+        level=-INFINITY;
+        scalar=0;
     }
 
     float read(UInt32 ch,UInt32 key=kAudioDevicePropertyVolumeScalar) {
@@ -26,15 +45,37 @@ struct HardwareVolume {
         AudioObjectPropertyAddress a{kAudioDevicePropertyVolumeScalar,output,ch};
         Boolean writable=false;
         if(AudioObjectIsPropertySettable(dev,&a,&writable) || !writable) return false;
-        channels.push_back({ch,read(ch)});
-        return true;
+        try {
+            channels.push_back({ch,read(ch)});
+            return true;
+        } catch(...) {
+            return false;
+        }
     }
     void apply(ID device,double value,bool manual=false) {
         if(!isfinite(value) || value<=0) return;
+        if(isFixed) {
+            // Fixed 0 dB bit-perfect passthrough: never alter hardware registers or PCM/DoP bits.
+            rising=false;
+            scalar=1.0f;
+            level=0.0f;
+            last=1.0;
+            return;
+        }
         float desired=min(value,1.);
         if(channels.empty()) {
             dev=device;
-            if(!add(0) && !(add(1) && add(2))) throw "DAC 无可验证的硬件音量，请切换系统共享输出";
+            if(!add(0) && !(add(1) && add(2))) {
+                if(fixedVolume) {
+                    isFixed=true;
+                    rising=false;
+                    scalar=1.0f;
+                    level=0.0f;
+                    last=1.0;
+                    return;
+                }
+                throw "DAC 无可验证的硬件音量，请切换系统共享输出，或在外置耳放/功放调低音量后启用 Fixed 0 dB 固定电平模式";
+            }
         }
         float peak=-INFINITY, actual=0;
         bool increase=manual;

@@ -29,6 +29,11 @@ final class AutoDj {
     private static final int TOP = POOL - 15;
     private static final int PER_ALBUM = 3;
     private static final int PER_ARTIST = 2;
+    private static final java.util.regex.Pattern YEAR_PATTERN =
+            java.util.regex.Pattern.compile("(1[89]|20)\\d{2}");
+    /** Matches non-first movements (II–XII, Mov. 2–9, No. 2–9, 第二乐章…) to avoid orphaned mid-work picks. */
+    private static final java.util.regex.Pattern MID_MOVEMENT_PATTERN = java.util.regex.Pattern.compile(
+            "(?i)(?:^|[\\s:\\-·–—.,/(])(?:(?:II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)(?:\\.|\\s*[-–—:·]|\\s+[A-Z])|(?:mov(?:ement)?|mvt|part)\\.?\\s*[2-9])|第[二三四五六七八九十2-9]乐章");
 
     private AutoDj() {}
 
@@ -83,8 +88,21 @@ final class AutoDj {
 
     static int year(TidalClient.Track track) {
         String raw = track.payload.optString("year");
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(1[89]|20)\\d{2}").matcher(raw);
+        java.util.regex.Matcher m = YEAR_PATTERN.matcher(raw);
         return m.find() ? Integer.parseInt(m.group()) : 0;
+    }
+
+    /** True when {@code track} looks like a non-opening movement of a multi-movement classical work. */
+    static boolean isMidMovementClassical(TidalClient.Track track) {
+        if (track == null) return false;
+        boolean classical = track.payload.optBoolean("classical")
+                || "古典".equals(primaryGenre(track))
+                || "classical".equals(primaryGenre(track))
+                || !track.payload.optString("work").trim().isEmpty();
+        if (!classical) return false;
+        String part = track.payload.optString("part").trim();
+        if (!part.isEmpty() && MID_MOVEMENT_PATTERN.matcher(part).find()) return true;
+        return MID_MOVEMENT_PATTERN.matcher(track.title).find();
     }
 
     /** 候选池：高分段每张专辑最多 3 首，再随机补一些远一点的曲目，给 AI 留出拓展空间。 */
@@ -109,9 +127,16 @@ final class AutoDj {
             if (year(seed) > 0) years.add(year(seed));
         }
         Set<Long> skip = new HashSet<>(exclude);
+        TidalClient.Track lastSeed = seeds.isEmpty() ? null : seeds.get(seeds.size() - 1);
+        String lastSeedWork = lastSeed == null ? "" : norm(lastSeed.payload.optString("work"));
         List<Candidate> scored = new ArrayList<>();
         for (TidalClient.Track track : library) {
             if (track == null || track.title.isEmpty() || skip.contains(track.id)) continue;
+            if (isMidMovementClassical(track)) {
+                String trackWork = norm(track.payload.optString("work"));
+                boolean continuingSameWork = !lastSeedWork.isEmpty() && lastSeedWork.equals(trackWork);
+                if (!continuingSameWork) continue;
+            }
             double score = random.nextDouble() * 1.5;
             if (artists.contains(norm(track.artist)) || artists.contains(norm(albumArtist(track)))) score += 4;
             if (albums.contains(norm(track.album))) score += 2;

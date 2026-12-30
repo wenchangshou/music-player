@@ -227,7 +227,8 @@
         await navigator.clipboard.writeText(query);
         toast("已复制检索词 · " + query, "i-info");
       } catch {
-        window.prompt("当前账号未开启在线音乐搜索，可复制检索词", query);
+        openCustomModal("复制检索词", "当前账号未开启在线音乐搜索，请复制下方检索词：", query, () => {});
+        setTimeout(() => $("customModalInput")?.select?.(), 20);
       }
       return;
     }

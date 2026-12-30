@@ -169,7 +169,7 @@
       <template #header-extra>
         <n-space align="center">
           <n-tag :type="qobuzAccounts.length ? 'success' : 'default'" size="small" round :bordered="false">
-            {{ qobuzAccounts.length ? `✓ ${status?.qobuz?.activeCount ?? 0} / ${qobuzAccounts.length} 可用` : "未配置号池" }}
+            {{ qobuzAccounts.length ? `✓ ${status?.qobuz?.activeCount ?? 0} / ${qobuzAccounts.length} 处于启用状态` : "未配置号池" }}
           </n-tag>
           <n-tag
             v-if="(status?.qobuz?.activeRegions?.length ?? 0) > 1"
@@ -180,6 +180,7 @@
           >
             🌐 多区联合检索 ({{ status?.qobuz?.activeRegions?.join(" / ") }})
           </n-tag>
+          <n-button v-if="qobuzAccounts.length" size="tiny" secondary :loading="loading" @click="loadStatus">刷新全部订阅记录</n-button>
           <n-button v-if="hasDeadQobuz" size="tiny" secondary type="warning" @click="purgeDeadQobuz">清理失效号</n-button>
           <n-button v-if="qobuzAccounts.length" size="tiny" secondary type="error" @click="clearQobuzPool">清空号池</n-button>
         </n-space>
@@ -188,6 +189,7 @@
       <n-data-table
         v-if="qobuzAccounts.length"
         :row-key="(r: QobuzAccountItem) => r.id"
+        :scroll-x="1120"
         :columns="qobuzColumns"
         :data="qobuzAccounts"
         size="small"
@@ -196,6 +198,9 @@
         style="margin-bottom: 14px"
       />
 
+      <p v-if="qobuzAccounts.length" style="font-size:12px;opacity:.75">
+        刷新全部仅读取本机保存的订阅记录。单独检测会更新该账号的订阅记录，未返回的信息显示为未知。停用保留账号并暂停使用，删除仅移除本系统中的账号。
+      </p>
       <div class="qobuz-add-box">
         <n-space justify="space-between" align="center" wrap style="margin-bottom: 8px">
           <strong style="font-size: 13px; color: #e5b869">➕ 添加 Qobuz 账号入池（支持每行一个批量粘贴）</strong>
@@ -314,7 +319,34 @@ const qobuzTokenInput = ref("");
 const addingQobuz = ref(false);
 
 const qobuzAccounts = computed(() => status.value?.qobuz?.accounts ?? []);
-const hasDeadQobuz = computed(() => qobuzAccounts.value.some((a) => a.status && a.status !== "active"));
+const hasDeadQobuz = computed(() => qobuzAccounts.value.some((a) => !a.disabled && a.status && !["active", "cooldown"].includes(a.status)));
+
+const checkingId = ref("");
+const checks = reactive(new Map<string, { state: string; time: string }>());
+const checkLabels: Record<string, string> = {
+  reachable: "资料可访问", unauthorized: "授权失效，请重新登录", blocked: "平台确认封禁（USER_BLOCKED）",
+  forbidden: "访问被拒，无法确认封禁", limited: "请求受限，稍后再试", unavailable: "服务暂不可用",
+  unknown: "未能确认账号", incomplete: "缺少账号信息", cooldown: "冷却中，暂不检测",
+  timeout: "查询超时", network: "连接失败", failed: "检测失败",
+};
+
+async function checkAccount(id: string) {
+  if (!id || checkingId.value) return;
+  checkingId.value = id;
+  try {
+    const result = await callControl<{ state: string; checkedAt: number }>("streaming-auth", {
+      action: "qobuz-account-status", accountId: id,
+    });
+    if (!Number.isFinite(result.checkedAt)) throw new Error("服务器不支持账号检测");
+    if (result.state === "reachable") await loadStatus();
+    checks.set(id, { state: result.state, time: new Date(result.checkedAt * 1000).toLocaleString() });
+  } catch (err) {
+    checks.set(id, { state: "failed", time: new Date().toLocaleString() });
+    message.error(err instanceof Error ? err.message : "账号检测失败");
+  } finally {
+    checkingId.value = "";
+  }
+}
 
 const qobuzColumns: DataTableColumns<QobuzAccountItem> = [
   { title: "#", key: "idx", width: 45, render: (_r, i) => `#${i + 1}` },
@@ -324,20 +356,55 @@ const qobuzColumns: DataTableColumns<QobuzAccountItem> = [
     render: (r) =>
       h("div", [
         h("strong", r.name || r.id),
-        h("div", { style: "font-size:11.5px; opacity:0.65" }, `${r.label || "Studio"} · ${r.country || "-"} ${r.hires ? "· Hi-Res" : ""}`),
+        h("div", { style: "font-size:11.5px; opacity:0.65" }, `${r.label || "套餐未知"} · ${r.country || "-"} ${r.hires ? "· Hi-Res" : ""}`),
       ]),
   },
   {
-    title: "状态",
+    title: "号池状态",
     key: "status",
     width: 110,
     render: (r) => {
-      const ok = r.status === "active" || !r.status;
+      if (r.disabled) return "已停用";
+      const ok = r.status === "active";
       return h(
         NTag,
         { size: "tiny", type: ok ? "success" : "warning", bordered: false },
-        { default: () => (ok ? "正常" : r.cooldownLeft > 0 ? `冷却 ${r.cooldownLeft}s` : r.status) }
+        { default: () => (ok ? "正常" : r.cooldownLeft > 0 ? `冷却 ${r.cooldownLeft}s` : r.status === "expired" ? "授权已过期" : r.status === "blocked" ? "曾被限制" : "待确认") }
       );
+    },
+  },
+  {
+    title: "会员状态 / 到期时间", key: "subscription", width: 205,
+    render: (r) => {
+      const sub = r.subscription;
+      if (!sub) return "暂无记录";
+      const raw = sub.end || "";
+      const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(raw);
+      const ms = /^\d{10}(?:\d{3})?$/.test(raw)
+        ? Number(raw) * (raw.length === 10 ? 1000 : 1)
+        : Date.parse(dateOnly ? raw + "T00:00:00" : raw);
+      const end = Number.isFinite(ms) ? (dateOnly ? raw : new Date(ms).toLocaleString()) : "到期时间未知";
+      const deadline = new Date(ms);
+      if (dateOnly) deadline.setDate(deadline.getDate() + 1);
+      const passed = deadline.getTime() <= Date.now();
+      const label = sub.state === "已到期" ? "会员已到期"
+        : passed ? "到期日已过，请核实续费"
+        : sub.state === "未知" && Number.isFinite(ms) ? "未到记录期限" : sub.state;
+      return h("div", [h("div", label + " · " + end),
+        h("small", "记录于 " + new Date(sub.at * 1000).toLocaleString())]);
+    },
+  },
+  {
+    title: "最近检测", key: "health", width: 175,
+    render: (r) => {
+      if (checkingId.value === r.id) return "检测中…";
+      const check = checks.get(r.id);
+      if (!check) return "未检测";
+      return h("div", [
+        h(NTag, { size: "small", type: check.state === "reachable" ? "success" : "warning", bordered: false },
+          { default: () => checkLabels[check.state] || checkLabels.unknown }),
+        h("div", { style: "font-size:12px;opacity:.7;margin-top:4px" }, check.time),
+      ]);
     },
   },
   { title: "已调用", key: "usedCount", width: 80, render: (r) => `${r.usedCount ?? 0} 次` },
@@ -350,13 +417,20 @@ const qobuzColumns: DataTableColumns<QobuzAccountItem> = [
   {
     title: "操作",
     key: "actions",
-    width: 80,
-    render: (r) =>
-      h(
-        NButton,
-        { size: "tiny", secondary: true, type: "error", onClick: () => removeQobuzAccount(r.id) },
-        { default: () => "移除" }
-      ),
+    width: 198, fixed: "right",
+    render: (r) => h(NSpace, { size: 6 }, { default: () => [
+      h(NButton, { size: "tiny", secondary: true, type: "primary", loading: checkingId.value === r.id,
+        disabled: !!r.disabled || !!checkingId.value || !r.id, onClick: () => checkAccount(r.id) }, { default: () => "检测" }),
+      h(NButton, { size: "tiny", secondary: true, type: "error", disabled: !!checkingId.value,
+        onClick: () => toggleAccount(r) }, { default: () => r.disabled ? "恢复" : "停用" }),
+      h(NButton, { size: "tiny", secondary: true, type: "error", disabled: !!checkingId.value,
+        onClick: () => dialog.warning({
+          title: "删除 Qobuz 账号",
+          content: `确定从本系统删除 ${r.name || r.id}？重新使用需要再次添加。不会注销 Qobuz 账号或取消订阅。`,
+          positiveText: "确认删除", negativeText: "取消",
+          onPositiveClick: () => removeQobuzAccount(r.id),
+        }) }, { default: () => "删除" }),
+    ] }),
   },
 ];
 
@@ -589,6 +663,7 @@ async function addQobuzAccounts() {
       "streaming-auth",
       { action: "qobuz-login", token: qobuzTokenInput.value.trim() }
     );
+    checks.clear();
     qobuzTokenInput.value = "";
     if (res.status) {
       applyStatus(res.status);
@@ -616,6 +691,19 @@ async function addQobuzAccounts() {
   }
 }
 
+async function toggleAccount(r: QobuzAccountItem) {
+  try {
+    const res = await callControl<{ status: StreamingStatus }>("streaming-auth", {
+      action: "qobuz-set-disabled", accountId: r.id, disabled: !r.disabled,
+    });
+    applyStatus(res.status);
+    checks.delete(r.id);
+    message.success(r.disabled ? "已恢复账号原有状态" : "已停用并保留账号");
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : "操作失败");
+  }
+}
+
 async function removeQobuzAccount(id: string) {
   try {
     const res = await callControl<{ status: StreamingStatus }>("streaming-auth", {
@@ -623,9 +711,11 @@ async function removeQobuzAccount(id: string) {
       accountId: id,
     });
     applyStatus(res.status);
+    checks.delete(id);
     message.success("已从号池移除该账号");
   } catch (err) {
     message.error(err instanceof Error ? err.message : "移除失败");
+    return false;
   }
 }
 

@@ -142,11 +142,10 @@ final class SettingsScreens {
     }
 
     void themePanel() {
-        LinearLayout box = ui.panel("外观主题", "默认暗色，可随时切换为亮色主题。");
-        box.addView(ui.pills(new String[] {"暗色", "亮色"}, ListeningRoomColors.isLight() ? 1 : 0, index -> {
-            boolean light = index == 1;
-            if (light == ListeningRoomColors.isLight()) return;
-            ListeningRoomColors.save(ui, light);
+        LinearLayout box = ui.panel("外观主题", "支持暗色、亮色或跟随系统深浅色切换。");
+        box.addView(ui.pills(new String[] {"暗色", "亮色", "跟随系统"}, ListeningRoomColors.mode(ui), index -> {
+            if (index == ListeningRoomColors.mode(ui)) return;
+            ListeningRoomColors.saveMode(ui, index);
             ui.recreate();
         }));
     }
@@ -248,6 +247,13 @@ final class SettingsScreens {
 
     private LinearLayout settingRow(LinearLayout card, String icon, int tint, String title,
                                     String subtitle, String value, boolean highlightValue, Runnable onClick) {
+        TextView val = value == null || value.isEmpty() ? null
+                : ui.single(value, 13, highlightValue ? GOLD : MUTED, highlightValue);
+        return settingRow(card, icon, tint, title, subtitle, val, onClick);
+    }
+
+    private LinearLayout settingRow(LinearLayout card, String icon, int tint, String title,
+                                    String subtitle, TextView val, Runnable onClick) {
         maybeDivider(card);
         LinearLayout row = ui.row();
         row.setGravity(android.view.Gravity.CENTER_VERTICAL);
@@ -264,8 +270,7 @@ final class SettingsScreens {
         }
         row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
 
-        if (value != null && !value.isEmpty()) {
-            TextView val = ui.single(value, 13, highlightValue ? GOLD : MUTED, highlightValue);
+        if (val != null) {
             val.setMaxWidth(ui.dp(145));
             val.setPadding(ui.dp(8), 0, ui.dp(4), 0);
             row.addView(val);
@@ -496,6 +501,19 @@ final class SettingsScreens {
                 }).setNegativeButton("取消", null).show();
     }
 
+    private static final String SAVE_ON_PLAY_VALUE = "save-on-play-value";
+
+    void refreshSaveOnPlay() {
+        if (ui.page != Page.SETTINGS || ui.content == null) return;
+        TextView value = ui.content.findViewWithTag(SAVE_ON_PLAY_VALUE);
+        if (value == null) return;
+        value.setText(DownloadCenter.saveOnPlaySummary(ui));
+        boolean active = DownloadCenter.saveOnPlayBlocked(ui) == null
+                && (CloudOfflineCache.saveOnPlay(ui, CloudMusicKind.STANDARD)
+                || CloudOfflineCache.saveOnPlay(ui, CloudMusicKind.CLASSICAL));
+        value.setTextColor(active ? GOLD : MUTED);
+    }
+
     void settings() {
         boolean pure = PureLocal.on(ui);
         boolean cloudAuth = !pure && MediaServerClient.isCloudAuthorized(ui);
@@ -507,6 +525,12 @@ final class SettingsScreens {
         LinearLayout libGroup = settingsGroup("曲库与音源");
         settingRow(libGroup, "cloud", ACCENT, "媒体服务器", MediaServerClient.hostLabel(ui), ServerProfiles.label(ui), true, () -> new ServerPicker(ui).show());
         if (cloudAuth) {
+            if (ui.homeScreens.learningSupported()) {
+                settingRow(libGroup, "heart", ACCENT, "我的音乐画像", "查看听歌偏好、推荐效果与学习设置",
+                        "查看", false, () -> MusicProfileDialog.show(ui));
+            }
+            settingRow(libGroup, "refresh", ACCENT, "跨服同步", "在 Home 和云端共享音乐画像、听歌记录与偏好",
+                    "管理", false, () -> PersonalSyncDialog.show(ui));
             int preferred = ui.getPreferences(0).getInt("library_start", -1);
             String[] modes = {"本机优先", "云端优先", "混合歌曲", "沿用上次"};
             settingRow(libGroup, "library", GOLD, "启动曲库", "混合模式在歌曲页合并本机与云端",
@@ -557,6 +581,13 @@ final class SettingsScreens {
                 }
             });
         }
+        String blocked = DownloadCenter.saveOnPlayBlocked(ui);
+        TextView saveOnPlay = ui.single("", 13, MUTED, false);
+        saveOnPlay.setTag(SAVE_ON_PLAY_VALUE);
+        settingRow(libGroup, "download", ACCENT, "边听边下载",
+                blocked != null ? blocked : "本机自动保存云端曲目 · 不限量", saveOnPlay,
+                () -> new DownloadCenter(ui).chooseSaveOnPlay());
+        refreshSaveOnPlay();
         Uri exportDir = MusicDownload.directory(ui);
         settingRow(libGroup, "folder", GOLD, "标准音乐导出目录",
                 exportDir == null ? "原文件导出 · 系统默认" : LocalMusicFiles.displayPath(exportDir),
@@ -641,10 +672,9 @@ final class SettingsScreens {
         // 4. 外观与 AI
         LinearLayout prefGroup = settingsGroup("外观与智能");
         settingSegmentRow(prefGroup, "settings", GOLD, "外观主题",
-                new String[]{"暗色", "亮色"}, ListeningRoomColors.isLight() ? 1 : 0, index -> {
-                    boolean light = index == 1;
-                    if (light == ListeningRoomColors.isLight()) return;
-                    ListeningRoomColors.save(ui, light);
+                new String[]{"暗色", "亮色", "跟随系统"}, ListeningRoomColors.mode(ui), index -> {
+                    if (index == ListeningRoomColors.mode(ui)) return;
+                    ListeningRoomColors.saveMode(ui, index);
                     ui.recreate();
                 });
         String aiVal = AiProxy.usingLocal(ui) ? "自定义 AI"

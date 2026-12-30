@@ -29,9 +29,17 @@ android {
         buildConfigField 'String', 'TIDAL_RELAY_ORIGIN', groovy.json.JsonOutput.toJson(relayOrigin)
         minSdk 23
         targetSdk 36
-        versionCode 208
-        versionName '0.7.98'
+        versionCode 221
+        versionName '0.8.11'
         testInstrumentationRunner "com.tidalgui.player.PlaybackSmoke"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
     }
 }
 

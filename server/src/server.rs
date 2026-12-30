@@ -71,6 +71,7 @@ impl Metrics {
 }
 
 mod backup;
+mod qnap_update;
 mod restore;
 
 pub struct AppState {
@@ -112,13 +113,18 @@ impl Req {
     fn session(&self, auth: &Auth) -> Option<Session> {
         auth.verify(self.h("authorization"), self.h("cookie"))
     }
-    fn client_ip(&self) -> String {
+    pub(crate) fn client_ip(&self) -> String {
         let peer_loopback = self.peer.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
         if peer_loopback {
-            let fwd = self.h("x-real-ip");
-            let src = if !fwd.is_empty() { fwd } else { self.h("x-forwarded-for") };
-            if let Some(first) = src.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-                return first.to_string();
+            let real_ip = self.h("x-real-ip").trim();
+            if !real_ip.is_empty() {
+                return real_ip.to_string();
+            }
+            let xff = self.h("x-forwarded-for");
+            // Take the rightmost entry appended by the trusted local reverse proxy,
+            // preventing clients from spoofing the leftmost X-Forwarded-For value.
+            if let Some(last) = xff.rsplit(',').map(str::trim).find(|s| !s.is_empty()) {
+                return last.to_string();
             }
         }
         self.peer.clone()
@@ -138,11 +144,18 @@ pub async fn handle(State(st): State<Arc<AppState>>, ConnectInfo(peer): ConnectI
         parts
             .headers
             .get("x-real-ip")
-            .or_else(|| parts.headers.get("x-forwarded-for"))
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(|s| s.trim().to_string())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                parts
+                    .headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit(',').map(str::trim).find(|p| !p.is_empty()))
+                    .map(str::to_string)
+            })
             .unwrap_or_else(|| peer.ip().to_string())
     } else {
         peer.ip().to_string()
@@ -240,6 +253,15 @@ fn to_response(r: Reply, timing:Option<(Arc<AppState>,Instant)>) -> Response {
             b = b.header(name, val);
         }
     }
+    if !r.has_header("x-content-type-options") {
+        b = b.header("X-Content-Type-Options", "nosniff");
+    }
+    if !r.has_header("x-frame-options") {
+        b = b.header("X-Frame-Options", "SAMEORIGIN");
+    }
+    if !r.has_header("referrer-policy") {
+        b = b.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    }
     let body = match r.body {
         RBody::Empty => Body::empty(),
         RBody::Bytes(v) => Body::from(v),
@@ -278,6 +300,48 @@ fn tidal_err(e: TidalError) -> Reply {
 
 fn read(p: &Path) -> Option<Vec<u8>> {
     std::fs::read(p).ok()
+}
+
+/// Keep `ext_art_cache` bounded (max 1,500 files / 128 MiB), pruned asynchronously on every 64th write.
+fn prune_ext_art_cache(dir: &Path) {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    if WRITES.fetch_add(1, Ordering::Relaxed) % 64 != 0 {
+        return;
+    }
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        const MAX_FILES: usize = 1500;
+        const MAX_BYTES: u64 = 128 * 1024 * 1024;
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let md = e.metadata().ok()?;
+                md.is_file().then(|| {
+                    (
+                        e.path(),
+                        md.len(),
+                        md.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                    )
+                })
+            })
+            .collect();
+        let mut total: u64 = entries.iter().map(|e| e.1).sum();
+        if entries.len() <= MAX_FILES && total <= MAX_BYTES {
+            return;
+        }
+        entries.sort_by_key(|e| e.2);
+        let mut count = entries.len();
+        for (p, sz, _) in entries {
+            if count <= MAX_FILES && total <= MAX_BYTES {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                count = count.saturating_sub(1);
+                total = total.saturating_sub(sz);
+            }
+        }
+    });
 }
 
 fn replace_once(hay: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
@@ -720,6 +784,7 @@ fn get(st: &AppState, r: &Req, head: bool) -> Reply {
             return backup::download_named(st, qnap, Some(&filename));
         }
         "/updates/android/latest.json" | "/updates/android/apk" => return ota(st, r, head),
+        _ if path.starts_with("/updates/qnap/") => return qnap_update::release(&eng.relay.releases, path, head),
         "/device/android/latest" | "/device/android/apk" => {
             return match eng.relay.device_for_token(r.h("x-device-id"), r.h("authorization")) {
                 Ok(d) if d.platform == "android" => ota(st, r, head),
@@ -816,13 +881,9 @@ self.addEventListener('fetch', e => {
             return Reply::bytes(200, "application/javascript; charset=utf-8", sw.as_bytes().to_vec(), "no-cache");
         }
         "/app" | "/app/" => {
-            if let Some(mut html) = read(&eng.admin_assets_dir.join("dist/index.html")) {
-                html = replace_once(&html, b"<html ", b"<html data-web-player=\"1\" ");
-                if r.session(&eng.auth).is_none() {
-                    html = replace_once(&html, b"<body>", b"<body class=\"cloud-locked\">");
-                }
-                return Reply::bytes(200, "text/html; charset=utf-8", html, "no-cache");
-            }
+            return Reply::new(302)
+                .header("Location", "/")
+                .header("Cache-Control", "no-store");
         }
         "/admin" | "/admin/" => {
             let dist = eng.admin_assets_dir.join("dist/index.html");
@@ -840,6 +901,15 @@ self.addEventListener('fetch', e => {
                 None => r.json(404, &json!({"error": "Not found"})),
             };
         }
+        "/admin/sound" => return Reply::bytes(200, "text/html; charset=utf-8", include_bytes!("server/sound.html").to_vec(), "no-store")
+            .header("X-Frame-Options","DENY"),
+        "/admin/api/sound" => {
+            if let Err(rep)=admin(st,r) {return rep}
+            return match eng.store.sound_admin(None,eng) {
+                Ok(v)=>r.json(200,&v), Err(e)=>r.err(&e)
+            };
+        }
+        "/admin/api/qnap-update" => return qnap_update::handle(st, r, None),
         "/admin/api/overview" => {
             return match admin(st, r) {
                 Ok(s) => r.json(200, &eng.build_admin_overview(&s.username)),
@@ -948,7 +1018,7 @@ self.addEventListener('fetch', e => {
             return Reply::bytes(404, "text/plain", b"not found".to_vec(), "no-store");
         }
         return match eng.store.fetch_artwork_by_track(tid) {
-            Some(b) => Reply::bytes(200, "image/jpeg", b, "public, max-age=3600"),
+            Some(b) => st.metrics.perf.cover(r, &format!("sa-{tid}"), b, &eng.store.data_dir),
             None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=120"),
         };
     }
@@ -1149,7 +1219,7 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         Err(e) => r.err(&e),
     };
     match path {
-        "/api/devices" => return r.json(200, &eng.relay.list_devices(&s.username, &s.id)),
+        "/api/devices" => return r.json(200, &eng.player_devices(&s.username, &s.id, &skey)),
         "/api/classical/guide-introductions" => {
             return r
                 .json(200, &eng.store.classical_guide_introductions_payload())
@@ -1161,10 +1231,25 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
         "/api/state" => {
             let dev = r.q("device").trim();
             let slim = r.q("slim") == "1";
+            let client = r.h("x-client-id").trim();
             if !dev.is_empty() {
-                return res(eng.relay.target_device_for_user(&s.username, dev).and_then(|d| eng.relay.snapshot(&d, slim)));
+                let _ = eng.update_receiver(&s, client, "controller", "", false, None);
+                if dev.starts_with("web-") {
+                    return res(eng.receiver_state(&s.username, dev, slim));
+                }
+                return res(eng.relay.target_device_for_user(&s.username, dev).and_then(|d| {
+                    let mut state = eng.relay.snapshot(&d, slim)?;
+                    state["personalRevision"] = json!(eng.store.personal_revision(&s.username));
+                    Ok(state)
+                }));
             }
-            return r.json(200, &eng.build_state(slim, &skey, &s.username));
+            let warning = eng.update_receiver(&s, client, r.h("x-player-platform"), r.h("user-agent"),
+                r.h("x-player-volume") != "local", r.h("x-player-playing").parse().ok());
+            let mut state = eng.build_state(slim, &skey, &s.username);
+            if let Some(message) = warning {
+                state["transferWarning"] = json!(message);
+            }
+            return r.json(200, &state);
         }
         "/api/ai/config" => {
             let allowed = s.is_admin || s.perm("allowAi");
@@ -1225,18 +1310,19 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
             }
             let dir = eng.store.data_dir.join("ext_art_cache");
             let _ = std::fs::create_dir_all(&dir);
-            let f = dir.join(format!("{}.jpg", util::sha1_hex(&raw)));
+            let hash = util::sha1_hex(&raw);
+            let f = dir.join(format!("{hash}.jpg"));
             if let Some(b) = read(&f).filter(|b| !b.is_empty()) {
-                return Reply::bytes(200, "image/jpeg", b, "public, max-age=604800, immutable");
+                return st.metrics.perf.cover(r, &format!("ext-{hash}"), b, &eng.store.data_dir);
             }
             let art_client = if raw.contains("tidal.com") { eng.hub.tidal_client() } else { eng.hub.qobuz_client() };
             if let Ok(resp) = art_client.get(&raw).timeout(std::time::Duration::from_secs(24)).send() {
                 if resp.status().as_u16() == 200 {
-                    let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").split(';').next().unwrap_or("image/jpeg").trim().to_string();
                     if let Ok(b) = resp.bytes() {
                         if !b.is_empty() {
                             let _ = std::fs::write(&f, &b);
-                            return Reply::bytes(200, if ct.is_empty() { "image/jpeg" } else { &ct }, b.to_vec(), "public, max-age=604800, immutable");
+                            prune_ext_art_cache(&dir);
+                            return st.metrics.perf.cover(r, &format!("ext-{hash}"), b.to_vec(), &eng.store.data_dir);
                         }
                     }
                 }
@@ -1280,7 +1366,7 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
     }
     if let Some(c) = RELAY_ART.captures(path) {
         return match eng.relay.artwork_bytes_for_user(&s.username, &c[1]) {
-            Some(b) => Reply::bytes(200, "image/jpeg", b, "private, max-age=86400, immutable"),
+            Some(b) => st.metrics.perf.cover(r, &format!("r-{}", &c[1]), b, &eng.store.data_dir),
             None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "no-store"),
         };
     }
@@ -1293,7 +1379,7 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
             };
         }
         return match eng.store.fetch_artwork_by_track(tid) {
-            Some(b) => Reply::bytes(200, "image/jpeg", b, "public, max-age=86400"),
+            Some(b) => st.metrics.perf.cover(r, &format!("t-{tid}"), b, &eng.store.data_dir),
             None => Reply::bytes(404, "text/plain", b"no cover".to_vec(), "public, max-age=300"),
         };
     }
@@ -1346,6 +1432,14 @@ fn api_get(st: &AppState, r: &Req, head: bool) -> Reply {
 fn post(st: &AppState, r: &Req) -> Reply {
     let eng = &st.eng;
     let path = r.path.as_str();
+    // CSRF defense-in-depth: reject browser cross-site cookie-authenticated POST mutations.
+    if path != "/mcp"
+        && path != "/mcp/"
+        && r.h("authorization").is_empty()
+        && r.h("sec-fetch-site").eq_ignore_ascii_case("cross-site")
+    {
+        return r.json(403, &json!({"error": "拒绝跨站请求"}));
+    }
     let max = match path {
         "/device/library-sync" => 16 * 1024 * 1024,
         "/admin/api/restore" | "/admin/api/action" => 8 * 1024 * 1024,
@@ -1446,6 +1540,21 @@ fn post(st: &AppState, r: &Req) -> Reply {
                 Err(LoginError::Invalid(m)) => r.json(400, &json!({"error": m})),
             };
         }
+        "/account/personal-sync" => {
+            let session = match web_auth(st, r) {
+                Ok(s) => s,
+                Err(rep) => return rep,
+            };
+            if !r.h("content-type").split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json")
+                || r.h("sec-fetch-site").eq_ignore_ascii_case("cross-site")
+            {
+                return Reply::error(403, "请从当前服务器发起同步");
+            }
+            return res(eng.store.personal_sync_account(&eng.auth, &session.username, &body));
+        }
+        "/device/personal-sync" => {
+            return res(eng.store.personal_sync_peer(&eng.auth, r.h("authorization"), &body));
+        }
         "/account/logout" => {
             if let Some(sess) = eng.auth.logout(r.h("authorization"), r.h("cookie")) {
                 eng.relay.evict_device(&sess.id);
@@ -1485,8 +1594,9 @@ fn post(st: &AppState, r: &Req) -> Reply {
                 return Reply::error(403, "请从管理后台发起备份");
             }
             let password = body["password"].as_str().unwrap_or_default();
+            let ip = r.client_ip();
             if password.is_empty() || password.len() > 1024 ||
-                eng.auth.confirm_password(session.username.clone(), password, &r.peer).is_err() {
+                eng.auth.confirm_password(session.username.clone(), password, &ip).is_err() {
                 return Reply::error(403, "管理员密码错误或尝试过于频繁");
             }
             let qnap = body["qnap"].as_bool().unwrap_or(false);
@@ -1501,6 +1611,16 @@ fn post(st: &AppState, r: &Req) -> Reply {
             eng.logs.add("INFO", "backup", "请求完整数据库、配置及封面备份", &session.username);
             return backup::download(st, qnap);
         }
+        "/admin/api/sound" => {
+            if let Err(rep)=admin(st,r) {return rep}
+            if r.h("x-sound-analysis")!="1" || !matches!(r.h("sec-fetch-site"),""|"none"|"same-origin")
+                || !r.h("content-type").split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json") {
+                return Reply::error(403,"请从本机管理后台调整分析设置");
+            }
+            let Some(on)=body["enabled"].as_bool() else {return Reply::error(400,"请选择是否启用分析")};
+            return res(eng.store.sound_admin(Some(on),eng));
+        }
+        "/admin/api/qnap-update" => return qnap_update::handle(st, r, Some(&body)),
         "/admin/api/action" => {
             return match admin(st, r) {
                 Ok(s) => res(eng.handle_admin_action(&body, &s.username)),
@@ -1586,11 +1706,19 @@ fn post(st: &AppState, r: &Req) -> Reply {
             let dev = r.q("device").trim();
             let op_name = util::st(&body, "op");
             let lib_act = util::st(&body, "action");
-            let server_only_route = matches!(op_name.as_str(), "dlna" | "share-link" | "handoff" | "zones")
+            let server_only_route = matches!(op_name.as_str(), "dlna" | "share-link" | "handoff" | "zones" | "listening-stats" | "profile-sync")
                 || (op_name == "library"
                     && matches!(
                         lib_act.as_str(),
                         "home-discover"
+                            | "personal-home"
+                            | "personal-radio"
+                            | "personal-profile"
+                            | "personal-seen"
+                            | "personal-preference"
+                            | "personal-tuning"
+                            | "track-versions"
+                            | "preferred-version"
                             | "smart-playlists"
                             | "smart-playlist-tracks"
                             | "quick-search"
@@ -1606,7 +1734,14 @@ fn post(st: &AppState, r: &Req) -> Reply {
                             | "classical-compare-ai"
                             | "classical-radio"
                     ));
+            if !dev.is_empty() && op_name == "library" && lib_act == "personal-radio" && body["edit"] == "queue" {
+                return r.json(400, &json!({"error":"请在当前播放端操作私人电台"}));
+            }
             if !dev.is_empty() && !server_only_route {
+                if dev.starts_with("web-") {
+                    return res(eng.receiver_control(dev, &body, &s.username, s.is_admin, Some(&s.permissions))
+                        .map(|result| json!({"ok":true, "result":result})));
+                }
                 return res(eng.relay.target_device_for_user(&s.username, dev).and_then(|d| eng.relay.control(&d, &body)));
             }
             let skey = session_key(r, &s);

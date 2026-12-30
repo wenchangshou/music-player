@@ -281,11 +281,22 @@ fn apply_tag_map(tags: &Tags, out: &mut Map<String, Value>) {
         ("producer", &["producer", "producedby"][..]),
         ("engineer", &["engineer", "mixer", "mastering", "recordingengineer"][..]),
         ("discSubtitle", &["discsubtitle", "setsubtitle"][..]),
+        ("lyricist", &["lyricist", "writer"][..]),
+        ("arranger", &["arranger", "remixer"][..]),
+        ("isrc", &["isrc"][..]),
     ] {
         let v = first(keys);
         if !v.is_empty() {
             out.insert(dst.into(), json!(v));
         }
+    }
+    let bpm = parse_int_slash(&first(&["bpm", "tbpm"]));
+    if (20..=320).contains(&bpm) {
+        out.insert("bpm".into(), json!(bpm));
+    }
+    let emb_lrc = first(&["lyrics", "unsyncedlyrics", "uslt", "syncedlyrics"]);
+    if emb_lrc.len() >= 12 {
+        out.insert("embeddedLyrics".into(), json!(util::clip(&emb_lrc, 32_768)));
     }
     let tg = parse_db_float(&first(&["replaygain_track_gain"])).or_else(|| parse_r128_q78(&first(&["r128_track_gain"])));
     if let Some(v) = tg {
@@ -503,6 +514,11 @@ pub fn parse_id3_header(data: &[u8]) -> Map<String, Value> {
             "TPE3" => "conductor",
             "TPUB" => "label",
             "TSST" => "discsubtitle",
+            "TEXT" => "lyricist",
+            "TPE4" => "arranger",
+            "TBPM" => "bpm",
+            "TSRC" => "isrc",
+            "TDOR" => "originaldate",
             _ => return None,
         })
     };
@@ -518,6 +534,52 @@ pub fn parse_id3_header(data: &[u8]) -> Map<String, Value> {
         }
         let fbody = &data[pos..pos + fsize];
         pos += fsize;
+        if fid == "USLT" && fbody.len() >= 5 {
+            // USLT: [encoding(1)] [lang(3)] [content descriptor + null] [lyrics text]
+            let enc = fbody[0];
+            let body = &fbody[4..];
+            let text = match enc {
+                0 | 3 => {
+                    let split = body.iter().position(|b| *b == 0).map(|i| i + 1).unwrap_or(0);
+                    let raw = &body[split..];
+                    if enc == 0 { latin1(raw) } else { String::from_utf8_lossy(raw).into_owned() }
+                }
+                1 | 2 => {
+                    let full = decode_utf16(body, enc == 2);
+                    full.split_once('\0').map(|(_, v)| v.to_string()).unwrap_or(full)
+                }
+                _ => String::new(),
+            };
+            let cleaned = text.trim_matches('\0').trim().to_string();
+            if cleaned.len() >= 12 {
+                tags.entry("uslt".to_string()).or_default().push(cleaned);
+            }
+            continue;
+        }
+        if (fid == "TIPL" || fid == "IPLS") && fbody.len() >= 3 {
+            // Pairs of null-separated role + person strings (e.g. "producer\0Name\0engineer\0Name")
+            let enc = fbody[0];
+            let raw_t = &fbody[1..];
+            let full = match enc {
+                0 => latin1(raw_t),
+                3 => String::from_utf8_lossy(raw_t).into_owned(),
+                1 | 2 => decode_utf16(raw_t, enc == 2),
+                _ => String::new(),
+            };
+            let parts: Vec<&str> = full.split('\0').map(str::trim).filter(|s| !s.is_empty()).collect();
+            for pair in parts.chunks_exact(2) {
+                let role = pair[0].to_lowercase();
+                let person = pair[1].to_string();
+                if role.contains("produc") {
+                    tags.entry("producer".to_string()).or_default().push(person);
+                } else if role.contains("engin") || role.contains("mix") || role.contains("master") {
+                    tags.entry("engineer".to_string()).or_default().push(person);
+                } else if role.contains("arrang") {
+                    tags.entry("arranger".to_string()).or_default().push(person);
+                }
+            }
+            continue;
+        }
         if fid == "TXXX" && fbody.len() >= 3 {
             let enc = fbody[0];
             let raw_t = &fbody[1..];
@@ -653,6 +715,159 @@ pub fn parse_dsf_header(data: &[u8]) -> Map<String, Value> {
     out
 }
 
+/// Parse Philips DSDIFF (.dff: 'FRM8' + 'DSD ' + 'PROP'/'FS  '/'CHNL'/'DSD '/'ID3 ') header bytes.
+pub fn parse_dff_header(data: &[u8], file_size: i64) -> Map<String, Value> {
+    let mut out = Map::new();
+    if data.len() < 28 || &data[..4] != b"FRM8" || &data[12..16] != b"DSD " {
+        return out;
+    }
+    let mut pos = 16usize;
+    let mut sample_rate = 0i64;
+    let mut channels = 2i64;
+    let mut dsd_data_bytes = 0u64;
+    while pos + 12 <= data.len() {
+        let cid = &data[pos..pos + 4];
+        let csize = u64::from_be_bytes(data[pos + 4..pos + 12].try_into().unwrap());
+        let body_start = pos + 12;
+        if cid == b"PROP" && body_start + 4 <= data.len() && &data[body_start..body_start + 4] == b"SND " {
+            let prop_end = (body_start as u64).saturating_add(csize).min(data.len() as u64) as usize;
+            let mut p = body_start + 4;
+            while p + 12 <= prop_end {
+                let scid = &data[p..p + 4];
+                let scsize = u64::from_be_bytes(data[p + 4..p + 12].try_into().unwrap()) as usize;
+                let sb = p + 12;
+                if scid == b"FS  " && sb + 4 <= prop_end {
+                    sample_rate = u32_be(data, sb).unwrap_or(0) as i64;
+                } else if scid == b"CHNL" && sb + 2 <= prop_end {
+                    let ch = u16::from_be_bytes([data[sb], data[sb + 1]]) as i64;
+                    if ch > 0 {
+                        channels = ch;
+                    }
+                }
+                let next_p = sb.saturating_add(scsize).saturating_add(scsize & 1);
+                if next_p <= p {
+                    break;
+                }
+                p = next_p;
+            }
+        } else if cid == b"DSD " {
+            dsd_data_bytes = csize;
+            break;
+        } else if cid == b"ID3 " && body_start < data.len() {
+            let end = (body_start as u64).saturating_add(csize).min(data.len() as u64) as usize;
+            for (k, v) in parse_id3_header(&data[body_start..end]) {
+                out.entry(k).or_insert(v);
+            }
+        }
+        let next = (body_start as u64).saturating_add(csize).saturating_add(csize & 1);
+        if next <= pos as u64 || next > data.len() as u64 {
+            break;
+        }
+        pos = next as usize;
+    }
+    let data_bytes = if dsd_data_bytes > 0 {
+        dsd_data_bytes
+    } else if file_size > 256 {
+        (file_size as u64).saturating_sub(256)
+    } else {
+        0
+    };
+    let duration = if sample_rate > 0 && channels > 0 && data_bytes > 0 {
+        util::py_round((data_bytes as f64 * 8.0) / (sample_rate as f64 * channels as f64))
+    } else {
+        0
+    };
+    let (fmt, badge, summary) = format_audio_spec("DSD", sample_rate, 1, 0, true);
+    out.insert("audioFormat".into(), json!(fmt));
+    out.insert("audioBadge".into(), json!(badge));
+    out.insert("audioSummary".into(), json!(summary));
+    if sample_rate > 0 {
+        out.insert("sampleRate".into(), json!(sample_rate));
+    }
+    out.insert("bitDepth".into(), json!(1));
+    if duration > 0 {
+        out.insert("duration".into(), json!(duration));
+    }
+    out.insert("lossless".into(), json!(true));
+    out
+}
+
+/// Find the byte offset of a trailing 'ID3 ' chunk in a DSDIFF (.dff) file by walking top-level
+/// chunk headers using minimal range reads (skips the multi-hundred-MB 'DSD ' payload).
+pub fn dff_metadata_offset_with_reader<F>(head: &[u8], file_size: i64, mut read_at: F) -> Option<u64>
+where
+    F: FnMut(u64, usize) -> Option<Vec<u8>>,
+{
+    if head.len() < 28 || &head[..4] != b"FRM8" || &head[12..16] != b"DSD " {
+        return None;
+    }
+    let limit = if file_size > 0 { file_size as u64 } else { u64::MAX };
+    let mut pos = 16u64;
+    for _ in 0..32 {
+        if pos.saturating_add(12) > limit {
+            break;
+        }
+        let hdr = if (pos as usize) + 12 <= head.len() {
+            head[pos as usize..pos as usize + 12].to_vec()
+        } else {
+            read_at(pos, 12)?
+        };
+        if hdr.len() < 12 {
+            break;
+        }
+        let cid = &hdr[..4];
+        let csize = u64::from_be_bytes(hdr[4..12].try_into().ok()?);
+        let body = pos + 12;
+        if cid == b"ID3 " {
+            return Some(body);
+        }
+        let next = body.saturating_add(csize).saturating_add(csize & 1);
+        if next <= pos || next >= limit {
+            break;
+        }
+        pos = next;
+    }
+    None
+}
+
+/// Walk FLAC metadata block headers via minimal range reads to find VORBIS_COMMENT even when
+/// large leading PICTURE blocks push it past the initial 64 KB prefix read.
+pub fn probe_flac_vorbis_with_reader<F>(head: &[u8], mut read_at: F, out: &mut Map<String, Value>)
+where
+    F: FnMut(u64, usize) -> Option<Vec<u8>>,
+{
+    if head.len() < 8 || &head[..4] != b"fLaC" {
+        return;
+    }
+    let mut pos = 4u64;
+    for _ in 0..64 {
+        let hdr = if (pos as usize) + 4 <= head.len() {
+            head[pos as usize..pos as usize + 4].to_vec()
+        } else {
+            match read_at(pos, 4) {
+                Some(b) if b.len() == 4 => b,
+                _ => break,
+            }
+        };
+        let is_last = hdr[0] & 0x80 != 0;
+        let btype = hdr[0] & 0x7f;
+        let len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+        let body_at = pos + 4;
+        if btype == 4 && len > 0 && len <= 1024 * 1024 {
+            if (body_at as usize) + len > head.len() {
+                if let Some(body) = read_at(body_at, len) {
+                    parse_vorbis_comment(&body, out);
+                }
+            }
+            break;
+        }
+        pos = body_at + len as u64;
+        if is_last {
+            break;
+        }
+    }
+}
+
 pub fn parse_wav_header(data: &[u8], file_size: i64) -> Map<String, Value> {
     let mut out = Map::new();
     if data.len() < 44 || &data[..4] != b"RIFF" || &data[8..12] != b"WAVE" {
@@ -741,9 +956,22 @@ fn probe_container(header: &[u8], ext: &str) -> Map<String, Value> {
         put("albumartist", tag.get_string(&ItemKey::AlbumArtist).map(String::from));
         put("genre", tag.genre().map(|s| s.into_owned()));
         put("date", tag.get_string(&ItemKey::RecordingDate).or_else(|| tag.get_string(&ItemKey::Year)).map(String::from));
+        put("tracknumber", tag.track().map(|v| v.to_string()).or_else(|| tag.get_string(&ItemKey::TrackNumber).map(String::from)));
+        put("discnumber", tag.disk().map(|v| v.to_string()).or_else(|| tag.get_string(&ItemKey::DiscNumber).map(String::from)));
         put("composer", tag.get_string(&ItemKey::Composer).map(String::from));
         put("work", tag.get_string(&ItemKey::Work).or_else(|| tag.get_string(&ItemKey::ContentGroup)).map(String::from));
         put("part", tag.get_string(&ItemKey::Movement).map(String::from));
+        put("conductor", tag.get_string(&ItemKey::Conductor).map(String::from));
+        put("ensemble", tag.get_string(&ItemKey::Unknown("ENSEMBLE".into())).map(String::from));
+        put("label", tag.get_string(&ItemKey::Label).or_else(|| tag.get_string(&ItemKey::Publisher)).map(String::from));
+        put("producer", tag.get_string(&ItemKey::Producer).map(String::from));
+        put("engineer", tag.get_string(&ItemKey::Engineer).or_else(|| tag.get_string(&ItemKey::MixEngineer)).map(String::from));
+        put("discsubtitle", tag.get_string(&ItemKey::SetSubtitle).map(String::from));
+        put("lyricist", tag.get_string(&ItemKey::Lyricist).map(String::from));
+        put("arranger", tag.get_string(&ItemKey::Arranger).map(String::from));
+        put("isrc", tag.get_string(&ItemKey::Isrc).map(String::from));
+        put("bpm", tag.get_string(&ItemKey::Bpm).or_else(|| tag.get_string(&ItemKey::IntegerBpm)).map(String::from));
+        put("lyrics", tag.get_string(&ItemKey::Lyrics).map(String::from));
         put("replaygain_track_gain", tag.get_string(&ItemKey::ReplayGainTrackGain).map(String::from));
         put("replaygain_album_gain", tag.get_string(&ItemKey::ReplayGainAlbumGain).map(String::from));
         put("replaygain_track_peak", tag.get_string(&ItemKey::ReplayGainTrackPeak).map(String::from));
@@ -764,6 +992,9 @@ pub fn probe_header_bytes(header: &[u8], file_name: &str, file_size: i64) -> Map
     }
     if header.starts_with(b"DSD ") || ext == ".dsf" {
         return parse_dsf_header(header);
+    }
+    if (header.starts_with(b"FRM8") && header.get(12..16) == Some(b"DSD ")) || ext == ".dff" {
+        return parse_dff_header(header, file_size);
     }
     if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WAVE") {
         return parse_wav_header(header, file_size);
@@ -861,7 +1092,96 @@ fn run_band_rms(ffmpeg: &Path, file: &str, ss: f64, dur: f64, afilter: &str) -> 
     extract_ffmpeg_rms(&err)
 }
 
-/// Fast FFmpeg true-lossless spectral bandwidth + EBU R128 loudness / DR analyzer.
+/// Measure full-track EBU R128 loudness (LUFS), True Peak (dBTP), ReplayGain track gain/peak,
+/// and estimated DR in a single FFmpeg pass (capped at 15 min for marathon tracks).
+pub fn measure_full_loudness(file_path: &str) -> Option<(f64, f64, f64, f64, Option<f64>)> {
+    let ffmpeg = which("ffmpeg")?;
+    if file_path.is_empty() || !Path::new(file_path).is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-nostats", "-t", "900", "-i", file_path, "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]);
+    let (_, err) = run_with_timeout(&mut cmd, Duration::from_secs(60))?;
+    let grab = |re: &Regex| re.captures(&err).and_then(|c| c[1].parse::<f64>().ok()).map(|v| util::py_round_n(v, 1));
+    let lufs = grab(&LUFS_I).filter(|l| *l > -60.0)?;
+    let lra = grab(&LRA);
+    let tp = grab(&TRUE_PEAK).unwrap_or(-1.0);
+    let rg_gain = util::py_round_n((-18.0 - lufs).clamp(-18.0, 12.0), 2);
+    let rg_peak = util::py_round_n(10f64.powf(tp / 20.0).clamp(0.0001, 2.0), 4);
+    let dr = Some(util::py_round_n(((tp - lufs) * 0.85).clamp(1.0, 25.0), 1)).or(lra);
+    Some((lufs, tp, rg_gain, rg_peak, dr))
+}
+
+/// Measure up to 4 spectral bands in a single FFmpeg `asplit` filtergraph invocation.
+fn run_bands_rms_single_pass(ffmpeg: &Path, file: &str, ss: f64, dur: f64, sr: i64) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let want_hi = sr >= 44100;
+    let want_ultra = sr >= 88200;
+    let count = 1 + if want_hi { 2 } else { 0 } + if want_ultra { 1 } else { 0 };
+    if count == 1 {
+        let mid = run_band_rms(ffmpeg, file, ss, dur, "firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(900,-120);entry(1000,0);entry(8000,0);entry(8200,-120)'");
+        return (mid, None, None, None);
+    }
+    let mut fc = format!("[0:a]asplit={count}");
+    let mut labels = vec!["[b0]"];
+    if want_hi {
+        labels.push("[b1]");
+        labels.push("[b2]");
+    }
+    if want_ultra {
+        labels.push("[b3]");
+    }
+    for l in &labels {
+        fc.push_str(l);
+    }
+    fc.push_str(";[b0]firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(900,-120);entry(1000,0);entry(8000,0);entry(8200,-120)',astats=metadata=0:reset=0[o0]");
+    if want_hi {
+        fc.push_str(";[b1]firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(16000,-120);entry(16600,0);entry(20500,0);entry(21000,-120)',astats=metadata=0:reset=0[o1]");
+        fc.push_str(";[b2]firequalizer=delay=0.05:gain_entry='entry(0,-120);entry(19700,-120);entry(20200,0);entry(21700,0);entry(21950,-120)',astats=metadata=0:reset=0[o2]");
+    }
+    if want_ultra {
+        fc.push_str(";[b3]firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(22600,-120);entry(23400,0);entry(46000,0)',astats=metadata=0:reset=0[o3]");
+    }
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-nostats"]);
+    if ss > 0.0 {
+        cmd.args(["-ss", &format!("{ss:.2}")]);
+    }
+    cmd.args(["-t", &format!("{dur:.2}"), "-i", file, "-vn", "-filter_complex", &fc]);
+    cmd.args(["-map", "[o0]"]);
+    if want_hi {
+        cmd.args(["-map", "[o1]", "-map", "[o2]"]);
+    }
+    if want_ultra {
+        cmd.args(["-map", "[o3]"]);
+    }
+    cmd.args(["-f", "null", "-"]);
+    if let Some((_, err)) = run_with_timeout(&mut cmd, Duration::from_secs(24)) {
+        let mut vals: Vec<f64> = RMS
+            .captures_iter(&err)
+            .filter_map(|c| {
+                let s = c[1].trim();
+                if s == "-inf" { Some(-120.0) } else { s.parse::<f64>().ok().map(|v| util::py_round_n(v, 1)) }
+            })
+            .collect();
+        // FFmpeg prints Overall RMS for each filter instance in order; if counts match, use single-pass results.
+        if vals.len() >= count {
+            let tail = vals.split_off(vals.len() - count);
+            let mid = tail.first().copied();
+            let hi16 = if want_hi { tail.get(1).copied() } else { None };
+            let hi19 = if want_hi { tail.get(2).copied() } else { None };
+            let ultra = if want_ultra { tail.get(3).copied() } else { None };
+            return (mid, hi16, hi19, ultra);
+        }
+    }
+    // Safe fallback to sequential per-band runs if FFmpeg output layout differs.
+    let mid = run_band_rms(ffmpeg, file, ss, dur, "firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(900,-120);entry(1000,0);entry(8000,0);entry(8200,-120)'");
+    let hi16 = if want_hi { run_band_rms(ffmpeg, file, ss, dur, "firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(16000,-120);entry(16600,0);entry(20500,0);entry(21000,-120)'") } else { None };
+    let hi19 = if want_hi { run_band_rms(ffmpeg, file, ss, dur, "firequalizer=delay=0.05:gain_entry='entry(0,-120);entry(19700,-120);entry(20200,0);entry(21700,0);entry(21950,-120)'") } else { None };
+    let ultra = if want_ultra { run_band_rms(ffmpeg, file, ss, dur, "firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(22600,-120);entry(23400,0);entry(46000,0)'") } else { None };
+    (mid, hi16, hi19, ultra)
+}
+
+/// Fast FFmpeg true-lossless spectral bandwidth + full-track EBU R128 loudness / DR analyzer.
 pub fn analyze_audio_integrity(file_path: &str, sample_rate: i64, bit_depth: i64, duration: f64, audio_format: &str) -> Map<String, Value> {
     let mut out = Map::new();
     let Some(ffmpeg) = which("ffmpeg") else { return out };
@@ -900,35 +1220,18 @@ pub fn analyze_audio_integrity(file_path: &str, sample_rate: i64, bit_depth: i64
     let ss = if dur_total > 20.0 { (dur_total * 0.30).min(dur_total - slice - 1.0).max(0.0) } else { 0.0 };
     let (mut lufs, mut lra, mut true_peak) = (None, None, None);
     {
+        // Measure full-track EBU R128 loudness & true peak (capped at 15 min) so dynamic
+        // classical tracks get accurate ReplayGain instead of a 14s sample estimate.
         let mut cmd = Command::new(&ffmpeg);
-        cmd.args(["-hide_banner", "-nostats"]);
-        if ss > 0.0 {
-            cmd.args(["-ss", &format!("{ss:.2}")]);
-        }
-        cmd.args(["-t", &format!("{slice:.2}"), "-i", file_path, "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]);
-        if let Some((_, err)) = run_with_timeout(&mut cmd, Duration::from_secs(20)) {
+        cmd.args(["-hide_banner", "-nostats", "-t", "900", "-i", file_path, "-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]);
+        if let Some((_, err)) = run_with_timeout(&mut cmd, Duration::from_secs(45)) {
             let grab = |re: &Regex| re.captures(&err).and_then(|c| c[1].parse::<f64>().ok()).map(|v| util::py_round_n(v, 1));
             lufs = grab(&LUFS_I);
             lra = grab(&LRA);
             true_peak = grab(&TRUE_PEAK);
         }
     }
-    let mid = run_band_rms(&ffmpeg, file_path, ss, slice, "firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(900,-120);entry(1000,0);entry(8000,0);entry(8200,-120)'");
-    let hi16 = if sr >= 44100 {
-        run_band_rms(&ffmpeg, file_path, ss, slice, "firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(16000,-120);entry(16600,0);entry(20500,0);entry(21000,-120)'")
-    } else {
-        None
-    };
-    let hi19 = if sr >= 44100 {
-        run_band_rms(&ffmpeg, file_path, ss, slice, "firequalizer=delay=0.05:gain_entry='entry(0,-120);entry(19700,-120);entry(20200,0);entry(21700,0);entry(21950,-120)'")
-    } else {
-        None
-    };
-    let ultra = if sr >= 88200 {
-        run_band_rms(&ffmpeg, file_path, ss, slice, "firequalizer=delay=0.04:gain_entry='entry(0,-120);entry(22600,-120);entry(23400,0);entry(46000,0)'")
-    } else {
-        None
-    };
+    let (mid, hi16, hi19, ultra) = run_bands_rms_single_pass(&ffmpeg, file_path, ss, slice, sr);
     let lossless_fmt = ["FLAC", "ALAC", "WAV", "DSD", "DSF", "DFF", "APE", "WV", "AIFF", "PCM"].contains(&fmt.as_str())
         || fmt.contains("FLAC")
         || fmt.contains("ALAC")

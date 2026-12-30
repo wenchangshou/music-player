@@ -41,8 +41,23 @@ public final class PlaybackSmoke extends Instrumentation {
         waitForIdleSync(); // let Application.onCreate finish selecting the startup profile
         Context context = getTargetContext();
         try {
+            if ("save-on-play".equals(scenario)) {
+                result.putString("stream", SaveOnPlaySmoke.verify(context));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("download-selection".equals(scenario)) {
+                result.putString("stream", DownloadSelectionSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
             if ("download-progress".equals(scenario)) {
                 result.putString("stream", DownloadProgressSmoke.verify(this));
+                finish(android.app.Activity.RESULT_OK, result);
+                return;
+            }
+            if ("artwork-scroll".equals(scenario)) {
+                result.putString("stream", ArtworkScrollSmoke.verify(this));
                 finish(android.app.Activity.RESULT_OK, result);
                 return;
             }

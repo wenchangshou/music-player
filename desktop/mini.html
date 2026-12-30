@@ -14,7 +14,7 @@ section{border-top:1px solid #ffffff21;padding:15px 0 8px;margin-top:10px}div{he
 <div><input id="bar" type="range" value="0" min="0" max="1" step="0.1" disabled aria-label="播放进度"><span id="time"></span></div>
 <nav><button data-action="previous" aria-label="上一首">⏮︎</button><button class="jump" id="back" disabled aria-label="后退 10 秒">−10</button><button id="toggle" data-action="toggle">▶</button><button class="jump" id="forward" disabled aria-label="前进 10 秒">+10</button><button data-action="next" aria-label="下一首">⏭︎</button></nav>
 <section>音频信号路径 <span id="next"></span></section>
-<div><span>音源</span><strong id="source"></strong></div><div><span>传输</span><strong id="buffer"></strong></div>
-<div><span>CoreAudio</span><strong id="path"></strong></div><div><span>设备</span><strong id="device"></strong></div>
-<div><span>硬件音量</span><strong id="volume"></strong></div>
+<div><span>音源</span><strong id="source"></strong></div><div><span id="bufferLabel">传输</span><strong id="buffer"></strong></div>
+<div><span id="engine">输出</span><strong id="path"></strong></div><div><span>设备</span><strong id="device"></strong></div>
+<div><span id="volumeLabel">硬件音量</span><strong id="volume"></strong></div>
 <footer><button id="clear" data-action="clear">清理缓存</button><button data-action="open">打开听音室 ↗</button></footer></html>

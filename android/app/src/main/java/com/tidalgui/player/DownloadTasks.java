@@ -221,7 +221,7 @@ final class DownloadTasks {
         int disc;
         int volumes;
         /** Tracks on this disc of the album (0 when unknown) and the release date, for tags. */
-        int totalTracks;
+        int totalTracks, albumExpected;
         String date = "";
         String description = "";
         String label = "";
@@ -250,6 +250,8 @@ final class DownloadTasks {
         Uri document;
         java.util.concurrent.FutureTask<Void> worker;
         int attempt;
+        final DownloadHistory history = new DownloadHistory();
+        void log(String stage, String label) { history.note(stage,label,bytes,total); }
 
         Job(String id, long track, String title, String artist, String source, int quality, Uri directory) {
             this.id = id;
@@ -273,6 +275,7 @@ final class DownloadTasks {
             this(saved.optString("id"), saved.optLong("track"), saved.optString("title"),
                     saved.optString("artist"), saved.optString("source"), saved.optInt("quality"),
                     parse(saved.optString("directory")));
+            history.restore(saved);
             state = State.valueOf(saved.optString("state"));
             error = saved.optString("error");
             systemId = saved.optLong("systemId");
@@ -282,6 +285,7 @@ final class DownloadTasks {
             albumArtist = saved.optString("albumArtist");
             version = saved.optString("version");
             cover = saved.optString("cover");
+            albumExpected = saved.optInt("albumExpected");
             totalTracks = saved.optInt("totalTracks");
             date = saved.optString("date");
             description = state == State.COMPLETE ? "" : saved.optString("description");
@@ -318,11 +322,12 @@ final class DownloadTasks {
             JSONObject out = new JSONObject().put("id", id).put("track", track).put("title", title).put("artist", artist)
                     .put("source", source).put("quality", quality)
                     .put("state", state.name()).put("systemId", systemId)
-                    .put("totalTracks", totalTracks)
+                    .put("totalTracks", totalTracks).put("albumExpected",albumExpected)
                     .put("verifiedLossless", verifiedLossless).put("checkedDash", checkedDash)
                     .put("number", number).put("disc", disc).put("volumes", volumes)
                     .put("order", order).put("hidden", hidden).put("adopted", adopted).put("finished", finished)
                     .put("priority", priority);
+            history.appendTo(out);
             putNonEmpty(out, "directory", directory == null ? "" : directory.toString());
             putNonEmpty(out, "error", error);
             putNonEmpty(out, "document", document == null ? "" : document.toString());
@@ -430,6 +435,7 @@ final class DownloadTasks {
                     deleteDocument(job.document);
                     job.document = null;
                     job.state = State.FAILED;
+                    job.log("任务","应用重启，任务中断");
                     job.error = "下载中断，可重新下载";
                     interrupted = true;
                 }
@@ -958,6 +964,7 @@ final class DownloadTasks {
         job.disc = track.payload.optInt("volumeNumber", 1);
         job.volumes = album == null ? (release == null ? 1 : release.optInt("numberOfVolumes", 1)) : album.volumes;
         Integer count = perDisc.get(job.disc);
+        job.albumExpected = album == null ? 0 : album.trackCount;
         job.totalTracks = count == null ? 0 : count;
         job.date = releaseDate(track, album);
         job.batch = batch;
@@ -1040,6 +1047,7 @@ final class DownloadTasks {
         job.number = from.number;
         job.disc = from.disc;
         job.volumes = from.volumes;
+        job.albumExpected = from.albumExpected;
         job.totalTracks = from.totalTracks;
         job.date = from.date;
         job.batch = from.batch;
@@ -1093,7 +1101,23 @@ final class DownloadTasks {
     static final class AlbumCheck {
         int total;
         int complete;
+        int expected;
         int active;
+        final java.util.List<String> comparisons = new java.util.ArrayList<>();
+        int failures;
+        void record(Job job, String status) {
+            String meta = job.source + " · ID " + job.track;
+            if (job.attempt > 0) meta += " · 尝试 " + job.attempt + " 次";
+            if (job.resolution != null && !job.resolution.isEmpty()) meta += " · " + job.resolution;
+            comparisons.add("CD" + Math.max(job.disc,1) + " · " + (job.number>0?job.number:"?") + "  " + job.title
+                + "\n" + status + " · " + meta);
+        }
+        String comparison() {
+            String note = "已保存 " + complete + " 首 · 失败 " + failures + " 首";
+            if (failures==1 && complete>0 && total==expected && total==complete+1)
+                note += "\n仅一首失败。仅凭其他曲目已保存，无法判断当前会员或版权状态。";
+            return note + "\n\n" + android.text.TextUtils.join("\n\n", comparisons);
+        }
         final List<String> notSaved = new ArrayList<>();
         final List<String> missingFiles = new ArrayList<>();
         final List<String> incompleteTags = new ArrayList<>();
@@ -1101,7 +1125,7 @@ final class DownloadTasks {
         final List<String> numbering = new ArrayList<>();
 
         boolean ok() {
-            return notSaved.isEmpty() && missingFiles.isEmpty() && incompleteTags.isEmpty() && numbering.isEmpty();
+            return expected>0 && expected==total && complete==total && active==0 && notSaved.isEmpty() && missingFiles.isEmpty() && incompleteTags.isEmpty() && numbering.isEmpty();
         }
 
         /** Something a repair can fix (numbering problems need a different download). */
@@ -1110,9 +1134,11 @@ final class DownloadTasks {
         }
 
         String summary() {
-            if (active > 0) return "还有 " + active + " 首在下载，完成后再检查";
+
             if (ok()) return "完整 · " + complete + "/" + total + " 首，标签与封面齐全";
-            StringBuilder text = new StringBuilder("已保存 " + complete + "/" + total + " 首");
+            StringBuilder text = new StringBuilder("已保存 " + complete + "/" + (expected>0 ? expected : "?") + " 首");
+            if (active>0) text.append(" · 进行中 ").append(active).append(" 首");
+            if (expected==0 || expected!=total) text.append(" · 清单待核实（记录 ").append(total).append(" 首）");
             part(text, "未下载", notSaved);
             part(text, "文件丢失", missingFiles);
             part(text, "标签或封面不完整", incompleteTags);
@@ -1123,13 +1149,11 @@ final class DownloadTasks {
         private static void part(StringBuilder text, String label, List<String> names) {
             if (names.isEmpty()) return;
             text.append("\n").append(label).append(" ").append(names.size()).append(" 首：");
-            int shown = Math.min(6, names.size());
-            for (int i = 0; i < shown; i++) text.append(i == 0 ? "" : "、").append(names.get(i));
-            if (names.size() > shown) text.append(" 等");
+            for (String name : names) text.append("\n").append(name);
         }
 
         JSONObject json() throws org.json.JSONException {
-            return new JSONObject().put("total", total).put("complete", complete).put("active", active)
+            return new JSONObject().put("comparison",new JSONObject().put("text",comparison())).put("total", total).put("complete", complete).put("active", active)
                     .put("ok", ok()).put("repairable", repairable()).put("summary", summary())
                     .put("notSaved", notSaved.size()).put("missingFiles", missingFiles.size())
                     .put("incompleteTags", incompleteTags.size()).put("numbering", numbering.size());
@@ -1140,26 +1164,58 @@ final class DownloadTasks {
      * Check a downloaded album: every song saved, its file still there with tags and cover, and
      * track numbers without gaps or repeats on each disc. Reads the files: not on the main thread.
      */
+    org.json.JSONArray albumInventory() throws org.json.JSONException {
+        org.json.JSONArray reports=new org.json.JSONArray();
+        java.util.Set<String> seen=new java.util.HashSet<>();
+        for (Job j:snapshot()) {
+            if (j.batch==null || j.batch.isEmpty() || !seen.add(j.batch)) continue;
+            AlbumCheck c=checkAlbum(j.batch);
+            org.json.JSONArray missing=new org.json.JSONArray(c.notSaved);
+            for (String name:c.missingFiles) missing.put(name);
+            for (String gap:c.numbering) missing.put(gap);
+            reports.put(c.json().put("album",j.albumTitle).put("artist",j.artist).put("batch",j.albumId)
+                .put("unknown",c.expected==0 || c.expected!=c.total).put("missing",missing).put("line",c.summary().split("\n")[0]));
+        }
+        return reports;
+    }
+
     AlbumCheck checkAlbum(String batch) {
         AlbumCheck check = new AlbumCheck();
         List<Job> album = batch(batch);
+        java.util.Collections.sort(album, (a,b) -> a.disc==b.disc ? Integer.compare(a.number,b.number) : Integer.compare(a.disc,b.disc));
         check.total = album.size();
+        int volumes = 1;
+        for (Job j : album) {
+            check.expected = Math.max(check.expected, j.albumExpected);
+            volumes = Math.max(volumes, j.volumes);
+        }
+        java.util.Set<Integer> listedDiscs = new java.util.HashSet<>();
+        for (Job j : album) listedDiscs.add(Math.max(1, j.disc));
+        for (int disc = 1; disc <= Math.min(volumes, 500); disc++) {
+            if (!listedDiscs.contains(disc)) check.numbering.add("缺第 " + disc + " 碟");
+        }
         Map<Integer, java.util.TreeMap<Integer, Integer>> discs = new java.util.TreeMap<>();
         Map<Integer, Integer> discTotals = new java.util.HashMap<>();
         for (Job job : album) {
             if (job.active()) {
+                check.record(job,"进行中");
                 check.active++;
                 continue;
             }
             if (job.state != State.COMPLETE) {
-                check.notSaved.add(job.title);
+                if (job.state==State.FAILED) check.failures++;
+                check.record(job,job.state==State.CANCELLED?"已取消":"失败 · "+AlbumInventory.diagnosis(job.error));
+                check.notSaved.add("CD"+Math.max(1,job.disc)+" · "+job.number+" "+job.title+" · ID "+job.track
+                    +" · "+(job.state==State.CANCELLED ? "已取消" : AlbumInventory.diagnosis(job.error)));
                 continue;
             }
             Uri file = available(job);
             if (file == null) {
-                check.missingFiles.add(job.title);
+                check.record(job,"文件缺失");
+                check.missingFiles.add("CD"+Math.max(1,job.disc)+" · "+job.number+" "+job.title+" · ID "+job.track);
                 continue;
             }
+            check.record(job,"已保存");
             check.complete++;
             if (!job.adopted) {
                 try (java.io.InputStream input = context.getContentResolver().openInputStream(file)) {
@@ -1316,6 +1372,8 @@ final class DownloadTasks {
         synchronized (this) {
             if (!current(job, attempt)) return;
             directory = job.directory;
+            job.history.start();
+            job.log("地址解析","开始");
             job.state = State.PREPARING;
             saveSoon();
         }
@@ -1326,6 +1384,7 @@ final class DownloadTasks {
             applyCatalogue(job, resolve);
             synchronized (this) {
                 if (!current(job, attempt)) return;
+                job.log("地址解析","解析成功");
                 job.state = State.TRANSFERRING;
                 job.resolution = audio.resolution;
                 job.verifiedLossless = requiresLossless(job.quality);
@@ -1333,9 +1392,15 @@ final class DownloadTasks {
                 saveSoon();
             }
             final MusicDownload.Transfer result = MusicDownload.save(context, job, audio, directory, new MusicDownload.Progress() {
+                        @Override public void event(String stage, String label) {
+                            synchronized (DownloadTasks.this) {
+                                if (current(job,attempt)) job.log(stage,label);
+                            }
+                        }
                         @Override public void created(Uri document) throws IOException {
                             synchronized (DownloadTasks.this) {
                                 if (!current(job, attempt)) throw new IOException("下载已取消");
+                                job.log("存储写入","已创建文件");
                                 job.document = document;
                                 saveSoon();
                             }
@@ -1357,6 +1422,7 @@ final class DownloadTasks {
                 }
                 job.systemId = result.systemId;
                 job.document = result.document;
+                job.log("任务",result.document==null?"交由系统下载":"文件保存完成");
                 job.state = result.document == null ? State.WAITING : State.COMPLETE;
                 if (job.state == State.COMPLETE) {
                     job.description = "";
@@ -1381,6 +1447,7 @@ final class DownloadTasks {
                 job.document = null;
                 job.state = State.FAILED;
                 job.error = error.getMessage() == null ? "下载失败" : error.getMessage();
+                job.log(job.resolution.isEmpty()?"地址解析":"传输与保存", "失败 · "+AlbumInventory.diagnosis(job.error));
                 save();
             }
         }
@@ -1420,6 +1487,7 @@ final class DownloadTasks {
             }
             job.document = found;
             job.state = State.COMPLETE;
+            job.log("本机核对","文件已存在");
             job.resolution = "已存在";
             job.verifiedLossless = requiresLossless(job.quality);
             job.checkedDash = true;
@@ -1478,6 +1546,7 @@ final class DownloadTasks {
         synchronized (this) {
             Job job = jobs.get(id);
             if (job == null || job.hidden) throw new IOException("下载记录已不存在");
+            job.history.appendTo(result);
             result.put("id", job.id).put("track", job.track).put("title", job.title).put("artist", job.artist)
                     .put("source", job.source).put("state", job.state.name().toLowerCase(java.util.Locale.ROOT))
                     .put("error", job.error).put("resolution", job.resolution)
@@ -1486,7 +1555,7 @@ final class DownloadTasks {
                     .put("version", job.version)
                     .put("number", job.number).put("disc", job.disc).put("volumes", job.volumes)
                     .put("date", job.date).put("bytes", job.bytes).put("total", job.total)
-                    .put("attempts", job.attempt);
+                    .put("attempts", result.optInt("historySerial"));
             document = job.document;
             directory = job.directory;
             systemId = job.systemId;
@@ -1650,6 +1719,7 @@ final class DownloadTasks {
     }
 
     private void stop(Job job, String reason) {
+        if (job.state!=State.QUEUED) job.log("任务",PAUSED.equals(reason)?"暂停":"取消");
         job.attempt++;
         if (job.worker != null) {
             waiting.remove(job.worker);
@@ -1778,6 +1848,15 @@ final class DownloadTasks {
         }
     }
 
+    synchronized JSONObject logInfo(String id) {
+        Job j = jobs.get(id);
+        if (j==null || j.hidden) return null;
+        try {
+            JSONObject info=j.history.appendTo(new JSONObject().put("id",id).put("title",j.title));
+            return info.put("attempts",info.optInt("historySerial"));
+        } catch (org.json.JSONException ignored) {return null;}
+    }
+
     synchronized List<Job> snapshot() {
         refreshActive();
         List<Job> copy = new ArrayList<>();
@@ -1832,10 +1911,13 @@ final class DownloadTasks {
                     job.state = State.FAILED;
                     job.error = "系统下载失败（" + rows.getInt(rows.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)) + "）";
                 } else job.state = State.WAITING;
+                if (previous!=job.state && job.state==State.COMPLETE) job.log("系统下载","完成");
+                if (previous!=job.state && job.state==State.FAILED) job.log("系统下载","失败 · 原因码 "+rows.getInt(rows.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON)));
                 changed |= previous != job.state;
             }
             for (Job job : byId.values()) {
                 job.state = State.FAILED;
+                job.log("系统下载","系统下载记录已移除");
                 job.error = "系统下载记录已移除";
                 changed = true;
             }

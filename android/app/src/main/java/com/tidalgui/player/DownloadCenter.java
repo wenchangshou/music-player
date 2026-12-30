@@ -3,7 +3,9 @@ package com.tidalgui.player;
 import android.app.AlertDialog;
 import android.text.format.Formatter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import androidx.media3.common.util.UnstableApi;
 import java.util.ArrayList;
@@ -219,15 +221,118 @@ final class DownloadCenter {
                 }).show();
     }
 
+    static String saveOnPlayBlocked(MainActivity ui) {
+        String user = MediaServerClient.username(ui);
+        if (MediaServerClient.canSavePlaying(ui, user)) return null;
+        if (PureLocal.on(ui)) return "纯本地模式下暂停下载";
+        if (user.isEmpty() || !MediaServerClient.isLoggedIn(ui)) return "请先登录媒体服务器";
+        if (!MediaServerClient.isCloudAuthorized(ui)) return "当前账号无云端曲库权限";
+        return MediaServerClient.canDownload(ui) ? "等待服务器确认下载权限" : "当前账号无下载权限";
+    }
+
+    static String saveOnPlaySummary(MainActivity ui) {
+        if (saveOnPlayBlocked(ui) != null) return "不可用";
+        boolean standard = CloudOfflineCache.saveOnPlay(ui, CloudMusicKind.STANDARD);
+        boolean classical = CloudOfflineCache.saveOnPlay(ui, CloudMusicKind.CLASSICAL);
+        if (standard && classical) return "标准和古典";
+        return standard ? "仅标准" : classical ? "仅古典" : "已关闭";
+    }
+
+    static CloudMusicKind playingCloudKind(MainActivity ui) {
+        TidalClient.Track track = ui.playback == null ? null : ui.playback.playingLibraryTrack();
+        return track == null ? null : CloudMusicKind.of(track);
+    }
+
+    private CheckBox saveOnPlayOption(LinearLayout box, CloudMusicKind kind, boolean available) {
+        CheckBox option = new CheckBox(box.getContext());
+        option.setMinHeight(ui.dp(48));
+        option.setText(kind.label);
+        option.setChecked(CloudOfflineCache.saveOnPlay(ui, kind));
+        option.setEnabled(available || option.isChecked());
+        box.addView(option, new LinearLayout.LayoutParams(-1, -2));
+        return option;
+    }
+
+    void chooseSaveOnPlay() {
+        ServerProfiles.Profile owner = ServerProfiles.current();
+        String account = MediaServerClient.username(ui);
+        String blocked = saveOnPlayBlocked(ui);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(ui).setTitle("边听边下载");
+        ScrollView scroll = new ScrollView(dialog.getContext());
+        LinearLayout box = new LinearLayout(dialog.getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(ui.dp(22), ui.dp(12), ui.dp(22), ui.dp(8));
+        scroll.addView(box);
+
+        String hint = "";
+        if (blocked != null) hint = blocked + "。\n";
+        else if (ui.remoteScreens.remoteMode()) hint = "此设置仅影响本机，不会下载遥控设备播放的歌曲。\n";
+        else if (ui.page == Page.PLAYER) {
+            CloudMusicKind kind = playingCloudKind(ui);
+            hint = kind == null ? "当前歌曲不属于此服务器的云端曲库。\n" : "当前歌曲属于" + kind.label + "。\n";
+        }
+        TextView explanation = new TextView(box.getContext());
+        explanation.setText(hint + "在本机播放云端曲目时，按类别保存到对应的离线目录。"
+                + (blocked == null ? "可多选。" : ""));
+        box.addView(explanation);
+        CheckBox standard = saveOnPlayOption(box, CloudMusicKind.STANDARD, blocked == null);
+        CheckBox classical = saveOnPlayOption(box, CloudMusicKind.CLASSICAL, blocked == null);
+        TextView detail = new TextView(box.getContext());
+        detail.setText("仅 Wi-Fi 下载 · " + (CloudOfflineCache.wifiOnly(ui) ? "已开启" : "已关闭")
+                + "\n不限首数和总容量，空间不足时停止新增。\n全部取消即可关闭，已下载的歌曲会保留。");
+        box.addView(detail);
+        dialog.setView(scroll);
+        if (blocked != null && !standard.isChecked() && !classical.isChecked()) {
+            dialog.setNegativeButton("关闭", null).show();
+            return;
+        }
+        dialog.setNegativeButton("取消", null).setPositiveButton("保存", (d, w) -> {
+            if (!owner.active() || !account.equals(MediaServerClient.username(ui))) {
+                ui.toast("服务器或账号已切换，请重新设置");
+                return;
+            }
+            boolean saveStandard = standard.isChecked(), saveClassical = classical.isChecked();
+            boolean wasStandard = CloudOfflineCache.saveOnPlay(ui, CloudMusicKind.STANDARD);
+            boolean wasClassical = CloudOfflineCache.saveOnPlay(ui, CloudMusicKind.CLASSICAL);
+            if (saveStandard == wasStandard && saveClassical == wasClassical) return;
+            String reason = saveOnPlayBlocked(ui);
+            if (reason != null && ((saveStandard && !wasStandard) || (saveClassical && !wasClassical))) {
+                ui.toast(reason);
+                return;
+            }
+            CloudOfflineCache.setSaveOnPlay(ui, saveStandard, saveClassical);
+            if (ui.playback != null) ui.playback.onSaveOnPlayChanged();
+            ui.nowPlaying.refreshSaveOnPlay();
+            ui.settingsScreens.refreshSaveOnPlay();
+            if (!saveStandard && !saveClassical) ui.toast("已关闭边听边下载，保留已有下载");
+            else ui.toast(reason == null ? "边听边下载 · " + saveOnPlaySummary(ui) : "已保存设置，" + reason);
+        }).show();
+    }
+
     void settings() {
+        ServerProfiles.Profile owner = ServerProfiles.current();
+        Page page = ui.page;
+        ui.worker.submit(owner.wrap(() -> {
+            String standard = StorageLocations.get(ui, StorageLocations.AUDIO).label;
+            String classical = StorageLocations.get(ui, StorageLocations.CLASSICAL).label;
+            long temporary = CloudOfflineCache.index(ui).temporaryBytes;
+            ui.runOnUiThread(() -> {
+                if (owner.active() && !ui.isDestroyed() && !ui.isFinishing() && ui.page == page)
+                    showSettings(standard, classical, temporary);
+            });
+        }));
+    }
+
+    private void showSettings(String standard, String classical, long temporary) {
         boolean wifi = CloudOfflineCache.wifiOnly(ui);
         new AlertDialog.Builder(ui).setTitle("下载设置")
                 .setItems(new String[]{"仅 Wi-Fi 下载 · " + (wifi ? "已开启" : "已关闭"),
-                        "下载上限 · " + CloudOfflineCache.maxBytesLabel(ui),
+                        "手动下载上限 · " + CloudOfflineCache.maxBytesLabel(ui),
                         "收藏时自动下载 · " + (CloudOfflineCache.saveLikes(ui) ? "已开启" : "已关闭"),
-                        "标准离线目录 · " + StorageLocations.get(ui, StorageLocations.AUDIO).label,
-                        "古典离线目录 · " + StorageLocations.get(ui, StorageLocations.CLASSICAL).label,
-                        "清理播放预取 · " + size(index == null ? CloudOfflineCache.index(ui).temporaryBytes : index.temporaryBytes)},
+                        "边听边下载 · " + saveOnPlaySummary(ui),
+                        "标准离线目录 · " + standard,
+                        "古典离线目录 · " + classical,
+                        "清理播放预取 · " + size(temporary)},
                         (d,i) -> {
                             if (i == 0) {
                                 CloudOfflineCache.setWifiOnly(ui, !wifi);
@@ -236,7 +341,7 @@ final class DownloadCenter {
                                 int[] gb = {1, 4, 8, 16, 32, 64, 128, 256, 0};
                                 String[] labels = new String[gb.length];
                                 for (int j = 0; j < gb.length; j++) labels[j] = gb[j] == 0 ? "不限" : gb[j] + " GB";
-                                new AlertDialog.Builder(ui).setTitle("超额后停止新增，保留已有下载")
+                                new AlertDialog.Builder(ui).setTitle("达到上限后暂停新增手动下载")
                                         .setItems(labels, (a,j) -> {
                                             CloudOfflineCache.setMaxBytes(ui, gb[j] * 1073741824L);
                                             settings();
@@ -245,12 +350,14 @@ final class DownloadCenter {
                                 CloudOfflineCache.setSaveLikes(ui, !CloudOfflineCache.saveLikes(ui));
                                 settings();
                             } else if (i == 3) {
-                                StorageLocations.choose(ui, StorageLocations.AUDIO);
+                                chooseSaveOnPlay();
                             } else if (i == 4) {
+                                StorageLocations.choose(ui, StorageLocations.AUDIO);
+                            } else if (i == 5) {
                                 StorageLocations.choose(ui, StorageLocations.CLASSICAL);
                             } else {
                                 CloudOfflineCache.clearTemporary(ui.getApplicationContext());
-                                ui.toast("正在清理播放预取，保留主动下载");
+                                ui.toast("正在清理临时预取，保留已下载的音乐");
                             }
                         }).setNegativeButton("关闭", null).show();
     }

@@ -59,7 +59,7 @@
   function dlStatus(job) {
     const label = DL_LABELS[job.state] || job.state;
     if (job.state === "failed") {
-      const kind = DL_FAILURES[job.failure];
+      const kind = job.diagnosis || DL_FAILURES[job.failure];
       return `${label}${kind ? `（${kind}）` : ""}：${job.error || "未知错误"}`;
     }
     if (job.state === "complete") return [label, job.resolution, job.total > 0 ? `${mb(job.total)} MB` : ""].filter(Boolean).join(" · ");
@@ -115,6 +115,16 @@
   }
 
   async function loadDownloads(reply) {
+    if (auditAccount !== key || auditTarget !== device) {
+      auditAccount = key; auditTarget = device;
+      auditAlbums = [];
+      $("dlAudit").open = false;
+      $("auditRows").replaceChildren();
+      $("auditCount").textContent = "";
+      $("auditSearch").value = "";
+      $("auditExport").onclick = null;
+      $("auditExport").disabled = true;
+    }
     if (!reply && dlBusy) {
       dlPendingReload = true;
       return;
@@ -297,6 +307,8 @@
     add("曲目", info.number ? `${info.volumes > 1 ? `第 ${info.disc} 碟 ` : ""}第 ${info.number} 首` : "");
     add("发行", info.date);
     add("来源", `${info.source} · 曲目 ${info.track}`);
+    if (info.nativeId) add("平台曲目 ID", info.nativeId);
+    if (info.diagnosis) add("诊断", info.diagnosis);
     if (info.error) add("错误", info.error);
     if (info.attempts > 1) add("尝试次数", info.attempts);
     return box;
@@ -449,6 +461,31 @@
 
     if (record.lastState !== job.state) {
       record.actions.replaceChildren();
+      const historyButton = document.createElement("button");
+      historyButton.type = "button";
+      historyButton.className = "ghost";
+      historyButton.textContent = "下载日志";
+      historyButton.onclick = e => { e.stopPropagation(); showDownloadHistory(job); };
+      record.actions.append(historyButton);
+      if (job.state === "failed") {
+        const diag = document.createElement("button");
+        diag.type = "button"; diag.className = "ghost"; diag.textContent = "诊断";
+        diag.onclick = e => {
+          e.stopPropagation();
+          $("customModalLead").style.whiteSpace = "pre-line";
+          openConfirmModal("曲目诊断", [job.title, (job.source || "") + " · ID " + (job.nativeId || job.track),
+            job.diagnosis || "原因待核实", job.error, "尝试次数 " + (job.attempts || 0)].filter(Boolean).join("\n"), null);
+        };
+        record.actions.append(diag);
+        if (job.batch) {
+          const compare = document.createElement("button");
+          compare.type = "button";
+          compare.className = "ghost";
+          compare.textContent = "逐曲对比";
+          compare.onclick = e => { e.stopPropagation(); compareAlbumNow(job); };
+          record.actions.append(compare);
+        }
+      }
       const btn = (label, action, cls = "ghost") => {
         const b = document.createElement("button");
         b.type = "button";
@@ -585,7 +622,7 @@
 
     const first = members[0] || {};
     const kinds = {};
-    for (const job of failed) if (job.failure) kinds[job.failure] = (kinds[job.failure] || 0) + 1;
+    for (const job of failed) if (job.failure) { const k = job.diagnosis || job.failure; kinds[k] = (kinds[k] || 0) + 1; }
     const reasons = Object.entries(kinds).map(([kind, n]) => `${n} 首${DL_FAILURES[kind] || kind}`).join("、");
     const stateKey = `${groupKey}#${done}#${failed.length}`;
     if (batch && !running.length) autoCheckAlbum(batch, stateKey, done === album.length && failed.length === 0);
@@ -649,8 +686,8 @@
         const check = document.createElement("button");
         check.type = "button";
         check.className = "ghost";
-        check.textContent = "检查";
-        check.title = "检查专辑是否完整，并一键修复";
+        check.textContent = "检查与对比";
+        check.title = "核对专辑清单与收录情况";
         check.addEventListener("click", e => {
           e.stopPropagation();
           checkAlbumNow(batch, groupTitle);
@@ -1028,130 +1065,298 @@
     });
   }
 
-  function downloadArtistAlbumsUnlimited(artistName, albums, source) {
-    const list = (albums || []).filter(a => a && (a.id || a.uuid));
-    if (!list.length) {
-      toast("还没有读到该艺人的专辑，请稍后再试");
-      return;
-    }
-    const hasMulti = list.some(a => Array.isArray(a.editions) && a.editions.length > 1);
-    const srcFields = source === "netease" || source === "qobuz" ? { source } : {};
-    const dispatch = strategy => {
-      const items = buildArtistDownloadItems(list, strategy);
-      const q = strategy === "low" ? "HIGH" : strategy === "high" ? "LOSSLESS" : "BEST";
-      previewAndDownload(`「${artistName}」的全部 ${items.length} 张专辑`, {
-        albums: items,
-        quality: q,
-        title: `${artistName} · ${items.length} 张专辑`,
-        ...srcFields,
-      });
+  function chooseArtistDownloads(artistName, albums, source) {
+    const seen = new Set();
+    const list = (albums || []).filter(album => {
+      const id = String(album?.id || album?.uuid || "").trim();
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    if (!list.length) return toast("还没有读到该艺人的专辑，请稍后再试");
+    const account = key, target = device;
+    const box = document.createElement("div");
+    box.id = "dlEditionPicker";
+    box.className = "dl-album-select";
+    const tools = document.createElement("div");
+    tools.className = "dl-album-tools";
+    const count = document.createElement("span");
+    count.setAttribute("aria-live", "polite");
+    tools.append(count);
+    const rows = document.createElement("div");
+    rows.className = "dl-album-list";
+    const confirm = $("btnCustomModalConfirm");
+    const selected = new Set();
+    const sync = () => {
+      count.textContent = `已选 ${selected.size} / ${list.length} 张`;
+      confirm.disabled = selected.size === 0;
     };
-    if (!hasMulti) {
-      dispatch("max");
-      return;
+    const checks = list.map(album => {
+      const row = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.addEventListener("change", () => {
+        if (check.checked) selected.add(album);
+        else selected.delete(album);
+        sync();
+      });
+      const text = document.createElement("span");
+      text.textContent = album.title || album.name || String(album.id || album.uuid);
+      const meta = document.createElement("small");
+      meta.textContent = [album.year || album.releaseDate?.slice?.(0, 4),
+        album.trackCount && `${album.trackCount} 首`, album.qualityLabel].filter(Boolean).join(" · ");
+      if (meta.textContent) text.append(meta);
+      row.append(check, text);
+      rows.append(row);
+      return check;
+    });
+    for (const [label, checked] of [["全选", true], ["清空", false]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "subtle";
+      button.textContent = label;
+      button.addEventListener("click", () => {
+        checks.forEach((check, i) => {
+          check.checked = checked;
+          if (checked) selected.add(list[i]);
+        });
+        if (!checked) selected.clear();
+        sync();
+      });
+      tools.append(button);
     }
-    const strategies = [
-      { value: "max", label: "优先最高规格（Max / Hi-Res 无损）" },
-      { value: "high", label: "优先 CD 无损（High / 16-bit FLAC）" },
-      { value: "low", label: "优先标准音质（Low / 省流量）" },
-    ];
-    openRadioChoiceModal(
-      `下载「${artistName}」全部 ${list.length} 张专辑`,
-      "不限制专辑数量。遇到多规格专辑时按以下策略自动匹配：",
-      strategies,
-      strategy => dispatch(strategy || "max")
-    );
+    box.append(tools, rows);
+    const strategy = document.createElement("select");
+    strategy.setAttribute("aria-label", "多版本专辑的音质偏好");
+    if (list.some(album => album.editions?.length > 1)) {
+      for (const [value, label] of [["max", "优先最高规格"], ["high", "优先 CD 无损"], ["low", "优先标准音质"]]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        strategy.append(option);
+      }
+      box.append(strategy);
+    }
+    openConfirmModal(`选择专辑 · ${artistName}`, "勾选要下载的专辑，下一步选择保存位置。", () => {
+      if (account !== key || target !== device) return toast("账号或设备已切换，请重新选择");
+      const albums = buildArtistDownloadItems(list.filter(a => selected.has(a)), strategy.value || "max");
+      if (!albums.length) return;
+      const title = `${artistName} · ${albums.length} 张专辑`;
+      previewAndDownload(`「${title}」`, {
+        source: source || "tidal", title, albums,
+        quality: strategy.value === "low" ? "HIGH" : strategy.value === "high" ? "LOSSLESS" : "BEST"
+      });
+    });
+    $("customModalLead").after(box);
+    sync();
   }
 
-  // Ask the phone what an album, playlist or artist download would do, then start it.
-  async function previewAndDownload(what, fields) {
-    toast("正在读取曲目信息…");
-    let preview = null;
-    try {
-      preview = (await call("downloads", { action: "preview", quality: "BEST", ...fields })).preview || null;
-    } catch (err) {
-      // Phones from before previews download straight away.
-      if (!/无效的下载操作/.test(err.message)) {
-        toast(`下载失败：${err.message}`, "i-trash");
-        return;
-      }
-    }
-    let settings = null;
-    if (webPlayerMode) {
+  function localDownloadHint() {
+    return window.listeningRoomDesktop?.isDesktop
+      ? "交给这台电脑保存，可能逐个弹出保存窗口。"
+      : "交给当前浏览器保存。批量下载可能需要允许此网站下载多个文件。";
+  }
+
+  // Reuse the authorized single-file action. Do not submit local files to a remote queue.
+  async function saveDownloadSelection(fields, track, server, current) {
+    if (track) return downloadLocalTrackFile(track, fields.quality, current);
+    const collections = fields.albums || [{ id: fields.album || fields.playlist }];
+    const kind = fields.playlist ? "PLAYLIST" : "ALBUM";
+    const dialog = document.createElement("dialog");
+    dialog.className = "modal-card dl-local-files";
+    dialog.setAttribute("aria-label", "保存到本机");
+    const heading = document.createElement("h3");
+    heading.textContent = "保存到本机";
+    const note = document.createElement("p");
+    note.className = "modal-lead";
+    note.textContent = localDownloadHint() + "如下载被拦截，可点列表中的单曲重新保存。";
+    const progress = document.createElement("p");
+    progress.setAttribute("aria-live", "polite");
+    const rows = document.createElement("div");
+    rows.className = "dl-album-list";
+    const close = document.createElement("button");
+    close.className = "subtle";
+    close.textContent = "停止后续提交并关闭";
+    close.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    dialog.append(heading, note, progress, rows, close);
+    document.body.append(dialog);
+    dialog.showModal();
+    const active = () => dialog.open && current();
+    const seen = new Set();
+    let count = 0, failed = 0, missing = 0;
+    for (const item of collections) {
+      if (!active()) break;
+      progress.textContent = `正在读取${kind === "ALBUM" ? "专辑" : "歌单"} · 已发起 ${count} 首`;
+      let tracks;
       try {
-        settings = (await call("downloads", { action: "settings" })).settings;
-        if (!Array.isArray(settings?.sources) || !settings.sources.length) throw new Error("没有可用的下载目录");
+        const result = await server("library", {
+          action: `${fields.source || "tidal"}-collection`, kind, collection: String(item.id)
+        });
+        tracks = result.tracks;
+        if (!Array.isArray(tracks) || !tracks.length) throw new Error("没有可用曲目");
       } catch (err) {
-        toast(`无法选择下载目标：${err.message}`, "i-trash");
-        return;
+        missing++;
+        const error = document.createElement("p");
+        error.textContent = `${item.id} 读取失败：${err.message}`;
+        rows.append(error);
+        continue;
+      }
+      for (const song of tracks) {
+        if (!active()) break;
+        const id = Number(song.id);
+        if (!Number.isSafeInteger(id) || id <= 0) { failed++; continue; }
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const quality = item.quality || fields.quality;
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "ghost";
+        retry.addEventListener("click", () => downloadLocalTrackFile(song, quality, active));
+        const sent = await downloadLocalTrackFile(song, quality, active, true);
+        if (!active()) break;
+        if (sent) count++;
+        else failed++;
+        retry.textContent = `${sent ? "再次保存" : "重试"} · ${song.title || id}`;
+        rows.append(retry);
+        progress.textContent = `已发起 ${count} 首 · 未提交 ${failed} 首`;
       }
     }
-    const start = async (skipUnavailable, targetSourceId) => {
-      toast(webPlayerMode ? "正在加入下载队列…" : "正在向手机发送下载请求…");
+    progress.textContent = current()
+      ? `已发起 ${count} 首 · 未提交 ${failed} 首${missing ? ` · ${missing} 项读取失败` : ""}。请在本机确认结果。`
+      : "账号或设备已切换，已停止后续提交。";
+    close.textContent = "关闭";
+  }
+
+  // Catalogue tiers use the playback API's tokens. The server takes display names instead,
+  // e.g. High means CD lossless there. Keep device and local requests unchanged.
+  function serverDownloadRequest(request) {
+    const quality = tier => tier === "HIGH" ? "LOW" : tier === "LOW" ? "LOW96" : tier;
+    const fields = { ...request, quality: quality(request.quality) };
+    if (Array.isArray(fields.albums)) {
+      fields.albums = fields.albums.map(album => album?.quality
+        ? { ...album, quality: quality(album.quality) } : album);
+    }
+    return fields;
+  }
+
+  // Server directories, this client and the controlled player have distinct permission
+  // and queue boundaries. Never fall back to another destination after a failed request.
+  async function previewAndDownload(what, fields, track = null) {
+    const account = key, target = device;
+    const current = () => key === account && device === target;
+    const relay = !webPlayerMode && !target.startsWith("web-");
+    const server = relay ? callCloud : call;
+    const remoteName = central ? cloudDeviceName || target : "当前连接的设备";
+    const request = { source: "tidal", quality: "BEST", ...fields };
+    const cloudRequest = serverDownloadRequest(request);
+    const stale = () => toast("账号或设备已切换，请重新选择下载位置");
+    const submit = async (onDevice, sourceId, skipUnavailable = false) => {
+      if (!current()) return stale();
+      const label = onDevice ? remoteName : "云端";
+      toast(`正在加入${label}下载队列…`);
       try {
-        const res = await call("download", { quality: "BEST", ...fields, ...(targetSourceId !== undefined ? { targetSourceId } : {}), ...(skipUnavailable ? { skipUnavailable: true } : {}) });
-        if (res.expanding) {
-          toast(`正在后台展开 ${res.queuedAlbums || ""} 张专辑并陆续加入下载队列…`, "i-download");
+        const send = onDevice ? call : server;
+        const res = await send("download", { ...(onDevice ? request : cloudRequest), ...(!onDevice ? { targetSourceId: sourceId } : {}),
+          ...(skipUnavailable ? { skipUnavailable: true } : {}) });
+        if (!current()) return;
+        if (res?.error || res?.ok === false) throw new Error(res.error || "未确认下载任务");
+        const skipped = res.skipped ? `，跳过 ${res.skipped} 首` : "";
+        toast(res.expanding ? `${label}正在后台展开 ${res.queuedAlbums || ""} 张专辑…`
+          : `已加入${label}下载队列：${res.queued ?? 0} 首${skipped}`, "i-download");
+        if (onDevice || !relay) {
           if (res.jobs) loadDownloads(res);
-          scheduleDownloads();
-          return;
+          if (res.expanding) scheduleDownloads();
         }
-        const skipped = res.skipped ? `，${res.skipped} 首已在下载队列或已下载` : "";
-        toast(`已添加${what}：${res.queued ?? 0} 首${skipped}`, "i-music");
-        if (res.jobs) loadDownloads(res);
       } catch (err) {
         toast(`下载失败：${err.message}`, "i-trash");
       }
     };
-    if (!preview && !webPlayerMode) return start(false);
-    preview ||= { summary: "暂时无法获取自动分流建议，请手动选择保存方式。", unavailable: [] };
-    const failing = (preview.unavailable || []).length;
-    const lead = $("customModalLead");
-    lead.style.whiteSpace = "pre-line";
-    const old = document.getElementById("dlPreviewSkip");
-    if (old) old.remove();
-    let skip = null;
-    if (failing > 0 && preview.queue > failing) {
-      const label = document.createElement("label");
-      label.id = "dlPreviewSkip";
-      label.style.cssText = "display:flex; gap:8px; align-items:center; margin-top:12px; cursor:pointer;";
-      skip = document.createElement("input");
-      skip.type = "checkbox";
-      label.append(skip, document.createTextNode(`跳过可能失败的 ${failing} 首`));
-      lead.after(label);
-    }
-    const cleanup = () => { const el = document.getElementById("dlPreviewSkip"); if (el) el.remove(); };
-    $("btnCustomModalCancel").addEventListener("click", cleanup, { once: true });
-    let targetSelect = null;
-    openConfirmModal(`下载${what}`, preview.summary || "", () => {
-      const skipping = !!(skip && skip.checked);
-      const selected = targetSelect?.value || "";
-      if (targetSelect && !selected) return;
-      cleanup();
-      start(skipping, targetSelect ? (selected === "auto" ? "" : selected.slice(7)) : undefined);
-    });
-    if (settings) {
-      const box = document.createElement("label");
-      box.id = "dlTargetPicker";
-      box.style.cssText = "display:flex; flex-direction:column; gap:8px; margin-top:14px;";
-      box.append(document.createTextNode("请确认本次保存方式（人工选择优先于自动分流）"));
-      targetSelect = document.createElement("select");
-      targetSelect.setAttribute("aria-label", "本次保存方式");
-      const choices = [{ value: "", label: "请选择保存方式" },
-        { value: "auto", label: "按上面的建议逐曲自动分流" },
-        ...settings.sources.map(s => ({ value: `source:${s.id}`, label: `全部保存到 ${s.name} [${String(s.kind || "").toUpperCase()}]` }))];
-      for (const choice of choices) {
-        const opt = document.createElement("option");
-        opt.value = choice.value;
-        opt.textContent = choice.label;
-        targetSelect.appendChild(opt);
+    const previewDevice = async () => {
+      if (!current()) return stale();
+      let preview;
+      try {
+        preview = (await call("downloads", { action: "preview", ...request })).preview;
+      } catch (err) {
+        // Older device clients accept downloads but do not support a preview.
+        if (!/无效的下载操作/.test(err.message)) return toast(`下载失败：${err.message}`, "i-trash");
       }
-      const confirm = $("btnCustomModalConfirm");
-      confirm.disabled = true;
-      targetSelect.addEventListener("change", () => { confirm.disabled = !targetSelect.value; });
-      box.appendChild(targetSelect);
-      lead.after(box);
+      if (!current()) return stale();
+      const failing = preview?.unavailable?.length || 0;
+      let skip;
+      openConfirmModal(`下载到${remoteName}`, preview?.summary || what, () => submit(true, null, !!skip?.checked));
+      if (failing && preview.queue > failing) {
+        const label = document.createElement("label");
+        label.id = "dlPreviewSkip";
+        skip = document.createElement("input");
+        skip.type = "checkbox";
+        label.append(skip, document.createTextNode(`跳过可能失败的 ${failing} 首`));
+        $("customModalLead").after(label);
+      }
+    };
+    if (relay && !unifiedPage) return previewDevice();
+    toast("正在读取下载选项…");
+    let profile;
+    try {
+      profile = webPlayerMode ? { isAdmin: webAuthIsAdmin, permissions: webAuthPerms } : await fetchJson("/account/me");
+    } catch (err) {
+      if (!relay) return toast(err.message, "i-trash");
     }
+    if (!current()) return stale();
+    const permission = { tidal: "allowTidal", qobuz: "allowQobuz", netease: "allowNetease" }[request.source];
+    if (!profile?.isAdmin && !(profile?.permissions?.allowDownload && profile.permissions[permission])) {
+      if (relay) return previewDevice();
+      return toast("当前账号未获该音源的下载授权", "i-trash");
+    }
+    // Settings are admin-only. Other authorized accounts can still use automatic routing.
+    const [preview, settings] = await Promise.all([
+      server("downloads", { action: "preview", ...cloudRequest }).then(r => r.preview).catch(() => null),
+      profile.isAdmin ? server("downloads", { action: "settings" }).then(r => r.settings).catch(() => null) : null
+    ]);
+    if (!current()) return stale();
+    const sources = Array.isArray(settings?.sources) ? settings.sources : [];
+    const choices = [{ value: "", label: "请选择保存位置" }];
+    if (relay) choices.push({ value: "device", label: `遥控设备 · ${remoteName}` });
+    if (!settings || sources.length) choices.push({ value: "auto", label: "云端 · 自动分流到服务器曲库" });
+    for (const source of sources) {
+      const kind = source.kind === "local" ? "服务器文件夹" : String(source.kind || "").toUpperCase();
+      choices.push({ value: `source:${source.id}`, label: `云端 · 全部保存到 ${source.name} [${kind}]` });
+    }
+    choices.push({ value: "local", label: window.listeningRoomDesktop?.isDesktop ? "本机 · 这台电脑" : "本机 · 当前浏览器" });
+    const box = document.createElement("div");
+    box.id = "dlTargetPicker";
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", "本次保存位置");
+    for (const { value, label } of choices) {
+      const opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = label;
+      select.appendChild(opt);
+    }
+    const lead = $("customModalLead");
+    const confirm = $("btnCustomModalConfirm");
+    const hint = document.createElement("span");
+    const sync = () => {
+      const choice = select.value;
+      confirm.disabled = !choice || !choices.some(c => c.value === choice);
+      hint.textContent = choice === "local" ? localDownloadHint() + "保存单独的音频文件，不进入云端队列。"
+        : choice === "device" ? `由${remoteName}下载，保存位置以该设备的设置为准。`
+        : choice === "auto" ? (preview?.summary || "由服务器按默认规则分配保存目录。")
+        : choice ? "使用所选服务器目录，覆盖本次自动分流建议。"
+        : settings && !sources.length ? "云端还没有可用的保存目录。" : "";
+    };
+    select.addEventListener("change", sync);
+    box.append(select, hint);
+    openConfirmModal(`下载${what}`, "请选择本次下载的保存位置。", () => {
+      if (!current()) return stale();
+      const value = select.value;
+      if (!value || !choices.some(c => c.value === value)) return;
+      if (value === "local") return saveDownloadSelection(request, track, server, current);
+      if (value === "device") return previewDevice();
+      submit(false, value === "auto" ? "" : value.slice(7));
+    });
+    lead.after(box);
+    sync();
   }
 
   // Completeness of finished albums, checked once per state on the phone. Keyed like the groups.
@@ -1163,7 +1368,7 @@
 
   function albumCheckText(check) {
     if (!check) return "";
-    return check.ok ? "✓ 完整，标签与封面齐全" : `需要处理：${(check.summary || "").replace(/\n/g, " · ")}`;
+    return check.ok ? "✓ 已核对" : `需要处理：${(check.summary || "").replace(/\n/g, " · ")}`;
   }
 
   function drainAlbumCheckQueue() {
@@ -1193,24 +1398,216 @@
 
   function autoCheckAlbum(batch, stateKey, allComplete = false) {
     if (!batch || dlAlbumChecks.has(stateKey) || dlAlbumChecking.has(stateKey)) return;
-    // Rust Web Player verifies and embeds tags + 1000x1000 cover before marking a job complete;
-    // skip redundant per-album POST storms on large multi-album queues.
-    if (webPlayerMode) {
-      if (allComplete) {
-        dlAlbumChecks.set(stateKey, { ok: true, repairable: false, summary: "专辑文件、1000×1000 封面与内嵌标签校验完整" });
-      }
-      return;
-    }
+    if (webPlayerMode) return;
     if (dlAlbumCheckQueue.length >= 60) return;
     dlAlbumChecking.add(stateKey);
     dlAlbumCheckQueue.push({ batch, stateKey });
     drainAlbumCheckQueue();
   }
 
+  function historyLines(attempt) {
+    return (attempt.events || []).map(e => {
+      const time = new Date(e.at).toLocaleTimeString("zh-CN", {hour12:false});
+      const size = Number(e.bytes || 0).toLocaleString() + (e.total > 0 ? " / " + Number(e.total).toLocaleString() : "") + " B";
+      return [time, e.stage, e.event + (e.count > 1 ? " ×" + e.count : ""), size];
+    });
+  }
+
+  async function showDownloadHistory(job) {
+    const account = key, target = device;
+    const dialog = document.createElement("dialog");
+    dialog.className = "albumCompare downloadHistory";
+    const add = (parent, tag, text) => {
+      const n = document.createElement(tag);
+      n.textContent = text;
+      parent.append(n);
+      return n;
+    };
+    const header = add(dialog,"header","");
+    add(header,"strong","下载日志 · " + job.title);
+    const button = (label, callback) => {
+      const el = add(header,"button",label);
+      el.className = "subtle"; el.type = "button"; el.onclick = callback;
+      return el;
+    };
+    const content = add(dialog,"section","");
+    const reload = button("刷新",load);
+    button("关闭",()=>dialog.close());
+    dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+    document.body.append(dialog);
+    dialog.showModal();
+    async function load() {
+      if (account !== key || target !== device) return dialog.close();
+      reload.disabled = true;
+      content.textContent = "正在读取任务日志…";
+      try {
+        const {info} = await downloadsCall("info",{ids:[job.id]});
+        if (!dialog.open || account !== key || target !== device) return dialog.close();
+        if (!info?.id) throw new Error("任务不存在或已移除");
+        content.replaceChildren();
+        const list = Array.isArray(info.history) ? info.history.slice().reverse() : [];
+        add(content,"p","曲目 ID " + (info.nativeId || info.track) + " · 累计尝试 " + (info.historySerial || info.attempts || 0) + " 次 · 留存 " + list.length + " 条尝试记录");
+        if (!list.length) {
+          add(content,"p","暂无逐次日志。旧任务只保留累计次数和最近结果，升级后新发生的尝试才会记录。");
+          if (info.diagnosis) add(content,"p",info.diagnosis);
+        }
+        for (const attempt of list) {
+          const lines = historyLines(attempt);
+          const item = add(content,"details","");
+          item.open = attempt === list[0];
+          const title = "第 " + attempt.number + " 次 · " + new Date(attempt.started).toLocaleString() + " · " + (lines.at(-1)?.[2] || "无记录");
+          add(item,"summary",title);
+          if (attempt.truncated) add(item,"small","部分早期事件已省略");
+          const table = add(item,"table","");
+          const head = table.createTHead().insertRow();
+          for (const label of ["时间","阶段","事件","阶段进度（字节）"]) add(head,"th",label);
+          const body = table.createTBody();
+          for (const line of lines) {
+            const row = body.insertRow();
+            row.classList.toggle("issue",/失败|中断|HTTP [45]/.test(line[2]));
+            for (const value of line) add(row,"td",value);
+          }
+        }
+        add(content,"small","时间按本设备时区显示。每个任务最多保存 64 次尝试，每次最多 64 个事件。");
+      } catch (e) { content.textContent = "读取失败 · " + e.message; }
+      finally { reload.disabled = false; }
+    }
+    await load();
+  }
+
+  function showAlbumComparison(title, check) {
+    const c = check.comparison;
+    const dialog = document.createElement("dialog");
+    dialog.className = "albumCompare";
+    const add = (parent, tag, text) => {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      parent.append(node);
+      return node;
+    };
+    const header = add(dialog, "header", "");
+    add(header, "strong", "逐曲对比 · " + title);
+    const close = add(header, "button", "关闭");
+    close.className = "subtle";
+    close.onclick = () => dialog.close();
+    add(dialog, "p", check.line || "");
+    add(dialog, "p", c.overview || c.text);
+    if (c.tracks?.length) {
+      const table = add(dialog, "table", "");
+      const labels = table.createTHead().insertRow();
+      for (const label of ["碟 / 轨", "曲目", "结果", "目录与响应记录"]) add(labels, "th", label);
+      const body = table.createTBody();
+      for (const t of c.tracks) {
+        const row = body.insertRow();
+        row.classList.toggle("issue", t.status === "失败");
+        for (const field of ["position", "title", "status", "meta"]) add(row,"td",t[field]);
+      }
+    }
+    add(dialog, "small", "仅依据已有任务和目录记录，不代表当前授权。");
+    dialog.addEventListener("close", () => dialog.remove(), {once:true});
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  async function compareAlbumNow(album) {
+    if (album.comparison) return showAlbumComparison(album.album,album);
+    try {
+      const {check} = await readAlbumAudit({batch:album.batch});
+      if (!check?.comparison) return toast("目标设备未提供逐曲记录，请更新后重试");
+      showAlbumComparison(album.album,check);
+    } catch(err) { toast("对比失败 · " + err.message); }
+  }
+
+  async function readAlbumAudit(fields) {
+    const account = key, target = device;
+    for (let n = 0; ; n++) {
+      if (account !== key || target !== device) throw new Error("账号或设备已切换");
+      try {
+        const result = await call("downloads", { action: "album-check", ...fields });
+        if (account !== key || target !== device) throw new Error("账号或设备已切换");
+        return result;
+      }
+      catch (err) {
+        if (n >= 2 || !/timeout|timed out|network|failed to fetch|超时|索引读取失败|50[234]/i.test(err.message)) throw err;
+        await new Promise(resolve => setTimeout(resolve, 750 * (n + 1)));
+      }
+    }
+  }
+
+  let auditAlbums = [], auditLimit = 40, auditAccount, auditTarget;
+  function renderAudit() {
+    const query = $("auditSearch").value.trim().toLowerCase();
+    const mode = $("auditMode").value;
+    const rows = auditAlbums.filter(a => {
+      if (mode === "missing" && !a.missing.length) return false;
+      if (mode === "unknown" && !a.unknown) return false;
+      if (mode === "complete" && !a.ok) return false;
+      return !query || [a.album, a.artist, a.batch, a.summary].join(" ").toLowerCase().includes(query);
+    });
+    const list = $("auditRows");
+    list.replaceChildren();
+    $("auditCount").textContent = auditAlbums.length + " 张专辑 · 缺失 " +
+      auditAlbums.reduce((n,a) => n + a.missing.length, 0) + " 首 · 待核实 " + auditAlbums.filter(a => a.unknown).length + " 张";
+    for (const album of rows.slice(0, auditLimit)) {
+      const item = document.createElement("details");
+      const head = document.createElement("summary");
+      head.textContent = [album.album || album.batch, album.artist].filter(Boolean).join(" · ");
+      const line = document.createElement("small");
+      line.textContent = album.line;
+      head.append(line);
+      const text = document.createElement("p");
+      text.textContent = album.batch + "\n" + album.summary;
+      const compare = document.createElement("button");
+      compare.type = "button";
+      compare.className = "subtle";
+      compare.textContent = "逐曲对比";
+      compare.onclick = () => compareAlbumNow(album);
+      item.append(head, text, compare);
+      list.append(item);
+    }
+    $("auditMore").hidden = rows.length <= auditLimit;
+    if (!rows.length) list.textContent = auditAlbums.length ? "当前筛选没有结果" : "暂无整张专辑的收录记录";
+    $("auditExport").onclick = () => {
+      const output = rows.map(a => [a.album, a.artist, a.batch, a.summary].join("\n")).join("\n\n");
+      const url = URL.createObjectURL(new Blob([output], {type:"text/plain;charset=utf-8"}));
+      const link = document.createElement("a");
+      link.href = url; link.download = "专辑核对.txt"; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    };
+    $("auditExport").disabled = !rows.length;
+  }
+  async function refreshAudit() {
+    $("auditRefresh").disabled = true;
+    $("auditExport").disabled = true;
+    $("auditCount").textContent = "正在核对媒体库索引…";
+    $("auditRows").replaceChildren();
+    $("auditMore").hidden = true;
+    try {
+      const res = await readAlbumAudit({all:true});
+      if (!Array.isArray(res.albums)) throw new Error("请更新目标服务器后再检查");
+      auditAlbums = res.albums;
+      auditLimit = 40;
+      renderAudit();
+    } catch (err) {
+      auditAlbums = [];
+      $("auditCount").textContent = "检查失败 · " + err.message;
+    } finally { $("auditRefresh").disabled = false; }
+  }
+  $("btnAudit").onclick = () => {
+    $("dlAudit").open = true;
+    $("dlAudit").scrollIntoView({block:"nearest"});
+  };
+  $("dlAudit").ontoggle = () => { if ($("dlAudit").open) refreshAudit(); };
+  $("auditSearch").oninput = $("auditMode").onchange = () => {auditLimit = 40; renderAudit();};
+  $("auditRefresh").onclick = refreshAudit;
+  $("auditMore").onclick = () => {auditLimit += 40; renderAudit();};
+
   async function checkAlbumNow(batch, title) {
     try {
-      const { check } = await call("downloads", { action: "album-check", batch });
-      if (!check) return;
+      const { check } = await readAlbumAudit({batch});
+      if (!check || (webPlayerMode && check.ok && !check.line)) return toast("请更新服务器后再核对专辑");
+      $("customModalLead").style.whiteSpace = "pre-line";
+      if (check.comparison && !check.repairable) return showAlbumComparison(title, check);
       if (!check.repairable) {
         openConfirmModal(`检查 · ${title}`, check.summary || "", null);
         return;

@@ -20,8 +20,8 @@ let mainWindow = null;
 let lyricsWindow = null;
 let tray = null;
 let isQuitting = false;
-let lastPlayback = {
-  title: "听音室 · Hi-Res",
+const emptyPlayback = {
+  title: "",
   artist: "",
   album: "",
   playing: false,
@@ -29,6 +29,7 @@ let lastPlayback = {
   translation: "",
   audioBadge: "",
 };
+let lastPlayback = { ...emptyPlayback, canControl: false };
 
 // Keep audio playing smoothly even when minimized to tray
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
@@ -62,11 +63,12 @@ let cfg = null;
 const macUSB = process.platform === "darwin";
 const hifi = macUSB ? require("./mac-player") : require("./hifi");
 const nativePlayer = hifi.player();
-let macDesktop;
+let desktopPanel;
 function resetPlayback() {
-  if (macUSB) nativePlayer.shutdown();
-  else nativePlayer.stop();
-  macDesktop?.state({ reset: true });
+  nativePlayer.shutdown();
+  if (isQuitting) return;
+  updatePlayback({ ...emptyPlayback, canControl: false });
+  desktopPanel?.state({ reset: true });
 }
 const official = require("./official").official(url => shell.openExternal(url), process.env.LISTENING_ROOM_TIDAL_CLIENT_ID);
 ipcMain.handle("lr:official", async (ev,feed,id) => {
@@ -98,7 +100,8 @@ ipcMain.on("hifi:menu", (ev) => {
     mainWindow.reload();
   };
   Menu.buildFromTemplate([
-    ...(macUSB ? [{ label: "音频信号路径…", click: () => macDesktop?.toggle() }, { type: "separator" }] : []),
+    { label: "音频信号路径…", click: () => desktopPanel?.toggle() },
+    { type: "separator" },
     { label: "系统共享输出", type: "radio", checked: !cfg.usbCard, click: () => choose("") },
     ...hifi
       .devices()
@@ -116,17 +119,20 @@ ipcMain.on("hifi:control", (ev, op, arg) => {
   if (!hifiSender(ev) || !cfg.usbCard) return;
   const warm = macUSB && op === "warm";
   if (op !== "play" && !warm) {
-    if (op === "stop") macDesktop?.state({ reset:true });
+    if (op === "stop") desktopPanel?.state({ reset:true });
     return nativePlayer.control(op, arg);
   }
   if (!arg || typeof arg.src !== "string" || !Number.isSafeInteger(arg.key)) return;
   const send = (m) => {
     if (warm) return;
-    macDesktop?.state(m);
+    desktopPanel?.state(m);
     if (!ev.sender.isDestroyed()) ev.sender.send("hifi:state", { ...m, key: arg.key });
   };
   // The Mac helper resolves the saved UID and validates USB transport before playback.
-  if (!warm) nativePlayer.stop();
+  if (!warm) {
+    nativePlayer.stop();
+    desktopPanel?.state({ reset: true });
+  }
   const dev = macUSB ? { id: cfg.usbCard } : hifi.devices().find((d) => d.id === cfg.usbCard);
   if (!dev) return send({ error: "USB DAC 未连接，请重新选择" });
   if (!macUSB && !fs.existsSync("/usr/bin/mpv")) return send({ error: "请安装 mpv 后重试" });
@@ -156,6 +162,8 @@ ipcMain.on("hifi:control", (ev, op, arg) => {
     arg.volume,
     arg.position,
     identity,
+    false,
+    !(arg.volume > 0),
   );
 });
 
@@ -489,17 +497,21 @@ function setLyricsLocked(locked) {
 
 function rebuildTrayMenu() {
   if (!tray) return;
-  const nowLabel = lastPlayback.title
+  const { trackKey, remote, deviceName, playing } = lastPlayback;
+  const enabled = lastPlayback.canControl !== false;
+  const trackLabel = lastPlayback.title
     ? `${lastPlayback.playing ? "正在播放：" : "已暂停："}${lastPlayback.title}${lastPlayback.artist ? " - " + lastPlayback.artist : ""}`.slice(0, 48)
-    : "听音室 · 等待播放";
+    : enabled ? "听音室 · 等待播放" : "等待连接";
+  const nowLabel = remote ? `遥控 · ${deviceName} · ${trackLabel}` : trackLabel;
   const lyrOpen = Boolean(lyricsWindow && !lyricsWindow.isDestroyed() && lyricsWindow.isVisible());
   const menu = Menu.buildFromTemplate([
     { label: nowLabel, enabled: false },
     { type: "separator" },
     { label: "打开听音室主窗口", click: showMainWindow },
-    { label: lastPlayback.playing ? "暂停播放" : "继续播放", click: () => sendToMain("toggle") },
-    { label: "上一首", click: () => sendToMain("previous") },
-    { label: "下一首", click: () => sendToMain("next") },
+    { label: "迷你播放器", click: () => desktopPanel?.toggle() },
+    { label: playing ? "暂停播放" : "继续播放", enabled, click: () => sendToMain(trackKey ? (playing ? "pause" : "resume") : "toggle", { trackKey }) },
+    { label: "上一首", enabled, click: () => sendToMain("previous", { trackKey }) },
+    { label: "下一首", enabled, click: () => sendToMain("next", { trackKey }) },
     { type: "separator" },
     {
       label: "桌面悬浮歌词",
@@ -580,7 +592,7 @@ function createTray() {
     ? nativeImage.createFromPath(trayIconPath)
     : nativeImage.createEmpty();
   tray = new Tray(macUSB ? img.resize({width:18,height:18}) : img);
-  tray.on("click", () => macUSB ? macDesktop?.toggle() : showMainWindow());
+  tray.on("click", () => macUSB ? desktopPanel?.toggle() : showMainWindow());
   if (macUSB) tray.on("right-click", () => tray.popUpContextMenu(tray.lrMenu));
   tray.on("double-click", showMainWindow);
   rebuildTrayMenu();
@@ -682,15 +694,22 @@ ipcMain.handle("desktop:set-lyrics-font", (ev, size) => {
 });
 
 ipcMain.on("desktop:playback-state", (ev, data) => {
-  if (!isTrustedMainSender(ev)) return;
+  if (!isTrustedMainSender(ev) || ev.sender !== mainWindow?.webContents || ev.senderFrame !== ev.sender.mainFrame) return;
   if (!data || typeof data !== "object") return;
+  updatePlayback(data);
+});
+
+function updatePlayback(data) {
   const changedMeta =
+    data.trackKey !== lastPlayback.trackKey ||
+    data.deviceName !== lastPlayback.deviceName ||
+    data.canControl !== lastPlayback.canControl ||
     data.title !== lastPlayback.title ||
     data.artist !== lastPlayback.artist ||
     Boolean(data.playing) !== Boolean(lastPlayback.playing);
-  lastPlayback = { ...lastPlayback, ...data };
+  lastPlayback = { ...emptyPlayback, ...data };
   if (changedMeta) rebuildTrayMenu();
-  macDesktop?.push(changedMeta);
+  desktopPanel?.push(changedMeta || !lastPlayback.playing);
   if (lyricsWindow && !lyricsWindow.isDestroyed()) {
     lyricsWindow.webContents.send("lyrics-update", {
       ...lastPlayback,
@@ -698,7 +717,7 @@ ipcMain.on("desktop:playback-state", (ev, data) => {
       locked: !!cfg.lyricsLocked,
     });
   }
-});
+}
 
 ipcMain.on("lyrics:action", (ev, action) => {
   if (!isTrustedLyricsSender(ev)) return;
@@ -737,7 +756,7 @@ if (!gotLock) {
     });
     createMainWindow();
     createTray();
-    if (macUSB) macDesktop = require("./mac-desktop").desktop({
+    desktopPanel = require("./mac-desktop").desktop({
       binary:hifi.binary, player:nativePlayer, config:()=>cfg, command:sendToMain,
       show:showMainWindow, tray:()=>tray, playback:()=>lastPlayback,
     });
@@ -751,9 +770,8 @@ app.on("before-quit", () => {
   isQuitting = true;
 });
 app.on("will-quit", () => {
-  macDesktop?.close();
-  if (macUSB) nativePlayer.shutdown();
-  else nativePlayer.stop();
+  desktopPanel?.close();
+  nativePlayer.shutdown();
   globalShortcut.unregisterAll();
 });
 app.on("window-all-closed", () => {

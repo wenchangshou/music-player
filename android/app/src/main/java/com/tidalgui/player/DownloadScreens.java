@@ -49,7 +49,7 @@ final class DownloadScreens {
         NeteaseCommentsDialog.open(ui, track);
     }
 
-    // ---- Starting downloads: songs, albums, 网易云 playlists and artists, here or on the controlled device ----
+    // ---- Downloads on this phone, the current server or a selected playback device ----
 
     static final int PLAYLIST_LIMIT = 500;
     /** Retained for backward compatibility; artist album downloads are no longer capped. */
@@ -76,108 +76,128 @@ final class DownloadScreens {
         return saved + " · 重新检查";
     }
 
-    /** Whether a song can be downloaded: a TIDAL or 网易云 song. */
     static boolean downloadable(TidalClient.Track track) {
-        return track.isNetease() || track.needsTidal();
+        return track != null && track.id > 0 && !track.isLocal() && !track.isWebdav() && !track.isSmb();
     }
 
-    /** Pick songs from a list, TIDAL and 网易云 alike, and download them. */
+    private DownloadTarget serverTarget() {
+        return ServerDownloadPanel.available(ui) ? DownloadTarget.server(ServerProfiles.origin(),
+                MediaServerClient.username(ui), ServerProfiles.label(ui)) : null;
+    }
+
+    private DownloadTarget playerTarget() {
+        return ui.remoteScreens.remoteDownloads() && !ui.devices.reconnecting
+                ? DownloadTarget.player(ui.devices.target, ui.devices.targetName()) : null;
+    }
+
+    /** Never infer a save location from playback. Even a remembered single-song quality follows this choice. */
+    private void chooseDestination(String what, java.util.function.Consumer<DownloadTarget> start) {
+        if (!MediaServerClient.canDownload(ui)) {
+            ui.toast("当前账号没有下载权限");
+            return;
+        }
+        List<DownloadTarget> options = DownloadTarget.choices(serverTarget(), playerTarget());
+        String[] labels = new String[options.size()];
+        for (int i = 0; i < labels.length; i++) {
+            DownloadTarget option = options.get(i);
+            labels[i] = option == DownloadTarget.PHONE ? "本机 · 保存到这台手机" : option.label;
+        }
+        ActionSheet.list(ui, "选择下载位置 · " + what, labels, index -> {
+            if (index < 0 || index >= options.size()) return;
+            DownloadTarget target = options.get(index);
+            if (onTarget(target)) start.accept(target);
+        });
+    }
+
+    String markLocation() {
+        return ui.remoteScreens.remoteDownloads() ? "播放设备" : "本机";
+    }
+
     void selectDownloads(List<TidalClient.Track> options) {
         String[] labels = new String[options.size()];
-        boolean[] selected = new boolean[options.size()];
         for (int i = 0; i < options.size(); i++) {
             TidalClient.Track track = options.get(i);
             labels[i] = track.artist.isEmpty() ? track.title : track.title + " · " + track.artist;
-            if (ui.downloaded != null && ui.downloaded.label(track) != null) labels[i] += "（已下载）";
+            if (ui.downloaded != null && ui.downloaded.label(track) != null) labels[i] += "（" + markLocation() + "已下载）";
         }
-        AlertDialog dialogue = new AlertDialog.Builder(ui).setTitle("选择下载歌曲")
+        selectItems("选择下载歌曲", options, labels, "首", this::downloadTracks);
+    }
+
+    /** Keep an explicit selection so cancelling, or reopening, never submits an entire discography. */
+    private <T> void selectItems(String title, List<T> options, String[] labels, String unit,
+                                 java.util.function.Consumer<List<T>> submit) {
+        boolean[] selected = new boolean[labels.length];
+        AlertDialog dialogue = new AlertDialog.Builder(ui).setTitle(title)
                 .setMultiChoiceItems(labels, selected, (dialog, index, checked) -> {
                     selected[index] = checked;
-                    boolean any = false;
-                    for (boolean item : selected) any |= item;
-                    ((AlertDialog) dialog).getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(any);
+                    updateSelection((AlertDialog) dialog, selected, unit);
                 }).setPositiveButton("继续", (dialog, button) -> {
-                    List<TidalClient.Track> chosen = new ArrayList<>();
-                    for (int i = 0; i < selected.length; i++) {
-                        if (selected[i]) chosen.add(options.get(i));
-                    }
-                    downloadTracks(chosen);
+                    List<T> chosen = new ArrayList<>();
+                    for (int i = 0; i < selected.length; i++) if (selected[i]) chosen.add(options.get(i));
+                    if (!chosen.isEmpty()) submit.accept(chosen);
                 }).setNegativeButton("取消", null)
                 .setNeutralButton("全选", null).show();
-        dialogue.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+        updateSelection(dialogue, selected, unit);
         dialogue.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> {
+            boolean check = dialogue.getListView().getCheckedItemCount() < selected.length;
             for (int i = 0; i < selected.length; i++) {
-                selected[i] = true;
-                dialogue.getListView().setItemChecked(i, true);
+                selected[i] = check;
+                dialogue.getListView().setItemChecked(i, check);
             }
-            dialogue.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(selected.length > 0);
+            updateSelection(dialogue, selected, unit);
         });
     }
 
-    /** Songs from TIDAL and 网易云, each downloaded from its own source. */
+    private static void updateSelection(AlertDialog dialog, boolean[] selected, String unit) {
+        int count = 0;
+        for (boolean item : selected) if (item) count++;
+        Button go = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        go.setEnabled(count > 0);
+        go.setText("继续 · " + count + " " + unit);
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setText(count == selected.length ? "清空" : "全选");
+    }
+
     void downloadTracks(List<TidalClient.Track> selected) {
-        List<TidalClient.Track> tidal = new ArrayList<>();
-        List<TidalClient.Track> netease = new ArrayList<>();
-        List<TidalClient.Track> qobuz = new ArrayList<>();
-        for (TidalClient.Track track : selected) {
-            if (track.isNetease()) netease.add(track);
-            else if (track.isQobuz()) qobuz.add(track);
-            else if (track.needsTidal()) tidal.add(track);
-        }
-        if (ui.remoteScreens.remoteDownloads()) {
-            if (tidal.isEmpty() && netease.isEmpty() && qobuz.isEmpty()) {
-                ui.toast("没有可下载的歌曲");
-                return;
-            }
-            try {
-                JSONObject command = new JSONObject();
-                if (!tidal.isEmpty()) command.put("ids", ids(tidal));
-                if (!netease.isEmpty()) command.put("netease", payloads(netease));
-                if (!qobuz.isEmpty()) command.put("qobuz", payloads(qobuz));
-                int count = tidal.size() + netease.size() + qobuz.size();
-                remoteSend(count + " 首歌曲", command, count > 1);
-            } catch (org.json.JSONException ignored) {}
-            return;
-        }
-        if (!qobuz.isEmpty()) {
-            if (tidal.isEmpty() && netease.isEmpty()) chooseQobuzDownload(null, qobuz);
-            else ui.toast("Qobuz 歌曲请单独下载");
-            if (tidal.isEmpty() && netease.isEmpty()) return;
-        }
-        if (tidal.isEmpty() && netease.isEmpty()) {
+        DownloadRequest.Songs songs = new DownloadRequest.Songs(selected);
+        if (songs.size() == 0) {
             ui.toast("没有可下载的歌曲");
             return;
         }
-        TidalClient api = ui.playback == null ? null : ui.playback.tidal();
-        if (!tidal.isEmpty() && api == null) {
-            if (netease.isEmpty()) {
-                ui.toast("请先登录 TIDAL");
+        chooseDestination(songs.title, target -> {
+            if (target == DownloadTarget.PHONE) {
+                downloadToPhone(songs);
                 return;
             }
-            ui.toast(tidal.size() + " 首 TIDAL 歌曲需要先登录，这次只下载网易云歌曲");
-            tidal.clear();
-        }
-        int count = tidal.size() + netease.size();
-        String title = count == 1 ? "下载 · " + selected.get(0).title : "下载 " + count + " 首";
-        startDownload(title, count > 1, () -> {
-            List<DownloadPreview.Plan> plans = new ArrayList<>();
-            if (!tidal.isEmpty()) plans.add(new DownloadPreview.Plan("TIDAL", DownloadTasks.withAlbums(api, tidal), null));
-            if (!netease.isEmpty()) plans.add(new DownloadPreview.Plan("网易云", netease, null));
-            return plans;
+            try {
+                remoteSend(target, songs.title, songs.command(target), songs.size() > 1, false);
+            } catch (Exception error) {
+                ui.toast(UiKit.readable(error));
+            }
         });
     }
 
-    private static JSONArray ids(List<TidalClient.Track> tracks) {
-        JSONArray ids = new JSONArray();
-        for (TidalClient.Track track : tracks) if (track.id > 0 && ids.length() < 100) ids.put(track.id);
-        return ids;
-    }
-
-    /** 网易云 songs with their details: the controlled device cannot look them up by id. */
-    private static JSONArray payloads(List<TidalClient.Track> tracks) {
-        JSONArray songs = new JSONArray();
-        for (TidalClient.Track track : tracks) if (songs.length() < 100) songs.put(track.payload);
-        return songs;
+    private void downloadToPhone(DownloadRequest.Songs songs) {
+        TidalClient api = songs.tidal.isEmpty() || ui.playback == null ? null : ui.playback.tidal();
+        if (!songs.tidal.isEmpty() && api == null) {
+            ui.toast("本机尚未登录 TIDAL");
+            return;
+        }
+        DownloadTasks.Resolve qobuz = songs.qobuz.isEmpty() ? null : downloadResolver("Qobuz");
+        if (!songs.qobuz.isEmpty() && qobuz == null) {
+            ui.toast("本机尚未登录 Qobuz");
+            return;
+        }
+        if (!songs.netease.isEmpty() && downloadResolver("网易云") == null) {
+            ui.toast("本机尚未配置网易云接口");
+            return;
+        }
+        startDownload("本机下载 · " + songs.title, songs.size() > 1, () -> {
+            List<DownloadPreview.Plan> plans = new ArrayList<>();
+            if (!songs.tidal.isEmpty()) plans.add(new DownloadPreview.Plan("TIDAL", DownloadTasks.withAlbums(api, songs.tidal), null));
+            if (!songs.netease.isEmpty()) plans.add(new DownloadPreview.Plan("网易云", songs.netease, null));
+            if (!songs.qobuz.isEmpty()) plans.add(new DownloadPreview.Plan("Qobuz", songs.qobuz, null, qobuz));
+            return plans;
+        });
     }
 
     /** Kept for callers that start TIDAL downloads: a whole album, or the songs given. */
@@ -206,31 +226,35 @@ final class DownloadScreens {
     }
 
     private void downloadAlbumEdition(TidalClient.Collection album, AlbumEditions.Edition edition) {
-        if (ui.remoteScreens.remoteDownloads()) {
-            JSONObject cmd = remoteCollection(album);
-            try {
-                if (edition != null) cmd.put("quality", AlbumEditions.remoteQualityToken(edition));
-            } catch (org.json.JSONException ignored) {}
-            String specTag = edition != null && !edition.qualityLabel.isEmpty() ? "（" + edition.qualityLabel + "）" : "";
-            remoteSend("专辑「" + album.title + "」" + specTag, cmd, true, edition != null);
-            return;
-        }
         String specTag = edition != null && !edition.qualityLabel.isEmpty() ? "（" + edition.qualityLabel + "）" : "";
-        String title = "下载专辑 · " + album.title + specTag;
-        int fixedQuality = edition != null && album.editions.size() > 1 ? AlbumEditions.downloadQualityFor(edition) : -1;
-        if (album.isQobuz()) {
-            if (fixedQuality >= 0) {
-                QobuzClient qobuz = ui.playback == null ? null : ui.playback.qobuz();
-                DownloadTasks.Resolve resolve = DownloadTasks.qobuz(qobuz);
-                if (resolve == null) {
-                    ui.toast("请先登录 Qobuz");
-                    return;
-                }
-                startDownloadFixedQuality(title, true, fixedQuality, () -> java.util.Collections.singletonList(
-                        qobuzPlan(qobuz, album, resolve)));
-            } else {
-                chooseQobuzDownload(album, java.util.Collections.emptyList());
+        String what = "专辑「" + album.title + "」" + specTag;
+        boolean fixed = edition != null && album.editions.size() > 1;
+        chooseDestination(what, target -> {
+            if (target == DownloadTarget.PHONE) {
+                albumToPhone(album, fixed ? AlbumEditions.downloadQualityFor(edition) : -1, "本机下载 · " + what);
+                return;
             }
+            try {
+                JSONObject command = DownloadRequest.collection(album);
+                if (fixed) command.put("quality", target.quality(edition));
+                remoteSend(target, what, command, true, fixed);
+            } catch (org.json.JSONException error) {
+                ui.toast(UiKit.readable(error));
+            }
+        });
+    }
+
+    private void albumToPhone(TidalClient.Collection album, int fixedQuality, String title) {
+        if (album.isQobuz()) {
+            QobuzClient qobuz = ui.playback == null ? null : ui.playback.qobuz();
+            DownloadTasks.Resolve resolve = DownloadTasks.qobuz(qobuz);
+            if (resolve == null) {
+                ui.toast("本机尚未登录 Qobuz");
+                return;
+            }
+            Planner planner = () -> java.util.Collections.singletonList(qobuzPlan(qobuz, album, resolve));
+            if (fixedQuality >= 0) startDownloadFixedQuality(title, true, fixedQuality, planner);
+            else startDownload(title, true, planner);
             return;
         }
         if (album.isNetease()) {
@@ -261,10 +285,18 @@ final class DownloadScreens {
     /** A whole 网易云 playlist: each song is saved in its own album's folder. */
     void downloadPlaylist(TidalClient.Collection playlist) {
         if (!playlist.isNetease()) return;
-        if (ui.remoteScreens.remoteDownloads()) {
-            remoteSend("歌单「" + playlist.title + "」", remoteCollection(playlist), true);
-            return;
-        }
+        String what = "歌单「" + playlist.title + "」";
+        chooseDestination(what, target -> {
+            if (target == DownloadTarget.PHONE) playlistToPhone(playlist);
+            else try {
+                remoteSend(target, what, DownloadRequest.collection(playlist), true, false);
+            } catch (org.json.JSONException error) {
+                ui.toast(UiKit.readable(error));
+            }
+        });
+    }
+
+    private void playlistToPhone(TidalClient.Collection playlist) {
         NeteaseClient api = ui.playback == null ? null : ui.playback.netease();
         if (api == null) {
             ui.toast("请先配置网易云接口");
@@ -281,48 +313,25 @@ final class DownloadScreens {
             return;
         }
         String[] labels = new String[albums.size()];
-        boolean[] selected = new boolean[albums.size()];
         for (int i = 0; i < labels.length; i++) {
             TidalClient.Collection album = albums.get(i);
             String detail = album.displaySubtitle();
             labels[i] = detail.isEmpty() ? album.title : album.title + " · " + detail;
-            int saved = ui.downloaded == null ? 0 : ui.downloaded.album(album);
-            if (saved > 0) labels[i] += "（已下载 " + saved + " 首）";
-            selected[i] = true;
+            if (album.trackCount > 0) labels[i] += " · " + album.trackCount + " 首";
+            int saved = ui.downloaded == null ? 0 : ui.downloaded.displayCount(album);
+            if (saved > 0) labels[i] += "（" + markLocation() + "已下载 " + saved + " 首）";
         }
-        AlertDialog dialogue = new AlertDialog.Builder(ui)
-                .setTitle("下载「" + artist.title + "」的专辑（共 " + albums.size() + " 张，不限数量）")
-                .setMultiChoiceItems(labels, selected, (dialog, index, checked) -> {
-                    selected[index] = checked;
-                    int count = 0;
-                    for (boolean item : selected) if (item) count++;
-                    Button go = ((AlertDialog) dialog).getButton(AlertDialog.BUTTON_POSITIVE);
-                    go.setEnabled(count > 0);
-                    go.setText("继续 · " + count + " 张");
-                }).setPositiveButton("继续", (dialog, button) -> {
-                    List<TidalClient.Collection> chosen = new ArrayList<>();
-                    for (int i = 0; i < selected.length; i++) if (selected[i]) chosen.add(albums.get(i));
-                    chooseArtistAlbumStrategy(artist, chosen);
-                }).setNeutralButton("全选 / 反选", null)
-                .setNegativeButton("取消", null).show();
-        dialogue.getButton(AlertDialog.BUTTON_POSITIVE).setText("继续 · " + albums.size() + " 张");
-        dialogue.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-            boolean allSelected = true;
-            for (boolean item : selected) if (!item) { allSelected = false; break; }
-            boolean next = !allSelected;
-            for (int i = 0; i < selected.length; i++) {
-                selected[i] = next;
-                dialogue.getListView().setItemChecked(i, next);
-            }
-            int count = next ? selected.length : 0;
-            Button go = dialogue.getButton(AlertDialog.BUTTON_POSITIVE);
-            go.setEnabled(count > 0);
-            go.setText("继续 · " + count + " 张");
-        });
+        String title = artist.kind == TidalClient.Collection.Kind.ARTIST ? artist.title : "选择专辑";
+        selectItems("多选下载 · " + title + "（共 " + albums.size() + " 张）", albums, labels, "张",
+                chosen -> chooseArtistAlbumStrategy(artist, chosen));
     }
 
     private void chooseArtistAlbumStrategy(TidalClient.Collection artist, List<TidalClient.Collection> albums) {
         if (albums.isEmpty()) return;
+        if (albums.size() == 1) {
+            downloadAlbum(albums.get(0));
+            return;
+        }
         boolean hasMultiSpec = false;
         for (TidalClient.Collection a : albums) {
             if (a.editions.size() > 1) { hasMultiSpec = true; break; }
@@ -338,89 +347,76 @@ final class DownloadScreens {
                 });
     }
 
-    void downloadAlbums(TidalClient.Collection artist, List<TidalClient.Collection> albums) {
-        downloadAlbums(artist, albums, -1);
-    }
-
-    void downloadAlbums(TidalClient.Collection artist, List<TidalClient.Collection> albums, int strategy) {
-        if (albums.isEmpty()) return;
-        List<TidalClient.Collection> resolved = new ArrayList<>(albums.size());
-        List<AlbumEditions.Edition> pickedEditions = new ArrayList<>(albums.size());
-        for (TidalClient.Collection album : albums) {
-            AlbumEditions.Edition ed = strategy >= 0
-                    ? AlbumEditions.pickForStrategy(album, strategy)
-                    : (album.editions.isEmpty() ? null : album.editions.get(0));
-            resolved.add(ed == null ? album : album.selectEdition(ed));
-            pickedEditions.add(ed);
-        }
-        if (ui.remoteScreens.remoteDownloads()) {
-            try {
-                JSONArray items = new JSONArray();
-                for (int i = 0; i < resolved.size(); i++) {
-                    TidalClient.Collection album = resolved.get(i);
-                    AlbumEditions.Edition ed = pickedEditions.get(i);
-                    if (ed != null && strategy >= 0) {
-                        items.put(new JSONObject().put("id", album.id)
-                                .put("quality", AlbumEditions.remoteQualityToken(ed)));
-                    } else {
-                        items.put(album.id);
-                    }
+    private void downloadAlbums(TidalClient.Collection artist, List<TidalClient.Collection> albums, int strategy) {
+        DownloadRequest.Albums batch = new DownloadRequest.Albums(albums, strategy);
+        if (batch.selected.isEmpty()) return;
+        String name = artist.kind == TidalClient.Collection.Kind.ARTIST ? artist.title : "已选专辑";
+        String what = name + " · " + batch.selected.size() + " 张专辑";
+        chooseDestination(what, target -> {
+            if (target != DownloadTarget.PHONE) {
+                try {
+                    remoteSend(target, what, batch.command(target, name), true, strategy >= 0);
+                } catch (org.json.JSONException error) {
+                    ui.toast(UiKit.readable(error));
                 }
-                JSONObject command = new JSONObject().put("albums", items).put("title", artist.title + " · " + resolved.size() + " 张专辑");
-                if (artist.isNetease()) command.put("source", "netease");
-                else if (artist.isQobuz()) command.put("source", "qobuz");
-                if (strategy >= 0) {
-                    command.put("quality", strategy == AlbumEditions.STRATEGY_LOW ? "HIGH"
-                            : strategy == AlbumEditions.STRATEGY_HIGH ? "LOSSLESS" : "HI_RES_LOSSLESS");
-                }
-                remoteSend(resolved.size() + " 张专辑", command, true, strategy >= 0);
-            } catch (org.json.JSONException ignored) {}
-            return;
-        }
-        TidalClient tidal = ui.playback == null ? null : ui.playback.tidal();
-        NeteaseClient netease = ui.playback == null ? null : ui.playback.netease();
-        QobuzClient qobuz = ui.playback == null ? null : ui.playback.qobuz();
-        if (artist.isQobuz() && (qobuz == null || !qobuz.signedIn())) {
-            ui.toast("请先登录 Qobuz");
-            return;
-        }
-        if (!artist.isNetease() && !artist.isQobuz() && tidal == null) {
-            ui.toast("请先登录 TIDAL");
-            return;
-        }
-        String title = "下载「" + artist.title + "」的 " + resolved.size() + " 张专辑";
-        if (strategy >= 0) {
-            int q = strategy == AlbumEditions.STRATEGY_LOW ? 1
-                    : strategy == AlbumEditions.STRATEGY_HIGH ? 0 : DownloadTasks.HIGHEST;
-            startDownloadFixedQuality(title, true, q, () -> albumPlans(resolved, tidal, netease, qobuz));
-        } else {
-            startDownload(title, true, () -> albumPlans(resolved, tidal, netease, qobuz));
-        }
+                return;
+            }
+            TidalClient tidal = ui.playback == null ? null : ui.playback.tidal();
+            NeteaseClient netease = ui.playback == null ? null : ui.playback.netease();
+            QobuzClient qobuz = ui.playback == null ? null : ui.playback.qobuz();
+            if (artist.isQobuz() && (qobuz == null || !qobuz.signedIn())) {
+                ui.toast("本机尚未登录 Qobuz");
+                return;
+            }
+            if (artist.isNetease() && netease == null) {
+                ui.toast("本机尚未配置网易云接口");
+                return;
+            }
+            if (!artist.isNetease() && !artist.isQobuz() && tidal == null) {
+                ui.toast("本机尚未登录 TIDAL");
+                return;
+            }
+            String title = "本机下载 · " + what;
+            java.util.Map<String, Integer> qualities = new java.util.HashMap<>();
+            if (strategy >= 0) batch.editions.forEach((id, ed) -> qualities.put(id, AlbumEditions.downloadQualityFor(ed)));
+            Planner planner = () -> albumPlans(batch.selected, tidal, netease, qobuz, qualities);
+            if (strategy >= 0) startDownloadFixedQuality(title, true, batch.quality(), planner);
+            else startDownload(title, true, planner);
+        });
     }
 
     /** One plan per album; albums that cannot be read are left out, unless all of them fail. */
     static List<DownloadPreview.Plan> albumPlans(List<TidalClient.Collection> albums, TidalClient tidal,
-                                                 NeteaseClient netease, QobuzClient qobuz) throws Exception {
+                                                 NeteaseClient netease, QobuzClient qobuz,
+                                                 java.util.Map<String, Integer> qualities) throws Exception {
         List<DownloadPreview.Plan> plans = new ArrayList<>();
         Exception last = null;
         DownloadTasks.Resolve qobuzAccess = DownloadTasks.qobuz(qobuz);
+        int loaded = 0;
         for (TidalClient.Collection album : albums) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             try {
+                DownloadPreview.Plan plan;
                 if (album.isQobuz()) {
                     if (qobuzAccess == null) throw new IOException("请先登录 Qobuz");
-                    plans.add(qobuzPlan(qobuz, album, qobuzAccess));
+                    plan = qobuzPlan(qobuz, album, qobuzAccess);
                 } else if (album.isNetease()) {
                     NeteaseClient.Release release = netease.release(album);
-                    plans.add(new DownloadPreview.Plan("网易云", release.tracks, release.album));
+                    plan = new DownloadPreview.Plan("网易云", release.tracks, release.album);
                 } else {
                     TidalClient.Collection metadata = DownloadTasks.album(tidal, album.id, album);
-                    plans.add(new DownloadPreview.Plan("TIDAL", tidal.albumTracks(metadata), metadata));
+                    plan = new DownloadPreview.Plan("TIDAL", tidal.albumTracks(metadata), metadata);
                 }
+                if (plan.tracks.isEmpty()) throw new IOException("专辑中没有可下载的歌曲");
+                plan.selectedQuality = qualities.getOrDefault(album.id, -1);
+                plans.add(plan);
+                loaded++;
             } catch (Exception error) {
                 last = error;
+                plans.add(new DownloadPreview.Plan("", java.util.Collections.emptyList(), album));
             }
         }
-        if (plans.isEmpty() && last != null) throw last;
+        if (loaded == 0 && last != null) throw last;
         return plans;
     }
 
@@ -430,29 +426,6 @@ final class DownloadScreens {
         return new DownloadPreview.Plan("Qobuz", qobuz.collectionTracks(album, 0), album.title.isEmpty() ? null : album, resolve);
     }
 
-    /** A Qobuz album (album != null) or songs, on this device with its Qobuz login. */
-    void chooseQobuzDownload(TidalClient.Collection album, List<TidalClient.Track> selected) {
-        if (ui.remoteScreens.remoteDownloads()) {
-            try {
-                JSONObject command = new JSONObject().put("source", "qobuz");
-                if (album != null) command.put("album", album.id);
-                else command.put("ids", ids(selected));
-                remoteSend(album != null ? "专辑「" + album.title + "」" : selected.size() + " 首歌曲", command, album != null || selected.size() > 1);
-            } catch (org.json.JSONException ignored) {}
-            return;
-        }
-        QobuzClient qobuz = ui.playback == null ? null : ui.playback.qobuz();
-        DownloadTasks.Resolve resolve = DownloadTasks.qobuz(qobuz);
-        if (resolve == null) {
-            ui.toast("请先登录 Qobuz");
-            return;
-        }
-        String title = album != null ? "下载专辑 · " + album.title
-                : selected.size() == 1 ? "下载 · " + selected.get(0).title : "下载 " + selected.size() + " 首";
-        startDownload(title, album != null || selected.size() > 1, () -> java.util.Collections.singletonList(album != null
-                ? qobuzPlan(qobuz, album, resolve) : new DownloadPreview.Plan("Qobuz", selected, null, resolve)));
-    }
-
     /** Start a download with an already-chosen quality (from the edition/strategy picker). */
     void startDownloadFixedQuality(String title, boolean preview, int quality, Planner planner) {
         Uri directory = MusicDownload.directory(ui);
@@ -460,56 +433,44 @@ final class DownloadScreens {
             startDownload(title, preview, planner);
             return;
         }
+        prepareLocal(title, preview, quality, directory, planner);
+    }
+
+    void startDownload(String title, boolean preview, Planner planner) {
+        chooseForDownload(title, preview, DownloadTarget.PHONE,
+                (quality, directory) -> prepareLocal(title, preview, quality, directory, planner));
+    }
+
+    private void prepareLocal(String title, boolean preview, int quality, Uri directory, Planner planner) {
         DownloadTasks.Resolve tidal = downloadResolver("TIDAL");
         DownloadTasks.Resolve netease = downloadResolver("网易云");
         long libraryRevision = ui.playback == null ? 0 : ui.playback.localRevision;
-        if (preview) ui.toast("正在读取曲目信息");
-        MainActivity.downloads.submit(() -> {
+        AlertDialog loading = preview ? new AlertDialog.Builder(ui).setTitle(title)
+                .setMessage("正在读取曲目信息，完成后可确认下载")
+                .setNegativeButton("取消", (dialog, button) -> dialog.cancel()).show() : null;
+        ServerProfiles.Profile owner = ServerProfiles.current();
+        java.util.concurrent.Future<?> task = MainActivity.downloads.submit(owner.wrap(() -> {
             try {
                 List<DownloadPreview.Plan> plans = planner.plan();
-                List<TidalClient.Track> all = DownloadPreview.all(plans);
-                if (all.isEmpty()) throw new IOException("暂无可下载的曲目");
+                if (DownloadPreview.all(plans).isEmpty()) throw new IOException("暂无可下载的曲目");
                 DownloadPreview summary = preview
-                        ? DownloadPreview.of(all, ui.downloadTasks.downloaded(libraryRevision), quality) : null;
+                        ? DownloadPreview.ofPlans(plans, ui.downloadTasks.downloaded(libraryRevision), quality) : null;
                 ui.handler.post(() -> {
-                    if (ui.isDestroyed() || !onTarget(null)) return;
-                    if (summary == null || !summary.worthShowing()) queuePlans(plans, null, quality, directory, tidal, netease);
+                    if (ui.isDestroyed() || (loading != null && !loading.isShowing())) return;
+                    if (loading != null) loading.dismiss();
+                    if (!owner.active() || !onTarget(DownloadTarget.PHONE)) return;
+                    if (summary == null) queuePlans(plans, null, quality, directory, tidal, netease);
                     else showPreview(title, summary, plans, quality, directory, tidal, netease);
                 });
             } catch (Exception error) {
                 ui.handler.post(() -> {
-                    if (!ui.isDestroyed()) ui.toast("下载失败 · " + UiKit.readable(error));
+                    if (ui.isDestroyed() || (loading != null && !loading.isShowing())) return;
+                    if (loading != null) loading.dismiss();
+                    ui.toast("下载失败 · " + UiKit.readable(error));
                 });
             }
-        });
-    }
-
-    /** Choose quality and folder, read the songs, show what will happen (when {@code preview}), then queue them. */
-    void startDownload(String title, boolean preview, Planner planner) {
-        chooseForDownload(title, preview, null, (quality, directory) -> {
-            DownloadTasks.Resolve tidal = downloadResolver("TIDAL");
-            DownloadTasks.Resolve netease = downloadResolver("网易云");
-            long libraryRevision = ui.playback == null ? 0 : ui.playback.localRevision;
-            if (preview) ui.toast("正在读取曲目信息");
-            MainActivity.downloads.submit(() -> {
-                try {
-                    List<DownloadPreview.Plan> plans = planner.plan();
-                    List<TidalClient.Track> all = DownloadPreview.all(plans);
-                    if (all.isEmpty()) throw new IOException("暂无可下载的曲目");
-                    DownloadPreview summary = preview
-                            ? DownloadPreview.of(all, ui.downloadTasks.downloaded(libraryRevision), quality) : null;
-                    ui.handler.post(() -> {
-                        if (ui.isDestroyed() || !onTarget(null)) return;
-                        if (summary == null || !summary.worthShowing()) queuePlans(plans, null, quality, directory, tidal, netease);
-                        else showPreview(title, summary, plans, quality, directory, tidal, netease);
-                    });
-                } catch (Exception error) {
-                    ui.handler.post(() -> {
-                        if (!ui.isDestroyed()) ui.toast("下载失败 · " + UiKit.readable(error));
-                    });
-                }
-            });
-        });
+        }));
+        if (loading != null) loading.setOnCancelListener(dialog -> task.cancel(true));
     }
 
     void showPreview(String title, DownloadPreview summary, List<DownloadPreview.Plan> plans, int quality, Uri directory,
@@ -526,107 +487,122 @@ final class DownloadScreens {
 
     void queuePlans(List<DownloadPreview.Plan> plans, DownloadPreview skip, int quality, Uri directory,
                     DownloadTasks.Resolve tidal, DownloadTasks.Resolve netease) {
-        if (!onTarget(null)) return;
-        MainActivity.downloads.submit(() -> {
+        if (!onTarget(DownloadTarget.PHONE)) return;
+        MainActivity.downloads.submit(ServerProfiles.scoped(() -> {
             int[] result = DownloadPreview.queue(ui.downloadTasks, plans, skip, quality, directory, tidal, netease);
             ui.handler.post(() -> {
                 if (ui.isDestroyed()) return;
-                if (ui.page == Page.DOWNLOADS && currentTarget() == null) refreshDownloads();
-                showReceipt(null, "本机", result[0], result[1], result[2]);
+                if (ui.page == Page.DOWNLOADS && !ui.visibleRemoteDownloads) refreshDownloads();
+                showReceipt(DownloadTarget.PHONE, receiptMessage(result[0], result[1], result[2]));
             });
-        });
+        }));
     }
 
-    /** The download command for an album or a 网易云 playlist on the controlled device. */
-    private static JSONObject remoteCollection(TidalClient.Collection item) {
-        JSONObject command = new JSONObject();
-        try {
-            command.put(item.kind == TidalClient.Collection.Kind.PLAYLIST ? "playlist" : "album", item.id);
-            if (item.isNetease()) command.put("source", "netease").put("title", item.title);
-            else if (item.isQobuz()) command.put("source", "qobuz");
-        } catch (org.json.JSONException ignored) {}
-        return command;
-    }
-
-    /**
-     * Download on the controlled device, with its logins and into its download folder. With
-     * {@code preview}, it first says what it would skip or likely fail; devices too old for
-     * that download straight away.
-     */
-    void remoteSend(String what, JSONObject command, boolean preview) {
-        remoteSend(what, command, preview, false);
-    }
-
-    void remoteSend(String what, JSONObject command, boolean preview, boolean qualityAlreadyChosen) {
-        String target = ui.devices.target;
-        String device = ui.devices.targetName();
-        String title = "在「" + device + "」下载" + what;
+    /** Preview and enqueue must always address the same, explicitly chosen destination. */
+    private void remoteSend(DownloadTarget target, String what, JSONObject command,
+                            boolean preview, boolean qualityAlreadyChosen) {
+        String title = target.label + " · 下载" + what;
         DownloadChoice dispatch = (quality, directory) -> {
             if (!onTarget(target)) return;
             try {
                 command.put("op", "download");
                 if (!qualityAlreadyChosen || !command.has("quality")) {
-                    command.put("quality", RemoteTidal.qualityName(quality));
+                    command.put("quality", target.quality(quality));
                 }
                 if (!preview) {
-                    remoteQueue(target, device, command);
+                    remoteQueue(target, command);
                     return;
                 }
                 JSONObject ask = new JSONObject(command.toString()).put("op", "downloads").put("action", "preview");
                 ui.toast("正在读取曲目信息");
-                ui.devices.query(ask, (result, error) -> {
+                queryDownload(target, ask, (result, error) -> {
                     if (ui.isDestroyed() || !onTarget(target)) return;
                     JSONObject summary = result == null ? null : result.optJSONObject("preview");
                     if (!error.isEmpty() || summary == null) {
-                        // Older devices cannot preview their download.
-                        if (error.contains("无效的下载操作") || error.isEmpty()) remoteQueue(target, device, command);
-                        else ui.toast("下载失败 · " + error);
+                        if (target.kind == DownloadTarget.Kind.PLAYER && (error.contains("无效的下载操作") || error.isEmpty())) {
+                            new AlertDialog.Builder(ui).setTitle(title).setMessage("播放设备不支持下载预览，仍要继续吗？")
+                                    .setNegativeButton("取消", null)
+                                    .setPositiveButton("开始下载", (d, b) -> remoteQueue(target, command)).show();
+                        } else ui.toast("下载失败 · " + (error.isEmpty() ? "未收到下载预览" : error));
                         return;
                     }
                     AlertDialog.Builder box = new AlertDialog.Builder(ui).setTitle(title)
                             .setMessage(summary.optString("summary")).setNegativeButton("取消", null)
                             .setPositiveButton(summary.optInt("queue") > 0 ? "开始下载" : "检查已下载文件",
-                                    (d, b) -> remoteQueue(target, device, command));
+                                    (d, b) -> remoteQueue(target, command));
                     JSONArray unavailable = summary.optJSONArray("unavailable");
                     int failing = unavailable == null ? 0 : unavailable.length();
                     if (failing > 0 && summary.optInt("queue") > failing) {
                         box.setNeutralButton("跳过可能失败的", (d, b) -> {
-                            try { remoteQueue(target, device, new JSONObject(command.toString()).put("skipUnavailable", true)); }
+                            try { remoteQueue(target, new JSONObject(command.toString()).put("skipUnavailable", true)); }
                             catch (org.json.JSONException ignored) {}
                         });
                     }
                     box.show();
                 });
-            } catch (org.json.JSONException ignored) {}
+            } catch (org.json.JSONException error) {
+                ui.toast("下载请求无效 · " + UiKit.readable(error));
+            }
         };
         if (qualityAlreadyChosen) dispatch.chosen(DownloadTasks.HIGHEST, null);
         else chooseForDownload(title, preview, target, dispatch);
     }
 
-    private String currentTarget() {
-        return ui.remoteScreens.remoteDownloads() ? ui.devices.target : null;
-    }
-
-    private boolean onTarget(String target) {
-        if (java.util.Objects.equals(target, currentTarget())) return true;
-        ui.toast("下载设备已切换，请重新选择");
+    private boolean onTarget(DownloadTarget target) {
+        if (ui.isDestroyed() || ui.isFinishing()) return false;
+        if (!MediaServerClient.canDownload(ui)) {
+            ui.toast("当前账号没有下载权限");
+            return false;
+        }
+        if (target == DownloadTarget.PHONE
+                || target.matches(target.kind == DownloadTarget.Kind.SERVER ? serverTarget() : playerTarget())) return true;
+        ui.toast("下载位置已切换或暂不可用，请重新选择");
         return false;
     }
 
-    private void remoteQueue(String target, String device, JSONObject command) {
+    private void queryDownload(DownloadTarget target, JSONObject request, RemoteDevices.Reply reply) {
+        if (target.kind == DownloadTarget.Kind.PLAYER) {
+            ui.devices.query(target.key, request, reply);
+            return;
+        }
+        ServerProfiles.Profile owner = ServerProfiles.current();
+        ui.worker.submit(owner.wrap(() -> {
+            try {
+                owner.media.checkActive();
+                if (!target.matches(serverTarget())) throw new IOException("云端账号已切换或暂不可用");
+                for (SearchSource source : DownloadRequest.sources(request)) {
+                    if (!MediaServerClient.isSourceAllowed(ui, source))
+                        throw new IOException("当前账号没有 " + source.label + " 的访问权限");
+                }
+                JSONObject result = MediaServerClient.postControl(ui, request);
+                if (!result.optBoolean("ok", true) || (!result.isNull("error") && !result.optString("error").isEmpty()))
+                    throw new IOException(result.optString("error", "云端未确认下载请求"));
+                ui.handler.post(() -> {
+                    if (owner.active() && onTarget(target)) reply.done(result, "");
+                });
+            } catch (Exception failure) {
+                String error = CentralRelay.readable(failure);
+                ui.handler.post(() -> {
+                    if (owner.active() && !ui.isDestroyed()) reply.done(null, error);
+                });
+            }
+        }));
+    }
+
+    private void remoteQueue(DownloadTarget target, JSONObject command) {
         if (!onTarget(target)) return;
-        ui.devices.query(command, (result, error) -> {
+        queryDownload(target, command, (result, error) -> {
             if (ui.isDestroyed()) return;
-            if (!error.isEmpty()) {
-                ui.toast("下载失败 · " + error);
+            if (!error.isEmpty() || result == null || (!result.has("queued") && !result.has("jobs")
+                    && !result.optBoolean("expanding"))) {
+                ui.toast("下载失败 · " + (error.isEmpty() ? "没有收到下载回执" : error));
                 return;
             }
-            if (target.equals(currentTarget())) remoteDownloadsArrived(result);
-            if (result != null && result.optBoolean("expanding")) {
-                ui.toast(device + " · 正在后台展开 " + result.optInt("queuedAlbums") + " 张专辑并加入下载队列");
-            } else {
-                showReceipt(target, device, result.optInt("queued", -1), result.optInt("skipped"), 0);
-            }
+            if (target.kind == DownloadTarget.Kind.PLAYER && target.matches(playerTarget())) remoteDownloadsArrived(result);
+            String message = result.optBoolean("expanding") ? "正在展开 " + result.optInt("queuedAlbums") + " 张专辑"
+                    : receiptMessage(result.optInt("queued", -1), result.optInt("skipped"), result.optInt("missing"));
+            if (result.optInt("failedAlbums") > 0) message += " · " + result.optInt("failedAlbums") + " 张专辑读取失败";
+            showReceipt(target, message);
         });
     }
 
@@ -878,8 +854,8 @@ final class DownloadScreens {
         return ui.getSharedPreferences("tidal", Context.MODE_PRIVATE);
     }
 
-    private int savedQuality(String target) {
-        int value = preferences().getInt(qualityKey(target), -1);
+    private int savedQuality(DownloadTarget target) {
+        int value = preferences().getInt(qualityKey(target.key), -1);
         return value >= 0 && value < DownloadTasks.QUALITY_NAMES.length ? value : -1;
     }
 
@@ -891,9 +867,9 @@ final class DownloadScreens {
         return false;
     }
 
-    private void saveDefault(String target, int quality, Uri directory) {
-        SharedPreferences.Editor edit = preferences().edit().putInt(qualityKey(target), quality);
-        if (target == null) edit.putString(MusicDownload.DIRECTORY, directory == null ? "" : directory.toString());
+    private void saveDefault(DownloadTarget target, int quality, Uri directory) {
+        SharedPreferences.Editor edit = preferences().edit().putInt(qualityKey(target.key), quality);
+        if (target == DownloadTarget.PHONE) edit.putString(MusicDownload.DIRECTORY, directory == null ? "" : directory.toString());
         edit.apply();
     }
 
@@ -901,8 +877,8 @@ final class DownloadScreens {
         return !batch && savedQuality >= 0 && savedQuality < DownloadTasks.QUALITY_NAMES.length && writableDirectory;
     }
 
-    private void chooseForDownload(String title, boolean batch, String target, DownloadChoice start) {
-        Uri directory = target == null ? MusicDownload.directory(ui) : null;
+    private void chooseForDownload(String title, boolean batch, DownloadTarget target, DownloadChoice start) {
+        Uri directory = target == DownloadTarget.PHONE ? MusicDownload.directory(ui) : null;
         int saved = savedQuality(target);
         if (canQuickDownload(batch, saved, writableDirectory(directory))) {
             start.chosen(saved, directory);
@@ -917,13 +893,15 @@ final class DownloadScreens {
                 });
     }
 
-    private void addDefaults(String target) {
+    private void addDefaults(DownloadTarget target) {
         int saved = savedQuality(target);
         String label = saved < 0 ? "首次下载时选择" : DownloadTasks.QUALITY_NAMES[saved];
-        ui.content.addView(ui.menuRow("单曲下载设置 · " + label, target == null ? "更改单曲默认下载音质和目录" : "更改此设备的默认下载音质", () -> {
+        String prefix = target.kind == DownloadTarget.Kind.SERVER ? "云端" : target == DownloadTarget.PHONE ? "本机" : "播放设备";
+        ui.content.addView(ui.menuRow(prefix + "单曲音质 · " + label,
+                target == DownloadTarget.PHONE ? "更改单曲默认下载音质和目录" : "更改" + target.label + "的默认下载音质", () -> {
             if (!onTarget(target)) return;
-            downloadChoices("单曲下载设置", target, saved < 0 ? DownloadTasks.HIGHEST : saved,
-                    target == null ? MusicDownload.directory(ui) : null, "", "保存", (quality, directory) -> {
+            downloadChoices(target.label + " · 单曲下载设置", target, saved < 0 ? DownloadTasks.HIGHEST : saved,
+                    target == DownloadTarget.PHONE ? MusicDownload.directory(ui) : null, "", "保存", (quality, directory) -> {
                         if (!onTarget(target)) return;
                         saveDefault(target, quality, directory);
                         ui.render();
@@ -952,14 +930,14 @@ final class DownloadScreens {
         resume.accept(chosen);
     }
 
-    private void downloadChoices(String title, String target, int quality, Uri directory, String hint,
+    private void downloadChoices(String title, DownloadTarget target, int quality, Uri directory, String hint,
                                  String confirm, DownloadChoice callback) {
-        boolean local = target == null;
+        boolean local = target == DownloadTarget.PHONE;
         boolean writable = writableDirectory(directory);
         LinearLayout dialogContent = ui.column();
         dialogContent.setPadding(ui.dp(22), ui.dp(5), ui.dp(22), ui.dp(8));
         dialogContent.addView(ui.text("保存位置", 14, INK, true));
-        String location = local ? "系统下载目录" : "「" + ui.devices.targetName() + "」的下载目录";
+        String location = local ? "系统下载目录" : target.label + " 的下载目录";
         if (directory != null) location = writable ? android.provider.DocumentsContract.getTreeDocumentId(directory)
                 : "目录读写权限已失效，请重新选择目录或使用系统下载目录。";
         dialogContent.addView(ui.text(location, 14, MUTED, false));
@@ -1011,7 +989,7 @@ final class DownloadScreens {
 
     private LinearLayout receipt;
 
-    private void showReceipt(String target, String device, int queued, int skipped, int missing) {
+    private void showReceipt(DownloadTarget target, String message) {
         if (ui.isDestroyed()) return;
         if (receipt != null) ui.root.removeView(receipt);
         LinearLayout bar = ui.row();
@@ -1019,18 +997,15 @@ final class DownloadScreens {
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackground(ui.shape(RAISED, 12));
         bar.setPadding(ui.dp(12), 0, ui.dp(4), 0);
-        TextView text = ui.text(device + " · " + receiptMessage(queued, skipped, missing), 14, INK, true);
+        TextView text = ui.text(target.label + " · " + message, 14, INK, true);
         text.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         bar.addView(text, new LinearLayout.LayoutParams(0, -2, 1));
-        bar.addView(ui.action("查看下载", "查看" + device + "的下载", () -> {
-            if (!java.util.Objects.equals(target, currentTarget())) {
-                ui.toast("请先切回「" + device + "」查看这次下载");
-                return;
-            }
+        bar.addView(ui.action("查看下载", "查看" + target.label + "的下载", () -> {
+            if (!onTarget(target)) return;
             ui.root.removeView(bar);
             receipt = null;
-            if (ui.page == Page.DOWNLOADS) refreshDownloads();
-            else ui.open(Page.DOWNLOADS);
+            if (target.kind == DownloadTarget.Kind.SERVER) new QueuePanel(ui).show(true);
+            else showDownloadList(target.kind == DownloadTarget.Kind.PLAYER);
         }));
         attachReceipt();
         int timeout = 7000;
@@ -1105,6 +1080,22 @@ final class DownloadScreens {
         return tidal == null ? null : DownloadTasks.tidal(tidal);
     }
 
+    private boolean viewPhone;
+
+    boolean viewingRemoteDownloads() {
+        return !viewPhone && ui.remoteScreens.remoteDownloads();
+    }
+
+    void showDownloadList(boolean player) {
+        viewPhone = !player && ui.remoteScreens.remoteDownloads();
+        ui.selectingDownloads = false;
+        ui.selectedDownloads.clear();
+        downloadFilter = 0;
+        expandedDownloads.clear();
+        if (ui.page == Page.DOWNLOADS) ui.render();
+        else ui.open(Page.DOWNLOADS);
+    }
+
     void downloadsPage() {
         // A remote controller drops pending callbacks on disconnect. A new page
         // must not wait on such a callback or reuse another target's rate sample.
@@ -1113,14 +1104,41 @@ final class DownloadScreens {
         lastBytes.clear();
         lastSampleAt = 0;
         speed = 0;
-        ui.visibleRemoteDownloads = ui.remoteScreens.remoteDownloads();
+        ui.visibleRemoteDownloads = viewingRemoteDownloads();
+        ui.content.addView(ui.menuRow("专辑完整性与缺失曲目","查看缺少的乐章及曲目编号", () -> {
+            if (ui.visibleRemoteDownloads) {
+                try {
+                    ui.devices.query(new JSONObject().put("op","downloads").put("action","album-check").put("all",true),
+                        (r,e)-> { if (r==null) ui.toast(e); else AlbumInventory.show(ui,r.optJSONArray("albums"),a -> checkAlbum(a.optString("batch"),a.optString("album"))); });
+                } catch (org.json.JSONException e) {ui.toast("检查失败");}
+            } else {
+                ui.toast("正在核对本机专辑…");
+                albumChecker.submit(() -> {
+                    try {
+                        JSONArray albums=ui.downloadTasks.albumInventory();
+                        ui.handler.post(()->AlbumInventory.show(ui,albums));
+                    } catch(Exception ex) { ui.handler.post(()->ui.toast("本机核对失败")); }
+                });
+            }
+        }));
+        if (ui.remoteScreens.remoteDownloads()) {
+            boolean player = ui.visibleRemoteDownloads;
+            ui.content.addView(ui.menuRow(player ? "查看本机下载" : "查看播放设备下载 · " + ui.devices.targetName(),
+                    "切换下载队列，不更改播放设备", () -> showDownloadList(!player)));
+        }
+        DownloadTarget server = serverTarget();
+        if (server != null) {
+            ui.content.addView(ui.menuRow(server.label + " · 下载队列", "查看云端下载、写入和索引进度",
+                    () -> { if (onTarget(server)) new QueuePanel(ui).show(true); }));
+            addDefaults(server);
+        }
         remoteParallelRow = null;
         remoteTargetRow = null;
         if (ui.visibleRemoteDownloads) {
             TextView where = ui.text("正在查看「" + ui.devices.targetName() + "」上的下载，文件保存在该设备", 13, ACCENT, true);
             where.setPadding(ui.dp(2), 0, ui.dp(2), ui.dp(8));
             ui.content.addView(where);
-            addDefaults(ui.devices.target);
+            addDefaults(DownloadTarget.player(ui.devices.target, ui.devices.targetName()));
             Button row = ui.menuRow(remoteParallelLabel(), "设置该设备同时下载的歌曲数", this::chooseRemoteParallel);
             ui.content.addView(row);
             remoteParallelRow = row;
@@ -1137,15 +1155,11 @@ final class DownloadScreens {
             refreshDownloads();
             return;
         }
-        if (ServerDownloadPanel.available(ui)) {
-            ui.content.addView(ui.menuRow(ServerProfiles.label(ui) + " 服务器入库", "查看服务器下载、写入和索引进度",
-                    () -> new QueuePanel(ui).show(true)));
-        }
         if (MediaServerClient.isCloudAuthorized(ui)) {
             ui.content.addView(ui.menuRow("手机离线队列", "查看进度、失败原因和已下载歌曲",
                     () -> MediaServerClient.showOfflineCacheManager(ui)));
         }
-        addDefaults(null);
+        addDefaults(DownloadTarget.PHONE);
         ui.forYou.downloadRecommendations();
         ui.content.addView(ui.menuRow("同时下载 · " + ui.downloadTasks.parallel() + " 首", "设置同时下载的歌曲数",
                 this::chooseParallelDownloads));
@@ -1869,7 +1883,7 @@ final class DownloadScreens {
                                 ui.toast(error.contains("无效的下载操作") ? ui.devices.targetName() + " 的版本较旧，请先更新" : error);
                                 return;
                             }
-                            showAlbumCheck(batch, title, check.optString("summary"), check.optBoolean("repairable"));
+                            showAlbumCheck(batch, title, AlbumInventory.report(check), check.optBoolean("repairable"));
                         });
             } catch (org.json.JSONException ignored) {}
             return;
@@ -1877,7 +1891,7 @@ final class DownloadScreens {
         ui.worker.submit(() -> {
             DownloadTasks.AlbumCheck check = ui.downloadTasks.checkAlbum(batch);
             ui.handler.post(() -> {
-                if (!ui.isDestroyed()) showAlbumCheck(batch, title, check.summary(), check.repairable());
+                if (!ui.isDestroyed()) showAlbumCheck(batch, title, check.summary()+"\n\n逐曲对比\n"+check.comparison(), check.repairable());
             });
         });
     }
@@ -1969,6 +1983,16 @@ final class DownloadScreens {
         status.setPadding(0, ui.dp(3), 0, 0);
         details.addView(status);
         views.status = status;
+        if (!ui.selectingDownloads) details.addView(ui.action("下载日志","查看每次尝试的时间和结果",()->{
+            if (!ui.visibleRemoteDownloads) {
+                DownloadHistory.show(ui,ui.downloadTasks.logInfo(job.id));
+                return;
+            }
+            try {
+                ui.devices.query(new JSONObject().put("op","downloads").put("action","info")
+                    .put("ids",new JSONArray().put(job.id)),(r,e)->DownloadHistory.show(ui,r==null?null:r.optJSONObject("info")));
+            } catch (org.json.JSONException ignored) {ui.toast("未能读取日志");}
+        }));
 
         if (!ui.selectingDownloads && job.state == DownloadTasks.State.QUEUED) {
             line.addView(ui.action("置顶", "优先下载 " + job.title, () -> prioritizeDownload(job.id, "")));
@@ -2017,7 +2041,7 @@ final class DownloadScreens {
             views.bar = progress;
             views.bytes = bytes;
         } else if (failed && !job.error.isEmpty()) {
-            TextView reason = ui.text(DownloadTasks.failure(job.error).label + " · " + job.error, 12, MUTED, false);
+            TextView reason = ui.text((ui.visibleRemoteDownloads ? "" : AlbumInventory.diagnosis(job.error)+" · ID "+job.track+" · ") + job.error, 12, MUTED, false);
             reason.setPadding(ui.dp(50), ui.dp(4), ui.dp(8), 0);
             item.addView(reason);
         }

@@ -12,6 +12,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -47,6 +48,7 @@ final class NowPlayingScreen {
     TextView movementLabel;
     Button outputButton;
     Button eqButton;
+    private ImageButton saveOnPlayButton;
 
     void buildMini() {
         ui.mini = ui.column();
@@ -114,6 +116,10 @@ final class NowPlayingScreen {
         bar.addView(ui.glyph("queue", MUTED, 18, "查看播放队列", () -> ui.open(Page.QUEUE)),
                 new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
         ui.miniPlay = ui.glyph("play", INK, 18, "播放", this::toggle);
+        if (ui.devices != null && ui.devices.reconnecting) {
+            ui.miniPlay.setEnabled(false);
+            ui.miniPlay.setAlpha(0.45f);
+        }
         ui.miniPlay.setBackground(ui.shape(ListeningRoomColors.isLight() ? RAISED : SURFACE, 20));
         bar.addView(ui.miniPlay, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
 
@@ -372,7 +378,20 @@ final class NowPlayingScreen {
                 } else ui.changeFavorite(cur, !ui.favoriteIds.contains(cur.id));
             }
         });
-        titleRow.addView(ui.favorite, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        // Stack actions so the second button doesn't take width from long titles.
+        LinearLayout songActions = ui.column();
+        songActions.addView(ui.favorite, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        saveOnPlayButton = ui.glyph("download", MUTED, 19, "边听边下载",
+                () -> new DownloadCenter(ui).chooseSaveOnPlay());
+        if (android.os.Build.VERSION.SDK_INT < 26) {
+            saveOnPlayButton.setOnLongClickListener(view -> {
+                ui.toast(view.getContentDescription().toString());
+                return true;
+            });
+        }
+        saveOnPlayButton.setVisibility(View.GONE);
+        songActions.addView(saveOnPlayButton, new LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)));
+        titleRow.addView(songActions, new LinearLayout.LayoutParams(ui.dp(48), -2));
         body.addView(titleRow);
 
         LinearLayout specCard = ui.row();
@@ -517,6 +536,13 @@ final class NowPlayingScreen {
         transport.addView(ui.glyph("next", INK, 20, "下一首", () -> ui.remoteScreens.control("next")),
                 new LinearLayout.LayoutParams(0, ui.dp(52), 1));
         transport.addView(ui.repeat, new LinearLayout.LayoutParams(0, ui.dp(52), 1));
+        if (ui.devices != null && ui.devices.reconnecting) {
+            transport.setAlpha(0.45f);
+            for (int i = 0; i < transport.getChildCount(); i++) transport.getChildAt(i).setEnabled(false);
+        }
+
+        radioControls = !remote && ui.playback != null && ui.playback.radio.active() ? new RadioControls(ui, null) : null;
+        if (radioControls != null) body.addView(radioControls);
 
         LinearLayout extras = ui.row();
         extras.setGravity(Gravity.CENTER);
@@ -570,6 +596,7 @@ final class NowPlayingScreen {
     private boolean infoMode;
     private String infoKey = "";
     private FrameLayout stageTabs;
+    private RadioControls radioControls;
     private int shownStagePage = -1;
 
     int stagePage() {
@@ -688,7 +715,7 @@ final class NowPlayingScreen {
             String rtTitle = rt == null ? "" : (!rt.album.isEmpty() ? rt.album : rt.title);
             String rtCover = rt == null ? "" : rt.cover;
             ui.zoomCover(ui.cover,
-                    rtCover.isEmpty() ? null : image -> ui.artwork.load(image, rtCover, 1280, rtTitle),
+                    rtCover.isEmpty() ? null : image -> ui.artwork.loadRemote(image, rt, 1280, rtTitle),
                     rtTitle, null, rtCover);
             return;
         }
@@ -785,6 +812,8 @@ final class NowPlayingScreen {
 
     private long pendingSeekMs = -1L;
     private long pendingSeekUntilMs = 0L;
+
+    void resetSeekHold() { pendingSeekMs = -1L; }
     private static final long SEEK_HOLD_MS = 1800L;
 
     private android.graphics.drawable.Drawable buildSeekTrackDrawable() {
@@ -1018,74 +1047,35 @@ final class NowPlayingScreen {
         if (!state.quality.isEmpty()) body.addView(ui.text("实际音质 · " + state.quality, 13, MUTED, false));
         String selected = remoteSelectedQuality(state);
         if (!selected.isEmpty()) body.addView(ui.secondary("已选音质 · " + selected, this::chooseQuality));
-        if (state.volume >= 0) body.addView(ui.text("音量 · " + state.volume, 13, MUTED, false));
+        if (state.fixedVolume) body.addView(ui.text("音量需在播放设备上调节", 13, MUTED, false));
+        else if (state.volume >= 0) body.addView(ui.text("音量 · " + state.volume + "%", 13, MUTED, false));
         if (!state.error.isEmpty()) body.addView(ui.text(state.error, 13, ListeningRoomColors.DANGER, false));
         return body;
     }
 
-    /**
-     * Lyrics of the controlled device's track, following its position. TIDAL lyrics come from this
-     * phone's own TIDAL login; other tracks are asked from the device, which can read its own files.
-     */
+    /** Read the shared metadata here. A lyric tap always seeks on the selected player. */
     void showRemoteLyrics() {
-        RemoteDevices.State state = ui.devices.state;
+        RemoteDevices link = ui.devices;
+        RemoteDevices.State state = link.state;
         RemoteDevices.Track track = state == null ? null : state.current();
         if (track == null) return;
+        int generation = link.generation();
         TidalClient.Track shown;
         try {
-            shown = new TidalClient.Track(new JSONObject().put("id", track.id).put("title", track.title));
-        } catch (Exception impossible) {
+            shown = track.metadata();
+        } catch (Exception invalid) {
             return;
         }
         LyricsDialog view = ui.trackExtras.inlineLyrics(shown, millis -> {
+            RemoteDevices.State current = link.state;
+            if (ui.devices != link || link.generation() != generation || current == null || !current.seekable
+                    || current.current() == null || current.current().id != track.id
+                    || current.current().cloud != track.cloud) return;
             try {
-                if (ui.remoteScreens.remoteMode()) ui.devices.send(new JSONObject().put("op", "seek").put("ms", millis));
+                if (!link.send(new JSONObject().put("op", "seek").put("ms", millis))) ui.toast(link.sendProblem());
             } catch (org.json.JSONException ignored) {}
         });
-        TidalClient api = ui.remoteScreens.tidalApi();
-        if (track.tidalId > 0 && api != null) {
-            long id = track.tidalId;
-            ui.trackExtras.loadOnce("tidal:" + id, view, true, () -> api.lyrics(id), NowPlayingScreen::showLyricPayload);
-            return;
-        }
-        if (!ui.remoteScreens.remoteHasLibrary() || ui.devices.target == null) {
-            view.unavailable(ui.devices.targetName() + " 上的这首歌暂时无法读取歌词");
-            return;
-        }
-        String key = "remote:" + track.id;
-        TrackExtras.LyricPayload cached = ui.trackExtras.cachedLyrics(key);
-        if (cached != null) {
-            showLyricPayload(view, cached);
-            return;
-        }
-        if (!ui.trackExtras.beginLyricLoad(key)) return;
-        int epoch = ui.trackExtras.lyricEpoch(key);
-        try {
-            ui.devices.query(new JSONObject().put("op", "library").put("action", "lyrics").put("id", track.id),
-                    (result, error) -> {
-                        TrackExtras.LyricPayload payload;
-                        if (!error.isEmpty()) payload = new TrackExtras.LyricPayload(null, error);
-                        else {
-                            // The device sends synced or plain lyrics as "lyrics"; the dialog parses either.
-                            String words = result.optString("lyrics");
-                            try {
-                                payload = new TrackExtras.LyricPayload(
-                                        new JSONObject().put("subtitles", words).put("lyrics", words), null);
-                            } catch (org.json.JSONException ignored) {
-                                payload = new TrackExtras.LyricPayload(null, "歌词内容无法解析");
-                            }
-                        }
-                        ui.trackExtras.finishLoad(key, epoch, payload, NowPlayingScreen::showLyricPayload);
-                    });
-        } catch (org.json.JSONException ignored) {
-            ui.trackExtras.finishLoad(key, epoch, new TrackExtras.LyricPayload(null, "歌词内容无法解析"),
-                    NowPlayingScreen::showLyricPayload);
-        }
-    }
-
-    private static void showLyricPayload(LyricsDialog view, TrackExtras.LyricPayload payload) {
-        if (payload.data != null) view.display(payload.data);
-        else view.unavailable(payload.error);
+        ui.trackExtras.loadRemoteLyrics(track, view);
     }
 
     void audioInfoRow(LinearLayout parent, String left, String leftValue, String right, String rightValue) {
@@ -1210,6 +1200,7 @@ final class NowPlayingScreen {
     }
 
     private String remoteSelectedQuality(RemoteDevices.State state) {
+        if (state.sessionPlayer) return "";
         RemoteDevices.Track track = state.current();
         if (track == null) return "";
         if ("网易云".equals(track.source)) return NeteaseClient.levelName(state.requestedNetease);
@@ -1222,12 +1213,15 @@ final class NowPlayingScreen {
     /** Quality picker for the current source, on this player or the selected remote device. */
     void chooseQuality() {
         if (ui.remoteScreens.remoteMode()) {
-            RemoteDevices.State state = ui.devices.state;
-            if (state == null) return;
+            RemoteDevices link = ui.devices;
+            int generation = link.generation();
+            RemoteDevices.State state = link.state;
+            if (state == null || state.sessionPlayer) return;
             RemoteDevices.Track current = state.current();
             if (current != null && "网易云".equals(current.source)) {
                 int level = java.util.Arrays.asList(NeteaseClient.PLAY_LEVELS).indexOf(state.requestedNetease);
                 ActionSheet.choose(ui, ui.devices.targetName() + " 的网易云音质", NeteaseClient.PLAY_CHOICES, level, choice -> {
+                            if (ui.devices != link || link.generation() != generation) return;
                             try {
                                 ui.devices.send(new JSONObject().put("op", "quality")
                                         .put("value", "netease:" + NeteaseClient.PLAY_LEVELS[choice]));
@@ -1240,6 +1234,7 @@ final class NowPlayingScreen {
             ActionSheet.choose(ui, ui.devices.targetName() + " 的播放音质",
                     qobuz ? QOBUZ_CHOICES : PlaybackService.QUALITY_CHOICES,
                     qobuz ? qobuzChoice(selected) : selected, choice -> {
+                        if (ui.devices != link || link.generation() != generation) return;
                         try {
                             int level = qobuz ? QOBUZ_LEVELS[choice] : choice;
                             ui.devices.send(new JSONObject().put("op", "quality").put("value", PlaybackService.QUALITIES[level]));
@@ -1281,8 +1276,28 @@ final class NowPlayingScreen {
         return PlaybackService.QUALITY_NAMES[ui.playback.quality];
     }
 
+    void refreshSaveOnPlay() {
+        if (ui.page != Page.PLAYER || saveOnPlayButton == null) return;
+        if (ui.remoteScreens.remoteMode() || DownloadCenter.saveOnPlayBlocked(ui) != null) {
+            saveOnPlayButton.setVisibility(View.GONE);
+            return;
+        }
+        saveOnPlayButton.setVisibility(View.VISIBLE);
+        CloudMusicKind kind = DownloadCenter.playingCloudKind(ui);
+        boolean active = kind != null && CloudOfflineCache.saveOnPlay(ui, kind);
+        String description = "边听边下载 · " + (kind == null ? "仅适用于本机播放的云端曲库歌曲"
+                : kind.label + (active ? "已开启" : "已关闭"));
+        if (TextUtils.equals(description, saveOnPlayButton.getContentDescription())) return;
+        saveOnPlayButton.setSelected(active);
+        saveOnPlayButton.setImageDrawable(new PlayerIcon("download", active ? GOLD : MUTED, ui.dp(19)));
+        saveOnPlayButton.setContentDescription(description);
+        if (android.os.Build.VERSION.SDK_INT >= 26) saveOnPlayButton.setTooltipText(description);
+    }
+
     void updatePlayer() {
         if (ui.playback == null || ui.isDestroyed()) return;
+        if (ui.page == Page.HOME) ui.homeScreens.refreshRadio();
+        if (radioControls != null && radioControls.isAttachedToWindow()) radioControls.refresh();
         ui.screensaver.update();
         if (ui.visibleLocalRevision != ui.playback.localRevision
                 && (ui.page == Page.HOME || ui.page == Page.LOCAL || ui.page == Page.CLASSICAL
@@ -1303,6 +1318,7 @@ final class NowPlayingScreen {
             ui.render();
             return;
         }
+        refreshSaveOnPlay();
         if (ui.remoteScreens.remoteMode()) {
             if (composerLabel != null) composerLabel.setVisibility(View.GONE);
             if (movementLabel != null) movementLabel.setVisibility(View.GONE);
@@ -1544,26 +1560,7 @@ final class NowPlayingScreen {
             actions.add(ui.settingsScreens::showDirectOutputDiagnostics);
         }
 
-        // 4. Remote multi-device targets (LAN / Cloud) when logged in
-        if (ui.devices != null) {
-            ui.devices.refreshSoon();
-            RemoteDevices.Track remoteCurrent = remote && ui.devices.state != null ? ui.devices.state.current() : null;
-            if (remoteCurrent != null && remoteCurrent.tidalId > 0) {
-                labels.add("⇠  在本机继续播放");
-                actions.add(ui.remoteScreens::transferHere);
-            }
-            for (RemoteDevices.Device device : ui.devices.devices) {
-                if (device.self) continue;
-                boolean selected = remote && device.id.equals(ui.devices.target);
-                labels.add((selected ? "●  " : "○  ") + "遥控 · " + device.name + "\n      " + RemoteScreens.deviceStatus(device));
-                actions.add(() -> {
-                    if (device.online) ui.remoteScreens.selectDevice(device.id);
-                    else ui.toast(device.name + " 离线");
-                });
-            }
-            labels.add("管理跨端播放设备…");
-            actions.add(() -> ui.open(Page.DEVICES));
-        }
+        ui.remoteScreens.appendDeviceChoices(labels, actions, direct == null);
 
         if (labels.isEmpty()) {
             ui.toast("暂无可切换的输出设备");
@@ -1613,7 +1610,7 @@ final class NowPlayingScreen {
                 if (!TextUtils.equals(time.getText(), elapsedText)) time.setText(elapsedText);
             }
             RemoteDevices.Track playing = state == null ? null : state.current();
-            if (ui.lyrics != null && !ui.dragging) ui.lyrics.sync(playing == null ? Long.MIN_VALUE : playing.id, elapsed);
+            if (!ui.dragging) ui.trackExtras.syncRemoteLyrics(playing, elapsed);
             String totalText = UiKit.formatTime(duration);
             if (!TextUtils.equals(ui.total.getText(), totalText)) ui.total.setText(totalText);
             return;

@@ -160,6 +160,8 @@ fn main() -> anyhow::Result<()> {
             temp.as_file().sync_all()?;
             temp.persist(&pointer)?;
         }
+        listening_room_server::sources::store::Store::start_sound_analysis(&shutdown_eng);
+        shutdown_eng.store.start_personal_sync(&shutdown_eng.auth);
         println!("[listening-room] Serving lossless web player on http://{addr}");
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(shutdown_signal())

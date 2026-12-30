@@ -1683,11 +1683,12 @@ pub fn group_for(t: &MTrack, category: i64) -> Group {
     let detail_of = || if !album_artist.is_empty() { album_artist.to_string() } else { t.artist.trim().to_string() };
     if category == 1 {
         let album_raw = t.album.trim();
+        let detail = detail_of();
         if !album_raw.is_empty() {
-            return (format!("{}\0", name_key(album_raw)), album_raw.to_string(), detail_of());
+            let dk = name_key(album_artist);
+            return (format!("{}\0{dk}", name_key(album_raw)), album_raw.to_string(), detail);
         }
         let label = "未知专辑";
-        let detail = detail_of();
         return (format!("{label}\0{detail}").to_lowercase(), label.to_string(), detail);
     }
     let label = if category == 5 {
@@ -1713,6 +1714,11 @@ pub fn groups_for(t: &MTrack, category: i64) -> Vec<Group> {
 }
 
 pub fn in_group(t: &MTrack, group_key: &str, category: i64) -> bool {
+    if category == 1 && group_key.ends_with('\0') {
+        return groups_for(t, category)
+            .iter()
+            .any(|g| g.0 == group_key || g.0.starts_with(group_key));
+    }
     groups_for(t, category).iter().any(|g| g.0 == group_key)
 }
 

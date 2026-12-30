@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Allow cleartext HTTP for user-configured LAN / NAS / WebDAV / OpenList IP servers and local
+        devices (Android network-security-config does not support CIDR masks for RFC1918 LAN IPs),
+        while strictly enforcing HTTPS for the default cloud media server and streaming OAuth/API hosts.
+    -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">stream.5ifly.art</domain>
+        <domain includeSubdomains="true">tidal.com</domain>
+        <domain includeSubdomains="true">tidalhifi.com</domain>
+        <domain includeSubdomains="true">qobuz.com</domain>
+        <domain includeSubdomains="true">lrclib.net</domain>
+        <domain includeSubdomains="true">api.openai.com</domain>
+        <domain includeSubdomains="true">openrouter.ai</domain>
+    </domain-config>
+</network-security-config>

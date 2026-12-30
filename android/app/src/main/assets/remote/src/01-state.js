@@ -11,7 +11,14 @@
   const unifiedPage = document.documentElement.dataset.unified === "1";
   const OUTPUT_KEY = "listening_room_output";
   const savedOutput = (() => {
-    try { return localStorage.getItem(OUTPUT_KEY) || ""; } catch { return ""; }
+    // Browser tabs are independent players. Only a desktop app restores its
+    // last target across a fresh launch. Reloading always keeps this tab's pick.
+    try {
+      const target = sessionStorage.getItem(OUTPUT_KEY);
+      if (target) return target;
+      if (window.listeningRoomDesktop?.isDesktop) return localStorage.getItem(OUTPUT_KEY) || "";
+    } catch {}
+    return "";
   })();
   const central = unifiedPage
     ? Boolean(savedOutput) && savedOutput !== "browser"
@@ -196,7 +203,7 @@
   });
 
   $("btnDevices").addEventListener("click", () => {
-    if (unifiedPage && key) {
+    if (unifiedPage && (key || webAuthOk)) {
       openOutputSwitcher();
       return;
     }

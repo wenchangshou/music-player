@@ -2376,14 +2376,15 @@ final class Screensaver {
         String remoteSpec = state.quality == null ? "" : state.quality.trim();
         updateAudioSpecBadge(remoteSpec, remoteSpec.contains("Hi-Res") || remoteSpec.contains("DSD"));
 
-        String key = "remote:" + current.id + ":" + current.cover;
+        String lKey = TrackExtras.remoteLyricKey(current, ui.devices.target);
+        String key = lKey + ":" + current.cover;
         if (!key.equals(renderedTrackKey)) {
             boolean trackSwitched = !renderedTrackKey.isEmpty();
             renderedTrackKey = key;
             pendingSeekMs = -1L;
             setTrackLabels("", current.title, "", current.artist, current.album);
             String artName = current.album.isEmpty() ? current.title : current.album;
-            ui.artwork.load(coverView, current.cover, 640, artName);
+            ui.artwork.loadRemote(coverView, current, 640, artName);
             if (trackSwitched) animateCoverChange();
             if (activePage == ScreensaverModel.PAGE_COMMENTS) {
                 ensureCurrentCommentsLoaded();
@@ -2395,7 +2396,6 @@ final class Screensaver {
         long duration = Math.max(0, state.durationMs);
         long elapsed = Math.max(0, state.position());
         updateTiming(elapsed, duration);
-        String lKey = current.tidalId > 0 ? "tidal:" + current.tidalId : "remote:" + current.id;
         updateLyricLine(lKey, gestureMode == GESTURE_SCRUB ? scrubTargetMs : elapsed);
     }
 
@@ -3344,7 +3344,7 @@ final class Screensaver {
                 RemoteDevices.Track t = list.get(i);
                 boolean current = i == currentIdx;
                 LinearLayout row = buildQueueRow(i, t.title, t.artist, t.album, 0L, current,
-                        art -> ui.artwork.load(art, t.cover, 120, t.album.isEmpty() ? t.title : t.album));
+                        art -> ui.artwork.loadRemote(art, t, 120, t.album.isEmpty() ? t.title : t.album));
                 queueList.addView(row);
                 queueRowViews.add(row);
                 queueRowIndices.add(i);
@@ -3616,7 +3616,7 @@ final class Screensaver {
         }
         PlaybackService service = ui.playback;
         if (service != null && index >= 0 && index < service.queue.size()) {
-            service.playAt(index, 0, true);
+            service.playChosen(index);
         }
     }
 

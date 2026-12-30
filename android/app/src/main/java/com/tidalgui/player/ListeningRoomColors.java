@@ -2,10 +2,16 @@ package com.tidalgui.player;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 
 final class ListeningRoomColors {
     static final String PREFS = "listening_room_theme";
     static final String KEY_LIGHT = "light_theme";
+    static final String KEY_MODE = "theme_mode";
+
+    static final int MODE_DARK = 0;
+    static final int MODE_LIGHT = 1;
+    static final int MODE_SYSTEM = 2;
 
     static int BG;
     static int SURFACE;
@@ -42,6 +48,7 @@ final class ListeningRoomColors {
     static int SPEC_CARD_BG;
 
     private static boolean light;
+    private static int currentMode = MODE_DARK;
 
     static {
         apply(false);
@@ -51,17 +58,49 @@ final class ListeningRoomColors {
         return light;
     }
 
-    static boolean load(Context context) {
+    static int currentMode() {
+        return currentMode;
+    }
+
+    static int mode(Context context) {
         SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        boolean isLight = prefs.getBoolean(KEY_LIGHT, false);
+        if (prefs.contains(KEY_MODE)) {
+            int m = prefs.getInt(KEY_MODE, MODE_DARK);
+            if (m == MODE_DARK || m == MODE_LIGHT || m == MODE_SYSTEM) return m;
+        }
+        return prefs.getBoolean(KEY_LIGHT, false) ? MODE_LIGHT : MODE_DARK;
+    }
+
+    static boolean resolveIsLight(int themeMode, int uiMode) {
+        if (themeMode == MODE_LIGHT) return true;
+        if (themeMode == MODE_DARK) return false;
+        return (uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    static boolean load(Context context) {
+        int themeMode = mode(context);
+        currentMode = themeMode;
+        int uiMode = context.getResources().getConfiguration().uiMode;
+        boolean isLight = resolveIsLight(themeMode, uiMode);
         apply(isLight);
         return isLight;
     }
 
     static void save(Context context, boolean isLight) {
+        saveMode(context, isLight ? MODE_LIGHT : MODE_DARK);
+    }
+
+    static void saveMode(Context context, int themeMode) {
+        int clamped = (themeMode == MODE_LIGHT || themeMode == MODE_SYSTEM) ? themeMode : MODE_DARK;
+        currentMode = clamped;
+        int uiMode = context.getResources().getConfiguration().uiMode;
+        boolean resolvedLight = resolveIsLight(clamped, uiMode);
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY_LIGHT, isLight).apply();
-        apply(isLight);
+                .edit()
+                .putInt(KEY_MODE, clamped)
+                .putBoolean(KEY_LIGHT, resolvedLight)
+                .apply();
+        apply(resolvedLight);
     }
 
     static void apply(boolean isLight) {

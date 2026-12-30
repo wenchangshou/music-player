@@ -1,8 +1,14 @@
   // --- Playback State Rendering ---
   function renderPlayback(state) {
+    if (central && !device) return;
+    // An older receiver may still return webPlayer. A controller must never
+    // become a local audio engine on the strength of a remote response.
+    if (central && state.webPlayer) state = { ...state, webPlayer: false, remotePlayer: true };
     reconcileRemoteCache(state);
     hydrateQueueState(state);
-    if (lastState && lastState.playing && state.playing && lastState.index === state.index) {
+    if (lastState?.playing && state.playing && !state.loading && !lastState.loading &&
+        state.nowPlaying?.id === lastState.nowPlaying?.id && lastState.rawIndex === state.rawIndex &&
+        state.remoteSeekRevision === lastState.remoteSeekRevision) {
       // Calculate continuous local progress
       const prevEst = ((lastState.position || 0) / 1000) + (lastState.time ? ((Date.now() - lastState.time) / 1000) * (lastState.speed || 1) : 0);
       const newPos = (state.position || 0) / 1000;
@@ -14,8 +20,10 @@
       }
     } else {
       state.time = Date.now();
+      lastMonotonicPos = 0;
     }
     lastState = state;
+    if (state.personalRevision) refreshPersonalRevision(state.personalRevision);
     updateAiNowPlayingSeed();
     if (typeof state.autoDj === "boolean" && state.autoDj !== autoDjEnabled) {
       autoDjEnabled = state.autoDj;
@@ -23,6 +31,7 @@
     }
     maybeRefreshSideNotes(state);
     ready = true;
+    syncPlaybackAvailability();
     if (state.webPlayer) webPlayerMode = true;
     $("status").textContent = state.webPlayer
       ? (state.scanStatus?.active ? `扫描中 · ${state.scanStatus.discovered || 0}首` : (state.username ? state.username : "本机无损"))
@@ -32,6 +41,7 @@
     if (typeof syncStreamingServerRemoteUI === "function" && !state.webPlayer) syncStreamingServerRemoteUI(state);
 
     const track = state.nowPlaying || state.queue?.[state.index] || null;
+    if (typeof syncRadioPlayback === "function") syncRadioPlayback(state);
     const isPlaying = state.playing && !state.loading;
     const trackName = track ? (track.album || track.title || "") : "";
 
@@ -98,15 +108,10 @@
     if (qualityText) {
       $("qualityBadge").textContent = qualityText;
       $("qualityBadge").hidden = false;
-      if (webPlayerMode && track && Number(track.id) < 0) {
-        $("qualityBadge").style.cursor = "pointer";
-        $("qualityBadge").title = lc
-          ? `${lc.label}${lc.cutoffKhz ? ` · 有效带宽 ~${lc.cutoffKhz}kHz` : ""}${typeof lc.lufs === "number" ? ` · ${lc.lufs} LUFS` : ""}（点击重新频谱验真）`
-          : "点击进行 FFmpeg 真假无损频谱验真与响度分析";
-      } else {
-        $("qualityBadge").style.cursor = "";
-        $("qualityBadge").title = "";
-      }
+      $("qualityBadge").style.cursor = "pointer";
+      $("qualityBadge").title = lc
+        ? `点击查看 Signal Path 音频信号路径 · ${lc.label}${lc.cutoffKhz ? ` (~${lc.cutoffKhz}kHz)` : ""}`
+        : "点击查看 Signal Path 音频信号路径";
       if ($("miniQualityTag")) {
         $("miniQualityTag").textContent = baseQualityText || qualityText;
         $("miniQualityTag").hidden = false;
@@ -117,11 +122,13 @@
     }
 
     // Hero / Mini Play/Pause Icons
-    const playIconHref = isPlaying ? "#i-pause" : "#i-play";
+    const playIconHref = state.playing ? "#i-pause" : "#i-play";
     $("heroPlayIcon").setAttribute("href", playIconHref);
     $("miniPlayIcon").setAttribute("href", playIconHref);
     $("fsHeroPlayIcon").setAttribute("href", playIconHref);
-    $("fsBtnPlay").setAttribute("aria-label", isPlaying ? "暂停" : "播放");
+    for (const id of ["btnPlayHero", "miniBtnPlay", "fsBtnPlay"]) {
+      $(id).setAttribute("aria-label", state.playing ? "暂停" : "播放");
+    }
 
     // Modes: Shuffle & Repeat
     $("btnShuffle").classList.toggle("on", Boolean(state.shuffle));
@@ -134,7 +141,7 @@
     if (webPlayerMode && typeof getWebStreamQuality === "function") {
       const wq = getWebStreamQuality();
       if ($("qualitySelect").value !== wq) $("qualitySelect").value = wq;
-    } else if (state.quality !== undefined) {
+    } else if (state.quality !== undefined && !state.remotePlayer) {
       $("qualitySelect").value = String(state.quality);
     }
 
@@ -163,6 +170,7 @@
     if (isStageLyricsVisible() || isLyricsViewFs || sideLyricsOpen) fetchAndRenderLyrics(track);
     if (typeof onPlaybackTrackChangedForComments === "function") onPlaybackTrackChangedForComments(track);
     if (typeof syncFolderPlayingHighlight === "function") syncFolderPlayingHighlight();
+    if (typeof window.__notifyDesktopBridge === "function") window.__notifyDesktopBridge();
   }
 
   let shownCover = null;
@@ -220,7 +228,7 @@
           pos = live.pos;
           if (live.dur > 0) dur = live.dur;
         }
-      } else if (lastState.playing && !lastState.loading && lastState.time) {
+      } else if (ready && lastState.playing && !lastState.loading && lastState.time) {
         const delta = (Date.now() - lastState.time) / 1000;
         pos += delta * (lastState.speed || 1);
       }
@@ -273,37 +281,113 @@
   }
 
   // --- Transport Controls Event Bindings ---
-  const togglePlay = () => {
-    if (webPlayerMode && typeof toggleWebAudioImmediate === "function") toggleWebAudioImmediate();
-    call("toggle");
-  };
+  function localFixedVolume() {
+    return webPlayerMode && window.listeningRoomUSB?.fixedVolume;
+  }
+
+  function playbackVolumeLocked() {
+    return lastState?.volumeControllable === false || localFixedVolume();
+  }
+
+  function syncPlaybackAvailability() {
+    const offline = central && (!ready || !device);
+    const locked = playbackVolumeLocked();
+    for (const id of ["btnPlayHero", "miniBtnPlay", "fsBtnPlay", "btnPrev", "btnNext", "miniBtnPrev", "miniBtnNext",
+      "fsBtnPrev", "fsBtnNext", "btnShuffle", "btnRepeat", "fsBtnShuffle", "fsBtnRepeat", "btnClearQueue", "btnFsClearQueue"]) {
+      if ($(id)) $(id).disabled = offline;
+    }
+    for (const id of ["volumeSlider", "fsVolumeSlider", "miniVolumeSlider", "btnMute", "fsBtnMute"]) {
+      const el = $(id);
+      if (!el) continue;
+      const localMute = id.endsWith("Mute") && localFixedVolume();
+      el.disabled = Boolean(offline || (locked && !localMute));
+      el.title = localMute ? "固定电平 · 静音或恢复 0 dB" :
+        locked ? "请在播放设备上调节音量" : (id.endsWith("Mute") ? "静音切换" : "音量");
+    }
+    for (const id of ["seekSlider", "fsSeekSlider"]) {
+      $(id).disabled = offline || lastState?.seekable === false;
+    }
+    // Remote browser/PC stream quality is set by the audio engine on that
+    // machine. Android accepts the named TIDAL levels, not Web tier numbers.
+    if (!webPlayerMode) {
+      const quality = $("qualitySelect");
+      quality.disabled = offline || Boolean(lastState?.remotePlayer);
+      quality.title = lastState?.remotePlayer ? "请在播放设备上设置传输音质" : "TIDAL 播放音质";
+      if (lastState?.remotePlayer) quality.value = "device";
+    }
+  }
+
+  // Every interactive transport surface, including the desktop bridge, uses
+  // the same intent. Legacy devices only support toggle.
+  async function runPlaybackControl(op, fields = {}) {
+    const state = lastState, target = device, account = key;
+    try {
+      if (central && (!ready || !target || !state)) throw new Error("播放设备未连接，请重新选择或等待重连");
+      const sessionPlayer = webPlayerMode || state?.remotePlayer || target.startsWith("web-");
+      if (op === "volume" && playbackVolumeLocked() && !localFixedVolume()) throw new Error("请在播放设备上调节音量");
+      if (op === "seek" && state?.seekable === false) throw new Error("播放设备暂不支持拖动进度");
+      if (op === "toggle" && (sessionPlayer || state?.supportsPause)) op = state?.playing ? "pause" : "resume";
+      if ((op === "pause" || op === "resume") && !sessionPlayer && !state?.supportsPause) {
+        if (Boolean(state?.playing) === (op === "resume")) return state;
+        op = "toggle";
+      }
+      if (op === "clear-upcoming") {
+        if (!sessionPlayer) op = "clear";
+        fields = { ...fields, revision: state?.revision ?? state?.queueRevision };
+      }
+      if (["pause", "resume", "seek"].includes(op) && state?.nowPlaying?.id != null) {
+        fields = { expectedTrackId: state.nowPlaying.id, expectedIndex: state.rawIndex, ...fields };
+      }
+      if (webPlayerMode) {
+        if (op === "pause" || op === "resume") setWebPlaybackImmediate(op === "resume");
+        if (op === "seek") seekWebAudioMs(fields.ms);
+        if (op === "volume") setWebAudioVolume(fields.value);
+      }
+      const result = await call(op, fields);
+      if (target !== device || account !== key) return null;
+      if (result?.ok === false || !result) throw new Error(result?.error || "播放设备未确认操作");
+      if (!result.slim && !Array.isArray(result.queue)) pollNow();
+      return result;
+    } catch (err) {
+      if (target === device && account === key) {
+        toast(err.message || "播放控制失败", "i-trash");
+        if (ready) pollNow();
+      }
+      return null;
+    }
+  }
+
+  async function clearUpcomingQueue() {
+    if (await runPlaybackControl("clear-upcoming")) toast("已清空后续队列");
+  }
+
+  const togglePlay = () => runPlaybackControl("toggle");
   $("btnPlayHero").addEventListener("click", togglePlay);
   $("miniBtnPlay").addEventListener("click", togglePlay);
   $("fsBtnPlay").addEventListener("click", togglePlay);
 
-  const prevTrack = () => call("previous");
+  const prevTrack = () => runPlaybackControl("previous");
   $("btnPrev").addEventListener("click", prevTrack);
   $("miniBtnPrev").addEventListener("click", prevTrack);
   $("fsBtnPrev").addEventListener("click", prevTrack);
 
-  const nextTrack = () => call("next");
+  const nextTrack = () => runPlaybackControl("next");
   $("btnNext").addEventListener("click", nextTrack);
   $("miniBtnNext").addEventListener("click", nextTrack);
   $("fsBtnNext").addEventListener("click", nextTrack);
 
-  const toggleShuffle = () => call("shuffle");
+  const toggleShuffle = () => runPlaybackControl("shuffle");
   $("btnShuffle").addEventListener("click", toggleShuffle);
   $("fsBtnShuffle").addEventListener("click", toggleShuffle);
 
-  const cycleRepeat = () => call("repeat");
+  const cycleRepeat = () => runPlaybackControl("repeat");
   $("btnRepeat").addEventListener("click", cycleRepeat);
   $("fsBtnRepeat").addEventListener("click", cycleRepeat);
 
   // Volume
   function sendVolume(v) {
     const val = Math.max(0, Math.min(100, Math.round(v)));
-    if (webPlayerMode && typeof setWebAudioVolume === "function") setWebAudioVolume(val);
-    call("volume", { value: val });
+    runPlaybackControl("volume", { value: val });
   }
 
   function handleVolumeInput(v) {
@@ -317,9 +401,10 @@
     updateVolumeIcon(currentVolume);
 
     clearTimeout(volumeDebounceTimer);
+    const target = device, account = key;
     volumeDebounceTimer = setTimeout(() => {
-      sendVolume(currentVolume);
-    }, 60);
+      if (target === device && account === key) sendVolume(currentVolume);
+    }, central ? 250 : 60);
   }
 
   function handleVolumeChange(v) {
@@ -346,6 +431,10 @@
 
   let savedVolBeforeMute = 80;
   const toggleMute = () => {
+    if (localFixedVolume() && currentVolume === 0) {
+      openConfirmModal("解除静音", "独占输出会恢复到 0 dB 固定电平。请先调低耳放或功放音量。", () => handleVolumeChange(savedVolBeforeMute || 80));
+      return;
+    }
     if (currentVolume > 0) {
       savedVolBeforeMute = currentVolume;
       handleVolumeChange(0);
@@ -358,30 +447,37 @@
 
   // Seeking
   function handleSeek(slider) {
-    slider.addEventListener("input", () => { seeking = true; });
+    let seekTrack;
+    slider.addEventListener("input", () => {
+      if (!seeking) seekTrack = lastState?.nowPlaying?.id;
+      seeking = true;
+    });
+    slider.addEventListener("pointercancel", () => { seeking = false; lastRenderedPct = -1; });
     slider.addEventListener("change", () => {
+      const changed = seeking && seekTrack !== lastState?.nowPlaying?.id;
       seeking = false;
+      lastRenderedPct = -1;
+      if (changed) return toast("曲目已切换，请重新拖动进度");
       const effDur = (webPlayerMode && typeof getWebAudioDurationMs === "function" && getWebAudioDurationMs() > 0)
         ? getWebAudioDurationMs()
         : (lastState?.duration || 0);
       if (!effDur) return;
       const pct = parseFloat(slider.value);
       const ms = Math.round(pct * effDur);
-      if (webPlayerMode && typeof seekWebAudioMs === "function") seekWebAudioMs(ms);
-      call("seek", { ms });
+      runPlaybackControl("seek", { ms });
     });
   }
   handleSeek($("seekSlider"));
   handleSeek($("fsSeekSlider"));
 
   // Quality
-  $("qualitySelect").addEventListener("change", e => {
+  $("qualitySelect").addEventListener("change", async e => {
     if (webPlayerMode && typeof setWebStreamQuality === "function") {
       setWebStreamQuality(e.target.value);
       return;
     }
-    call("quality", { value: e.target.value });
-    toast("音质档位已切换");
+    const value = ["LOSSLESS", "HIGH", "LOW", "HI_RES_LOSSLESS"][Number(e.target.value)];
+    if (value && await runPlaybackControl("quality", { value })) toast("音质档位已切换");
   });
 
   // Radio

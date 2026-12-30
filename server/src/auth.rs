@@ -204,6 +204,20 @@ impl Auth {
         base
     }
 
+    // Background sync has no browser session. Fail closed for revoked permissions
+    // and accounts that were disabled, deleted or have not yet been approved.
+    pub(crate) fn can_sync_library(&self, user: &str) -> bool {
+        self.readers.get().query_row(
+            "SELECT role,permissions_json FROM users WHERE username=? AND COALESCE(disabled,0)=0 AND COALESCE(pending,0)=0",
+            [user],
+            |r| {
+                let admin = r.get::<_,String>(0)? == "admin";
+                let raw = r.get::<_,Option<String>>(1)?.unwrap_or_default();
+                Ok(admin || Self::normalize_permissions(&Value::String(raw),false).get("allowCloudLibrary").is_some_and(util::truthy))
+            }
+        ).unwrap_or(false)
+    }
+
     pub fn get_user_permissions(&self, username: &str, role: Option<&str>) -> Map<String, Value> {
         let uname = username.trim().to_lowercase();
         if uname.is_empty() {
@@ -415,8 +429,8 @@ impl Auth {
     ) -> ApiResult<String> {
         let uname = username.trim().to_lowercase();
         let plen = util::char_len(password);
-        if !NAME_RE.is_match(&uname) || !(4..=256).contains(&plen) {
-            return util::fail(400, "用户名需为字母/数字/下划线(1-48位)，密码长度至少 4 位");
+        if !NAME_RE.is_match(&uname) || !(8..=256).contains(&plen) {
+            return util::fail(400, "用户名需为字母/数字/下划线(1-48位)，密码长度至少 8 位");
         }
         let role = match role {
             Some(r) => {
@@ -799,8 +813,8 @@ impl Auth {
         if !NAME_RE.is_match(&uname) {
             return Err(LoginError::Invalid("用户名需为 1-48 位字母、数字、下划线或连字符".into()));
         }
-        if !(4..=256).contains(&plen) {
-            return Err(LoginError::Invalid("密码长度需在 4 到 256 位之间".into()));
+        if !(8..=256).contains(&plen) {
+            return Err(LoginError::Invalid("密码长度需在 8 到 256 位之间".into()));
         }
         let code = invite_code.trim().to_uppercase();
         let clean_note = util::clip(note.trim(), 120);
@@ -1058,6 +1072,15 @@ impl Auth {
         .unwrap_or(None)
     }
 
+    /// A playback page is only reachable for the lifetime of its login.
+    pub(crate) fn active_login(&self, username: &str, session_id: &str) -> bool {
+        self.readers.get().query_row(
+            "SELECT 1 FROM sessions WHERE id=? AND username=? AND expires>?",
+            params![session_id, username, util::now_secs()],
+            |_| Ok(()),
+        ).is_ok()
+    }
+
     /// Non-web sessions of a user (`Accounts.devices`).
     pub fn devices(&self, username: &str) -> Vec<(String, String, String, String)> {
         let db = self.readers.get();
@@ -1251,11 +1274,11 @@ mod tests {
         assert!(sess.is_admin);
         assert!(auth.verify("", &format!("a=b; lr_web_session={key}")).is_some());
         assert!(auth.set_user_role("admin", "user").is_err());
-        auth.upsert_user("bob", "pw12", None, None).unwrap();
+        auth.upsert_user("bob", "pw123456", None, None).unwrap();
         assert!(matches!(auth.login("bob", "bad", "x", "2.2.2.2", "web", ""), Err(LoginError::Denied(_))));
-        let bob = auth.login("bob", "pw12", "x", "2.2.2.2", "android", "uid-12345678").unwrap();
+        let bob = auth.login("bob", "pw123456", "x", "2.2.2.2", "android", "uid-12345678").unwrap();
         assert_eq!(bob["role"], "user");
-        let bob2 = auth.login("bob", "pw12", "x", "2.2.2.2", "android", "uid-12345678").unwrap();
+        let bob2 = auth.login("bob", "pw123456", "x", "2.2.2.2", "android", "uid-12345678").unwrap();
         assert_eq!(bob["id"], bob2["id"], "same device keeps its session id");
         assert_eq!(auth.devices("bob").len(), 1);
         std::fs::remove_dir_all(&dir).ok();

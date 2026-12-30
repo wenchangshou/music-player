@@ -1,6 +1,20 @@
 import type { AdminOverview, BootstrapResponse, LoginResponse } from "../types/api";
 
 export const TOKEN_STORAGE_KEY = "listening_room_web_auth";
+const CLIENT_ID_KEY = "listening_room_admin_cid";
+
+function getClientId(): string {
+  try {
+    let cid = sessionStorage.getItem(CLIENT_ID_KEY) || "";
+    if (!cid) {
+      cid = `adm_${Math.random().toString(36).slice(2, 10)}`;
+      sessionStorage.setItem(CLIENT_ID_KEY, cid);
+    }
+    return cid;
+  } catch {
+    return "adm_tab";
+  }
+}
 
 export class HttpError extends Error {
   status: number;
@@ -26,10 +40,11 @@ export function readStoredToken(): string {
   }
 }
 
-export function saveStoredToken(tok: string): void {
+export function saveStoredToken(_tok: string): void {
+  // Rely on server-issued HttpOnly SameSite=Lax cookie rather than persisting raw
+  // 90-day admin tokens in localStorage; clear any legacy stored token on login/logout.
   try {
-    if (tok) localStorage.setItem(TOKEN_STORAGE_KEY, tok);
-    else localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
   } catch {
     // ignore storage quota errors
   }
@@ -37,6 +52,7 @@ export function saveStoredToken(tok: string): void {
 
 async function requestJson<T>(url: string, init: RequestInit = {}, skipAuthHook = false): Promise<T> {
   const headers: Record<string, string> = {
+    "X-Client-ID": getClientId(),
     ...(init.headers as Record<string, string> | undefined),
   };
   const tok = readStoredToken();
@@ -187,4 +203,34 @@ export async function callAdmin<T = Record<string, unknown>>(
 
 export function getPerformance<T>() {
   return requestJson<T>("/admin/api/metrics", { cache: "no-store" });
+}
+
+export interface QnapUpdateStatus {
+  enabled: boolean;
+  currentVersion: string;
+  state: "idle" | "unpublished" | "checking" | "downloading" | "verifying" | "ready" | "installing" | "rollback" | "error" | "incompatible";
+  version?: string;
+  sha256?: string;
+  notes?: string;
+  size?: number;
+  downloaded?: number;
+  lastChecked?: number;
+  message?: string;
+  busy?: boolean;
+  busyReason?: string;
+}
+
+export type QnapUpdateRequest = { action: "check" } | { action: "upgrade"; version: string; sha256: string };
+
+export function qnapUpdate(signal: AbortSignal, command?: QnapUpdateRequest) {
+  return requestJson<QnapUpdateStatus>("/admin/api/qnap-update", {
+    cache: "no-store",
+    redirect: "error",
+    signal,
+    ...(command && {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-QNAP-Update": "1" },
+      body: JSON.stringify(command),
+    }),
+  });
 }

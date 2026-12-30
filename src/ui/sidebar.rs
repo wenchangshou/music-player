@@ -51,9 +51,10 @@ pub fn show(ctx: &egui::Context, app: &App, st: &crate::app::UiState, acts: &mut
             nav(ui, *r == Route::Home, "🏠", "首页", None, Route::Home);
             nav(ui, matches!(r, Route::Search(..)), "🔍", "搜索", None, Route::Search(st.search_source, app.recent_searches.first().cloned().unwrap_or_default()));
 
-            // The controlled phone's own library comes first, since playback happens there.
+            // Playback follows the selected device, including server-backed players.
             if let Some(remote) = app.remote_target().filter(|remote| remote.target_has_library()) {
-                group_label(ui, &format!("📱 {}", remote.target_name()));
+                let icon = remote.target_device().map_or("📡", crate::remote::DeviceInfo::icon);
+                group_label(ui, &format!("{icon} {}", remote.target_name()));
                 use crate::route::RemoteTab;
                 nav(ui, *r == Route::RemoteLibrary(RemoteTab::Songs), "🎵", "设备音乐库", None, Route::RemoteLibrary(RemoteTab::Songs));
                 nav(ui, *r == Route::RemoteLibrary(RemoteTab::Recent), "🕘", "最近播放", None, Route::RemoteLibrary(RemoteTab::Recent));

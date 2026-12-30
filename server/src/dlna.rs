@@ -17,6 +17,10 @@ pub struct DlnaDevice {
     pub location: String,
     pub av_transport_url: String,
     pub rendering_control_url: String,
+    #[serde(default)]
+    pub connection_manager_url: String,
+    #[serde(default)]
+    pub supports_dsd: bool,
 }
 
 fn xml_escape(s: &str) -> String {
@@ -126,6 +130,12 @@ pub fn discover(timeout_ms: u64) -> Vec<DlnaDevice> {
             continue;
         }
         let rc_url = extract_service_control_url(&xml, "RenderingControl", &base);
+        let cm_url = extract_service_control_url(&xml, "ConnectionManager", &base);
+        let supports_dsd = if !cm_url.is_empty() {
+            sink_supports_dsd(&cm_url)
+        } else {
+            false
+        };
         let name = {
             let n = extract_xml_tag(&xml, "friendlyName");
             if n.is_empty() {
@@ -145,6 +155,8 @@ pub fn discover(timeout_ms: u64) -> Vec<DlnaDevice> {
             location: loc,
             av_transport_url: av_url,
             rendering_control_url: rc_url,
+            connection_manager_url: cm_url,
+            supports_dsd,
         });
     }
     devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -199,16 +211,20 @@ fn parse_hms(s: &str) -> u64 {
     }
 }
 
-pub fn cast_track(
-    av_url: &str,
-    media_url: &str,
-    title: &str,
-    artist: &str,
-    album: &str,
-    art_url: &str,
-    mime: &str,
-    duration_sec: u64,
-) -> Result<(), String> {
+pub fn query_sink_protocols(cm_url: &str) -> Result<String, String> {
+    let resp = soap_post(cm_url, "urn:schemas-upnp-org:service:ConnectionManager:1", "GetProtocolInfo", "")?;
+    Ok(extract_xml_tag(&resp, "Sink"))
+}
+
+pub fn sink_supports_dsd(cm_url: &str) -> bool {
+    let Ok(sink) = query_sink_protocols(cm_url) else {
+        return false;
+    };
+    let low = sink.to_lowercase();
+    low.contains("audio/x-dsf") || low.contains("audio/dsd") || low.contains("audio/x-dsd") || low.contains("audio/dsf")
+}
+
+fn build_didl(media_url: &str, title: &str, artist: &str, album: &str, art_url: &str, mime: &str, duration_sec: u64, seekable: bool) -> String {
     let dur_attr = if duration_sec > 0 {
         format!(r#" duration="{}""#, fmt_hms(duration_sec))
     } else {
@@ -219,16 +235,32 @@ pub fn cast_track(
     } else {
         String::new()
     };
-    let didl = format!(
-        r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="1" parentID="0" restricted="1"><dc:title>{}</dc:title><upnp:artist>{}</upnp:artist><upnp:album>{}</upnp:album>{}<upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="http-get:*:{}:DLNA.ORG_OP=01;DLNA.ORG_CI=0"{}>{}</res></item></DIDL-Lite>"#,
+    let dlna_op = if seekable { "01" } else { "00" };
+    format!(
+        r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="1" parentID="0" restricted="1"><dc:title>{}</dc:title><upnp:artist>{}</upnp:artist><upnp:album>{}</upnp:album>{}<upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="http-get:*:{}:DLNA.ORG_OP={};DLNA.ORG_CI=0"{}>{}</res></item></DIDL-Lite>"#,
         xml_escape(title),
         xml_escape(artist),
         xml_escape(album),
         art_tag,
         xml_escape(mime),
+        dlna_op,
         dur_attr,
         xml_escape(media_url),
-    );
+    )
+}
+
+pub fn cast_track(
+    av_url: &str,
+    media_url: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    art_url: &str,
+    mime: &str,
+    duration_sec: u64,
+    seekable: bool,
+) -> Result<(), String> {
+    let didl = build_didl(media_url, title, artist, album, art_url, mime, duration_sec, seekable);
     let body = format!(
         "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
         xml_escape(media_url),
@@ -242,6 +274,28 @@ pub fn cast_track(
         "Play",
         "<InstanceID>0</InstanceID><Speed>1</Speed>",
     )?;
+    Ok(())
+}
+
+/// Queue the next track on a UPnP/DLNA renderer for gapless playback via SetNextAVTransportURI.
+pub fn set_next_track(
+    av_url: &str,
+    media_url: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    art_url: &str,
+    mime: &str,
+    duration_sec: u64,
+    seekable: bool,
+) -> Result<(), String> {
+    let didl = build_didl(media_url, title, artist, album, art_url, mime, duration_sec, seekable);
+    let body = format!(
+        "<InstanceID>0</InstanceID><NextURI>{}</NextURI><NextURIMetaData>{}</NextURIMetaData>",
+        xml_escape(media_url),
+        xml_escape(&didl),
+    );
+    soap_post(av_url, "urn:schemas-upnp-org:service:AVTransport:1", "SetNextAVTransportURI", &body)?;
     Ok(())
 }
 

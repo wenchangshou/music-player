@@ -341,12 +341,16 @@
     return "";
   }
 
-  function openBookletViewer(booklet) {
-    if (!booklet?.url) return;
+  function openBookletViewer(bookletOrList, initialIndex = 0) {
+    const booklets = (Array.isArray(bookletOrList) ? bookletOrList : [bookletOrList]).filter(b => b && b.url);
+    if (!booklets.length) return;
     $("bookletOverlay")?.remove();
     const tok = typeof key === "string" ? key : "";
-    const sep = booklet.url.includes("?") ? "&" : "?";
-    const fullUrl = tok ? `${booklet.url}${sep}token=${encodeURIComponent(tok)}` : booklet.url;
+    const buildUrl = b => {
+      const sep = b.url.includes("?") ? "&" : "?";
+      return tok ? `${b.url}${sep}token=${encodeURIComponent(tok)}` : b.url;
+    };
+    let activeIdx = Math.max(0, Math.min(booklets.length - 1, Number(initialIndex) || 0));
     const ov = document.createElement("div");
     ov.id = "bookletOverlay";
     ov.className = "cg-overlay";
@@ -354,16 +358,14 @@
     sheet.className = "bk-sheet";
     sheet.setAttribute("role", "dialog");
     sheet.setAttribute("aria-modal", "true");
-    sheet.setAttribute("aria-label", booklet.name || "唱片小册子");
+    sheet.setAttribute("aria-label", booklets[activeIdx].name || "唱片小册子");
     const head = document.createElement("div");
     head.className = "cg-head";
     const title = document.createElement("strong");
     title.className = "cg-title";
-    title.textContent = "📖 " + (booklet.name || "唱片小册子 (PDF)");
     const btns = document.createElement("div");
     btns.style.cssText = "display:flex;gap:8px;align-items:center;";
     const openTab = document.createElement("a");
-    openTab.href = fullUrl;
     openTab.target = "_blank";
     openTab.rel = "noopener noreferrer";
     openTab.className = "bk-ext-link";
@@ -380,11 +382,50 @@
     closeBtn.onclick = close;
     btns.append(openTab, closeBtn);
     head.append(title, btns);
+
+    let switcher = null;
+    const tabBtns = [];
+    if (booklets.length > 1) {
+      switcher = document.createElement("div");
+      switcher.className = "bk-switcher";
+      switcher.setAttribute("role", "tablist");
+      switcher.setAttribute("aria-label", "切换唱片小册子 PDF");
+      booklets.forEach((bk, idx) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "bk-tab";
+        b.setAttribute("role", "tab");
+        b.textContent = `${idx + 1}. ${bk.name || `小册子 ${idx + 1}`}`;
+        b.title = bk.name || `小册子 ${idx + 1}`;
+        b.onclick = () => selectBooklet(idx);
+        tabBtns.push(b);
+        switcher.appendChild(b);
+      });
+    }
+
     const frame = document.createElement("iframe");
     frame.className = "bk-frame";
-    frame.src = fullUrl;
-    frame.title = booklet.name || "PDF Booklet";
-    sheet.append(head, frame);
+
+    function selectBooklet(idx) {
+      activeIdx = Math.max(0, Math.min(booklets.length - 1, idx));
+      const cur = booklets[activeIdx];
+      const fullUrl = buildUrl(cur);
+      const countPrefix = booklets.length > 1 ? ` (${activeIdx + 1}/${booklets.length})` : "";
+      title.textContent = `📖 ${cur.name || "唱片小册子 (PDF)"}${countPrefix}`;
+      sheet.setAttribute("aria-label", cur.name || "唱片小册子");
+      openTab.href = fullUrl;
+      frame.src = fullUrl;
+      frame.title = cur.name || "PDF Booklet";
+      tabBtns.forEach((btn, i) => {
+        const isAct = i === activeIdx;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-selected", String(isAct));
+      });
+    }
+
+    selectBooklet(activeIdx);
+    if (switcher) sheet.append(head, switcher, frame);
+    else sheet.append(head, frame);
     ov.appendChild(sheet);
     ov.addEventListener("click", e => { if (e.target === ov) close(); });
     document.addEventListener("keydown", onKey);

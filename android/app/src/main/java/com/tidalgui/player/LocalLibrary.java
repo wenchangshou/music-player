@@ -36,6 +36,9 @@ final class LocalLibrary {
     private final java.io.File binFile, deltaFile;
     // Only the server mirrors use SQLite. The SAF library also owns roots and grants.
     private final MobileSqlite mobileDb;
+    // One listener's search preferences never belong to the on-disk catalogue
+    // or to the shared pinyin/substring candidate cache.
+    private volatile CloudVersionSearch versionSearch;
     private final java.io.File recoveryFile;
     private volatile long storedTrackRevision = -1;
     private String storedMobileRevision = "";
@@ -71,6 +74,12 @@ final class LocalLibrary {
     private String mobileRevision = "";
 
     synchronized String mobileRevision() { return mobileRevision; }
+
+    CloudVersionSearch versionSearch() { return versionSearch; }
+
+    synchronized void setVersionSearch(CloudVersionSearch snapshot) {
+        if (mobileDb != null && !retired) versionSearch = snapshot;
+    }
 
     synchronized LinkedHashMap<Long,TidalClient.Track> mobileBase(String expected) throws IOException {
         MobileDelta.check(!expected.isEmpty() && expected.equals(mobileRevision));
@@ -1238,6 +1247,19 @@ final class LocalLibrary {
         return favorites != null && favorites.contains(id);
     }
 
+    synchronized void removeCloudLikes(java.util.Set<Long> ids) {
+        List<Long> likes = playlists.get(CloudPlaylists.LIKES);
+        if (likes != null && likes.removeAll(ids)) scheduleSave(0, false);
+    }
+
+    synchronized void setCloudLike(long id, boolean liked) {
+        if (!tracks.containsKey(id) || liked == liked(id)) return;
+        if (liked) {
+            playlists.computeIfAbsent(CloudPlaylists.LIKES, ignored -> new ArrayList<>()).add(0, id);
+            scheduleSave(0, false);
+        } else remove(CloudPlaylists.LIKES, id);
+    }
+
     synchronized void toggleLike(TidalClient.Track track) {
         if (!playlists.containsKey("我喜欢的")) playlists.put("我喜欢的", new ArrayList<>());
         boolean nowLiked;
@@ -1248,7 +1270,7 @@ final class LocalLibrary {
             add("我喜欢的", track);
             nowLiked = true;
         }
-        if (track.isWebdav() && MediaServerClient.isMediaServerStreamUrl(context, track.webdavUrl)) {
+        if (CloudPersonal.cloudTrack(track)) {
             MediaServerClient.pushFavoriteToggleAsync(context, track.id, nowLiked);
         }
     }
@@ -2322,6 +2344,7 @@ final class LocalLibrary {
         if (mobileDb != null) mobileDb.cancelLoad();
         synchronized (this) {
             retired = true;
+            versionSearch = null;
             synchronized (saveLock) {
                 if (pendingPrewarm != null) pendingPrewarm.cancel(false);
             }
@@ -2979,6 +3002,12 @@ final class LocalLibrary {
                 "work", "part", "conductor", "ensemble", "disc_subtitle"}) {
             String value = notes.optString(key).trim();
             if (!value.isEmpty()) data.put(key, value);
+        }
+        for (String rgKey : new String[]{"rgTrackGain", "rgAlbumGain", "rgTrackPeak", "rgAlbumPeak"}) {
+            if (notes.has(rgKey)) {
+                double v = notes.optDouble(rgKey, Double.NaN);
+                if (Double.isFinite(v)) data.put(rgKey, v);
+            }
         }
     }
 

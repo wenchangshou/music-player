@@ -307,7 +307,7 @@ pub fn format_tidal_track(item: &Value, album_fallback: Option<&Value>) -> Optio
         "id": tid, "kind": "tidal", "source": "TIDAL", "isLocal": false, "title": title, "artist": artist_name,
         "artist_id": util::s(&artist, "id"), "album": util::s(&album, "title"), "album_id": util::s(&album, "id"),
         "albumArtist": artist_name, "cover": util::s(&album, "cover"), "duration": util::i(item, "duration", 0),
-        "trackNumber": util::i(item, "trackNumber", 0), "discNumber": util::i(item, "volumeNumber", 1),
+        "albumTotal": util::i(album_fallback.unwrap_or(&album),"numberOfTracks",0), "trackNumber": util::i(item, "trackNumber", 0), "discNumber": util::i(item, "volumeNumber", 1),
         "year": year_of(&rel), "isrc": util::s(item, "isrc"), "copyright": util::s(item, "copyright"),
         "lossless": lossless, "qualityLabel": if hires { "Max" } else if lossless { "High" } else { "" },
         "streamUrl": format!("/api/stream/{tid}"),
@@ -441,10 +441,10 @@ pub fn format_qobuz_track(t: &Value, album_ctx: Option<&Value>) -> Option<Value>
     let rel = util::s(&album, "release_date_original");
     let aa = util::s(&obj_or_empty(album.get("artist")), "name");
     Some(json!({
-        "id": qid, "kind": "qobuz", "source": "Qobuz", "isLocal": false, "title": title, "artist": artist_name,
+        "id": qid, "kind": "qobuz", "streamable": t["streamable"].as_bool(), "source": "Qobuz", "isLocal": false, "title": title, "artist": artist_name,
         "album": util::s(&album, "title"), "qobuz_album": util::s(&album, "id"),
         "albumArtist": if aa.is_empty() { artist_name.clone() } else { aa },
-        "cover": cover, "duration": util::i(t, "duration", 0), "trackNumber": util::i(t, "track_number", 0),
+        "cover": cover, "duration": util::i(t, "duration", 0), "albumTotal": util::i(album_ctx.unwrap_or(&album),"tracks_count",0), "trackNumber": util::i(t, "track_number", 0),
         "discNumber": util::i(t, "media_number", 1), "year": year_of(&rel),
         "genre": util::s(&obj_or_empty(album.get("genre")), "name"), "label": util::s(&obj_or_empty(album.get("label")), "name"),
         "isrc": util::s(t, "isrc"), "composer": composer, "work": if work.to_lowercase() != "null" { work.clone() } else { String::new() },
@@ -859,8 +859,8 @@ impl StreamingHub {
         let netease = self.load_session("netease_session");
         let now = util::now_secs();
         let pool = normalize_qobuz_pool(&qobuz, now);
-        let active: Vec<&Value> = pool.iter().filter(|a| util::s(a, "status") == "active").collect();
-        let primary = active.first().cloned().cloned().or_else(|| pool.first().cloned()).unwrap_or(json!({}));
+        let active: Vec<&Value> = pool.iter().filter(|a| qobuz_active(a)).collect();
+        let primary = active.first().cloned().cloned().or_else(|| pool.iter().find(|a| !util::b(a, "disabled")).cloned()).unwrap_or(json!({}));
         let mut active_regions: Vec<String> = Vec::new();
         for a in &active {
             let r = normalize_region(&util::s(a, "country"));
@@ -875,6 +875,7 @@ impl StreamingHub {
                 json!({
                     "id": a["id"], "name": first_of(a, &["name", "user_id", "id"]), "label": util::s(a, "label"),
                     "country": util::s(a, "country"), "hires": util::b(a, "hires"), "status": st,
+                    "disabled": util::b(a, "disabled"), "subscription": a["subscription"],
                     "usedCount": util::i(a, "used_count", 0), "lastError": util::s(a, "last_error"),
                     "cooldownLeft": if st == "cooldown" { (util::i(a, "cooldown_until", 0) - now).max(0) } else { 0 },
                 })
@@ -888,7 +889,7 @@ impl StreamingHub {
                 "hiRes": util::b(&tidal, "hires_token") || util::b(&tidal, "refresh_token"),
             },
             "qobuz": {
-                "loggedIn": !active.is_empty(), "expired": !pool.is_empty() && active.is_empty(), "activeCount": active.len(),
+                "loggedIn": !active.is_empty(), "expired": pool.iter().any(|a| !util::b(a, "disabled")) && active.is_empty(), "activeCount": active.len(),
                 "totalCount": pool.len(), "name": util::s(&primary, "name"), "label": util::s(&primary, "label"),
                 "country": util::s(&primary, "country"), "activeRegions": active_regions,
                 "hiRes": if !active.is_empty() { active.iter().any(|a| util::b(a, "hires")) } else { util::b(&primary, "hires") },
@@ -907,7 +908,7 @@ impl StreamingHub {
         let netease = self.load_session("netease_session");
         let tidal_ok = allow("allowTidal") && util::b(&tidal, "access_token");
         let pool = normalize_qobuz_pool(&qobuz, util::now_secs());
-        let active: Vec<&Value> = pool.iter().filter(|a| util::s(a, "status") == "active").collect();
+        let active: Vec<&Value> = pool.iter().filter(|a| qobuz_active(a)).collect();
         let qobuz_ok = allow("allowQobuz") && !active.is_empty();
         let primary = active.first().copied();
         let qobuz_label = if !qobuz_ok {
@@ -1578,8 +1579,8 @@ impl StreamingHub {
 
     fn persist_qobuz_pool_if_changed(&self, sess: &mut Value, pool: Vec<Value>) {
         let before = sess.clone();
-        let active: Vec<&Value> = pool.iter().filter(|a| util::s(a, "status") == "active").collect();
-        let head = active.first().cloned().cloned().or_else(|| pool.first().cloned());
+        let active: Vec<&Value> = pool.iter().filter(|a| qobuz_active(a)).collect();
+        let head = active.first().cloned().cloned().or_else(|| pool.iter().find(|a| !util::b(a, "disabled")).cloned());
         let n_active = active.len();
         if let Some(o) = sess.as_object_mut() {
             o.insert("accounts".into(), Value::Array(pool.clone()));
@@ -1606,8 +1607,8 @@ impl StreamingHub {
     }
 
     fn persist_qobuz_pool(&self, sess: &mut Value, pool: Vec<Value>) {
-        let active: Vec<&Value> = pool.iter().filter(|a| util::s(a, "status") == "active").collect();
-        let head = active.first().cloned().cloned().or_else(|| pool.first().cloned());
+        let active: Vec<&Value> = pool.iter().filter(|a| qobuz_active(a)).collect();
+        let head = active.first().cloned().cloned().or_else(|| pool.iter().find(|a| !util::b(a, "disabled")).cloned());
         let n_active = active.len();
         if let Some(o) = sess.as_object_mut() {
             o.insert("accounts".into(), Value::Array(pool.clone()));
@@ -1633,7 +1634,20 @@ impl StreamingHub {
 
     pub fn active_qobuz_count(&self) -> usize {
         let _g = self.lock.lock();
-        normalize_qobuz_pool(&self.load_session("qobuz_session"), util::now_secs()).iter().filter(|a| util::s(a, "status") == "active").count()
+        normalize_qobuz_pool(&self.load_session("qobuz_session"), util::now_secs()).iter().filter(|a| qobuz_active(a)).count()
+    }
+
+    pub fn qobuz_set_disabled(&self, id: &str, disabled: bool) -> ApiResult<Value> {
+        {
+            let _g = self.lock.lock();
+            let mut sess = self.load_session("qobuz_session");
+            let mut pool = normalize_qobuz_pool(&sess, util::now_secs());
+            let a = pool.iter_mut().find(|a| !id.is_empty() && util::s(a, "id") == id)
+                .ok_or_else(|| ApiError::bad("账号不存在，请刷新列表"))?;
+            a["disabled"] = json!(disabled);
+            self.persist_qobuz_pool(&mut sess, pool);
+        }
+        Ok(json!({"status": self.status_summary()}))
     }
 
     pub fn qobuz_remove_account(&self, account_id: &str) -> Value {
@@ -1643,7 +1657,7 @@ impl StreamingHub {
             let mut sess = self.load_session("qobuz_session");
             let mut pool = normalize_qobuz_pool(&sess, util::now_secs());
             if target == "__dead__" {
-                pool.retain(|a| ["active", "cooldown"].contains(&util::s(a, "status").as_str()));
+                pool.retain(|a| util::b(a, "disabled") || ["active", "cooldown"].contains(&util::s(a, "status").as_str()));
             } else if !target.is_empty() {
                 pool.retain(|a| util::s(a, "id") != target);
             }
@@ -1766,6 +1780,52 @@ impl StreamingHub {
         rb
     }
 
+    // Read only the saved account. Never enter failover, login or playback.
+    pub fn qobuz_account_status(&self, id: &str) -> ApiResult<Value> {
+        let lookup = || normalize_qobuz_pool(&self.load_session("qobuz_session"), util::now_secs())
+            .into_iter().find(|a| !id.is_empty() && util::s(a, "id") == id);
+        let acct = lookup().ok_or_else(|| ApiError::bad("账号不存在，请刷新列表"))?;
+        let uid = util::st(&acct, "user_id");
+        let token = util::st(&acct, "token");
+        let result = |state: &str| json!({"state": state, "checkedAt": util::now_secs()});
+        if util::b(&acct, "disabled") { return Ok(result("disabled")); }
+        if token.is_empty() || uid.is_empty() {
+            return Ok(result("incomplete"));
+        }
+        if util::s(&acct, "status") == "cooldown" {
+            return Ok(result("cooldown"));
+        }
+        let Ok((app_id, _)) = self.ensure_qobuz_app_credentials(false) else {
+            return Ok(result("network"));
+        };
+        let req = self.qobuz_client().get("https://www.qobuz.com/api.json/0.2/user/get")
+            .query(&[("app_id", &app_id), ("user_id", &uid)]).timeout(Duration::from_secs(12));
+        let mut data = Value::Null;
+        let state = match Self::qobuz_headers(req, &app_id, &token, true).send() {
+            Ok(res) => {
+                let code = res.status().as_u16();
+                data = res.json().unwrap_or(Value::Null);
+                qobuz_health(code, &data, &uid)
+            },
+            Err(e) if e.is_timeout() => "timeout",
+            Err(_) => "network",
+        };
+        if lookup().is_none_or(|a| a["token"] != acct["token"] || a["user_id"] != acct["user_id"]) {
+            return util::fail(400, "检测期间账号已变化，请刷新列表");
+        }
+        let mut out = result(state);
+        if state == "reachable" {
+            let sub = qobuz_subscription(&data);
+            out["subscription"] = sub.clone();
+            self.update_pool_account(id, |a| {
+                if a["token"] == acct["token"] && a["user_id"] == acct["user_id"] {
+                    a["subscription"] = sub;
+                }
+            });
+        }
+        Ok(out)
+    }
+
     fn refresh_single_qobuz_account(&self, acct: &mut Value, app_id: &str, force: bool) -> bool {
         let tok = util::st(acct, "token");
         if tok.is_empty() {
@@ -1801,6 +1861,7 @@ impl StreamingHub {
                         let low = lbl.to_lowercase();
                         acct["hires"] = json!(util::b(&params, "hires_streaming") || low.contains("studio") || low.contains("sublime") || util::b(acct, "hires"));
                         acct["label"] = json!(lbl);
+                        acct["subscription"] = qobuz_subscription(u);
                         let name = { let n = first_of(u, &["email", "login", "display_name"]); if n.is_empty() { util::s(acct, "name") } else { n } };
                         acct["name"] = json!(name);
                         let c = { let c = first_of(u, &["country_code", "countryCode"]); if c.is_empty() { util::s(acct, "country") } else { c } };
@@ -1839,6 +1900,7 @@ impl StreamingHub {
         }
         let (mut any_ok, mut updates) = (false, Vec::<(String, i64, Value)>::new());
         for acct in pool.iter_mut() {
+            if util::b(acct, "disabled") { continue; }
             if !["active", "cooldown"].contains(&util::s(acct, "status").as_str()) && !force {
                 continue;
             }
@@ -1868,7 +1930,7 @@ impl StreamingHub {
         let mut sess = self.load_session("qobuz_session");
         let mut pool = normalize_qobuz_pool(&sess, util::now_secs());
         if let Some(a) = pool.iter_mut().find(|a| util::s(a, "id") == acct_id) {
-            f(a);
+            if !util::b(a, "disabled") { f(a); }
         }
         self.persist_qobuz_pool(&mut sess, pool);
     }
@@ -1942,7 +2004,7 @@ impl StreamingHub {
             let rb = if post { self.qobuz_client().post(&url).form(&q) } else { self.qobuz_client().get(&url).query(&q) };
             Self::qobuz_headers(rb.timeout(Duration::from_secs(32)), app_id, tok, true)
                 .send()
-                .map_err(|e| format!("连接 Qobuz 失败: {e}"))
+                .map_err(|e| format!("连接 Qobuz 失败: {}",e.without_url()))
         };
         let aid = util::s(acct, "id");
         if path != "user/login"
@@ -2181,7 +2243,7 @@ impl StreamingHub {
         let mut cands: Vec<(usize, &Value)> = (0..n)
             .map(|o| (*rr + o) % n)
             .map(|i| (i, &pool[i]))
-            .filter(|(_, a)| util::s(a, "status") == "active" && !exclude.contains(&util::s(a, "id")))
+            .filter(|(_, a)| qobuz_active(a) && !exclude.contains(&util::s(a, "id")))
             .collect();
         if cands.is_empty() {
             return None;
@@ -2350,6 +2412,9 @@ impl StreamingHub {
                 (e, true)
             }
         };
+        if let Some(a) = pool.iter_mut().find(|a| a["id"] == entry["id"]) {
+            a["subscription"] = qobuz_subscription(user);
+        }
         self.persist_qobuz_pool(&mut sess, pool);
         (entry, is_new)
     }
@@ -2603,7 +2668,7 @@ impl StreamingHub {
             let groups = self.qobuz_active_region_groups(&pref, true)?;
             for sec in secrets {
                 let mut sig_failed = false;
-                let mut any_sample_or_geo = false;
+                let mut issues = std::collections::BTreeSet::new();
                 for (region, mut accounts) in groups.clone() {
                     for acct in accounts.iter_mut() {
                         let ts = util::now_secs().to_string();
@@ -2627,7 +2692,7 @@ impl StreamingHub {
                                 }
                                 let url = util::s(&res, "url");
                                 if url.is_empty() || util::b(&res, "sample") {
-                                    any_sample_or_geo = true;
+                                    issues.insert(if util::b(&res,"sample") {"仅返回试听片段"} else {"返回空地址"});
                                     last_err = "Qobuz 当前区域仅返回试听片段或无完整版版权".into();
                                     break; // Try the next region in the pool!
                                 }
@@ -2657,8 +2722,8 @@ impl StreamingHub {
                                 sig_failed = true;
                                 break;
                             }
-                            QobuzAttempt::HttpErr(403 | 404, e) => {
-                                any_sample_or_geo = true;
+                            QobuzAttempt::HttpErr(code @ (403 | 404), e) => {
+                                issues.insert(if code==403 {"HTTP 403 访问被拒"}else{"HTTP 404 曲目未找到"});
                                 last_err = e;
                                 break; // Geo-restricted in this region; try next region!
                             }
@@ -2670,8 +2735,8 @@ impl StreamingHub {
                     }
                 }
                 if !sig_failed {
-                    if any_sample_or_geo {
-                        return Err(rt_err("Qobuz 各区账号均仅返回试听片段或无该曲目完整版版权"));
+                    if !issues.is_empty() {
+                        return Err(rt_err(format!("Qobuz 曲目 {native} · {}", issues.into_iter().collect::<Vec<_>>().join(" / "))));
                     }
                     return Err(rt_err(if last_err.is_empty() { "Qobuz 流解析失败".into() } else { last_err }));
                 }
@@ -2802,7 +2867,9 @@ impl StreamingHub {
                         if util::truthy(&alb) && !util::b(&s, "al") {
                             s["al"] = alb.clone();
                         }
-                        format_netease_track(&s)
+                        format_netease_track(&s).map(|mut tr| {
+                            tr["albumTotal"]=json!(util::i(&alb,"size",0)); tr
+                        })
                     })
                     .collect())
             }
@@ -2934,7 +3001,7 @@ pub fn group_qobuz_pool_by_region(
     let mut by_region: HashMap<String, Vec<Value>> = HashMap::new();
     for o in 0..n {
         let a = &pool[(rr_start + o) % n];
-        if util::s(a, "status") != "active" {
+        if !qobuz_active(a) {
             continue;
         }
         let r = normalize_region(&util::s(a, "country"));
@@ -3362,13 +3429,16 @@ pub fn merge_qobuz_refresh_updates(latest: &mut [Value], updates: &[(String, i64
     for (aid, prev_refreshed, snap) in updates {
         if let Some(dst) = latest.iter_mut().find(|a| util::s(a, "id") == *aid) {
             // If the account was freshly imported/updated while refresh was running, keep the newer credential.
-            if util::i(dst, "refreshed_at", 0) > *prev_refreshed {
+            if util::b(dst, "disabled") || util::i(dst, "refreshed_at", 0) > *prev_refreshed {
                 continue;
             }
             for k in ["token", "status", "refreshed_at", "label", "hires", "name", "country", "last_error"] {
                 if let Some(v) = snap.get(k) {
                     dst[k] = v.clone();
                 }
+            }
+            if util::i(&snap["subscription"], "at", 0) > util::i(&dst["subscription"], "at", 0) {
+                dst["subscription"] = snap["subscription"].clone();
             }
             changed = true;
         }
@@ -3734,5 +3804,55 @@ mod tests {
         assert_eq!(eds[1]["qualityLabel"], "Hi-Res 24/96k");
         assert_eq!(eds[2]["qualityLabel"], "CD 16/44.1k");
         assert_eq!(eds[2]["regions"], json!(["US", "JP"]));
+    }
+}
+
+fn qobuz_active(a: &Value) -> bool {
+    !util::b(a, "disabled") && util::s(a, "status") == "active"
+}
+
+fn qobuz_subscription(user: &Value) -> Value {
+    let sub = &user["subscription"];
+    let state = match sub["status"].as_str() {
+        Some("active") => "有效",
+        Some("expired") => "已到期",
+        Some("cancelled" | "canceled") => "已取消",
+        Some("trial") => "试用中",
+        _ => "未知",
+    };
+    let end = first_of(sub, &["end_date", "expires_at", "endDate"]);
+    let end = if end.len() <= 35 && end.bytes().all(|b| b.is_ascii_digit() || b"-+.: TZ".contains(&b)) { end } else { String::new() };
+    json!({"state": state, "end": end, "at": util::now_secs()})
+}
+
+#[test]
+fn qobuz_disabled_and_subscription() {
+    assert!(!qobuz_active(&json!({"status":"active","disabled":true})));
+    assert_eq!(qobuz_subscription(&json!({}))["state"], "未知");
+    let sub = qobuz_subscription(&json!({"subscription":{"status":"active","end_date":"2027-01-01"}}));
+    assert_eq!(sub["end"], "2027-01-01");
+    assert_eq!(sub["state"], "有效");
+}
+
+fn qobuz_health(code: u16, data: &Value, uid: &str) -> &'static str {
+    match code {
+        401 => "unauthorized",
+        429 => "limited",
+        403 if data["error_code"] == "USER_BLOCKED" => "blocked",
+        403 => "forbidden",
+        200 if !uid.is_empty() && util::st(data, "id") == uid => "reachable",
+        500..=599 => "unavailable",
+        _ => "unknown",
+    }
+}
+
+#[test]
+fn qobuz_health_checks_identity_and_separates_temporary_failures() {
+    assert_eq!(qobuz_health(200, &json!({"id":42}), "42"), "reachable");
+    assert_eq!(qobuz_health(200, &json!({"id":12}), "42"), "unknown");
+    assert_eq!(qobuz_health(200, &Value::Null, "42"), "unknown");
+    assert_eq!(qobuz_health(403, &json!({"error_code":"USER_BLOCKED"}), "42"), "blocked");
+    for (code,state) in [(401,"unauthorized"),(403,"forbidden"),(429,"limited"),(503,"unavailable")] {
+        assert_eq!(qobuz_health(code, &Value::Null, "42"), state);
     }
 }

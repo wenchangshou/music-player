@@ -34,6 +34,8 @@ pub struct Playback {
     pub netease_level: &'static str,
     /// Where to start the pending stream (used when switching quality mid-track).
     pub pending_start: f64,
+    pub transfer_deadline: Option<std::time::Instant>,
+    pub start_error: Option<String>,
 }
 
 /// Tiny xorshift RNG; good enough for shuffling a play queue without another dependency.
@@ -65,6 +67,8 @@ impl Playback {
             quality: StreamQuality::HiRes,
             netease_level: "lossless",
             pending_start: 0.0,
+            transfer_deadline: None,
+            start_error: None,
         }
     }
 
@@ -74,6 +78,21 @@ impl Playback {
 
     pub fn is_loading(&self) -> bool {
         self.req != 0
+    }
+
+    /// A timed-out stream request must not begin playing alongside the original device.
+    pub fn expire_transfer(&mut self) -> bool {
+        let Some(deadline) = self.transfer_deadline else { return false };
+        if self.player.snapshot().started {
+            self.transfer_deadline = None;
+            return false;
+        }
+        if std::time::Instant::now() < deadline { return false; }
+        self.transfer_deadline = None;
+        self.req = 0;
+        self.player.stop();
+        self.start_error = Some("转移播放启动超时".to_string());
+        true
     }
 
     /// Replace the queue. With `shuffle`, the chosen track plays first and the rest is shuffled.
@@ -181,6 +200,9 @@ impl Playback {
     pub fn stop(&mut self) {
         self.player.stop();
         self.req = 0;
+        self.transfer_deadline = None;
+        self.start_error = None;
+        self.pending_start = 0.0;
         self.queue.clear();
         self.index = 0;
         self.stream = None;

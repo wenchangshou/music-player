@@ -124,6 +124,10 @@
   }
 
   function resetSearchLayout() {
+    if (typeof personalAccount === "function") {
+      const state = personalAccount();
+      state.refreshSearchVersions = state.deferredVersionSearch = null;
+    }
     $("searchSourceStatus").replaceChildren();
     $("searchResultFilter").hidden = true;
     $("searchResultSource").onchange = null;
@@ -257,7 +261,19 @@
       try {
         if (kind === "TRACK") {
           const action = source === "local" ? "local" : `${source}-search`;
-          items = (await call("library", { action, query: q })).tracks || [];
+          const request = { action, query: q };
+          if (source === "local") groupLocalSongSearch(request);
+          items = (await call("library", request)).tracks || [];
+          if (request.groupVersions && rev === searchRevision) {
+            watchGlobalVersionResults(request, rev, updated => {
+              const next = updated.map(item => ({ ...item, searchSourceName: SOURCE_NAMES.local }));
+              const previous = batches.get("local");
+              batches.set("local", next);
+              const option = Array.from(filter.options).find(item => item.value === "local");
+              if (option) option.textContent = `${SOURCE_NAMES.local}（${next.length}）`;
+              if ((!filter.value || filter.value === "local") && versionRowsChanged(previous, next)) filter.onchange();
+            });
+          }
         } else {
           items = source === "local" ? await localCollections(kind, q)
             : (await call("library", { action: `${source}-collections`, kind, query: q })).collections || [];
@@ -323,11 +339,10 @@
     $("searchDetailTitle").textContent = `${KIND_NAMES[kind]} · ${item.title || item.name || ""}`;
     // Whole albums (TIDAL, Qobuz and 网易云), 网易云 playlists and an artist's albums download on the device, as in the app.
     const online = item.source === "tidal" || item.source === "netease" || item.source === "qobuz";
-    const dstSuffix = webPlayerMode ? "到媒体库" : "到手机";
     const downloadLabel = !online ? ""
-      : kind === "ALBUM" ? `下载整张专辑${dstSuffix}`
-      : kind === "PLAYLIST" && (item.source === "netease" || webPlayerMode) ? `下载整个歌单${dstSuffix}`
-      : kind === "ARTIST" ? `下载该艺人的专辑${dstSuffix}` : "";
+      : kind === "ALBUM" ? `下载整张专辑`
+      : kind === "PLAYLIST" && (item.source === "netease" || webPlayerMode) ? `下载整个歌单`
+      : kind === "ARTIST" ? `下载该艺人的专辑` : "";
     $("btnSearchDownloadAlbum").hidden = !downloadLabel;
     if (downloadLabel) $("btnSearchDownloadAlbum").innerHTML = `<svg class="icon"><use href="#i-download"/></svg> ${downloadLabel}`;
     window.scrollTo({ top: 0 });
@@ -402,7 +417,7 @@
     } else if (kind === "PLAYLIST") {
       previewAndDownload(`歌单「${name}」`, { playlist: String(item.uuid || item.id), ...source });
     } else if (kind === "ARTIST") {
-      downloadArtistAlbumsUnlimited(name, searchDetail.albums || [], item.source);
+      chooseArtistDownloads(name, searchDetail.albums || [], item.source);
     }
   });
 

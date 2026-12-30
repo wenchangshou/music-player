@@ -69,7 +69,7 @@
     loadLibrary();
   });
 
-  async function playTracks(tracks, shuffle = false, index = 0, cycleTitle = "") {
+  async function playTracks(tracks, shuffle = false, index = 0, cycleTitle = "", intent = "", recSection = "") {
     if (!tracks || !tracks.length) return;
     try {
       const items = tracks.map(t => ({
@@ -86,8 +86,11 @@
         qualityLabel: t.qualityLabel,
         bitDepth: t.bitDepth,
         sampleRate: t.sampleRate,
+        // A later search or library play of the very same track is independent.
+        ...(recSection && t.recSection === recSection && webRecommendation(t)),
       }));
       const request = { action: "play-list", tracks: items, shuffle, index };
+      if (intent) request.intent = intent;
       if (cycleTitle) request.orderedCycle = true;
       const res = await call("library", request);
       if (res && res.queue) renderPlayback(res);
@@ -603,6 +606,7 @@
       document.getElementById?.("hybridPlaylistBanner")?.remove();
     }
 
+    if (!append && $("toggleTrackVersions")) $("toggleTrackVersions").hidden = true;
     const previousNext = libraryNext;
     libraryNext = -1;
     $("btnLibMore").hidden = !append;
@@ -658,7 +662,11 @@
             sort: $("localSort").value,
             offset: libraryOffset
           };
-          if (!cloudList) appendLocalFilterParams(req);
+          if (!cloudList) {
+            appendLocalFilterParams(req);
+            groupLocalSongSearch(req);
+            if (req.groupVersions && personalAccount().expandedVersionQuery === req.query) req.groupVersions = false;
+          }
           const res = cloudList ? await readCloudPlaylist(req, rev) : await call("library", req);
           if (rev !== libraryRevision) return;
           if (Array.isArray(res.localBookmarks)) localBookmarksCache = res.localBookmarks;
@@ -686,6 +694,7 @@
             document.getElementById("hybridPlaylistBanner")?.remove();
           }
           renderTrackRows(res.tracks || [], $("libraryTrackList"), append);
+          if (req.groupVersions != null) watchLibraryVersionResults(req, res, rev);
           if (cloudList && !append && typeof enablePlaylistDragReorder === "function") {
             enablePlaylistDragReorder($("libraryTrackList"), currentPlaylist, res.tracks || []);
           }
@@ -940,10 +949,11 @@
 
   // The device plays its own copy of a song, found by id; only NetEase songs, which it cannot
   // look up by id, carry their title, artist and cover.
-  function songRequest(track, mode) {
+  function songRequest(track, mode, intent = "") {
     const request = { action: "song", id: track.id, mode };
+    if (intent) request.intent = intent;
     const fromCloud = central && track.fromCloud;
-    if (fromCloud || track.kind === "netease" || track.kind === "qobuz" || (webPlayerMode && track.id > 0)) {
+    if (fromCloud || track.kind === "netease" || track.kind === "qobuz" || ((webPlayerMode || lastState?.remotePlayer) && track.id > 0)) {
       request.track = {
         id: track.id,
         kind: fromCloud ? "cloud" : track.kind,
@@ -960,6 +970,15 @@
     return request;
   }
 
+  async function enqueueNext(track) {
+    try {
+      await call("library", songRequest(track, "next"));
+      toast(`已设为下一首播放：${track.title}`);
+    } catch (err) {
+      toast(`加入下一首失败：${err.message}`, "i-trash");
+    }
+  }
+
   function renderTrackRows(tracks, container, append = false, queue = tracks) {
     if (!append) container.replaceChildren();
     if (!tracks.length && !append) {
@@ -968,12 +987,14 @@
     }
     const frag = document.createDocumentFragment();
     const firstIndex = queue.length - tracks.length;
+    const librarySearch = container === $("libraryTrackList") && libraryTab === "local" && $("librarySearchInput")?.value?.trim();
+    const intent = container === $("searchTrackList") || librarySearch ? "search" : "";
     tracks.forEach((track, idx) => {
       const li = createTrackRow(track, () => {
         if (queue.length > 1) {
-          playTracks(queue, false, firstIndex + idx);
+          playTracks(queue, false, firstIndex + idx, "", intent);
         } else {
-          call("library", songRequest(track, "play"))
+          call("library", songRequest(track, "play", intent))
             .then(res => {
               if (res && res.queue) renderPlayback(res);
               toast(`开始播放「${track.title}」`);
@@ -1013,16 +1034,17 @@
       <div class="track-num" ${!isAlbum ? "hidden" : ""}></div>
       <div class="track-thumb" ${isAlbum ? "hidden" : ""}><img alt=""></div>
       <div class="track-info">
-        <div class="track-title-wrap"><span class="track-title"></span></div>
+        <div class="track-title-wrap"><span class="track-title"></span><span class="badge-tag personal-note" hidden></span></div>
         <div class="track-subtitle"></div>
       </div>
       <div class="track-duration"></div>
       <div class="track-actions">
-        <button type="button" class="icon-btn btn-dl-track hover-only" title="下载到手机" hidden><svg class="icon"><use href="#i-download"/></svg></button>
+        <button type="button" class="icon-btn btn-dl-track hover-only" title="选择下载位置" hidden><svg class="icon"><use href="#i-download"/></svg></button>
         <button type="button" class="icon-btn btn-track-comments hover-only" title="网易云评论"><svg class="icon"><use href="#i-comment"/></svg></button>
         <button type="button" class="icon-btn btn-lyrics hover-only" title="歌词" hidden><svg class="icon"><use href="#i-lyrics"/></svg></button>
         <button type="button" class="icon-btn btn-add-next hover-only" title="下一首播放"><svg class="icon"><use href="#i-next"/></svg></button>
         <button type="button" class="icon-btn btn-add-fav hover-only" title="喜欢"><svg class="icon"><use href="#i-heart"/></svg></button>
+        <button type="button" class="ghost personal-archive" hidden></button>
         <button type="button" class="icon-btn btn-add-playlist hover-only" title="加入歌单"><svg class="icon"><use href="#i-plus"/></svg></button>
         <button type="button" class="icon-btn btn-delete-track hover-only lr-delete-only" title="删除歌曲" hidden><svg class="icon"><use href="#i-trash"/></svg></button>
         <button type="button" class="icon-btn btn-more-actions" title="更多操作" aria-expanded="false">⋯</button>
@@ -1174,35 +1196,22 @@
       li.querySelector(".track-duration").textContent = formatTime(track.duration);
     }
 
-    // Online tracks enqueue to server/phone downloader; local/cloud-library tracks download original file directly.
+    // Existing library files already have a server copy. Online items offer a destination.
     const canDownloadOnline = !track.isLocal && track.id > 0 && track.kind !== "local"
       && track.kind !== "webdav" && track.kind !== "smb";
-    const canDownloadLocal = isStreamingServerMode()
+    const canDownloadLocal = (isStreamingServerMode() || (unifiedPage && track.fromCloud))
       && (track.isLocal || track.kind === "local")
       && Number(track.id) < 0
       && (!webPlayerMode || webAuthIsAdmin || webAuthPerms.allowDownload);
     if (canDownloadOnline || canDownloadLocal) {
       const btnDl = li.querySelector(".btn-dl-track");
       btnDl.hidden = false;
-      btnDl.title = canDownloadLocal
-        ? "下载原盘音频到本机"
-        : (webPlayerMode ? "下载无损音源至存储目录" : "下载到手机");
+      btnDl.title = canDownloadLocal ? "下载原始文件到本机" : "选择下载位置";
       btnDl.addEventListener("click", () => {
-        if (canDownloadLocal) {
-          downloadLocalTrackFile(track);
-          return;
-        }
-        toast("正在发送下载请求…");
-        const request = track.kind === "netease" ? { netease: [track], quality: "BEST" }
-          : track.kind === "qobuz" ? { source: "qobuz", ids: [track.id], quality: "BEST" }
-          : { ids: [track.id], quality: "BEST" };
-        call("download", request)
-          .then(res => {
-            const dst = webPlayerMode ? "媒体库下载队列" : "手机下载队列";
-            toast(`已将「${track.title}」加入${dst}`, "i-music");
-            if (res && res.jobs && typeof loadDownloads === "function") loadDownloads(res);
-          })
-          .catch(err => toast(`下载失败：${err.message}`, "i-trash"));
+        if (canDownloadLocal) return downloadLocalTrackFile(track);
+        const request = track.kind === "netease" ? { source: "netease", netease: [track] }
+          : { source: track.kind === "qobuz" ? "qobuz" : "tidal", ids: [track.id] };
+        previewAndDownload(`单曲「${track.title || "未命名"}」`, request, track);
       });
     }
 
@@ -1222,21 +1231,22 @@
       if (typeof openTrackNeteaseComments === "function") openTrackNeteaseComments(track);
     });
 
-    li.querySelector(".btn-add-next").addEventListener("click", () => {
-      call("library", songRequest(track, "next"));
-      toast(`已设为下一首播放：${track.title}`);
-    });
+    li.querySelector(".btn-add-next").addEventListener("click", () => enqueueNext(track));
 
-    if (track.kind === "qobuz" || track.kind === "netease") li.querySelector(".btn-add-fav").hidden = true;
-    li.querySelector(".btn-add-fav").addEventListener("click", () => {
-      if (track.isLocal) {
-        call("library", { action: "local-favorite", id: track.id });
-        toast("已更新本地喜欢");
-      } else {
-        call("library", { action: "tidal-favorite", id: track.id, enabled: true });
-        toast("已收藏到 TIDAL");
-      }
-    });
+    const heart = li.querySelector(".btn-add-fav");
+    if (track.isLocal || track.kind === "local" || personalTrackId(track)) {
+      bindPersonalControls(heart, li.querySelector(".personal-archive"), track);
+      if (!isAlbum) appendVersionButton(titleWrap, track);
+    } else if (track.kind === "qobuz" || track.kind === "netease") {
+      heart.hidden = true;
+    } else {
+      heart.onclick = async () => {
+        try {
+          await call("library", { action: "tidal-favorite", id: track.id, enabled: true });
+          toast("已收藏到 TIDAL");
+        } catch (error) { toast(error.message || "收藏失败", "i-info"); }
+      };
+    }
 
     li.querySelector(".btn-add-playlist").addEventListener("click", () => {
       if (webPlayerMode || track.fromCloud) return chooseCloudPlaylist([track]);
@@ -1311,7 +1321,13 @@
     }
 
     const discSet = new Set(tracks.map(t => t.discNumber || 1));
-    const hasMultipleDiscs = discSet.size > 1;
+    const discSubtitles = new Map();
+    tracks.forEach(t => {
+      const dn = t.discNumber || 1;
+      const sub = String(t.discSubtitle || t.disc_subtitle || t.setSubtitle || "").trim();
+      if (sub && !discSubtitles.has(dn)) discSubtitles.set(dn, sub);
+    });
+    const hasMultipleDiscs = discSet.size > 1 || discSubtitles.size > 0;
 
     let currentDisc = null;
     const frag = document.createDocumentFragment();
@@ -1320,10 +1336,11 @@
       const discNum = track.discNumber || 1;
       if (hasMultipleDiscs && discNum !== currentDisc) {
         currentDisc = discNum;
+        const discSub = discSubtitles.get(discNum) || "";
         const discLi = document.createElement("li");
         discLi.className = "disc-divider";
         discLi.innerHTML = `<svg class="icon"><use href="#i-music"/></svg> <span></span>`;
-        discLi.querySelector("span").textContent = `光盘 ${discNum}`;
+        discLi.querySelector("span").textContent = discSub ? `光盘 ${discNum} · ${discSub}` : `光盘 ${discNum}`;
         frag.appendChild(discLi);
       }
 
@@ -1690,7 +1707,8 @@
     const ct = String(contentType || "").toLowerCase();
     const fmt = String(track?.audioFormat || "").toLowerCase();
     const ext = ct.includes("flac") || fmt.includes("flac") ? ".flac"
-      : ct.includes("mp4") || ct.includes("m4a") || ct.includes("aac") ? ".m4a"
+      : ct.includes("aac") ? ".aac"
+      : ct.includes("mp4") || ct.includes("m4a") ? ".m4a"
       : ct.includes("mpeg") || ct.includes("mp3") ? ".mp3"
       : ct.includes("wav") ? ".wav"
       : ct.includes("ogg") ? ".ogg"
@@ -1699,51 +1717,37 @@
     return base.toLowerCase().endsWith(ext) ? base : base + ext;
   }
 
-  async function downloadLocalTrackFile(track) {
-    const tid = Number(track?.id || 0);
-    if (!tid) return;
-    const url = `/api/stream/${tid}?raw=1&download=1`;
-    toast(`正在准备下载「${track.title || "曲目"}」…`);
+  // Always use the download endpoint with the server's account and source checks.
+  // A click hands the file to the client. Only its download manager knows when it finishes.
+  async function downloadLocalTrackFile(track, quality = "BEST", active = () => true, quiet = false) {
+    const tid = Number(track?.id);
+    if (!Number.isSafeInteger(tid) || !tid || !active()) return false;
+    const tier = ({ LOSSLESS: 0, HIGH: 1, LOW: 2, 6: 0, 5: 1 })[quality] ?? 3;
+    const url = `/api/stream/${tid}?raw=1&download=1` + (tid > 0 ? `&q=${tier}` : "");
+    if (!quiet) toast(`正在准备下载「${track.title || "曲目"}」…`);
     try {
-      const headRes = await fetch(url, { method: "HEAD", credentials: "same-origin" });
-      if (headRes.ok) {
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = localTrackFilename(track, headRes.headers.get("content-type"));
-        a.style.display = "none";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        toast(`已开始下载「${track.title || "曲目"}」`, "i-music");
-        return;
+      let res = await fetch(url, { method: "HEAD", credentials: "same-origin" });
+      if (!active()) return false;
+      let blob = null;
+      if (res.status === 401 && key) {
+        res = await fetch(url, { headers: { Authorization: `Bearer ${key}` } });
+        if (res.ok) blob = await res.blob();
       }
-      if (headRes.status === 403) {
-        toast("当前账号未获下载授权，请联系管理员开启", "i-trash");
-        return;
-      }
-      if (headRes.status === 401 && key) {
-        const res = await fetch(url, { headers: { Authorization: `Bearer ${key}` } });
-        if (res.status === 403) {
-          toast("当前账号未获下载授权，请联系管理员开启", "i-trash");
-          return;
-        }
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const blob = await res.blob();
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = blobUrl;
-        a.download = localTrackFilename(track, res.headers.get("content-type") || blob.type);
-        a.style.display = "none";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-        toast(`已下载「${track.title || "曲目"}」`, "i-music");
-        return;
-      }
-      throw new Error(`HTTP ${headRes.status}`);
+      if (!res.ok) throw new Error(res.status === 403 ? "当前账号未获下载授权" : `HTTP ${res.status}`);
+      if (!active()) return false;
+      const link = document.createElement("a");
+      link.href = blob ? URL.createObjectURL(blob) : url;
+      link.download = localTrackFilename(track, res.headers.get("content-type") || blob?.type);
+      link.style.display = "none";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      if (blob) setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      if (!quiet) toast("已发起保存，请在本机查看下载进度", "i-download");
+      return true;
     } catch (err) {
-      toast(`下载失败：${err.message || err}`, "i-trash");
+      if (!quiet) toast(`下载失败：${err.message || err}`, "i-trash");
+      return false;
     }
   }
 
@@ -1899,7 +1903,7 @@
     $("btnDetailDownload").hidden = !canDownloadAlbum;
     if ($("btnDetailDeleteAlbum")) $("btnDetailDeleteAlbum").hidden = !isLocal;
     if (canDownloadAlbum) {
-      $("btnDetailDownload").innerHTML = `<svg class="icon"><use href="#i-download"/></svg> ${webPlayerMode ? "整张专辑归档下载" : "下载整张专辑到手机"}`;
+      $("btnDetailDownload").innerHTML = `<svg class="icon"><use href="#i-download"/></svg> 下载整张专辑`;
     }
 
     try {
@@ -2014,7 +2018,13 @@
     }
 
     const discSet = new Set(tracks.map(t => t.discNumber || 1));
-    const hasMultipleDiscs = discSet.size > 1;
+    const discSubtitles = new Map();
+    tracks.forEach(t => {
+      const dn = t.discNumber || 1;
+      const sub = String(t.discSubtitle || t.disc_subtitle || t.setSubtitle || "").trim();
+      if (sub && !discSubtitles.has(dn)) discSubtitles.set(dn, sub);
+    });
+    const hasMultipleDiscs = discSet.size > 1 || discSubtitles.size > 0;
     const workTitles = [...new Set(tracks.map(t => (t.workTitle || "").trim()).filter(Boolean))];
     const workKeys = [...new Set(tracks.map(t => t.workKey).filter(Boolean))];
     const showWorkHeaders = workKeys.length > 1 || workTitles.length > 1 || (
@@ -2056,10 +2066,11 @@
       if (hasMultipleDiscs && discNum !== currentDisc) {
         currentDisc = discNum;
         currentWork = null;
+        const discSub = discSubtitles.get(discNum) || "";
         const discLi = document.createElement("li");
         discLi.className = "disc-divider";
         discLi.innerHTML = `<svg class="icon"><use href="#i-music"/></svg> <span></span>`;
-        discLi.querySelector("span").textContent = `光盘 ${discNum}`;
+        discLi.querySelector("span").textContent = discSub ? `光盘 ${discNum} · ${discSub}` : `光盘 ${discNum}`;
         frag.appendChild(discLi);
       }
 
@@ -2225,7 +2236,7 @@
         bkBtn.textContent = detail.booklets.length > 1
           ? `📖 唱片小册子 (${detail.booklets.length})`
           : "📖 唱片小册子 (PDF)";
-        bkBtn.onclick = () => openBookletViewer(detail.booklets[0]);
+        bkBtn.onclick = () => openBookletViewer(detail.booklets, 0);
         $("btnDetailShuffle")?.after(bkBtn);
       }
 
@@ -2353,8 +2364,7 @@
       $("albumHeroMeta").textContent = `${albums.length} 张专辑 · ${tracks.length} 首歌曲`;
       if (!isLocal && albums.length > 0) {
         $("btnDetailDownload").hidden = false;
-        const dstSuffix = webPlayerMode ? "到媒体库" : "到手机";
-        $("btnDetailDownload").innerHTML = `<svg class="icon"><use href="#i-download"/></svg> 下载该艺人全部 ${albums.length} 张专辑${dstSuffix}`;
+        $("btnDetailDownload").innerHTML = `<svg class="icon"><use href="#i-download"/></svg> 选择专辑下载（${albums.length} 张）`;
       }
 
       if (albums.length > 0) {
@@ -2456,7 +2466,7 @@
     const extra = src === "netease" ? { source: "netease", title: name }
       : src === "qobuz" ? { source: "qobuz" } : {};
     if (currentDetail.type === "artist") {
-      downloadArtistAlbumsUnlimited(name, currentDetail.albums || [], src);
+      chooseArtistDownloads(name, currentDetail.albums || [], src);
       return;
     }
     downloadAlbumWithEditionPicker(item, extra);
@@ -2621,34 +2631,35 @@
         localFilters.excludeTag ? `非#${localFilters.excludeTag}` : ""
       ].filter(Boolean);
       const suggested = parts.join(" · ") || "我的曲库筛选";
-      const name = window.prompt("为这组筛选条件命名", suggested);
-      if (!name || !name.trim()) return;
-      try {
-        const r = await call("library", {
-          action: "local-bookmarks",
-          bookmarkOp: "save",
-          name: name.trim(),
-          sub: localSubCat,
-          genre: localFilters.genre || "",
-          country: localFilters.country || "",
-          artist: localFilters.artist || "",
-          decade: localFilters.decade || "",
-          hiRes: Boolean(localFilters.hiRes),
-          excludeGenre: localFilters.excludeGenre || "",
-          excludeCountry: localFilters.excludeCountry || "",
-          excludeArtist: localFilters.excludeArtist || "",
-          excludeDecade: localFilters.excludeDecade || "",
-          excludeHiRes: Boolean(localFilters.excludeHiRes),
-          playedFilter: localFilters.playedFilter || "",
-          tag: localFilters.tag || "",
-          excludeTag: localFilters.excludeTag || ""
-        });
-        localBookmarksCache = r.bookmarks || [];
-        renderLocalBookmarkStrip();
-        toast(`已保存筛选书签：${name.trim()}`, "i-check");
-      } catch (err) {
-        toast(err.message || "保存书签失败", "i-trash");
-      }
+      openCustomModal("保存筛选书签", "为这组曲库筛选条件命名：", suggested, async name => {
+        if (!name || !name.trim()) return;
+        try {
+          const r = await call("library", {
+            action: "local-bookmarks",
+            bookmarkOp: "save",
+            name: name.trim(),
+            sub: localSubCat,
+            genre: localFilters.genre || "",
+            country: localFilters.country || "",
+            artist: localFilters.artist || "",
+            decade: localFilters.decade || "",
+            hiRes: Boolean(localFilters.hiRes),
+            excludeGenre: localFilters.excludeGenre || "",
+            excludeCountry: localFilters.excludeCountry || "",
+            excludeArtist: localFilters.excludeArtist || "",
+            excludeDecade: localFilters.excludeDecade || "",
+            excludeHiRes: Boolean(localFilters.excludeHiRes),
+            playedFilter: localFilters.playedFilter || "",
+            tag: localFilters.tag || "",
+            excludeTag: localFilters.excludeTag || ""
+          });
+          localBookmarksCache = r.bookmarks || [];
+          renderLocalBookmarkStrip();
+          toast(`已保存筛选书签：${name.trim()}`, "i-check");
+        } catch (err) {
+          toast(err.message || "保存书签失败", "i-trash");
+        }
+      });
     });
   }
 
@@ -3565,9 +3576,9 @@
           const bkBtn = document.createElement("button");
           bkBtn.type = "button";
           bkBtn.className = "subtle";
-          bkBtn.textContent = "📖 小册子";
+          bkBtn.textContent = perf.booklets.length > 1 ? `📖 小册子 (${perf.booklets.length})` : "📖 小册子";
           bkBtn.title = perf.booklets[0].name || "查看 PDF 小册子";
-          bkBtn.onclick = () => openBookletViewer(perf.booklets[0]);
+          bkBtn.onclick = () => openBookletViewer(perf.booklets, 0);
           actionsWrap.appendChild(bkBtn);
         }
         if (perf.album && perf.album !== "未知专辑") {
@@ -3963,25 +3974,26 @@
           classicalWebState.multiOnly ? "多版本" : ""
         ].filter(Boolean);
         const suggested = parts.join(" · ") || "古典精选";
-        const name = window.prompt("为这组筛选条件命名", suggested);
-        if (!name || !name.trim()) return;
-        try {
-          await call("library", {
-            action: "classical-bookmarks",
-            bookmarkOp: "save",
-            name: name.trim(),
-            tab: activeTab,
-            era: classicalWebState.era || "",
-            form: classicalWebState.form || "",
-            label: classicalWebState.label || "",
-            hiRes: Boolean(classicalWebState.hiRes),
-            multiOnly: Boolean(classicalWebState.multiOnly)
-          });
-          toast(`已保存筛选书签：${name.trim()}`, "i-check");
-          loadLibrary();
-        } catch (err) {
-          toast(err.message || "保存书签失败", "i-trash");
-        }
+        openCustomModal("保存古典筛选书签", "为这组筛选条件命名：", suggested, async name => {
+          if (!name || !name.trim()) return;
+          try {
+            await call("library", {
+              action: "classical-bookmarks",
+              bookmarkOp: "save",
+              name: name.trim(),
+              tab: activeTab,
+              era: classicalWebState.era || "",
+              form: classicalWebState.form || "",
+              label: classicalWebState.label || "",
+              hiRes: Boolean(classicalWebState.hiRes),
+              multiOnly: Boolean(classicalWebState.multiOnly)
+            });
+            toast(`已保存筛选书签：${name.trim()}`, "i-check");
+            loadLibrary();
+          } catch (err) {
+            toast(err.message || "保存书签失败", "i-trash");
+          }
+        });
       };
 
       const bar = document.createElement("div");
@@ -4284,7 +4296,7 @@
         const playOnServer = webPlayerMode || !central;
         const rr = await call("library", { action: "classical-radio", play: playOnServer });
         if (playOnServer && rr?.state) renderPlayback(rr.state);
-        else if (Array.isArray(rr?.tracks) && rr.tracks.length) await playTracks(rr.tracks, false, 0);
+        else if (Array.isArray(rr?.tracks) && rr.tracks.length) await playTracks(rr.tracks, false, 0, "", "auto");
         toast(`古典电台 · ${[rr.composer?.split(" · ")[0], rr.workTitle].filter(Boolean).join(" · ")}`, "i-sparkles");
       } catch (err) {
         toast(`古典电台启动失败：${err.message}`, "i-trash");

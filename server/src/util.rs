@@ -444,6 +444,77 @@ impl SqliteReadPool {
     }
 }
 
+fn is_link_local_or_metadata_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().map(|v4| is_link_local_or_metadata_ip(std::net::IpAddr::V4(v4))).unwrap_or(false)
+        }
+    }
+}
+
+fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || v6.to_ipv4_mapped().map(|v4| is_private_or_loopback_ip(std::net::IpAddr::V4(v4))).unwrap_or(false)
+        }
+    }
+}
+
+/// Validate outbound HTTP(S) URLs against SSRF targets.
+/// Always blocks link-local / cloud metadata addresses (169.254.0.0/16, fe80::/10, 0.0.0.0, ::, metadata.google.internal).
+/// When `block_private` is true (e.g., webhooks), also blocks loopback and RFC1918/ULA ranges unless `LR_ALLOW_LOCAL_WEBHOOK=1`.
+pub fn validate_outbound_url(raw: &str, block_private: bool) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| "URL 格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持 HTTP / HTTPS 协议".into());
+    }
+    let host = parsed.host_str().ok_or_else(|| "URL 缺少有效主机名".to_string())?.trim().to_lowercase();
+    if host.is_empty()
+        || host == "metadata.google.internal"
+        || host == "metadata"
+        || host.ends_with(".metadata.google.internal")
+    {
+        return Err("拒绝访问云元数据或保留地址".into());
+    }
+    let allow_local = std::env::var("LR_ALLOW_LOCAL_WEBHOOK").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let check_private = block_private && !allow_local;
+    if check_private && (host == "localhost" || host.ends_with(".localhost")) {
+        return Err("拒绝访问本机回环地址（如需本地 Webhook 请设置 LR_ALLOW_LOCAL_WEBHOOK=1）".into());
+    }
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        if is_link_local_or_metadata_ip(ip) {
+            return Err("拒绝访问链路本地或云元数据 IP".into());
+        }
+        if check_private && is_private_or_loopback_ip(ip) {
+            return Err("拒绝访问内网或回环 IP（如需本地 Webhook 请设置 LR_ALLOW_LOCAL_WEBHOOK=1）".into());
+        }
+    } else if check_private {
+        // Resolve hostnames for strict webhook destinations to prevent DNS rebinding to loopback/metadata IPs.
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(host_unbracketed, port)) {
+            for addr in addrs {
+                let ip = addr.ip();
+                if is_link_local_or_metadata_ip(ip) || is_private_or_loopback_ip(ip) {
+                    return Err("目标域名解析到内网、回环或保留地址，已拒绝".into());
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,6 +537,18 @@ mod tests {
     fn token_shapes() {
         assert_eq!(token_urlsafe(32).len(), 43);
         assert_eq!(token_hex(16).len(), 32);
+    }
+
+    #[test]
+    fn outbound_url_ssrf_guard() {
+        assert!(validate_outbound_url("http://169.254.169.254/latest/meta-data/", false).is_err());
+        assert!(validate_outbound_url("http://metadata.google.internal/computeMetadata/v1/", false).is_err());
+        assert!(validate_outbound_url("file:///etc/passwd", false).is_err());
+        assert!(validate_outbound_url("http://127.0.0.1:8880/hook", true).is_err());
+        assert!(validate_outbound_url("http://192.168.1.5/hook", true).is_err());
+        // Local Ollama allowed when block_private == false
+        assert!(validate_outbound_url("http://127.0.0.1:11434/v1", false).is_ok());
+        assert!(validate_outbound_url("https://open.feishu.cn/open-apis/bot/v2/hook/abc", true).is_ok());
     }
 }
 

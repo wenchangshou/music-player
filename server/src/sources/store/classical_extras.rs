@@ -177,6 +177,204 @@ impl Store {
         }))
     }
 
+    /// Per-user classical recording notes map with backward-compatible fallback to legacy notes
+    /// owned by the same user (or unattributed legacy notes for admins).
+    pub fn classical_recording_notes_map_for_user(
+        &self,
+        work_keys: &[&str],
+        username: &str,
+        is_admin: bool,
+    ) -> Map<String, Value> {
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.classical_recording_notes_map(work_keys);
+        }
+        let mut out = Map::new();
+        if work_keys.is_empty() {
+            return out;
+        }
+        let db = self.read_db();
+        let ph = vec!["?"; work_keys.len()].join(",");
+        // 1. Legacy fallback (only rows attributed to this user, or legacy rows for admin)
+        let legacy_sql = format!(
+            "SELECT work_key, recording_key, note, rating, updated_at, updated_by
+             FROM classical_recording_notes WHERE work_key IN ({ph})"
+        );
+        if let Ok(mut st) = db.prepare(&legacy_sql) {
+            let p: Vec<&dyn rusqlite::ToSql> = work_keys.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            if let Ok(rows) = st.query_map(p.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (wk, rk, note, rating, updated_at, updated_by) in rows.flatten() {
+                    let ub = updated_by.trim().to_lowercase();
+                    if ub == u || (is_admin && matches!(ub.as_str(), "" | "user" | "mcp" | "backup")) {
+                        out.insert(
+                            format!("{wk}\0{rk}"),
+                            json!({"note": note, "rating": rating, "updatedAt": updated_at, "updatedBy": updated_by}),
+                        );
+                    }
+                }
+            }
+        }
+        // 2. Per-user notes override legacy rows
+        let user_sql = format!(
+            "SELECT work_key, recording_key, note, rating, updated_at
+             FROM user_classical_notes WHERE username = ? AND work_key IN ({ph})"
+        );
+        if let Ok(mut st) = db.prepare(&user_sql) {
+            let mut p: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(work_keys.len() + 1);
+            p.push(&u);
+            for wk in work_keys {
+                p.push(wk);
+            }
+            if let Ok(rows) = st.query_map(p.as_slice(), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            }) {
+                for (wk, rk, note, rating, updated_at) in rows.flatten() {
+                    out.insert(
+                        format!("{wk}\0{rk}"),
+                        json!({"note": note, "rating": rating, "updatedAt": updated_at, "updatedBy": u}),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    pub fn list_classical_recording_notes_for_user(&self, username: &str, is_admin: bool) -> Vec<Value> {
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.list_classical_recording_notes();
+        }
+        let db = self.read_db();
+        let mut by_key: std::collections::HashMap<(String, String), Value> = std::collections::HashMap::new();
+        if let Ok(mut st) = db.prepare(
+            "SELECT work_key, recording_key, note, rating, updated_at, updated_by
+             FROM classical_recording_notes ORDER BY updated_at DESC, rating DESC LIMIT 500",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            }) {
+                for (wk, rk, note, rating, updated_at, updated_by) in rows.flatten() {
+                    let ub = updated_by.trim().to_lowercase();
+                    if ub == u || (is_admin && matches!(ub.as_str(), "" | "user" | "mcp" | "backup")) {
+                        by_key.insert(
+                            (wk.clone(), rk.clone()),
+                            json!({"workKey": wk, "recordingKey": rk, "note": note, "rating": rating, "updatedAt": updated_at, "updatedBy": updated_by}),
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(mut st) = db.prepare(
+            "SELECT work_key, recording_key, note, rating, updated_at
+             FROM user_classical_notes WHERE username = ? ORDER BY updated_at DESC, rating DESC LIMIT 500",
+        ) {
+            if let Ok(rows) = st.query_map([&u], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            }) {
+                for (wk, rk, note, rating, updated_at) in rows.flatten() {
+                    by_key.insert(
+                        (wk.clone(), rk.clone()),
+                        json!({"workKey": wk, "recordingKey": rk, "note": note, "rating": rating, "updatedAt": updated_at, "updatedBy": u}),
+                    );
+                }
+            }
+        }
+        let mut out: Vec<Value> = by_key.into_values().collect();
+        out.sort_by(|a, b| util::i(b, "updatedAt", 0).cmp(&util::i(a, "updatedAt", 0)).then_with(|| util::i(b, "rating", 0).cmp(&util::i(a, "rating", 0))));
+        out.truncate(500);
+        out
+    }
+
+    pub fn set_classical_recording_note_for_user(
+        &self,
+        work_key: &str,
+        recording_key: &str,
+        note: &str,
+        rating: i64,
+        username: &str,
+        is_admin: bool,
+    ) -> ApiResult<Value> {
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.set_classical_recording_note(work_key, recording_key, note, rating, "user");
+        }
+        let wk = work_key.trim();
+        let rk = recording_key.trim();
+        if wk.is_empty() || rk.is_empty() {
+            return util::fail(400, "缺少 workKey 或 recordingKey");
+        }
+        let clean_note = util::clip(note.trim(), MAX_NOTE_CHARS);
+        let clean_rating = rating.clamp(0, 5);
+        let now = util::now_secs();
+        let db = self.db();
+        if clean_note.is_empty() && clean_rating == 0 {
+            db.execute(
+                "DELETE FROM user_classical_notes WHERE username = ? AND work_key = ? AND recording_key = ?",
+                params![&u, wk, rk],
+            )?;
+            if is_admin {
+                db.execute(
+                    "DELETE FROM classical_recording_notes WHERE work_key = ? AND recording_key = ? AND (lower(updated_by) = ? OR updated_by = '' OR lower(updated_by) = 'user')",
+                    params![wk, rk, &u],
+                )?;
+            }
+        } else {
+            db.execute(
+                "INSERT INTO user_classical_notes (username, work_key, recording_key, note, rating, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(username, work_key, recording_key) DO UPDATE SET
+                   note=excluded.note, rating=excluded.rating, updated_at=excluded.updated_at",
+                params![&u, wk, rk, clean_note, clean_rating, now],
+            )?;
+            if is_admin {
+                db.execute(
+                    "INSERT INTO classical_recording_notes (work_key, recording_key, note, rating, updated_at, updated_by)
+                     VALUES (?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(work_key, recording_key) DO UPDATE SET
+                       note=excluded.note, rating=excluded.rating, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+                    params![wk, rk, clean_note, clean_rating, now, &u],
+                )?;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "workKey": wk,
+            "recordingKey": rk,
+            "note": clean_note,
+            "rating": clean_rating,
+            "updatedAt": now,
+            "updatedBy": u,
+        }))
+    }
+
     fn track_source_location(&self, track_id: i64) -> Option<TrackSourceLoc> {
         if track_id >= 0 {
             return None;

@@ -39,9 +39,25 @@ final class CloudOfflineCache {
         final Set<Long> PREFETCHING = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
         final Set<Long> EXTRAS_DONE = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
         final java.util.concurrent.atomic.AtomicLong prefetchEpoch = new java.util.concurrent.atomic.AtomicLong();
+        final Object pauseMonitor = new Object();
         volatile okhttp3.Call prefetchCall;
+        volatile okhttp3.Call manualCall;
         volatile OfflineIndex snapshot;
         volatile long revision;
+    }
+
+    /** Toggles manual download pause, cancelling any active OkHttp socket immediately on pause. */
+    static void togglePause() {
+        State st = state();
+        st.QUEUE.toggle();
+        if (st.QUEUE.paused) {
+            okhttp3.Call activeCall = st.manualCall;
+            if (activeCall != null) activeCall.cancel();
+        } else {
+            synchronized (st.pauseMonitor) {
+                st.pauseMonitor.notifyAll();
+            }
+        }
     }
 
     // Supersede queued work as well as cancelling a currently blocked read. Manual
@@ -77,27 +93,41 @@ final class CloudOfflineCache {
     // Only the serial cache worker writes this. A manual job can interrupt a blocked read.
 
     private static Response executeDownload(okhttp3.Call call, long epoch) throws IOException {
+        State st = state();
         if (epoch >= 0) {
-            state().prefetchCall = call;
+            st.prefetchCall = call;
             if (!prefetchAllowed(epoch)) throw new IOException("预取已取消");
-            if (state().QUEUE.busy()) throw new IOException("优先手动下载");
+            if (st.QUEUE.busy()) throw new IOException("优先手动下载");
+        } else {
+            st.manualCall = call;
+            if (st.QUEUE.paused) {
+                call.cancel();
+                throw new PausedException();
+            }
         }
         return call.execute();
     }
 
-    // Consume a direct response immediately. Rebuild redirected requests without account headers.
-    static Response openDownload(Context context, String url, long offset, boolean background) throws IOException {
-        return openDownload(context, url, offset, background ? state().prefetchEpoch.get() : -1);
+    private static final class PausedException extends IOException {
+        PausedException() { super("已暂停"); }
     }
 
-    private static Response openDownload(Context context, String url, long offset, long epoch) throws IOException {
+    // Consume a direct response immediately. Rebuild redirected requests without account headers.
+    static Response openDownload(Context context, String url, long offset, boolean background) throws IOException {
+        return openDownload(context, url, offset, background ? state().prefetchEpoch.get() : -1, null);
+    }
+
+    private static Response openDownload(Context context, String url, long offset, long epoch, CloudQueue.Job job) throws IOException {
         Request.Builder builder = MediaServerClient.streamRequest(context, url, true);
         if (offset > 0) builder.header("Range", "bytes=" + offset + "-");
         Request request = builder.build();
+        // Check the owner after the request has captured its authorization header too.
+        checkPlaying(context, job);
         Response first = executeDownload(FIRST_HOP.newCall(request), epoch);
         boolean transfer = false;
         okhttp3.HttpUrl target;
         try {
+            checkPlaying(context, job);
             MediaServerClient.checkStreamAccess(context, first.code(), true);
             if (!first.isRedirect()) {
                 transfer = true;
@@ -112,12 +142,14 @@ final class CloudOfflineCache {
         Request.Builder direct = new Request.Builder().url(target)
                 .header("User-Agent", request.header("User-Agent"));
         if (offset > 0) direct.header("Range", "bytes=" + offset + "-");
+        if (job != null && job.playedBy != null && wifiOnly(context) && !isOnWifi(context))
+            throw new IOException("等待 Wi-Fi");
         Response cdn = executeDownload(HTTP.newCall(direct.build()), epoch);
         if ((cdn.code()==401 || cdn.code()==403 || cdn.code()==410)
                 && request.url().queryParameter("renew")==null) {
             cdn.close();
             String renewed = request.url().newBuilder().addQueryParameter("renew","1").build().toString();
-            return openDownload(context,renewed,offset,epoch);
+            return openDownload(context,renewed,offset,epoch,job);
         }
         return cdn;
     }
@@ -177,6 +209,68 @@ final class CloudOfflineCache {
         context.getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE).edit().putBoolean("save_likes", on).apply();
     }
 
+    private static SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE);
+    }
+
+    static boolean saveOnPlay(Context context, CloudMusicKind kind) {
+        String user = MediaServerClient.username(context);
+        return !user.isEmpty() && preferences(context).getBoolean(playKey(user, kind), false);
+    }
+
+    static String playKey(String user, CloudMusicKind kind) {
+        return "on_play." + kind.storage + "." + user;
+    }
+
+    static void setSaveOnPlay(Context context, boolean standard, boolean classical) {
+        String user = MediaServerClient.username(context);
+        if (user.isEmpty()) return;
+        preferences(context).edit()
+                .putBoolean(playKey(user, CloudMusicKind.STANDARD), standard)
+                .putBoolean(playKey(user, CloudMusicKind.CLASSICAL), classical).apply();
+        State st = state();
+        CloudQueue.Job active = st.QUEUE.active;
+        if (active != null && active.playedBy != null && !saveOnPlay(context, active.kind)) {
+            okhttp3.Call call = st.manualCall;
+            if (call != null && st.QUEUE.active == active) call.cancel();
+            synchronized (st.pauseMonitor) { st.pauseMonitor.notifyAll(); }
+        }
+    }
+
+    static boolean isLibrarySong(TidalClient.Track track, String origin) {
+        if (track == null || track.id >= 0 || !track.isWebdav() || track.isLocal() || track.isSmb()) return false;
+        String url = origin + "/api/stream/" + track.id;
+        return url.equals(track.webdavUrl) || track.webdavUrl.startsWith(url + "?");
+    }
+
+    /** Only a real playback event can offer a permanent copy. Upcoming tracks stay temporary. */
+    static boolean enqueuePlaying(Context context, TidalClient.Track track, boolean playingCached) {
+        Context app = context.getApplicationContext();
+        if (!isLibrarySong(track, ServerProfiles.origin())) return false;
+        String user = MediaServerClient.username(app);
+        if (!saveOnPlay(app, CloudMusicKind.of(track)) || !MediaServerClient.canSavePlaying(app, user)) return false;
+        OfflineIndex current = state().snapshot;
+        if (playingCached && current != null && current.saved.containsKey(Math.abs(track.id))) return true;
+        // An existing prefetch can be promoted even without a network connection.
+        if (!playingCached && wifiOnly(app) && !isOnWifi(app)) return false;
+        CloudQueue queue = state().QUEUE;
+        CloudQueue.Job job = queue.addPlaying(track, user);
+        // A pending manual save (e.g. from a heart) can still fail its quota check.
+        // Let the next playback tick retry after that job releases the song.
+        if (job == null) return queue.savingForPlayback(track.id, user);
+        // Let any in-flight whole-file prefetch finish on the same serial worker.
+        // The save below rechecks disk before deciding whether to open a download.
+        WORKER.execute(ServerProfiles.scoped(() -> runJob(app, job, null)));
+        return true;
+    }
+
+    private static final class PlayCancelled extends IOException {}
+
+    private static void checkPlaying(Context app, CloudQueue.Job job) throws PlayCancelled {
+        if (job != null && job.playedBy != null && (!MediaServerClient.canSavePlaying(app, job.playedBy)
+                || !saveOnPlay(app, job.kind))) throw new PlayCancelled();
+    }
+
     static boolean wifiOnly(Context context) {
         return context.getApplicationContext().getSharedPreferences(ServerProfiles.key("cloud_offline_cache_prefs"), Context.MODE_PRIVATE)
                 .getBoolean("wifi_only", true);
@@ -208,15 +302,15 @@ final class CloudOfflineCache {
         try {
             ConnectivityManager cm = (ConnectivityManager) context.getApplicationContext()
                     .getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) return true;
+            if (cm == null) return false;
             Network net = cm.getActiveNetwork();
             if (net == null) return false;
             NetworkCapabilities caps = cm.getNetworkCapabilities(net);
             if (caps == null) return false;
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                     || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
-        } catch (Throwable ignored) {
-            return true;
+        } catch (RuntimeException ignored) {
+            return false;
         }
     }
 
@@ -268,7 +362,7 @@ final class CloudOfflineCache {
         return "t_" + Math.abs(trackId);
     }
 
-    private static String audioExtension(TidalClient.Track track) {
+    static String audioExtension(TidalClient.Track track) {
         String fname = track.payload == null ? "" : track.payload.optString("file_name", "");
         int dot = fname.lastIndexOf('.');
         if (dot > 0 && dot < fname.length() - 1) {
@@ -276,6 +370,10 @@ final class CloudOfflineCache {
             if (!ext.isEmpty() && ext.length() <= 6) return ext;
         }
         String codec = track.payload == null ? "" : track.payload.optString("codec", "flac").toLowerCase(Locale.ROOT);
+        if (codec.contains("dff") || codec.contains("dsdiff")) return "dff";
+        if (codec.contains("dsf") || codec.contains("dsd")) return "dsf";
+        if (codec.contains("ape") || codec.contains("monkey")) return "ape";
+        if (codec.contains("wv") || codec.contains("wavpack")) return "wv";
         if (codec.contains("mp3")) return "mp3";
         if (codec.contains("aac") || codec.contains("m4a")) return "m4a";
         if (codec.contains("wav")) return "wav";
@@ -291,13 +389,17 @@ final class CloudOfflineCache {
         return null;
     }
 
-    private static File audioIn(File dir, TidalClient.Track track) {
+    private static final String[] AUDIO_FALLBACK_EXTS = {
+            "flac", "dsf", "dff", "ape", "wv", "m4a", "mp3", "wav", "ogg", "opus"
+    };
+
+    static File audioIn(File dir, TidalClient.Track track) {
         String stem = safeStem(track.id);
         String ext = audioExtension(track);
         File exact = new File(dir, stem + "." + ext);
         if (exact.isFile() && exact.length() > 4096) return exact;
-        // Fallback check for alternate audio extensions
-        for (String alt : new String[]{"flac", "m4a", "mp3", "wav", "ogg", "opus"}) {
+        // Fallback check for alternate audio extensions including DSD/APE/WavPack
+        for (String alt : AUDIO_FALLBACK_EXTS) {
             if (alt.equals(ext)) continue;
             File f = new File(dir, stem + "." + alt);
             if (f.isFile() && f.length() > 4096) return f;
@@ -390,8 +492,20 @@ final class CloudOfflineCache {
         if (isBusy()) MediaServerClient.showOfflineCacheManager(ui);
     }
 
-    private static void awaitResume() {
-        while (state().QUEUE.paused) android.os.SystemClock.sleep(200);
+    private static void awaitResume(Context appCtx, CloudQueue.Job job) throws PlayCancelled {
+        State st = state();
+        synchronized (st.pauseMonitor) {
+            while (st.QUEUE.paused) {
+                checkPlaying(appCtx, job);
+                try {
+                    // A sign-out or permission change need not go through the pause button.
+                    st.pauseMonitor.wait(job.playedBy != null ? 1000L : 0L);
+                } catch (InterruptedException stop) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
     }
 
     static void enqueue(MainActivity ui, List<TidalClient.Track> tracks, boolean export) {
@@ -405,7 +519,8 @@ final class CloudOfflineCache {
             ui.toast("仅 Wi-Fi 下载已开启，可在下载管理中调整");
             return;
         }
-        Context appCtx = ui.getApplicationContext();
+        final Context appCtx = ui.getApplicationContext();
+        final java.lang.ref.WeakReference<MainActivity> uiRef = new java.lang.ref.WeakReference<>(ui);
         List<CloudQueue.Job> jobs = state().QUEUE.add(tracks, export);
         if (jobs.isEmpty()) { ui.toast("歌曲已在下载队列中"); return; }
         cancelPrefetch();
@@ -413,47 +528,65 @@ final class CloudOfflineCache {
         ui.toast("已加入下载队列 · " + jobs.size() + " 首");
         WORKER.execute(ServerProfiles.scoped(() -> {
             int failed = 0;
-            for (int i=0; i<jobs.size(); i++) {
-                CloudQueue.Job job = jobs.get(i);
-                TidalClient.Track t = job.track;
-                state().QUEUE.active = job;
-                job.detail = "连接中";
-                String error = null;
-                try {
-                    awaitResume();
-                    if (!t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl))
-                        throw new IOException("曲目不属于当前服务器");
-                    if (!MediaServerClient.canDownload(appCtx)) throw new IOException("账号未获下载授权");
-                    if (i+1<jobs.size()) MediaServerClient.warmNext(appCtx,jobs.get(i+1).track,true);
-                    if (job.export) exportOne(appCtx, job);
-                    else {
-                        File audio = cachedAudioFile(appCtx, t);
-                        if (audio == null) {
-                            downloadOne(appCtx, t, job, -1);
-                            audio = cachedAudioFile(appCtx, t);
-                            if (audio == null) throw new IOException("保存后无法读取文件");
-                        } else if (!isCachedRecently(appCtx, t)
-                                && !index(appCtx).fits(maxBytes(appCtx), audio.length())) {
-                            throw new DownloadLimit();
-                        }
-                        forgetAuto(appCtx, t.id);
-                        saved(appCtx, t.id, audio.length());
-                    }
-                } catch (Exception err) {
-                    failed++;
-                    error = err instanceof DownloadLimit ? "已达下载上限，请调整下载设置" : CloudQueue.reason(err);
-                } finally {
-                    state().QUEUE.finish(job, error);
-                }
+            for (int i = 0; i < jobs.size(); i++) {
+                TidalClient.Track next = i + 1 < jobs.size() ? jobs.get(i + 1).track : null;
+                if (!runJob(appCtx, jobs.get(i), next)) failed++;
             }
             final int errors = failed;
-            ui.runOnUiThread(() -> {
-                if (ui.isDestroyed()) return;
-                if (errors > 0) ui.toast(errors + " 首失败，进入下载管理查看原因");
-                else if (!state().QUEUE.busy()) ui.toast("下载队列已完成");
-                ui.render();
-            });
+            MainActivity targetUi = uiRef.get();
+            if (targetUi != null && !targetUi.isDestroyed()) {
+                targetUi.runOnUiThread(() -> {
+                    MainActivity cur = uiRef.get();
+                    if (cur == null || cur.isDestroyed()) return;
+                    if (errors > 0) cur.toast(errors + " 首失败，进入下载管理查看原因");
+                    else if (!state().QUEUE.busy()) cur.toast("下载队列已完成");
+                    cur.render();
+                });
+            }
         }));
+    }
+
+    /** Both explicit downloads and playback saves share deduplication, progress and file writes. */
+    private static boolean runJob(Context appCtx, CloudQueue.Job job, TidalClient.Track next) {
+        CloudQueue queue = state().QUEUE;
+        TidalClient.Track t = job.track;
+        queue.active = job;
+        job.detail = "连接中";
+        String error = null;
+        boolean cancelled = false;
+        try {
+            awaitResume(appCtx, job);
+            checkPlaying(appCtx, job);
+            if (!t.isWebdav() || !MediaServerClient.isMediaServerStreamUrl(appCtx, t.webdavUrl))
+                throw new IOException("曲目不属于当前服务器");
+            if (!MediaServerClient.canDownload(appCtx)) throw new IOException("账号未获下载授权");
+            if (next != null) MediaServerClient.warmNext(appCtx, next, true);
+            if (job.export) exportOne(appCtx, job);
+            else {
+                File audio = cachedAudioFile(appCtx, t);
+                if (audio == null) {
+                    downloadOne(appCtx, t, job, -1);
+                    audio = cachedAudioFile(appCtx, t);
+                    if (audio == null) throw new IOException("保存后无法读取文件");
+                } else {
+                    if (!isCachedRecently(appCtx, t) && !job.fits(index(appCtx), maxBytes(appCtx), audio.length()))
+                        throw new DownloadLimit();
+                    if (job.playedBy != null) OfflineAudio.check(audio);
+                    checkPlaying(appCtx, job);
+                }
+                forgetAuto(appCtx, t.id);
+                saved(appCtx, t.id, audio.length());
+            }
+        } catch (PlayCancelled ignored) {
+            cancelled = true;
+        } catch (Exception err) {
+            error = err instanceof DownloadLimit ? "已达下载上限，请调整下载设置" : CloudQueue.reason(err);
+        } finally {
+            state().manualCall = null;
+            if (cancelled) queue.cancelPlaying(job);
+            else queue.finish(job, error);
+        }
+        return !cancelled && error == null;
     }
 
     /**
@@ -535,11 +668,13 @@ final class CloudOfflineCache {
 
     /** Download one cloud song (and its lyrics) into the cache, resuming a partial .tmp file. */
     private static void downloadOne(Context appCtx, TidalClient.Track t, CloudQueue.Job job, long epoch) throws IOException {
-        boolean manual = job != null;
+        boolean permanent = job != null;
+        boolean automatic = permanent && job.playedBy != null;
+        String url = automatic ? ServerProfiles.origin() + "/api/stream/" + t.id : t.webdavUrl;
         File dir = cacheDir(appCtx, t);
         File dst = new File(dir, safeStem(t.id) + "." + audioExtension(t));
         File tmp = new File(dir, dst.getName() + ".tmp");
-        if (manual && !index(appCtx).fits(maxBytes(appCtx), 4097)) throw new DownloadLimit();
+        if (permanent && !job.fits(index(appCtx), maxBytes(appCtx), 4097)) throw new DownloadLimit();
         IOException last = null;
         for (int attempt = 0; attempt < 6; attempt++) {
             if (attempt > 0) {
@@ -550,11 +685,12 @@ final class CloudOfflineCache {
                     throw new IOException("已取消");
                 }
             }
-            if (manual) awaitResume();
+            if (permanent) awaitResume(appCtx, job);
+            checkPlaying(appCtx, job);
             if (wifiOnly(appCtx) && !isOnWifi(appCtx)) throw new IOException("等待 Wi-Fi");
             try {
                 long have = tmp.isFile() ? tmp.length() : 0L;
-                try (Response resp = openDownload(appCtx, t.webdavUrl, have, epoch)) {
+                try (Response resp = openDownload(appCtx, url, have, epoch, job)) {
                     if (resp.code() == 416 && have > 0) {
                         if (!("bytes */" + have).equals(resp.header("Content-Range"))) {
                             tmp.delete();
@@ -573,10 +709,13 @@ final class CloudOfflineCache {
                             tmp.delete();
                             throw mismatch;
                         }
-                        if (manual && expected >= 0 && !index(appCtx).fits(maxBytes(appCtx), expected)) {
+                        if (permanent && expected >= 0 && !job.fits(index(appCtx), maxBytes(appCtx), expected)) {
                             throw new DownloadLimit();
                         }
-                        if (manual) {
+                        if (automatic && expected > 0 && expected - (append ? have : 0) > dir.getUsableSpace()) {
+                            throw new IOException("设备空间不足");
+                        }
+                        if (permanent) {
                             job.bytes = append ? have : 0;
                             job.total = expected;
                             job.detail = "下载中";
@@ -587,27 +726,44 @@ final class CloudOfflineCache {
                             byte[] buf = new byte[65536];
                             int n;
                             while ((n = in.read(buf)) >= 0) {
-                                if (manual) awaitResume();
+                                if (permanent) awaitResume(appCtx, job);
                                 if (android.os.SystemClock.elapsedRealtime() >= nextCheck) {
+                                    checkPlaying(appCtx, job);
+                                    if (automatic && dir.getUsableSpace() < Math.max(n, expected - job.bytes))
+                                        throw new IOException("设备空间不足");
                                     if (wifiOnly(appCtx) && !isOnWifi(appCtx)) throw new IOException("等待 Wi-Fi");
                                     nextCheck = android.os.SystemClock.elapsedRealtime() + 1000;
                                 }
-                                if (n > 0) { out.write(buf, 0, n); if (manual) job.bytes += n; }
+                                if (n > 0) { out.write(buf, 0, n); if (permanent) job.bytes += n; }
                             }
+                        } catch (IOException write) {
+                            // Do not strand a large, unusable partial file on a full device.
+                            if (automatic && "设备空间不足".equals(CloudQueue.reason(write))) tmp.delete();
+                            throw write;
                         }
                         if (expected >= 0 && tmp.length() != expected) throw new IOException("下载尚未完整");
                     }
                 }
                 last = null;
                 break;
-            } catch (DownloadLimit full) {
-                throw full;
+            } catch (DownloadLimit | PlayCancelled stop) {
+                throw stop;
             } catch (MediaServerClient.AuthRequiredException auth) {
                 throw auth;
             } catch (IOException err) {
-                if (!manual || !MediaServerClient.canDownload(appCtx)) throw err;
-                if (manual) job.detail = "重试 " + (attempt + 1) + "/5 · " + CloudQueue.reason(err);
+                checkPlaying(appCtx, job);
+                if (permanent && (err instanceof PausedException || state().QUEUE.paused)) {
+                    job.detail = "已暂停";
+                    awaitResume(appCtx, job);
+                    job.detail = "恢复下载";
+                    attempt--;
+                    continue;
+                }
+                if (!permanent || automatic || !MediaServerClient.canDownload(appCtx)) throw err;
+                job.detail = "重试 " + (attempt + 1) + "/5 · " + CloudQueue.reason(err);
                 last = err;
+            } finally {
+                if (permanent) state().manualCall = null;
             }
         }
         if (last != null) throw last;
@@ -617,16 +773,17 @@ final class CloudOfflineCache {
             tmp.delete();
             throw invalid;
         }
-        if (manual && !index(appCtx).fits(maxBytes(appCtx), tmp.length())) {
+        if (permanent && !job.fits(index(appCtx), maxBytes(appCtx), tmp.length())) {
             tmp.delete();
             throw new DownloadLimit();
         }
+        checkPlaying(appCtx, job);
         if (dst.exists()) dst.delete();
         if (!tmp.renameTo(dst)) {
             tmp.delete();
             throw new IOException("保存缓存文件失败");
         }
-        if (manual) job.detail = "保存歌词";
+        if (permanent) job.detail = "保存歌词";
         // Also cache companion lyrics quietly if available
         try {
             org.json.JSONObject lrcObj = WebDavClient.lyrics(appCtx, t);
@@ -698,23 +855,36 @@ final class CloudOfflineCache {
         String prefix = trackNum > 0 ? String.format(Locale.ROOT, "%02d. ", trackNum) : "";
         String stem = prefix + (t.title == null ? "未知歌曲" : t.title);
         String ext = audioExtension(t);
-        try (Response resp = openDownload(appCtx, t.webdavUrl, 0, false)) {
-            if (!resp.isSuccessful() || resp.body() == null) {
-                throw new IOException("HTTP " + resp.code());
-            }
-            OfflineAudio.checkType(resp.header("Content-Type"));
-            try (InputStream in = resp.body().byteStream()) {
-                job.total = resp.body().contentLength();
-                job.detail = "正在导出";
-                MusicDownload.saveRawStream(appCtx, directory, path, stem, ext, new java.io.FilterInputStream(in) {
-                    @Override public int read(byte[] buffer, int offset, int len) throws IOException {
-                        awaitResume();
-                        int n = super.read(buffer, offset, len);
-                        if (n > 0) job.bytes += n;
-                        return n;
-                    }
-                });
-                job.detail = "保存歌词";
+        while (true) {
+            awaitResume(appCtx, job);
+            try (Response resp = openDownload(appCtx, t.webdavUrl, 0, false)) {
+                if (!resp.isSuccessful() || resp.body() == null) {
+                    throw new IOException("HTTP " + resp.code());
+                }
+                OfflineAudio.checkType(resp.header("Content-Type"));
+                try (InputStream in = resp.body().byteStream()) {
+                    job.total = resp.body().contentLength();
+                    job.bytes = 0;
+                    job.detail = "正在导出";
+                    MusicDownload.saveRawStream(appCtx, directory, path, stem, ext, new java.io.FilterInputStream(in) {
+                        @Override public int read(byte[] buffer, int offset, int len) throws IOException {
+                            if (state().QUEUE.paused) throw new PausedException();
+                            int n = super.read(buffer, offset, len);
+                            if (n > 0) job.bytes += n;
+                            return n;
+                        }
+                    });
+                    job.detail = "保存歌词";
+                }
+                break;
+            } catch (IOException err) {
+                if (err instanceof PausedException || state().QUEUE.paused) {
+                    job.detail = "已暂停";
+                    continue;
+                }
+                throw err;
+            } finally {
+                state().manualCall = null;
             }
         }
         try {

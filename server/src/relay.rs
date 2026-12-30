@@ -53,6 +53,7 @@ struct RelayDevice {
     platform: String,
     username: String,
     last_seen: Option<f64>,
+    state_seen: f64,
     state: Map<String, Value>,
     pending: Vec<(f64, String, Value)>,
     inflight: HashMap<String, f64>,
@@ -65,6 +66,31 @@ struct RelayDevice {
 impl RelayDevice {
     fn online(&self) -> bool {
         self.last_seen.map(|t| mono() - t < ONLINE_TIMEOUT).unwrap_or(false)
+    }
+
+    fn feature(&self, name: &str) -> bool {
+        util::as_arr(self.state.get("features")).iter().any(|v| v == name)
+    }
+
+    // A hold, receipt or artwork upload renews the lease, but only a state
+    // sample resets the playback clock. Never rely on the phone's wall clock.
+    fn position(&self) -> i64 {
+        let ms = |k| self.state.get(k).and_then(Value::as_i64).unwrap_or(0).max(0);
+        let mut pos = ms("position");
+        if self.state.get("playing") == Some(&Value::Bool(true)) && self.state.get("loading") != Some(&Value::Bool(true)) {
+            let speed = self.state.get("speed").and_then(Value::as_f64).unwrap_or(1.0);
+            pos = pos.saturating_add(((mono() - self.state_seen) * 1000.0 * speed.max(0.0)) as i64);
+        }
+        let duration = ms("duration");
+        if duration > 0 { pos.min(duration) } else { pos }
+    }
+
+    fn raw_index(&self) -> i64 {
+        if let Some(i) = self.state.get("rawIndex").and_then(Value::as_i64) {
+            return i;
+        }
+        let idx = self.state.get("index").and_then(Value::as_i64).unwrap_or(-1);
+        if idx < 0 { -1 } else { idx.saturating_add(self.state.get("queueOffset").and_then(Value::as_i64).unwrap_or(0)) }
     }
 
     fn cleanup(&mut self, now: f64) {
@@ -85,6 +111,7 @@ pub struct RelayHub {
     auth: Arc<Auth>,
     inner: Mutex<Inner>,
     signal: Condvar,
+    state_changed: Condvar,
     pub mirror: Arc<LibraryMirror>,
     pub releases: PathBuf,
 }
@@ -126,6 +153,7 @@ impl RelayHub {
             auth,
             inner: Mutex::new(Inner::default()),
             signal: Condvar::new(),
+            state_changed: Condvar::new(),
             mirror,
             releases: resolve_releases_dir(data_dir, releases_dir),
         })
@@ -194,6 +222,7 @@ impl RelayHub {
             Self::drop_artwork(&mut inner, id);
             inner.devices.remove(id);
             self.signal.notify_all();
+            self.state_changed.notify_all();
         }
     }
 
@@ -216,6 +245,7 @@ impl RelayHub {
                 inner.devices.remove(&id);
             }
             self.signal.notify_all();
+            self.state_changed.notify_all();
         }
     }
 
@@ -246,6 +276,7 @@ impl RelayHub {
             Self::drop_artwork(&mut inner, device_id);
             inner.devices.remove(device_id);
             self.signal.notify_all();
+            self.state_changed.notify_all();
         }
         if drop_mirror {
             self.mirror.delete_device(device_id);
@@ -263,6 +294,7 @@ impl RelayHub {
             self.mirror.delete_device(&ident);
         }
         self.signal.notify_all();
+        self.state_changed.notify_all();
         json!({"ok": true})
     }
 
@@ -294,7 +326,9 @@ impl RelayHub {
             if let Some(Value::Object(st)) = state {
                 let merged = merge_unchanged_queue(dev, st, &mut reply);
                 let synced = sync_artwork(dev, &mut inner_ref.artworks, payload, merged, &mut reply);
-                inner_ref.devices.get_mut(&dref.id).unwrap().state = synced;
+                dev.state = synced;
+                dev.state_seen = now;
+                self.state_changed.notify_all();
             }
             let dev = inner_ref.devices.get_mut(&dref.id).unwrap();
             if let Some(Value::Object(res)) = &result {
@@ -338,7 +372,12 @@ impl RelayHub {
         if dev.pending.is_empty() {
             return Ok(Value::Object(reply));
         }
-        let (_, cid, cmd) = dev.pending.remove(0);
+        let (expires_at, cid, cmd) = dev.pending.remove(0);
+        if util::b(&cmd, "transfer") {
+            // The receiver can spend part of the receipt window preparing a long queue.
+            // Use elapsed time on the server, so device clocks need not agree.
+            reply.insert("remainingMs".into(), json!(((expires_at - now).max(0.0) * 1000.0) as u64));
+        }
         dev.inflight.insert(cid.clone(), now + 60.0);
         reply.insert("id".into(), json!(cid));
         reply.insert("command".into(), cmd);
@@ -538,6 +577,9 @@ impl RelayHub {
             let dev = Self::get_or_create(&mut inner, &id, &name, &platform, &user);
             let online = dev.online();
             let volume = if online { dev.state.get("volume").cloned().unwrap_or(Value::Null) } else { Value::Null };
+            let flag = |k| online && dev.state.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let playing = flag("playing");
+            let loading = flag("loading");
             let queue_total = if online {
                 dev.state
                     .get("queueTotal")
@@ -551,10 +593,21 @@ impl RelayHub {
                 "name": dev.name,
                 "platform": dev.platform,
                 "online": online,
-                "version": util::s(&Value::Object(dev.state.clone()), "version"),
+                "version": dev.state.get("version").and_then(Value::as_str).unwrap_or(""),
                 "self": id == current_session_id,
                 "lastSeenAgo": dev.last_seen.map(|t| (mono() - t) as i64),
                 "volume": volume,
+                "volumeControllable": online && dev.state.get("volumeControllable").and_then(Value::as_bool)
+                    .unwrap_or_else(|| volume.as_f64().is_some_and(|v| v >= 0.0)),
+                "supportsPause": flag("supportsPause"),
+                "seekable": flag("seekable"),
+                "playing": playing,
+                "loading": loading,
+                "actualPlaying": online && dev.state.get("actualPlaying").and_then(Value::as_bool).unwrap_or(playing && !loading),
+                "positionMs": if online { dev.position() } else { 0 },
+                "durationMs": if online { dev.state.get("duration").and_then(Value::as_i64).unwrap_or(0) } else { 0 },
+                "rawIndex": if online { dev.raw_index() } else { -1 },
+                "revision": if online { dev.state.get("revision").or_else(|| dev.state.get("queueRevision")) } else { None },
                 "queueTotal": queue_total,
                 "nowPlaying": if online { now_playing_summary(&dev.state) } else { Value::Null },
                 "mirror": self.mirror.summary(&id),
@@ -570,15 +623,27 @@ impl RelayHub {
             return util::fail(409, "设备离线");
         }
         let mut st = dev.state.clone();
+        let index = dev.raw_index();
+        st.insert("rawIndex".into(), json!(index));
+        st.insert("position".into(), json!(dev.position()));
+        if let Some(revision) = dev.state.get("revision").or_else(|| dev.state.get("queueRevision")) {
+            st.insert("revision".into(), revision.clone());
+            st.insert("queueRevision".into(), revision.clone());
+        }
         if slim {
             st.remove("queue");
             st.remove("queueOffset");
+            st.insert("index".into(), json!(index));
             st.insert("slim".into(), json!(true));
         }
         Ok(Value::Object(st))
     }
 
     pub fn control(&self, dref: &DeviceRef, command: &Value) -> ApiResult<Value> {
+        self.enqueue_control(dref, command, mono() + COMMAND_TTL)
+    }
+
+    fn enqueue_control(&self, dref: &DeviceRef, command: &Value, deadline: f64) -> ApiResult<Value> {
         let op = util::s(command, "op");
         if op == "library" && command.get("action").and_then(Value::as_str) == Some("local") {
             let mirrored = self.mirror.summary(&dref.id);
@@ -623,14 +688,33 @@ impl RelayHub {
             return util::fail(409, "设备离线");
         }
         dev.cleanup(now);
+        let mut command = command.clone();
+        if op == "volume" {
+            if dev.state.get("volumeControllable") == Some(&Value::Bool(false)) {
+                return util::fail(409, "请在播放设备上调节硬件音量");
+            }
+            let volume = util::py_float(&command["value"], -1.0);
+            if !(0.0..=100.0).contains(&volume) {
+                return util::fail(400, "音量无效");
+            }
+            // Old Android receivers interpret the inclusive range (0,1] as a
+            // fraction. A controller asking for 1% must never produce 100%.
+            if dev.platform == "android" && !dev.feature("volumePercent") && volume > 0.0 && volume <= 1.0 {
+                command["value"] = json!(volume / 100.0);
+            }
+        }
+        if op == "seek" && dev.state.get("seekable") == Some(&Value::Bool(false)) {
+            return util::fail(409, "当前曲目暂不支持跳转");
+        }
         let wants_ordered_play = (op == "library"
             && command.get("action").and_then(Value::as_str) == Some("play-list")
-            && !util::b(command, "shuffle")
-            && !util::b(command, "orderedCycle"))
+            && !util::b(&command, "shuffle")
+            && !util::b(&command, "orderedCycle"))
             || (op == "tracks"
-                && util::or(util::s(command, "mode"), "play") == "play"
-                && !util::b(command, "shuffle"));
+                && util::or(util::s(&command, "mode"), "play") == "play"
+                && !util::b(&command, "shuffle"));
         if wants_ordered_play
+            && !dev.feature("orderedPlayList")
             && dev.state.get("shuffle").and_then(Value::as_bool) == Some(true)
             && !dev.pending.iter().any(|(_, _, c)| util::s(c, "op") == "shuffle")
             && !dev.inflight.keys().any(|k| k.starts_with("sh_"))
@@ -640,21 +724,24 @@ impl RelayHub {
             // `shuffle` toggle first (non-async on Android, so it runs before the next poll
             // fetches `play-list`).
             let scid = format!("sh_{}", util::token_urlsafe(8));
-            dev.pending.push((now + COMMAND_TTL, scid, json!({"op": "shuffle"})));
+            dev.pending.push((deadline, scid, json!({"op": "shuffle"})));
             dev.state.insert("shuffle".into(), json!(false));
         }
-        dev.pending.push((now + COMMAND_TTL, cid.clone(), command.clone()));
+        dev.pending.push((deadline, cid.clone(), command));
         self.signal.notify_all();
         // "command" is the field name the classic phone remote (/remote) reads.
         Ok(json!({"id": cid, "command": cid, "queued": true}))
     }
 
     pub fn receipt(&self, dref: &DeviceRef, command_id: &str, wait: bool) -> ApiResult<Value> {
+        self.receipt_until(dref, command_id, wait, mono() + 12.0)
+    }
+
+    fn receipt_until(&self, dref: &DeviceRef, command_id: &str, wait: bool, deadline: f64) -> ApiResult<Value> {
         let cid = command_id.trim();
         if cid.is_empty() {
             return util::fail(400, "缺少 command 参数");
         }
-        let deadline = mono() + if wait { 12.0 } else { 0.0 };
         let mut inner = self.inner.lock();
         loop {
             let now = mono();
@@ -682,6 +769,70 @@ impl RelayHub {
             }
             let t = (deadline - now).clamp(0.05, 1.0);
             self.signal.wait_for(&mut inner, Duration::from_secs_f64(t));
+        }
+    }
+
+    /// A transfer must wait for the addressed device, not just its mailbox.
+    /// Shorter deadlines on snapshot and pause keep the entire operation bounded.
+    pub(crate) fn confirmed_control(&self, device: &DeviceRef, command: &Value, seconds: f64) -> ApiResult<Value> {
+        let deadline = mono() + seconds;
+        let queued = self.enqueue_control(device, command, deadline)?;
+        let id = util::s(&queued, "command");
+        let mut receipt = self.receipt_until(device, &id, true, deadline)?;
+        if util::b(&receipt, "pending") {
+            // Don't deliver an expired transfer or pause on the next reconnect.
+            if let Some(dev) = self.inner.lock().devices.get_mut(&device.id) {
+                dev.pending.retain(|(_, cid, _)| *cid != id);
+            }
+            return util::fail(409, format!("「{}」未及时确认操作", device.name));
+        }
+        let result = receipt["result"].take();
+        if util::b(&result, "error") {
+            return util::fail(409, util::s(&result, "error"));
+        }
+        Ok(result)
+    }
+
+    /// Android accepts a queue before Media3 opens its stream. During loading,
+    /// older builds expose the playback *intent* as playing. A later heartbeat
+    /// must refer to this same queue and occurrence before we silence the source.
+    pub(crate) fn confirm_playback(&self, device: &DeviceRef, receipt: &Value, expected: i64) -> ApiResult<()> {
+        let confirmed = |s: &Map<String, Value>| {
+            s.get("actualPlaying").and_then(Value::as_bool).unwrap_or_else(||
+                s.get("playing") == Some(&Value::Bool(true)) && s.get("loading") != Some(&Value::Bool(true))
+            )
+        };
+        if util::i(&receipt["nowPlaying"], "id", 0) != expected || expected == 0 {
+            return util::fail(409, "目标设备未接收当前曲目，原设备未暂停");
+        }
+        if confirmed(util::as_map(receipt)) {
+            return Ok(());
+        }
+        let revision = receipt.get("revision").or_else(|| receipt.get("queueRevision"));
+        let index = receipt.get("rawIndex").and_then(Value::as_i64);
+        let deadline = mono() + 12.0;
+        let mut inner = self.inner.lock();
+        loop {
+            let dev = inner.devices.get(&device.id).filter(|d| d.online())
+                .ok_or_else(|| ApiError::new(409, "目标设备已离线，原设备未暂停"))?;
+            let state = &dev.state;
+            let latest = state.get("revision").or_else(|| state.get("queueRevision"));
+            if revision.is_some() && latest == revision {
+                if index.is_some_and(|i| i != dev.raw_index()) || state.get("nowPlaying").map(|t| util::i(t, "id", 0)) != Some(expected) {
+                    return util::fail(409, "目标设备已切换曲目，原设备未暂停");
+                }
+                if let Some(error) = state.get("error").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+                    return util::fail(409, format!("{error}，原设备未暂停"));
+                }
+                if confirmed(state) {
+                    return Ok(());
+                }
+            }
+            let remaining = deadline - mono();
+            if remaining <= 0.0 {
+                return util::fail(409, "目标设备未确认开始播放，原设备未暂停");
+            }
+            self.state_changed.wait_for(&mut inner, Duration::from_secs_f64(remaining));
         }
     }
 
@@ -777,9 +928,14 @@ fn resolve_releases_dir(data_dir: &Path, explicit: &str) -> PathBuf {
 fn now_playing_summary(st: &Map<String, Value>) -> Value {
     let pick = |m: &Map<String, Value>| {
         let mut out = Map::new();
-        for k in ["title", "artist", "cover"] {
+        for k in ["title", "artist", "album", "cover", "kind"] {
             if let Some(Value::String(s)) = m.get(k) {
                 out.insert(k.into(), json!(util::clip(s, 300)));
+            }
+        }
+        for k in ["id", "cloudId"] {
+            if let Some(v) = m.get(k).filter(|v| v.is_i64() || v.is_string()) {
+                out.insert(k.into(), v.clone());
             }
         }
         out.insert("playing".into(), json!(st.get("playing") == Some(&Value::Bool(true))));
@@ -808,7 +964,12 @@ fn merge_unchanged_queue(dev: &RelayDevice, mut state: Map<String, Value>, reply
     if !state.get("queueUnchanged").map(util::truthy).unwrap_or(false) {
         return state;
     }
-    let queue = match dev.state.get("queue") {
+    // Never relabel an older window with a new queue revision after a lost
+    // response, reconnect or server-side eviction.
+    let compatible = ["revision", "queueRevision", "queueOffset", "queueTotal", "rawIndex"].iter().all(|&k| {
+        !matches!((state.get(k), dev.state.get(k)), (Some(a), Some(b)) if a != b)
+    });
+    let queue = match dev.state.get("queue").filter(|_| compatible) {
         Some(Value::Array(q)) => q.clone(),
         _ => {
             reply.insert("queue_needed".into(), json!(true));

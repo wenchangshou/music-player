@@ -3,6 +3,8 @@
 //! pool, Qobuz anti-ban pacing (gap / burst rest / hourly cap per pool size), resumable 8 MB
 //! range downloads, DASH remux, cover + lyrics + tag embedding and FUSE failover uploads.
 
+mod history;
+mod inventory;
 use crate::probe;
 use crate::sources::{DownloadIngest, Driver, Store};
 use crate::streaming::{classify_online_track_id, StreamingHub};
@@ -470,6 +472,12 @@ pub fn embed_audio_metadata(path: &Path, ext: &str, track: &Value, cover: Option
     let aa = { let a = s("albumArtist"); if a.is_empty() { s("artist") } else { a } };
 
     if ext == "flac" {
+        let rg_db = |k: &str| {
+            track.get(k).and_then(Value::as_f64).map(|v| format!("{v:+.2} dB")).unwrap_or_default()
+        };
+        let rg_pk = |k: &str| {
+            track.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0).map(|v| format!("{v:.6}")).unwrap_or_default()
+        };
         let tags = [
             ("TITLE", s("title")),
             ("ARTIST", s("artist")),
@@ -484,8 +492,15 @@ pub fn embed_audio_metadata(path: &Path, ext: &str, track: &Value, cover: Option
             ("MOVEMENTNAME", s("part")),
             ("CONDUCTOR", s("conductor")),
             ("ENSEMBLE", s("ensemble")),
+            ("LABEL", s("label")),
+            ("PRODUCER", s("producer")),
+            ("ENGINEER", s("engineer")),
             ("ISRC", s("isrc")),
             ("COPYRIGHT", s("copyright")),
+            ("REPLAYGAIN_TRACK_GAIN", rg_db("rgTrackGain")),
+            ("REPLAYGAIN_TRACK_PEAK", rg_pk("rgTrackPeak")),
+            ("REPLAYGAIN_ALBUM_GAIN", rg_db("rgAlbumGain")),
+            ("REPLAYGAIN_ALBUM_PEAK", rg_pk("rgAlbumPeak")),
         ];
         if let Err(e) = write_flac_metadata(path, &tags, cover) {
             tracing::warn!(path = %path.display(), err = %e, "FLAC metadata embed skipped (keeping original audio intact)");
@@ -518,9 +533,15 @@ pub fn embed_audio_metadata(path: &Path, ext: &str, track: &Value, cover: Option
         set(ItemKey::AlbumTitle, s("album"));
         set(ItemKey::AlbumArtist, aa);
         set(ItemKey::TrackNumber, s("trackNumber"));
+        set(ItemKey::DiscNumber, s("discNumber"));
         set(ItemKey::RecordingDate, s("year"));
         set(ItemKey::Genre, s("genre"));
         set(ItemKey::Composer, s("composer"));
+        set(ItemKey::Work, s("work"));
+        set(ItemKey::Movement, s("part"));
+        set(ItemKey::Conductor, s("conductor"));
+        set(ItemKey::Publisher, s("label"));
+        set(ItemKey::Isrc, s("isrc"));
         if let Some(c) = cover {
             tag.remove_picture_type(PictureType::CoverFront);
             tag.push_picture(Picture::new_unchecked(PictureType::CoverFront, Some(MimeType::Jpeg), Some("Cover (front)".into()), c.to_vec()));
@@ -710,6 +731,9 @@ impl Inner {
         if id.is_empty() || self.jobs.contains_key(&id) {
             return;
         }
+        if matches!(jstate(&j).as_str(),"preparing"|"transferring"){
+            history::note(&mut j,"服务重启，任务中断",None);
+        }
         let pending = j.remove("pending_ingest").and_then(|v| serde_json::from_value::<DownloadIngest>(v).ok());
         j.insert("speedBps".into(), json!(0));
         j.insert("stage".into(), json!(""));
@@ -747,6 +771,10 @@ impl Inner {
         let Some(j) = self.jobs.get_mut(id) else { return false };
         p.ready = Instant::now();
         p.deadline = p.ready;
+        if jstate(j)=="failed" {
+            history::note(j,"手动重试入库，不重新传输",None);
+        }
+        j.remove("indexRetries");
         j.insert("state".into(), json!(if self.paused { "queued" } else { "transferring" }));
         j.insert("stage".into(), json!(if self.paused { "" } else { "database" }));
         j.insert("failure".into(), json!(""));
@@ -761,6 +789,7 @@ impl Inner {
         let j = self.jobs.get_mut(id).filter(|j| jget(j, "state") == "transferring").ok_or_else(|| anyhow::anyhow!("已取消"))?;
         j.insert("stage".into(), json!("database"));
         j.insert("speedBps".into(), json!(0));
+        history::note(j,"等待入库",Some(item.file_size));
         j.insert("savedPath".into(), json!(item.rel_path));
         j.insert("resolution".into(), json!(resolution));
         let ready = Instant::now();
@@ -774,12 +803,16 @@ impl Inner {
     }
 
     fn ingest_batch(&mut self) -> Result<Vec<String>, Duration> {
+        let now = Instant::now();
+        let mut delay = Duration::MAX;
         let mut ready: Vec<_> = self.pending.iter().filter_map(|(id, p)| {
             let j = self.jobs.get(id)?;
-            (jget(j, "state") == "transferring" && !self.committing.contains(id)).then_some((p.ready, id))
+            if jget(j, "state") != "transferring" || self.committing.contains(id) {return None;}
+            if p.ready > now {delay = delay.min(p.ready - now); return None;}
+            Some((p.ready, id))
         }).collect();
         ready.sort_unstable();
-        let Some(&(_, id)) = ready.first() else { return Err(Duration::MAX) };
+        let Some(&(_, id)) = ready.first() else { return Err(delay) };
         let first_job = &self.jobs[id];
         let batch = jget(first_job, "batch");
         let album = jget(first_job, "album");
@@ -807,6 +840,11 @@ impl Inner {
     fn finish_ingest(&mut self, id: &str, result: ApiResult<i64>) {
         self.committing.remove(id);
         let Some(j) = self.jobs.get_mut(id) else { return };
+        match &result {
+            Ok(_) => history::note(j,"入库成功",None),
+            Err(e) => history::note(j,&format!("入库失败 · {}",history::reason(&e.message)),None),
+        }
+        if result.is_err() { j.insert("failureStage".into(), json!("indexing")); } else { j.remove("failureStage"); }
         j.insert("stage".into(), json!(""));
         j.insert("speedBps".into(), json!(0));
         match result {
@@ -816,6 +854,19 @@ impl Inner {
                 j.insert("completedAt".into(), json!(util::now_ms()));
             }
             Err(err) => {
+                // Repeat only the local indexing operation, never a transfer.
+                let retries = util::py_int(jget(j, "indexRetries"), 0);
+                if (0..2).contains(&retries) && inventory::transient(&err.message) {
+                    if let Some(p) = self.pending.get_mut(id) {
+                        p.ready = Instant::now() + Duration::from_secs(if retries == 0 { 2 } else { 8 });
+                        p.deadline = p.ready;
+                        history::note(j, if retries == 0 {"2 秒后重试入库"}else{"8 秒后重试入库"},None);
+                        j.insert("indexRetries".into(), json!(retries + 1));
+                        j.insert("stage".into(), json!("database"));
+                        j.insert("state".into(), json!(if self.paused {"queued"} else {"transferring"}));
+                        return;
+                    }
+                }
                 // Retain the uploaded file and metadata for an explicit retry.
                 j.insert("state".into(), json!("failed"));
                 j.insert("failure".into(), json!("other"));
@@ -1149,6 +1200,9 @@ impl Downloads {
         let pending = if queued > 0 { i.take_persist_snapshot() } else { None };
         drop(i);
         self.flush_persist(pending);
+        if batch.starts_with("alb:") && !tracks.is_empty() {
+            self.store.set_kv(&format!("album_manifest:{batch}"), &util::to_json(&inventory::manifest(tracks)));
+        }
         if queued > 0 {
             self.wake.notify_all();
         }
@@ -1384,8 +1438,12 @@ impl Downloads {
         let mut items = Vec::new();
         for (idx, (_, _, _, j)) in scored.iter().take(cap).enumerate() {
             let tm = jget(j, "trackMeta");
-            let mut p: Map<String, Value> = j.iter().filter(|(k, _)| *k != "trackMeta").map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut p: Map<String, Value> = j.iter().filter(|(k, _)| *k != "trackMeta" && *k != "history").map(|(k, v)| (k.clone(), v.clone())).collect();
             let tn = util::i(tm, "trackNumber", 0);
+            if jstate(j)=="failed" {
+                p.insert("diagnosis".into(),json!(inventory::diagnosis(jget(j,"error").as_str().unwrap_or_default())));
+                p.insert("nativeId".into(),json!(classify_online_track_id(jtrack(j)).1));
+            }
             p.insert("order".into(), json!(if tn != 0 { tn } else { idx as i64 + 1 }));
             p.insert("finished".into(), json!(util::py_int(jget(j, "completedAt"), 0)));
             p.insert("version".into(), json!(util::s(tm, "version")));
@@ -1518,6 +1576,7 @@ impl Downloads {
                             if ok && !i.committing.contains(id) {
                                 i.cancel.insert(id.clone());
                                 let j = i.jobs.get_mut(id).unwrap();
+                                if jstate(j)!="queued" { history::note(j,"已暂停",None); }
                                 j.insert("state".into(), json!("cancelled"));
                                 j.insert("stage".into(), json!(""));
                                 j.insert("speedBps".into(), json!(0));
@@ -1576,6 +1635,9 @@ impl Downloads {
                 let path = if !saved.is_empty() { saved.clone() } else if st == "preparing" || st == "transferring" { "正在下载写入中".to_string() } else { "排队等待写入".to_string() };
                 let size = { let t = util::i(&jv, "total", 0); if t != 0 { t } else { util::i(&jv, "bytes", 0) } };
                 Ok(json!({"info": {
+                    "history": jv["history"], "historySerial":jv["historySerial"],
+                    "diagnosis": if st=="failed" {inventory::diagnosis(&util::s(&jv,"error"))} else {""},
+                    "nativeId": classify_online_track_id(jtrack(j)).1,
                     "id": jv["id"], "track": jv["track"], "name": name, "path": path,
                     "folder": util::s(&jv, "targetLabel"), "mime": "audio/flac",
                     "sampleRate": util::i(tm, "sampleRate", 0), "bitDepth": util::i(tm, "bitDepth", 0), "duration": util::i(tm, "duration", 0),
@@ -1619,6 +1681,7 @@ impl Downloads {
                                     i.pending.remove(&id);
                                     i.cancel.insert(id.clone());
                                     let j = i.jobs.get_mut(&id).unwrap();
+                                    if st!="queued" { history::note(j,"用户已取消",None); }
                                     j.insert("state".into(), json!("cancelled"));
                                     j.insert("stage".into(), json!(""));
                                     j.insert("speedBps".into(), json!(0));
@@ -1676,7 +1739,7 @@ impl Downloads {
                 self.flush_persist(pending);
                 Ok(self.list_jobs_in(limit, &group))
             }
-            "album-check" => Ok(json!({"check": {"ok": true, "repairable": false, "summary": "专辑文件、1000×1000 封面与内嵌标签校验完整"}})),
+            "album-check" => self.audit(&util::s(body,"batch"), util::b(body,"all")),
             "album-repair" => {
                 let batch = util::s(body, "batch");
                 let mut repaired = 0;
@@ -1815,6 +1878,7 @@ impl Downloads {
         let j = i.jobs.get_mut(&id).unwrap();
         let plat = classify_online_track_id(jtrack(j)).0;
         j.insert("state".into(), json!("preparing"));
+        j.remove("failureStage");
         j.insert("stage".into(), json!("resolving"));
         j.insert("bytes".into(), json!(0));
         j.insert("total".into(), json!(0));
@@ -1822,6 +1886,7 @@ impl Downloads {
         let attempts = util::py_int(jget(j, "attempts"), 0) + 1;
         j.insert("attempts".into(), json!(attempts));
         j.insert("error".into(), json!(""));
+        history::start(j);
         let snap = j.clone();
         i.active_workers += 1;
         if plat == "qobuz" {
@@ -1846,6 +1911,9 @@ impl Downloads {
                         continue;
                     }
                 };
+                for id in &ids {
+                    if let Some(j) = i.jobs.get_mut(id) { history::note(j,"开始入库",None); }
+                }
                 let items: Vec<_> = ids.iter().map(|id| i.pending[id].item.clone()).collect();
                 (ids, items)
             };
@@ -1874,13 +1942,13 @@ impl Downloads {
 
     fn worker_loop(self: Arc<Self>) {
         loop {
-            let (id, job) = {
+            let ((id, job), checkpoint) = {
                 let mut i = self.inner.lock();
                 match self.next_queued(&mut i) {
                     Some(x) => {
                         i.cancel.remove(&x.0);
                         i.pause_requeue.remove(&x.0);
-                        x
+                        (x, i.take_persist_snapshot())
                     }
                     None => {
                         let now = mono();
@@ -1890,6 +1958,7 @@ impl Downloads {
                     }
                 }
             };
+            self.flush_persist(checkpoint);
             let plat = classify_online_track_id(jtrack(&job)).0;
             let res = self.execute_job(&id, &job);
             let pending = {
@@ -1906,6 +1975,16 @@ impl Downloads {
                     }
                     Err(e) => {
                         let msg = err_msg(&e);
+                        let paused = i.pause_requeue.contains(&id);
+                        if let Some(j)=i.jobs.get_mut(&id) {
+                            if jstate(j)!="cancelled" {
+                                if paused {
+                                    history::note(j, "已暂停", None);
+                                } else {
+                                    history::note(j, &format!("失败 · {}",history::reason(&msg)), None);
+                                }
+                            }
+                        }
                         if i.pause_requeue.remove(&id) {
                             i.cancel.remove(&id);
                             if i.jobs.get(&id).map(|j| jstate(j) != "cancelled").unwrap_or(false) {
@@ -1927,6 +2006,7 @@ impl Downloads {
                                 let backoff = rand::thread_rng().gen_range(75.0..120.0);
                                 self.schedule_qobuz_cooldown(&mut i, backoff, "Qobuz 429 限流退避");
                                 if live {
+                                    history::note(i.jobs.get_mut(&id).unwrap(),"限流或服务繁忙，自动重新排队",None);
                                     reset_job(i.jobs.get_mut(&id).unwrap());
                                 }
                             } else {
@@ -1935,6 +2015,8 @@ impl Downloads {
                                 }
                                 if live {
                                     let j = i.jobs.get_mut(&id).unwrap();
+                                    let failure_stage = jget(j, "stage").clone();
+                                    j.insert("failureStage".into(), failure_stage);
                                     j.insert("state".into(), json!("failed"));
                                     j.insert("stage".into(), json!(""));
                                     j.insert("speedBps".into(), json!(0));
@@ -1977,6 +2059,7 @@ impl Downloads {
             for (k, v) in kv {
                 j.insert(k.to_string(), v.clone());
             }
+            if kv.iter().any(|(k,_)| *k=="stage"){history::note(j,"进入阶段",None);}
         }
     }
 
@@ -2054,8 +2137,9 @@ impl Downloads {
                 } else if downloaded > 0 {
                     rb = rb.header("Range", format!("bytes={downloaded}-"));
                 }
-                let mut r = rb.send()?;
+                let mut r = rb.send().map_err(|e| e.without_url())?;
                 let status = r.status().as_u16();
+                self.trace_event(id,&format!("HTTP {status}"),Some(downloaded));
                 if [401, 403, 410].contains(&status) && re_resolved < 2 {
                     re_resolved += 1;
                     cur = re_resolve().map_err(|e| anyhow::anyhow!(e.message))?;
@@ -2146,6 +2230,7 @@ impl Downloads {
                 Ok(false) => continue,
                 Err(e) => {
                     let m = e.to_string();
+                    self.trace_event(id,&format!("传输中断 · {}",history::reason(&m)),Some(downloaded));
                     if m.contains("已取消") || ["400 ", "401 ", "403 ", "404 ", "410 ", "429 "].iter().any(|c| m.starts_with(c)) {
                         return Err(e);
                     }
@@ -2154,6 +2239,7 @@ impl Downloads {
                     if errs > 6 || retries > 16 {
                         return Err(e);
                     }
+                    self.trace_event(id,&format!("传输重试 {retries}"),Some(downloaded));
                     if errs == 3 && re_resolved < 2 {
                         if let Ok(u) = re_resolve() {
                             cur = u;
@@ -2206,6 +2292,7 @@ impl Downloads {
             }
         };
         let sinfo = resolve().map_err(|e| anyhow::anyhow!(e.message))?;
+        self.trace_event(id,"解析成功",None);
         let overseas = plat != "netease";
         let ext = util::or(util::s(&sinfo, "ext"), "flac");
         if !allow_lossy {
@@ -2257,6 +2344,8 @@ impl Downloads {
                                 break;
                             }
                             Err(e) => {
+                                let code=e.status().map(|c|format!("HTTP {}",c.as_u16())).unwrap_or_else(||history::reason(&e.to_string()));
+                                self.trace_event(id,&format!("分段 {} 第 {} 次失败 · {code}",idx+1,attempt+1),Some(downloaded));
                                 last_err = e.to_string();
                                 if attempt < 3 {
                                     std::thread::sleep(Duration::from_secs_f64((0.8 * (attempt + 1) as f64).min(4.0)));
@@ -2286,10 +2375,19 @@ impl Downloads {
                     std::fs::rename(&fmp4, &audio)?;
                 }
             } else {
-                let rr = || resolve().map(|s| util::s(&s, "url"));
+                let rr = || {
+                    self.trace_event(id,"开始重新解析地址",None);
+                    let result=resolve().map(|s| util::s(&s, "url"));
+                    match &result {
+                        Ok(_) => self.trace_event(id,"重新解析成功",None),
+                        Err(e) => self.trace_event(id,&format!("重新解析失败 · {}",history::reason(&e.message)),None),
+                    }
+                    result
+                };
                 self.download_resumable(&client, &util::s(&sinfo, "url"), &audio, plat, id, &mut progress, &rr, overseas)?;
             }
             let fsize = std::fs::metadata(&audio).map(|m| m.len() as i64).unwrap_or(0);
+            self.trace_event(id,"传输结束",Some(fsize));
             if fsize < 1024 {
                 anyhow::bail!("下载的音频文件为空或损坏");
             }
@@ -2315,6 +2413,7 @@ impl Downloads {
             std::fs::File::open(&audio)?.take(65536).read_to_end(&mut head)?;
             let probed = probe::probe_header_bytes(&head, &format!("track.{ext}"), fsize);
             let mut merged = track.as_object().cloned().unwrap_or_default();
+            merged.insert("libraryOriginTrack".into(), json!(jtrack(job)));
             probe::merge_probed(&mut merged, &probed, false);
             let mv = Value::Object(merged.clone());
             let integ = probe::analyze_audio_integrity(
@@ -2342,6 +2441,7 @@ impl Downloads {
             if self.cancelled(id) {
                 anyhow::bail!("已取消");
             }
+            self.trace_event(id,"文件处理完成",Some(fsize));
             self.set_job(id, &[("stage", json!("uploading")), ("bytes", json!(0)), ("total", json!(fsize)), ("speedBps", json!(0))]);
             let mut target_sid = util::py_str(jget(job, "targetSourceId"));
             {
@@ -2403,6 +2503,7 @@ impl Downloads {
             if self.cancelled(id) {
                 anyhow::bail!("已取消");
             }
+            self.trace_event(id,"存储写入完成",Some(fsize));
             self.set_job(id, &[("stage", json!("sidecars")), ("bytes", json!(fsize)), ("total", json!(fsize)), ("speedBps", json!(0))]);
             if let Some(c) = &cover {
                 let key = format!("{target_sid}:{cover_rel}");
@@ -2488,6 +2589,25 @@ mod tests {
             assert!(i.pending.is_empty());
             assert_eq!(i.ingest_batch(), Err(Duration::MAX));
         }
+    }
+
+    #[test]
+    fn inventory_retries_only_transient_index_errors_twice() {
+        let mut i = Inner::default();
+        staged(&mut i, "local", false);
+        for n in 1..=2 {
+            assert_eq!(i.ingest_batch().unwrap(), ["local"]);
+            i.finish_ingest("local", util::fail(500, "database is locked"));
+            assert_eq!(i.jobs["local"]["indexRetries"], n);
+            assert!(i.ingest_batch().unwrap_err() > Duration::ZERO);
+            i.pending.get_mut("local").unwrap().ready = Instant::now();
+        }
+        assert_eq!(i.ingest_batch().unwrap(), ["local"]);
+        i.finish_ingest("local", util::fail(500, "database is locked"));
+        assert_eq!(jstate(&i.jobs["local"]), "failed");
+        staged(&mut i, "denied", false);
+        i.finish_ingest("denied", util::fail(403, "HTTP 403"));
+        assert_eq!(jstate(&i.jobs["denied"]), "failed");
     }
 
     #[test]

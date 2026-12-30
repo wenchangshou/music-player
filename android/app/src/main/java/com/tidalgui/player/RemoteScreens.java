@@ -8,6 +8,7 @@ import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import androidx.media3.common.util.UnstableApi;
 import com.tidalgui.player.LocalLibrary.LocalGroup;
@@ -33,6 +34,9 @@ final class RemoteScreens {
     }
 
     String devicesKey = "";
+    private boolean transferring;
+    private boolean visibleReconnecting;
+    private String remoteHomeSignature = "";
     /** The controlled device's music library, shown in place of this phone's while controlling it. */
     final List<JSONObject> remoteLibTracks = new ArrayList<>();
     final List<String> remoteLibPlaylists = new ArrayList<>();
@@ -41,6 +45,7 @@ final class RemoteScreens {
     String remoteLibError = "";
     int remoteLibNext = -1;
     static final int REMOTE_RECENT = -1;
+    private static final int SHARED_LIBRARY = -2;
     final List<JSONObject> remoteLibGroups = new ArrayList<>();
     int remoteLibSort;
 
@@ -59,6 +64,8 @@ final class RemoteScreens {
         }
         String wanted = origin.isEmpty() ? "" : origin + "\n" + key;
         if (wanted.equals(devicesKey)) return;
+        transferring = false;
+        visibleReconnecting = false;
         if (ui.devices != null) ui.devices.close();
         ui.devices = null;
         borrowedTidal = null;
@@ -137,6 +144,22 @@ final class RemoteScreens {
                 new JSONObject().put("op", "netease").put("path", path).put("accept", "gzip"))), device);
     }
 
+    private boolean sharedLibraryAvailable() {
+        return ui.playback != null && ui.playback.mediaServerLibrary != null && MediaServerClient.isActive(ui);
+    }
+
+    // Selecting a player changes the destination of playback commands. The synced server
+    // catalogue, search, albums and artists stay on the controller unless it opens peer files.
+    boolean browsingPeerLibrary() {
+        return remoteMode() && (ui.remoteLibTab != SHARED_LIBRARY || !sharedLibraryAvailable());
+    }
+
+    private void openLibraryTab(int tab) {
+        ui.remoteLibTab = tab;
+        ui.remoteLibQuery = "";
+        ui.navigate(Page.LOCAL);
+    }
+
     /** The controlled device lends its 网易云 login. */
     private boolean lendsNetease() {
         return ui.playback != null && remoteMode() && ui.devices.state != null && ui.devices.state.lendsNetease;
@@ -149,7 +172,7 @@ final class RemoteScreens {
 
     boolean visibleBorrowsNetease;
 
-    /** Downloads go to the controlled device, which lists them on the downloads page here. */
+    /** Whether the controlled device accepts download jobs as an additional destination. */
     boolean remoteDownloads() {
         return remoteMode() && ui.devices.state != null && ui.devices.state.downloads;
     }
@@ -160,15 +183,23 @@ final class RemoteScreens {
             ui.toast(ui.devices.notice);
             ui.devices.notice = "";
         }
-        if (!java.util.Objects.equals(ui.visibleRemoteTarget, ui.devices.target)) resetRemoteLibrary();
+        boolean connectionChanged = !java.util.Objects.equals(ui.visibleRemoteTarget, ui.devices.target)
+                || visibleReconnecting != ui.devices.reconnecting;
+        visibleReconnecting = ui.devices.reconnecting;
+        if (connectionChanged) {
+            transferring = false;
+            ui.nowPlaying.resetSeekHold();
+            resetRemoteLibrary();
+        }
         boolean borrowing = borrowsNetease();
-        boolean rebuild = !java.util.Objects.equals(ui.visibleRemoteTarget, ui.devices.target)
+        boolean rebuild = connectionChanged
                 || (ui.page == Page.DEVICES && !ui.visibleDevices.equals(devicesSignature()))
+                || (ui.page == Page.HOME && remoteMode() && !remoteHomeSignature.equals(homeSignature()))
                 || (ui.page == Page.QUEUE && remoteMode() && !ui.visibleRemoteQueue.equals(remoteQueueSignature()))
-                || (ui.page == Page.DOWNLOADS && ui.visibleRemoteDownloads != remoteDownloads())
+                || (ui.page == Page.DOWNLOADS && ui.visibleRemoteDownloads != ui.downloadScreens.viewingRemoteDownloads())
                 || visibleBorrowsNetease != borrowing;
         visibleBorrowsNetease = borrowing;
-        if (!java.util.Objects.equals(ui.visibleRemoteTarget, ui.devices.target)) {
+        if (connectionChanged) {
             if (ui.playback != null) ui.playback.clearUpcomingStream();
             ui.remoteDownloadList = null;
             ui.remoteMarks = null;
@@ -184,10 +215,15 @@ final class RemoteScreens {
     String devicesSignature() {
         if (ui.devices == null) return "";
         StringBuilder signature = new StringBuilder(String.valueOf(ui.devices.target))
-                .append(ui.devices.devicesLoaded).append(ui.devices.devicesError);
+                .append(ui.devices.devicesLoaded).append(ui.devices.devicesError)
+                .append(ui.devices.zoneTransfer).append(canTransfer()).append(willPauseLocal());
         for (RemoteDevices.Device device : ui.devices.devices) {
-            signature.append('|').append(device.id).append(device.online).append(device.nowPlaying)
-                    .append(device.nowTitle).append(device.version);
+            signature.append('|').append(device.id).append(device.name).append(device.platform).append(device.online)
+                    .append(device.nowPlaying).append(device.nowTitle).append(device.nowArtist).append(device.nowCover)
+                    .append(device.version).append(device.queueTotal).append(device.nowId).append(device.loading)
+                    .append('|').append(device.index).append('|').append(device.revision)
+                    .append(device.supportsPause).append(device.fixedVolume).append(device.volume)
+                    .append(device.seekable).append(device.durationMs).append(device.transferable);
         }
         return signature.toString();
     }
@@ -195,13 +231,22 @@ final class RemoteScreens {
     String remoteQueueSignature() {
         if (!remoteMode()) return "";
         RemoteDevices.State state = ui.devices.state;
-        return state == null ? "none:" + ui.devices.error : state.revision + ":" + state.index + ":" + state.queue.size();
+        return state == null ? "none:" + ui.devices.error : state.revision + ":" + state.index + ":"
+                + state.queueOffset + ":" + state.queueTotal + ":" + state.queue.size();
+    }
+
+    private String homeSignature() {
+        RemoteDevices.State state = ui.devices.state;
+        RemoteDevices.Track track = state == null ? null : state.current();
+        return ui.devices.targetName() + ":" + ui.devices.error + ":" + remoteHasLibrary() + ":"
+                + (state == null ? "connecting" : track == null ? "idle"
+                : state.playing + ":" + state.loading + ":" + track.id + ":" + track.title + ":" + track.artist + ":" + track.cover);
     }
 
     /** Transport controls act on the selected device: this phone or a remote one. */
     void control(String op) {
         if (remoteMode()) {
-            if (!ui.devices.send(op)) ui.toast("遥控命令过多，请稍后再试");
+            if (!ui.devices.send(op)) ui.toast(ui.devices.sendProblem());
             return;
         }
         if (ui.playback == null) return;
@@ -259,18 +304,29 @@ final class RemoteScreens {
     }
 
     void remoteTracks(List<TidalClient.Track> list, int index, boolean shuffled, String mode, long position) {
-        remoteTracks(list, index, shuffled, mode, position, false);
+        remoteTracks(list, index, shuffled, mode, position, false, null);
     }
 
     void remoteOrderedCycle(List<TidalClient.Track> list) {
-        remoteTracks(list, 0, false, "play", 0, true);
+        remoteTracks(list, 0, false, "play", 0, true, null);
     }
 
     private void remoteTracks(List<TidalClient.Track> list, int index, boolean shuffled, String mode, long position,
-                              boolean orderedCycle) {
-        TidalClient.Track chosen = index >= 0 && index < list.size() ? list.get(index) : null;
+                              boolean orderedCycle, RemoteDevices.Device destination) {
+        if (ui.devices == null || (destination == null && !remoteMode())) return;
         List<TidalClient.Track> playable = new ArrayList<>();
-        for (TidalClient.Track track : list) if (canPlayRemotely(track)) playable.add(track);
+        int at = 0;
+        for (int i = 0; i < list.size(); i++) {
+            TidalClient.Track track = list.get(i);
+            if (canPlayRemotely(track)) {
+                // Use the occurrence the user picked, even when a track is repeated in the queue.
+                if (i == index) at = playable.size();
+                playable.add(track);
+            } else if (i == index && "play".equals(mode)) {
+                ui.toast("所选歌曲只能在本机播放");
+                return;
+            }
+        }
         final int transferLimit = 50;
         if (orderedCycle && (playable.size() != list.size() || playable.size() > transferLimit)) {
             ui.toast("无法向该设备发送完整录音，已保留原队列");
@@ -280,7 +336,6 @@ final class RemoteScreens {
             ui.toast("此本机/自定义源歌曲只能在本机播放");
             return;
         }
-        int at = Math.max(0, chosen == null ? 0 : playable.indexOf(chosen));
         // Keep the chosen track inside the 50-track transfer window.
         int start = Math.min(at, Math.max(0, playable.size() - transferLimit));
         int end = Math.min(playable.size(), start + transferLimit);
@@ -299,7 +354,7 @@ final class RemoteScreens {
                 if (orderedCycle) command.put("orderedCycle", true);
             } else if (end - start == 1) {
                 if (!remoteAdd(playable.get(start), "next".equals(mode))) {
-                    ui.toast("遥控命令过多，请稍后再试");
+                    ui.toast(ui.devices.sendProblem());
                 }
                 return;
             } else {
@@ -318,8 +373,13 @@ final class RemoteScreens {
                         .put("mode", mode)
                         .put("position", Math.max(0, position));
             }
+            if (destination != null) {
+                command.put("transfer", true);
+                pushQueue(destination, command, playable.get(at).id, end - start < list.size());
+                return;
+            }
             if (!ui.devices.send(command)) {
-                ui.toast("遥控命令过多，请稍后再试");
+                ui.toast(ui.devices.sendProblem());
                 return;
             }
         } catch (org.json.JSONException ignored) {
@@ -531,6 +591,18 @@ final class RemoteScreens {
             });
             return;
         }
+        if (current.cloud && sharedLibraryAvailable()) {
+            try {
+                TidalClient.Track track = ui.playback.mediaServerLibrary.track(current.id);
+                ui.remoteLibTab = SHARED_LIBRARY;
+                ui.revealTrackId = track.id;
+                if (album) openTrackAlbum(track);
+                else openTrackArtist(track);
+            } catch (IOException missing) {
+                ui.toast("这首歌还未同步到本机曲库，请刷新云端曲库");
+            }
+            return;
+        }
         if ("本地音乐".equals(current.source) && remoteHasLibrary()) {
             String name = album ? current.album : current.artist;
             if (name.isEmpty()) return;
@@ -551,19 +623,24 @@ final class RemoteScreens {
         LinearLayout banner = ui.row();
         banner.setPadding(ui.dp(14), ui.dp(6), ui.dp(6), ui.dp(6));
         banner.setBackground(ui.shapeWithStroke(ListeningRoomColors.ACCENT_TINT, ListeningRoomColors.ACCENT_BORDER, 1, 10));
-        RemoteDevices.Device device = ui.devices.targetDevice();
         boolean library = remoteHasLibrary();
-        boolean dl = remoteDownloads();
-        String caps = library && dl ? "播放、队列、音乐库和下载"
-                : library ? "播放、队列和音乐库"
-                : dl ? "播放、队列和下载" : "播放和队列";
-        TextView label = ui.text("正在遥控 " + ui.devices.targetName() + " · " + caps
-                + "都来自这台设备" + (borrowsTidal() ? "，TIDAL 浏览和下载使用它的登录" : ""), 13, ACCENT, true);
+        boolean shared = ui.page == Page.LOCAL && sharedLibraryAvailable();
+        TextView label = ui.text(ui.devices.reconnecting ? ui.devices.targetName() + " 暂时离线 · 等待重连"
+                : "正在遥控 " + ui.devices.targetName() + (shared ? "" : library ? " · 播放、队列和曲库" : " · 播放和队列")
+                + (borrowsTidal() ? "，TIDAL 浏览使用它的登录" : ""), 13, ACCENT, true);
         String hint = lendHint();
         if (hint != null) label.append("\n" + hint);
         label.setCompoundDrawablesRelativeWithIntrinsicBounds(new PlayerIcon("devices", ACCENT, ui.dp(18)), null, null, null);
         label.setCompoundDrawablePadding(ui.dp(8));
         banner.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+        if (shared && library && !remoteLibInside() && ui.localGroup == null && ui.localPlaylist == null
+                && ui.localFolder == null && ui.localSmart == null) {
+            boolean peer = browsingPeerLibrary();
+            Button switchLibrary = ui.secondary(peer ? "看云端曲库" : "看设备曲库",
+                    () -> openLibraryTab(peer ? SHARED_LIBRARY : 0));
+            switchLibrary.setTextSize(13);
+            banner.addView(switchLibrary, new LinearLayout.LayoutParams(-2, ui.dp(34)));
+        }
         Button back = ui.secondary("切回本机", () -> selectDevice(null));
         back.setTextSize(13);
         banner.addView(back, new LinearLayout.LayoutParams(-2, ui.dp(34)));
@@ -574,7 +651,8 @@ final class RemoteScreens {
 
     boolean remoteHasLibrary() {
         RemoteDevices.Device device = remoteMode() ? ui.devices.targetDevice() : null;
-        return device != null && (device.android() || (ui.devices.state != null && ui.devices.state.hasLibrary));
+        return device != null && (device.android() || device.sessionPlayer()
+                || (ui.devices.state != null && ui.devices.state.hasLibrary));
     }
 
     void resetRemoteLibrary() {
@@ -584,7 +662,7 @@ final class RemoteScreens {
         remoteLibLoading = false;
         remoteLibError = "";
         remoteLibNext = -1;
-        ui.remoteLibTab = 0;
+        ui.remoteLibTab = sharedLibraryAvailable() ? SHARED_LIBRARY : 0;
         ui.remoteLibQuery = "";
         ui.remoteLibPlaylist = "";
         remoteLibGroups.clear();
@@ -600,10 +678,15 @@ final class RemoteScreens {
         int category = ui.remoteLibTab == 1 || ui.remoteLibTab >= 3 ? ui.remoteLibTab : 0;
         String key = ui.devices.target + "\n" + ui.remoteLibTab + "\n" + ui.remoteLibQuery + "\n" + ui.remoteLibPlaylist
                 + "\n" + ui.remoteLibGroup + "\n" + remoteLibSort;
-        if (remoteLibLoading || (!append && key.equals(remoteLibKey)) || (append && remoteLibNext < 0)) return;
+        if (append ? remoteLibLoading || remoteLibNext < 0 || !key.equals(remoteLibKey) : key.equals(remoteLibKey)) return;
         remoteLibLoading = true;
         remoteLibKey = key;
-        if (!append) remoteLibError = "";
+        if (!append) {
+            remoteLibError = "";
+            remoteLibTracks.clear();
+            remoteLibGroups.clear();
+            remoteLibNext = -1;
+        }
         try {
             JSONObject command = new JSONObject().put("op", "library")
                     .put("action", ui.remoteLibTab == REMOTE_RECENT ? "recent" : "local")
@@ -646,7 +729,7 @@ final class RemoteScreens {
 
     /** Inside a group or playlist of the controlled device's library (the header shows a back button). */
     boolean remoteLibInside() {
-        return remoteMode() && (!ui.remoteLibGroup.isEmpty() || (ui.remoteLibTab == 2 && !ui.remoteLibPlaylist.isEmpty()));
+        return browsingPeerLibrary() && (!ui.remoteLibGroup.isEmpty() || (ui.remoteLibTab == 2 && !ui.remoteLibPlaylist.isEmpty()));
     }
 
     void remoteLibLeave() {
@@ -659,6 +742,10 @@ final class RemoteScreens {
     /** The controlled device's music library, with the same layout as this phone's 音乐库. */
     void remoteLibraryPage(boolean filters) {
         String name = ui.devices.targetName();
+        if (ui.devices.reconnecting) {
+            ui.empty("正在等待 " + name + " 重新连接", ui.devices.error);
+            return;
+        }
         if (!remoteHasLibrary()) {
             ui.empty(name + " 没有本地音乐库", "电脑端播放 TIDAL 和网易云。在 TIDAL 或网易云中选歌，就会在 " + name + " 播放。");
             ui.content.addView(ui.menuRow("浏览 TIDAL", "浏览 TIDAL", () -> ui.enterSource(SearchSource.TIDAL)));
@@ -668,7 +755,7 @@ final class RemoteScreens {
         loadRemoteLibrary(false);
         boolean inside = remoteLibInside();
         if (filters && !inside) {
-            TextView info = ui.text(ui.remoteLibTab == REMOTE_RECENT ? name + " 最近播放的歌曲" : name + " 上的本地音乐",
+            TextView info = ui.text(ui.remoteLibTab == REMOTE_RECENT ? name + " 最近播放的歌曲" : name + " 的音乐库",
                     14, MUTED, false);
             info.setPadding(0, 0, 0, ui.dp(8));
             ui.content.addView(info);
@@ -744,8 +831,8 @@ final class RemoteScreens {
             String album = track.optString("album");
             if (!album.isEmpty()) detail += (detail.isEmpty() ? "" : " · ") + album;
             if (detail.isEmpty()) detail = track.optLong("id") < 0 ? "本地音频" : "TIDAL";
-            String cover = track.optString("cover");
-            LinearLayout entry = ui.entry(track.optString("title"), detail, (cover.startsWith("https://") || TidalClient.homeArtwork(cover, ServerProfiles.origin())) ? cover : "",
+            String cover = RemoteDevices.remoteCover(track, ui.devices.targetDevice().sessionPlayer());
+            LinearLayout entry = ui.entry(track.optString("title"), detail, cover,
                     () -> remoteLibraryPlay(at));
             entry.addView(ui.iconButton("more", "更多 " + track.optString("title"), () -> remoteLibraryMenu(track)));
             ui.content.addView(entry);
@@ -764,7 +851,7 @@ final class RemoteScreens {
 
     void remoteLibrarySend(JSONObject command, String message) {
         if (ui.devices.send(command)) ui.toast(message);
-        else ui.toast("遥控命令过多，请稍后再试");
+        else ui.toast(ui.devices.sendProblem());
     }
 
     /** Local/cloud files play as a list from the chosen song on, like this phone's lists. */
@@ -813,6 +900,8 @@ final class RemoteScreens {
     }
 
     void remoteLibraryMenu(JSONObject track) {
+        RemoteDevices link = ui.devices;
+        int generation = link.generation();
         String name = ui.devices.targetName();
         String commentLabel = PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论";
         ActionSheet.show(ui, track.optString("title"), new String[]{"下一首播放", "追加到队列", commentLabel}, choice -> {
@@ -820,7 +909,7 @@ final class RemoteScreens {
                         NeteaseCommentsDialog.open(ui, NeteaseCommentMatcher.Target.fromRemoteJson(track));
                         return;
                     }
-                    if (!remoteMode()) return;
+                    if (ui.devices != link || generation != link.generation()) return;
                     try {
                         remoteLibrarySend(new JSONObject().put("op", "library").put("action", "song")
                                 .put("id", track.optLong("id")).put("track", track).put("mode", choice == 0 ? "next" : "add"),
@@ -831,33 +920,36 @@ final class RemoteScreens {
 
     /** Home while controlling another device: what it plays and where its music is. */
     void remoteHome() {
+        remoteHomeSignature = homeSignature();
         String name = ui.devices.targetName();
         RemoteDevices.State state = ui.devices.state;
         RemoteDevices.Track current = state == null ? null : state.current();
         LinearLayout box = ui.panel(current == null ? "正在遥控 " + name : current.title,
-                current == null ? (state == null ? "正在连接…" : "尚未播放") :
-                        (state.playing ? "正在 " : "已暂停 · ") + name + (current.artist.isEmpty() ? "" : " · " + current.artist));
+                !ui.devices.error.isEmpty() ? ui.devices.error : current == null ? (state == null ? "正在连接…" : "尚未播放") :
+                        (state.loading ? "加载中 · " : state.playing ? "正在播放 · " : "已暂停 · ") + name
+                                + (current.artist.isEmpty() ? "" : " · " + current.artist));
         if (current != null && !current.cover.isEmpty()) {
             ImageView image = ui.art(0);
             String covTitle = !current.album.isEmpty() ? current.album : current.title;
-            ui.artwork.load(image, current.cover, 640, covTitle);
+            ui.artwork.loadRemote(image, current, 640, covTitle);
             image.setContentDescription("放大封面");
             image.setOnClickListener(v -> ui.zoomCover(image,
-                    large -> ui.artwork.load(large, current.cover, 1280, covTitle),
+                    large -> ui.artwork.loadRemote(large, current, 1280, covTitle),
                     covTitle, null, current.cover));
             box.addView(image, 0, new LinearLayout.LayoutParams(-1, ui.dp(220)));
         }
         box.addView(ui.toolbar(ui.withIcon(ui.primary("打开播放器", () -> ui.open(Page.PLAYER)), "play", BG),
                 ui.secondary("播放队列", () -> ui.open(Page.QUEUE))));
+        if (sharedLibraryAvailable()) {
+            ui.content.addView(ui.menuRow("云端曲库", "浏览共享曲库，在 " + name + " 播放",
+                    () -> openLibraryTab(SHARED_LIBRARY)));
+        }
         if (remoteHasLibrary()) {
-            ui.content.addView(ui.menuRow(name + " 的音乐库", "浏览这台设备上的本地音乐", () -> {
-                ui.remoteLibTab = 0;
-                ui.open(Page.LOCAL);
-            }));
-            ui.content.addView(ui.menuRow(name + " 的最近播放", "这台设备最近播放的歌曲", () -> {
-                ui.remoteLibTab = REMOTE_RECENT;
-                ui.open(Page.LOCAL);
-            }));
+            RemoteDevices.Device target = ui.devices.targetDevice();
+            if (!sharedLibraryAvailable() || target == null || !target.sessionPlayer()) {
+                ui.content.addView(ui.menuRow(name + " 的音乐库", "浏览并点播设备上的音乐", () -> openLibraryTab(0)));
+            }
+            ui.content.addView(ui.menuRow(name + " 的最近播放", "这台设备最近播放的歌曲", () -> openLibraryTab(REMOTE_RECENT)));
         } else {
             ui.content.addView(ui.text(name + " 播放 TIDAL 和网易云。在下方音源中选歌，就会在这台设备播放。", 14, MUTED, false));
         }
@@ -865,88 +957,220 @@ final class RemoteScreens {
         ui.content.addView(ui.menuRow("浏览网易云", "浏览网易云", () -> ui.enterSource(SearchSource.NETEASE)));
     }
 
-    /** Move this phone's queue and position to {@code device}, pause here and control it. */
-    void transferTo(RemoteDevices.Device device) {
-        if (ui.playback == null || ui.devices == null) return;
-        TidalClient.Track current = ui.playback.current();
-        if (!canPlayRemotely(current)) {
-            ui.toast("此本机/自定义源歌曲只能在本机播放");
-            return;
-        }
-        long position = ui.playback.playbackPosition();
-        List<TidalClient.Track> queue = new ArrayList<>(ui.playback.queue);
-        int index = ui.playback.index;
-        ui.devices.select(device.id);
-        remoteTracks(queue, index, false, "play", position);
-        if (ui.playback.player.getPlayWhenReady() || ui.playback.loading && ui.playback.intendedPlay) ui.playback.toggle();
-        ui.toast("已转到 " + device.name + " 继续播放");
+    private boolean canTransfer() {
+        if (!remoteMode()) return ui.playback != null && canPlayRemotely(ui.playback.current());
+        RemoteDevices.State state = ui.devices.state;
+        return state != null && state.current() != null && state.current().transferable();
     }
 
-    /** Continue the controlled device's queue on this phone and pause it there. */
-    void transferHere() {
-        if (!remoteMode() || ui.playback == null) return;
-        RemoteDevices.State state = ui.devices.state;
+    /** null means this phone. A plain selection never overwrites a queue. */
+    void transferTo(RemoteDevices.Device destination) {
+        transfer(null, destination);
+    }
+
+    /** A card can bring another device's queue here without first changing output. */
+    private void transfer(RemoteDevices.Device card, RemoteDevices.Device destination) {
+        RemoteDevices link = ui.devices;
+        PlaybackService player = ui.playback;
+        if (link == null || player == null || transferring) return;
+        boolean here = destination == null;
+        boolean localSource = card == null && !link.active();
+        if (here && localSource || !here && destination.id.equals(link.target)) return;
+        if (link.pending() > 0) { ui.toast("正在发送遥控命令，请稍后再试"); return; }
+        if (card != null && (!link.zoneTransfer || !here || !card.sameCurrent(link.findDevice(card.id)))) {
+            ui.toast("设备状态已变化，请重新选择");
+            return;
+        }
+        if (card != null ? !card.transferable : !canTransfer()) { ui.toast("此歌曲仅可在原设备播放"); return; }
+        RemoteDevices.Device self = link.selfDevice();
+        RemoteDevices.Device target = here ? self : link.findDevice(destination.id);
+        if (!here && !link.available(destination.id)) { ui.toast("目标设备已离线"); return; }
+        String name = here ? "本机" : target.name;
+        RemoteDevices.State state = link.state;
+        int generation = link.generation();
+        final String from, sourceName;
+        final long trackId;
+        final int index;
+        final Object revision;
+        final java.util.function.BooleanSupplier sourceUnchanged;
+        if (card != null) {
+            from = card.id;
+            sourceName = card.name;
+            trackId = card.nowId;
+            index = card.index;
+            revision = card.revision;
+            sourceUnchanged = () -> link.zoneTransfer && card.sameCurrent(link.findDevice(from));
+        } else if (localSource) {
+            from = self == null ? "" : self.id;
+            sourceName = "本机";
+            trackId = player.current().id;
+            index = player.index;
+            revision = player.queueRevision;
+            sourceUnchanged = () -> player.index == index && revision.equals(player.queueRevision)
+                    && player.current() != null && player.current().id == trackId;
+        } else {
+            from = link.target;
+            sourceName = link.targetName();
+            trackId = state.current().id;
+            index = state.queueOffset + state.index;
+            revision = state.revision;
+            sourceUnchanged = () -> state.sameCurrent(link.state);
+        }
+        Runnable start = () -> {
+            if (ui.isDestroyed() || ui.devices != link || transferring || generation != link.generation()) return;
+            if (ui.playback != player || link.pending() > 0 || !sourceUnchanged.getAsBoolean()) {
+                ui.toast("播放状态已变化，请重新选择");
+                return;
+            }
+            if (!here && !link.available(destination.id)) { ui.toast("目标设备已离线"); return; }
+            // Older relays have no cross-device transfer endpoint.
+            if (!link.zoneTransfer) {
+                if (here) pullLegacyQueue();
+                else if (localSource) remoteTracks(player.queue, index, false, "play",
+                        player.playbackPosition(), false, target);
+                else ui.toast("请先更新播放器服务器");
+                return;
+            }
+            if (from.isEmpty() || target == null || (here || localSource) && (self == null || !self.online)) {
+                ui.toast("本机尚未连接到播放器服务器，请稍后再试");
+                link.refreshSoon();
+                return;
+            }
+            try {
+                JSONObject request = RemoteDevices.transferCommand(from, target.id, trackId, index, revision);
+                transferring = true;
+                ui.toast("正在转到「" + name + "」…");
+                link.query(target.id, request, (result, error) -> {
+                    transferring = false;
+                    if (ui.isDestroyed()) return;
+                    link.refreshSoon();
+                    if (!error.isEmpty()) { ui.toast(error); return; }
+                    // The relay waited for actual playback and paused the source if it was unchanged.
+                    link.select(here ? null : target.id);
+                    String warning = result.optString("warning");
+                    ui.toast("已转到「" + name + "」" + (warning.isEmpty() ? "" : " · " + warning));
+                });
+            } catch (org.json.JSONException invalid) {
+                ui.toast("无法发送转移请求");
+            }
+        };
+        boolean occupied = here ? !player.queue.isEmpty() : target.queueTotal > 0 || target.hasNow;
+        if (!occupied) start.run();
+        else new AlertDialog.Builder(ui).setTitle("转移播放")
+                .setMessage("将「" + sourceName + "」的播放队列和进度转到「"
+                        + name + "」，会替换目标设备的当前队列。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("转移播放", (dialog, which) -> start.run()).show();
+    }
+
+    private void pushQueue(RemoteDevices.Device device, JSONObject command, long trackId, boolean partial) {
+        PlaybackService player = ui.playback;
+        long revision = player.queueRevision;
+        int index = player.index;
+        transferring = true;
+        ui.toast("正在转到「" + device.name + "」…");
+        ui.devices.query(device.id, command, (result, error) -> {
+            transferring = false;
+            if (ui.isDestroyed()) return;
+            RemoteDevices.State accepted = RemoteDevices.State.parse(result);
+            if (accepted == null || accepted.current() == null || accepted.current().id != trackId || !accepted.actualPlaying) {
+                ui.toast((error.isEmpty() ? "对方未确认播放" : error) + "，已保留本机播放");
+                return;
+            }
+            if (ui.playback != player || player.queueRevision != revision || player.index != index
+                    || player.current() == null || player.current().id != trackId) {
+                ui.toast("目标设备已接收歌曲，本机队列已变化，未暂停本机");
+                return;
+            }
+            player.pauseForTransfer();
+            ui.devices.select(device.id);
+            ui.toast("已转到「" + device.name + "」" + (partial ? " · 仅转移部分可播放歌曲" : ""));
+        });
+    }
+
+    /** Resolve the destination's own tracks before asking the source to pause. */
+    private void pullLegacyQueue() {
+        if (transferring || !remoteMode() || ui.playback == null) return;
+        RemoteDevices link = ui.devices;
+        int generation = link.generation();
+        RemoteDevices.State state = link.state;
         RemoteDevices.Track current = state == null ? null : state.current();
-        if (current == null || current.tidalId <= 0) {
-            ui.toast("当前歌曲是该设备的本地或网易云歌曲，无法在本机继续");
+        if (current == null || !current.transferable()) {
+            ui.toast("此歌曲仅可在原设备播放");
             return;
         }
-        TidalClient api = ui.playback.tidal();
-        if (api == null) {
-            ui.toast(borrowsTidal() ? "本机未登录 TIDAL：借用的「" + ui.devices.targetName() + "」登录只能浏览和下载，"
-                    + "歌曲需在该设备上播放。在本机登录 TIDAL 后才能转到本机继续" : "请先在本机登录 TIDAL");
-            return;
-        }
-        // Same 50-track window around the current track as when sending a list.
-        List<Long> ids = new ArrayList<>();
-        int currentAt = 0;
-        for (int i = 0; i < state.queue.size(); i++) {
-            long id = state.queue.get(i).tidalId;
-            if (id <= 0) continue;
-            if (i == state.index) currentAt = ids.size();
-            ids.add(id);
-        }
-        int start = Math.min(currentAt, Math.max(0, ids.size() - 50));
-        List<Long> window = new ArrayList<>(ids.subList(start, Math.min(ids.size(), start + 50)));
-        long currentId = current.tidalId;
-        long position = state.position();
-        String name = ui.devices.targetName();
-        try {
-            if (state.playing) ui.devices.sendNow(ui.devices.target, new JSONObject().put("op", "toggle"));
-        } catch (org.json.JSONException ignored) {}
-        ui.devices.select(null);
-        ui.toast("正在把 " + name + " 的播放转到本机…");
+        PlaybackService player = ui.playback;
+        boolean tidal = player.tidal() != null;
+        boolean cloud = MediaServerClient.isActive(player) && player.mediaServerLibrary != null;
+        boolean qobuz = player.qobuz().signedIn();
+        if (current.cloud && !cloud) { ui.toast("请先在本机登录云端曲库"); return; }
+        if (current.tidalId > 0 && !tidal) { ui.toast("请先在本机登录 TIDAL"); return; }
+        if (QobuzClient.owns(current.id) && !qobuz) { ui.toast("请先在本机登录 Qobuz"); return; }
+        int start = Math.min(state.index, Math.max(0, state.queue.size() - 50));
+        List<RemoteDevices.Track> window = new ArrayList<>(state.queue.subList(start, Math.min(state.queue.size(), start + 50)));
+        transferring = true;
+        ui.toast("正在读取「" + link.targetName() + "」的播放队列…");
         ui.worker.submit(() -> {
             List<TidalClient.Track> tracks = new ArrayList<>();
-            for (long id : window) {
+            int at = -1;
+            for (RemoteDevices.Track track : window) {
+                if (!track.transferable() || (track.cloud && !cloud) || (track.tidalId > 0 && !tidal)
+                        || (QobuzClient.owns(track.id) && !qobuz)) continue;
                 try {
-                    tracks.add(api.track(id));
+                    // Only the current track may trigger a library sync. Never use URLs from another device.
+                    TidalClient.Track local = track.cloud
+                            ? (track == current ? RemoteLibrary.cloudTrack(player, track.id) : player.mediaServerLibrary.track(track.id))
+                            : RemoteLibrary.summary(track.id, new JSONObject().put("title", track.title).put("artist", track.artist)
+                                    .put("album", track.album).put("cover", track.cover));
+                    if (track == current) at = tracks.size();
+                    tracks.add(local);
                 } catch (Exception skipped) {
-                    // A track this account cannot read is left out.
+                    if (track == current) break;
                 }
             }
-            int at = -1;
-            for (int i = 0; i < tracks.size(); i++) if (tracks.get(i).id == currentId) at = i;
             int index = at;
             ui.runOnUiThread(() -> {
-                if (ui.isDestroyed() || ui.playback == null) return;
-                if (index < 0) {
-                    ui.toast("无法读取当前歌曲，未能在本机继续");
+                if (ui.isDestroyed() || ui.devices != link || generation != link.generation()) return;
+                RemoteDevices.State latest = link.state;
+                if (ui.playback != player || index < 0 || !state.sameCurrent(latest) || link.pending() > 0) {
+                    transferring = false;
+                    ui.toast(index < 0 ? "本机无法读取这首歌，已保留原设备播放" : "播放状态已变化，请重新选择");
                     return;
                 }
-                ui.playback.replaceQueue(tracks, index, false, position);
-                ui.toast("已在本机继续播放：" + UiKit.displayTitle(tracks.get(index)));
+                RemoteDevices.Reply finish = (reply, error) -> {
+                    transferring = false;
+                    if (ui.isDestroyed() || ui.playback != player) return;
+                    RemoteDevices.State stopped = RemoteDevices.State.parse(reply);
+                    if (!error.isEmpty() || latest.playing && (!latest.sameCurrent(stopped) || stopped.playing)) {
+                        ui.toast(error.isEmpty() ? "未确认原设备暂停，暂未转移" : error);
+                        return;
+                    }
+                    long position = stopped == null ? latest.position() : stopped.position();
+                    link.select(null);
+                    player.receiveTransfer(tracks, index, position);
+                    ui.toast("在本机继续播放 · " + UiKit.displayTitle(tracks.get(index))
+                            + (tracks.size() < state.queueTotal ? "（已接收 " + tracks.size() + " 首）" : ""));
+                };
+                if (!latest.playing) finish.done(null, "");
+                else if (!latest.supportsPause) {
+                    transferring = false;
+                    ui.toast("旧版设备请先暂停播放，再转到本机");
+                } else try {
+                    link.query(new JSONObject().put("op", "pause").put("expectedTrackId", current.id)
+                            .put("expectedIndex", latest.queueOffset + latest.index).put("revision", latest.revision), finish);
+                } catch (org.json.JSONException invalid) {
+                    transferring = false;
+                    ui.toast("无法发送暂停命令");
+                }
             });
         });
     }
 
     void remoteQueueCommand(String op, int index, int to) {
-        RemoteDevices.State state = ui.devices.state;
-        if (state == null) return;
+        RemoteDevices.State state = remoteMode() ? ui.devices.state : null;
+        if (state == null || index < 0 || index >= state.queue.size()) return;
         try {
-            JSONObject command = new JSONObject().put("op", op).put("index", index).put("revision", state.revision);
-            if ("move".equals(op)) command.put("to", to);
-            ui.devices.send(command);
+            if (!ui.devices.send(state.queueCommand(op, index, to))) ui.toast(ui.devices.sendProblem());
         } catch (org.json.JSONException ignored) {}
     }
 
@@ -969,7 +1193,7 @@ final class RemoteScreens {
                     + (current == null || current.artist.isEmpty() ? "" : " · " + current.artist));
             ui.miniArtist.setTextColor(problem.isEmpty() ? ACCENT : ListeningRoomColors.DANGER);
             ui.miniArtist.setVisibility(View.VISIBLE);
-            ui.artwork.load(ui.miniArt, art, 160, artName);
+            ui.artwork.loadRemote(ui.miniArt, current, 160, artName);
             ui.nowPlaying.playIcon(ui.miniPlay, playing);
         }
         if (ui.seek == null) return;
@@ -977,14 +1201,14 @@ final class RemoteScreens {
         if (current != null) {
             int following = state.index + 1;
             if (following < state.queue.size()) next = state.queue.get(following);
-            else if (state.repeat == 1) next = state.queue.get(0);
+            else if (state.repeat == 1 && state.queueOffset == 0 && state.queue.size() == state.queueTotal) next = state.queue.get(0);
         }
-        ui.nowPlaying.updateQueueSummary(state == null ? -1 : state.queue.size(),
+        ui.nowPlaying.updateQueueSummary(state == null ? -1 : state.queueTotal,
                 next == null ? null : next.title, next == null ? "" : next.artist);
-        String coverKey = art + "\n" + artName;
+        String coverKey = (current == null ? 0 : current.id) + "\n" + art + "\n" + artName;
         if (!coverKey.equals(ui.visibleRemoteCover)) {
             ui.visibleRemoteCover = coverKey;
-            ui.artwork.load(ui.cover, art, 640, artName);
+            ui.artwork.loadRemote(ui.cover, current, 640, artName);
         }
         ui.playerHeading.setText("遥控 · " + name);
         ui.title.setText(current != null ? current.title : state == null ? "正在连接…" : "尚未播放");
@@ -1032,16 +1256,25 @@ final class RemoteScreens {
             return;
         }
         RemoteDevices.Track playing = state.current();
-        if (playing != null && playing.tidalId > 0) {
-            ui.content.addView(ui.menuRow("在本机继续播放", ui.playback != null && ui.playback.tidal() == null
-                    ? "需先在本机登录 TIDAL" : "把队列和进度转到本机", this::transferHere));
+        RemoteDevices link = ui.devices;
+        int generation = link.generation();
+        if (playing != null && playing.transferable()) {
+            ui.content.addView(ui.menuRow("接到本机", "转移当前进度和可播放的歌曲", () -> {
+                if (ui.devices == link && link.generation() == generation && state.sameCurrent(link.state)) transferTo(null);
+            }));
         }
         if (state.index >= -1 && state.index + 1 < state.queue.size()) {
             ui.content.addView(ui.menuRow("清空待播", "保留当前歌曲与播放进度", () -> {
-                if (remoteMode()) control("clear");
+                if (ui.devices != link || generation != link.generation() || link.state == null
+                        || !state.revision.equals(link.state.revision)) return;
+                try {
+                    link.send(new JSONObject().put("op", state.sessionPlayer ? "clear-upcoming" : "clear")
+                            .put("revision", state.revision));
+                } catch (org.json.JSONException ignored) {}
             }));
         }
-        ui.section(state.queue.size() + " 首歌曲");
+        ui.section(state.queueTotal + " 首歌曲" + (state.queueTotal == state.queue.size() ? ""
+                : " · 显示第 " + (state.queueOffset + 1) + "–" + (state.queueOffset + state.queue.size()) + " 首"));
         List<RemoteDevices.Track> snapshot = new ArrayList<>(state.queue);
         RecyclerListKit.QueueAdapter adapter = new RecyclerListKit.QueueAdapter(ui, new RecyclerListKit.QueueData() {
             @Override public int size() { return snapshot.size(); }
@@ -1049,10 +1282,15 @@ final class RemoteScreens {
             @Override public String artistAt(int index) { return snapshot.get(index).artist; }
             @Override public void loadArt(ImageView image, int index) {
                 RemoteDevices.Track t = snapshot.get(index);
-                ui.artwork.load(image, t.cover, 160, t.title);
+                ui.artwork.loadRemote(image, t, 160, t.title);
             }
-            @Override public void onPlay(int index) { remoteQueueCommand("play", index, 0); }
-            @Override public void onMore(int index) { editRemoteQueue(index, snapshot.get(index)); }
+            private boolean valid(int index) {
+                return ui.devices == link && generation == link.generation() && link.state != null
+                        && state.revision.equals(link.state.revision) && state.queueOffset == link.state.queueOffset
+                        && index < link.state.queue.size() && snapshot.get(index).id == link.state.queue.get(index).id;
+            }
+            @Override public void onPlay(int index) { if (valid(index)) remoteQueueCommand("play", index, 0); }
+            @Override public void onMore(int index) { if (valid(index)) editRemoteQueue(index, snapshot.get(index)); }
         }, state.index);
         RecyclerListKit.StageAdapter stage = ui.mountRecycler(adapter);
         adapter.attachStage(stage);
@@ -1063,7 +1301,9 @@ final class RemoteScreens {
     }
 
     void editRemoteQueue(int at, RemoteDevices.Track track) {
-        String target = ui.devices.target;
+        RemoteDevices link = ui.devices;
+        int generation = link.generation();
+        int offset = link.state.queueOffset;
         Object revision = ui.devices.state.revision;
         long durationMs = ui.devices.state == null ? 0 : ui.devices.state.durationMs;
         String commentLabel = PureLocal.on(ui) ? "查看评论（纯本地模式下不可用）" : "查看评论";
@@ -1074,7 +1314,8 @@ final class RemoteScreens {
                         return;
                     }
                     RemoteDevices.State state = remoteMode() ? ui.devices.state : null;
-                    if (state == null || !target.equals(ui.devices.target) || !revision.equals(state.revision)
+                    if (state == null || ui.devices != link || generation != link.generation()
+                            || offset != state.queueOffset || !revision.equals(state.revision)
                             || at >= state.queue.size() || state.queue.get(at).id != track.id) {
                         ui.toast("队列已更新，请重新选择歌曲");
                         return;
@@ -1091,16 +1332,28 @@ final class RemoteScreens {
     static String deviceStatus(RemoteDevices.Device device) {
         if (!device.online) return "离线";
         if (!device.hasNow) return "在线 · 空闲";
-        return (device.nowPlaying ? "正在播放 " : "已暂停 ") + device.nowTitle;
+        return (device.loading ? "加载中 " : device.nowPlaying ? "正在播放 " : "已暂停 ") + device.nowTitle;
+    }
+
+    private boolean willPauseLocal() {
+        return !remoteMode() && ui.playback != null && ui.playback.playbackRequested();
     }
 
     void selectDevice(String id) {
         if (ui.devices == null) return;
+        if (id != null && !ui.devices.available(id)) {
+            ui.toast("设备已离线，请重新选择");
+            ui.devices.refreshSoon();
+            return;
+        }
         boolean borrowed = borrowsTidal();
         String previous = ui.devices.targetName();
+        boolean paused = id != null && willPauseLocal();
+        if (paused) ui.playback.pauseForTransfer();
+        else if (id != null && ui.playback != null) ui.playback.radio.yieldToQueue();
         ui.devices.select(id);
         if (id == null && borrowed) ui.toast("已切回本机播放 · 本机未登录 TIDAL，不再使用「" + previous + "」的登录");
-        else ui.toast(id == null ? "已切回本机播放" : "正在遥控：" + ui.devices.targetName());
+        else ui.toast(id == null ? "已切回本机播放" : (paused ? "已暂停本机，正在遥控 " : "正在遥控 ") + ui.devices.targetName());
     }
 
     /** Choose which device the player controls. */
@@ -1109,43 +1362,63 @@ final class RemoteScreens {
             ui.toast("请先在 设置 → 设备与连接 登录播放器账号");
             return;
         }
-        ui.devices.refreshSoon();
-        List<RemoteDevices.Device> others = new ArrayList<>();
-        for (RemoteDevices.Device device : ui.devices.devices) if (!device.self) others.add(device);
         List<String> labels = new ArrayList<>();
-        labels.add((remoteMode() ? "○  " : "●  ") + "本机 · 此手机");
-        RemoteDevices.Track remoteCurrent = remoteMode() && ui.devices.state != null ? ui.devices.state.current() : null;
-        boolean canPull = remoteCurrent != null && remoteCurrent.tidalId > 0;
-        if (canPull) labels.add("⇠  在本机继续播放");
-        for (RemoteDevices.Device device : others) {
-            boolean selected = device.id.equals(ui.devices.target);
-            labels.add((selected ? "●  " : "○  ") + device.name + "\n      " + deviceStatus(device));
+        List<Runnable> actions = new ArrayList<>();
+        appendDeviceChoices(labels, actions, true);
+        ActionSheet.list(ui, "播放设备", labels.toArray(new String[0]), which -> actions.get(which).run());
+    }
+
+    /** Shared by the header picker and the Now Playing hardware output sheet. */
+    void appendDeviceChoices(List<String> labels, List<Runnable> actions, boolean includeLocal) {
+        RemoteDevices link = ui.devices;
+        if (link == null) return;
+        link.refreshSoon();
+        int generation = link.generation();
+        boolean transfer = canTransfer();
+        if (includeLocal || link.active()) {
+            labels.add(link.active() ? "○  切回本机" : "●  本机");
+            actions.add(() -> selectDevice(null));
         }
-        if (others.isEmpty()) labels.add(ui.devices.devicesLoaded ? "暂无其他设备" : "正在读取设备…");
-        labels.add("管理设备…");
-        ActionSheet.list(ui, "播放设备", labels.toArray(new String[0]), which -> {
-                    int offset = canPull ? 2 : 1;
-                    if (which == 0) selectDevice(null);
-                    else if (canPull && which == 1) transferHere();
-                    else if (which == labels.size() - 1) ui.open(Page.DEVICES);
-                    else if (which - offset < others.size()) {
-                        RemoteDevices.Device device = others.get(which - offset);
-                        if (device.online) selectDevice(device.id);
-                        else ui.toast(device.name + " 离线");
-                    }
+        if (link.active() && transfer) {
+            labels.add("⇠  接到本机");
+            actions.add(() -> {
+                if (ui.devices == link && link.generation() == generation) transferTo(null);
+            });
+        }
+        for (RemoteDevices.Device device : link.devices) {
+            if (device.self) continue;
+            boolean selected = device.id.equals(link.target);
+            String hint = device.online && willPauseLocal() ? "切换后暂停本机 · " : "";
+            labels.add((selected ? "●  正在遥控 · " : "○  遥控 · ") + device.name
+                    + "\n      " + hint + device.platformLabel() + " · " + deviceStatus(device));
+            actions.add(() -> {
+                if (ui.devices == link) selectDevice(device.id);
+            });
+            if (device.online && !selected && transfer && (!link.active() || link.zoneTransfer)) {
+                labels.add("⇢  转移播放到「" + device.name + "」");
+                actions.add(() -> {
+                    if (ui.devices == link && generation == link.generation()) transferTo(device);
                 });
+            }
+        }
+        labels.add("管理播放设备…");
+        actions.add(() -> ui.open(Page.DEVICES));
     }
 
     /** Every player signed in to this player account. */
     void devicesPage() {
         if (ui.devices == null) {
-            ui.empty("尚未登录播放器账号", "在 设置 → 设备与连接 登录后，可查看并遥控同一账号的电脑和手机。");
+            ui.empty("尚未登录播放器账号", "在 设置 → 设备与连接 登录后，可查看并遥控同一账号的浏览器、电脑和安卓设备。");
             return;
         }
         String username = ui.getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE).getString(ServerProfiles.key("player_account"), "");
-        ui.content.addView(ui.text("登录播放器账号「" + username + "」的电脑和手机。选择一台设备后，迷你播放器、正在播放和播放队列会改为控制它。",
+        ui.content.addView(ui.text("同一账号「" + username + "」的浏览器、电脑和安卓设备。快捷控制会保留本机播放。选择遥控会暂停本机并显示对方的队列，转移播放会将当前队列和进度带到目标设备。",
                 14, MUTED, false));
-        if (!ui.devices.devicesError.isEmpty()) ui.content.addView(ui.text(ui.devices.devicesError, 14, ListeningRoomColors.DANGER, false));
+        if (!ui.devices.devicesError.isEmpty()) {
+            ui.content.addView(ui.text(ui.devices.devicesError, 14, ListeningRoomColors.DANGER, false));
+            ui.content.addView(ui.secondary("重新连接", ui.devices::refreshSoon));
+            if (!ui.devices.devicesLoaded) return;
+        }
         if (!ui.devices.devicesLoaded) {
             ui.empty("正在读取设备…", "");
             return;
@@ -1155,7 +1428,7 @@ final class RemoteScreens {
         ui.content.addView(new View(ui), new LinearLayout.LayoutParams(-1, ui.dp(12)));
         for (RemoteDevices.Device device : sorted) deviceCard(device);
         if (sorted.size() <= 1) {
-            ui.content.addView(ui.text("其他电脑或手机登录同一个播放器账号后会出现在这里。", 14, MUTED, false));
+            ui.content.addView(ui.text("在其他浏览器、电脑或安卓设备上打开播放器并登录同一账号，即可在这里遥控。", 14, MUTED, false));
         } else {
             ui.content.addView(ui.menuRow("退出其他所有设备", "其他电脑、手机和网页都需要重新登录", () ->
                     new AlertDialog.Builder(ui).setTitle("退出其他所有设备？")
@@ -1169,7 +1442,8 @@ final class RemoteScreens {
 
     void deviceCard(RemoteDevices.Device device) {
         boolean selected = device.id.equals(ui.devices.target);
-        String state = device.self ? "本机" : selected ? "正在遥控" : device.online ? "在线" : "离线";
+        String state = device.self ? "本机" : selected ? (ui.devices.reconnecting ? "等待重连" : "正在遥控")
+                : device.online ? "在线" : "离线";
         String detail = device.platformLabel() + (device.version.isEmpty() ? "" : " · 版本 " + device.version) + " · " + state
                 + (device.online || device.self ? "" : " · " + device.lastSeenLabel());
         LinearLayout box = ui.panel(device.name, detail);
@@ -1184,11 +1458,13 @@ final class RemoteScreens {
         if (device.hasNow) {
             LinearLayout now = ui.row();
             ImageView image = ui.art(44);
-            ui.artwork.load(image, device.nowCover, 160, device.nowTitle);
+            ui.artwork.seed(image, device.nowTitle);
+            ui.artwork.loadCover(image, device.nowCover, 160, device.nowCloud ? device.nowId : 0);
             now.addView(image);
             LinearLayout info = ui.column();
             info.setPadding(ui.dp(12), 0, 0, 0);
-            info.addView(ui.single(device.nowPlaying ? "正在播放" : "已暂停", 12, device.nowPlaying ? ACCENT : MUTED, false));
+            info.addView(ui.single(device.loading ? "加载中" : device.nowPlaying ? "正在播放" : "已暂停",
+                    12, device.nowPlaying ? ACCENT : MUTED, false));
             info.addView(ui.single(device.nowTitle, 15, INK, true));
             if (!device.nowArtist.isEmpty()) info.addView(ui.single(device.nowArtist, 12, MUTED, false));
             now.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1197,17 +1473,47 @@ final class RemoteScreens {
             box.addView(now, spacing);
         }
         if (device.self) return;
+        if (ui.devices.available(device.id)) {
+            List<Button> quick = new ArrayList<>();
+            if (device.hasNow) quick.add(ui.secondary("上一首", () -> quickSkip(device, "previous")));
+            if (device.hasNow && device.supportsPause) {
+                quick.add(ui.secondary(device.nowPlaying ? "暂停" : "播放", () -> {
+                    try {
+                        quickControl(device, device.playbackCommand());
+                    } catch (org.json.JSONException ignored) {}
+                }));
+            }
+            if (device.hasNow) quick.add(ui.secondary("下一首", () -> quickSkip(device, "next")));
+            if (device.hasNow && device.seekable) {
+                quick.add(ui.secondary("进度", () -> chooseRemoteLevel(device, true)));
+            }
+            if (device.volume >= 0) {
+                quick.add(ui.secondary("音量 " + device.volume + "%", () -> chooseRemoteLevel(device, false)));
+            } else if (device.fixedVolume) {
+                box.addView(ui.text("请在播放设备上调节音量", 12, MUTED, false));
+            }
+            if (!quick.isEmpty()) box.addView(ui.toolbar(quick.toArray(new Button[0])));
+        }
         List<Button> buttons = new ArrayList<>();
-        if (selected) buttons.add(ui.secondary("切回本机", () -> selectDevice(null)));
-        else {
+        if (selected) {
+            buttons.add(ui.secondary("切回本机", () -> selectDevice(null)));
+            if (canTransfer()) buttons.add(ui.secondary("接到本机", () -> transferTo(null)));
+        } else {
             Button control = ui.withIcon(ui.primary("遥控", () -> selectDevice(device.id)), "devices", BG);
             control.setEnabled(device.online);
             control.setAlpha(device.online ? 1f : 0.45f);
             buttons.add(control);
-            TidalClient.Track local = ui.playback == null ? null : ui.playback.current();
-            if (!remoteMode() && device.online && canPlayRemotely(local)) {
-                buttons.add(ui.secondary("转到此设备", () -> transferTo(device)));
+            if (device.online && device.transferable && ui.devices.zoneTransfer) {
+                buttons.add(ui.secondary("接到本机", () -> transfer(device, null)));
             }
+            if (device.online && canTransfer() && (!remoteMode() || ui.devices.zoneTransfer)) {
+                buttons.add(ui.secondary("转移播放", () -> transferTo(device)));
+            }
+        }
+        // A web/desktop receiver is an ephemeral playing tab, not a revocable login id.
+        if (device.sessionPlayer()) {
+            box.addView(ui.toolbar(buttons.toArray(new Button[0])));
+            return;
         }
         Button remove = ui.secondary("移除", () -> new AlertDialog.Builder(ui).setTitle("移除 " + device.name + "？")
                 .setMessage("该设备需要重新登录播放器账号。")
@@ -1218,6 +1524,69 @@ final class RemoteScreens {
         remove.setTextColor(ListeningRoomColors.DANGER);
         buttons.add(remove);
         box.addView(ui.toolbar(buttons.toArray(new Button[0])));
+    }
+
+    /** Device cards can send a single command without changing the active output. */
+    private void quickSkip(RemoteDevices.Device device, String op) {
+        try {
+            quickControl(device, device.guarded(op));
+        } catch (org.json.JSONException ignored) {}
+    }
+
+    private void quickControl(RemoteDevices.Device device, JSONObject command) {
+        RemoteDevices link = ui.devices;
+        if (link == null || command == null) return;
+        if (!link.available(device.id)) { ui.toast("设备已离线，请重新选择"); return; }
+        if (device.id.equals(link.target)) {
+            if (!link.send(command)) ui.toast("暂时无法控制该设备，请稍后再试");
+            return;
+        }
+        link.query(device.id, command, (reply, error) -> {
+            link.refreshSoon();
+            if (!error.isEmpty()) ui.toast(error);
+        });
+    }
+
+    private void chooseRemoteLevel(RemoteDevices.Device card, boolean seek) {
+        RemoteDevices link = ui.devices;
+        RemoteDevices.Device device = link.findDevice(card.id);
+        if (!link.available(card.id) || (seek ? !card.sameCurrent(device) || !device.seekable : device.volume < 0)) {
+            ui.toast("设备状态已变化，请重新选择");
+            return;
+        }
+        int generation = link.generation();
+        LinearLayout body = ui.column();
+        body.setPadding(ui.dp(24), ui.dp(12), ui.dp(24), ui.dp(8));
+        TextView label = ui.text("", 16, INK, true);
+        SeekBar slider = new SeekBar(ui);
+        slider.setContentDescription("调节「" + device.name + "」的" + (seek ? "播放进度" : "音量"));
+        slider.setMax(seek ? (int) Math.min(Integer.MAX_VALUE, device.durationMs) : 100);
+        slider.setProgress(seek ? (int) Math.min(slider.getMax(), device.positionMs) : device.volume);
+        java.util.function.IntFunction<String> display = value -> seek
+                ? UiKit.formatTime(value) + " / " + UiKit.formatTime(device.durationMs) : "音量 " + value + "%";
+        label.setText(display.apply(slider.getProgress()));
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean user) {
+                label.setText(display.apply(value));
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        body.addView(label);
+        body.addView(slider, new LinearLayout.LayoutParams(-1, ui.dp(52)));
+        new AlertDialog.Builder(ui).setTitle(device.name).setView(body)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确定", (dialog, which) -> {
+                    if (ui.devices != link || link.generation() != generation) return;
+                    if (seek && !device.sameCurrent(link.findDevice(device.id))) {
+                        ui.toast("播放曲目已变化，请重新调整");
+                        return;
+                    }
+                    try {
+                        quickControl(device, seek ? device.seekCommand(slider.getProgress())
+                                : new JSONObject().put("op", "volume").put("value", slider.getProgress()));
+                    } catch (org.json.JSONException ignored) {}
+                }).show();
     }
 
     void editQueue(int at, TidalClient.Track track) {

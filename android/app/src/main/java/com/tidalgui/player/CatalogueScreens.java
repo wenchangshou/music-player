@@ -346,13 +346,13 @@ final class CatalogueScreens {
                 Button album = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadAlbum(item)), "download", ACCENT);
                 ui.downloadScreens.mark(() -> {
                     int saved = ui.downloaded == null ? 0 : ui.downloaded.displayCount(item);
-                    album.setText(saved > 0 ? "本地 " + saved + " 首 · 继续下载" : "下载专辑");
+                    album.setText(saved > 0 ? ui.downloadScreens.markLocation() + " " + saved + " 首 · 继续下载" : "下载专辑");
                 });
                 download = album;
             } else if (item.kind == TidalClient.Collection.Kind.PLAYLIST && item.isNetease()) {
                 download = ui.withIcon(ui.secondary("下载歌单", () -> ui.downloadScreens.downloadPlaylist(item)), "download", ACCENT);
             } else if (artist) {
-                download = ui.withIcon(ui.secondary("下载专辑", () -> ui.downloadScreens.downloadArtistAlbums(item, artistAlbums(item))),
+                download = ui.withIcon(ui.secondary("多选下载专辑", () -> ui.downloadScreens.downloadArtistAlbums(item, artistAlbums(item))),
                         "download", ACCENT);
             }
         }
@@ -567,16 +567,20 @@ final class CatalogueScreens {
 
     void showTracks(List<TidalClient.Track> source, boolean favoriteList, int maximumVisible, boolean useRecycler) {
         List<TidalClient.Track> downloadable = new ArrayList<>();
+        boolean cloudBatch = source.size() > 1 && !PureLocal.on(ui) && MediaServerClient.state().feedback.extended
+                && ui.playback != null && ui.activeLibrary() == ui.playback.mediaServerLibrary && !ui.remoteScreens.remoteMode();
         for (TidalClient.Track track : source) {
             if (DownloadScreens.downloadable(track)) downloadable.add(track);
+            if (cloudBatch && (!track.isWebdav() || track.id >= 0)) cloudBatch = false;
         }
         Button all = ui.withIcon(ui.primary("全部播放", () -> playList(source, 0, false)), "play", BG);
         Button random = ui.withIcon(ui.secondary("随机", () -> playList(source, 0, true)), "shuffle", ACCENT);
-        View controls = downloadable.size() > 1
+        View controls = cloudBatch ? ui.toolbar(all, random, PersonalFeedback.batchButton(ui, source))
+                : downloadable.size() > 1 && MediaServerClient.canDownload(ui)
                 ? ui.toolbar(all, random, ui.withIcon(ui.secondary("多选下载", () -> ui.downloadScreens.selectDownloads(downloadable)), "download", ACCENT))
                 : ui.toolbar(all, random);
         ui.content.addView(controls);
-        if (ui.page == Page.SEARCH && ui.searchSource == SearchSource.LOCAL && !ui.remoteScreens.remoteMode()) {
+        if (ui.page == Page.SEARCH && ui.searchSource == SearchSource.LOCAL && !ui.remoteScreens.browsingPeerLibrary()) {
             ui.searchPlaybackActions = controls;
             ui.updateSearchControls();
         }
@@ -593,7 +597,7 @@ final class CatalogueScreens {
             List<TidalClient.Track> visible = limit == source.size() ? source : source.subList(0, limit);
             RecyclerListKit.StageAdapter stage = ui.mountRecycler(new RecyclerListKit.TrackAdapter(ui, visible, favoriteList,
                     index -> playTrackInList(source, index)));
-            if (stage != null) ui.markUpdates.add(stage::notifyDataSetChanged);
+            if (stage != null) ui.markUpdates.add(stage::refreshTrackMarks);
             if (ui.revealTrackId != Long.MIN_VALUE) {
                 for (int i = 0; i < limit; i++) {
                     if (source.get(i).id == ui.revealTrackId) {
@@ -671,8 +675,7 @@ final class CatalogueScreens {
             return;
         }
         if (ui.playback == null || list.isEmpty()) return;
-        if (exactTrack) ui.playback.replaceQueueAt(list, index);
-        else ui.playback.replaceQueue(list, index, random);
+        ui.playback.playSelection(list, index, random, exactTrack, ui.page == Page.SEARCH);
         ui.nowPlaying.updatePlayer();
     }
 
@@ -769,6 +772,7 @@ final class CatalogueScreens {
         metaRow.addView(artistView, new LinearLayout.LayoutParams(0, -2, 1));
 
         info.addView(metaRow);
+        ui.versions.addBadge(info, track);
         row.setOnClickListener(v -> playTrack.run());
         ui.longPressToInspect(row, "曲目信息", () -> UiKit.displayTitle(track), () -> inspectSub);
         row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
@@ -894,8 +898,8 @@ final class CatalogueScreens {
         boolean allowDl = MediaServerClient.canDownload(ui);
         if (track.isQobuz()) {
             if (allowDl) {
-                choices.add("下载歌曲");
-                actions.add(() -> ui.downloadScreens.chooseQobuzDownload(null, java.util.Collections.singletonList(track)));
+                choices.add(ui.downloadScreens.downloadLabel(track));
+                actions.add(() -> ui.downloadScreens.downloadTracks(java.util.Collections.singletonList(track)));
             }
             String album = track.payload.optString("qobuz_album");
             if (!album.isEmpty()) {

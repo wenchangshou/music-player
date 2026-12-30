@@ -162,7 +162,7 @@ final class AiChatScreens {
         if (log == null || dialog == null) return;
         log.removeAllViews();
         if (chat.messages.isEmpty()) {
-            log.addView(paragraph("想听什么？可以用自然语言找专辑、单曲，问问作品背景，或者直接让我下载到播放器。"));
+            log.addView(paragraph("想听什么？可以用自然语言找专辑、单曲，问问作品背景，或者选好位置再下载。"));
             for (String s : SUGGESTIONS) {
                 Button chip = ui.secondary(s, () -> sendMessage(s));
                 chip.setAllCaps(false);
@@ -263,8 +263,8 @@ final class AiChatScreens {
         acts.setPadding(0, ui.dp(6), 0, 0);
         if (!"artist".equals(item.type)) acts.addView(action("播放", () -> runTool("play", obj("ref", item.ref))));
         if ("track".equals(item.type)) acts.addView(action("下一首", () -> runTool("play", obj("ref", item.ref).put2("queue", true))));
-        if (!"local".equals(item.source) && !"artist".equals(item.type)) {
-            acts.addView(action("下载", () -> runTool("download", obj("refs", new JSONArray().put(item.ref)))));
+        if (!"local".equals(item.source) && MediaServerClient.canDownload(ui)) {
+            acts.addView(action("artist".equals(item.type) ? "多选下载" : "下载", () -> runTool("download", obj("refs", new JSONArray().put(item.ref)))));
         }
         if ("artist".equals(item.type) || ("album".equals(item.type) && !"local".equals(item.source))) {
             acts.addView(action("artist".equals(item.type) ? "专辑" : "曲目", () -> sendMessage(
@@ -360,6 +360,7 @@ final class AiChatScreens {
         for (int i = 0; i < history.length(); i++) convo.put(history.get(i));
         List<AiChat.Card> shown = new ArrayList<>();
         String say = "";
+        boolean downloadRequested = false;
         for (int step = 0; step < AiChat.MAX_STEPS; step++) {
             JSONObject request = new JSONObject().put("messages", convo).put("temperature", 0.4).put("max_tokens", 1600);
             AiChat.Reply reply = AiChat.parse(AiProxy.chat(ui, request).optString("content"));
@@ -379,7 +380,12 @@ final class AiChatScreens {
                 status(live, label(a));
                 String out;
                 try {
-                    out = execute(a.tool, a.args);
+                    if ("download".equals(a.tool) && downloadRequested) {
+                        out = "已有待确认的下载，请先在下载窗口选择位置。";
+                    } else {
+                        out = execute(a.tool, a.args);
+                        if ("download".equals(a.tool) && out.equals(PENDING_DOWNLOAD)) downloadRequested = true;
+                    }
                 } catch (Exception error) {
                     out = "出错：" + UiKit.readable(error);
                 }
@@ -421,7 +427,7 @@ final class AiChatScreens {
             case "search_online": return "正在 " + ("netease".equals(a.args.optString("source")) ? "网易云" : "TIDAL") + " 搜索：" + a.args.optString("query");
             case "album_tracks": return "正在查看曲目…";
             case "play": return "正在播放…";
-            case "download": return "正在提交下载…";
+            case "download": return "正在准备下载选项…";
             default: return "处理中…";
         }
     }
@@ -580,41 +586,37 @@ final class AiChatScreens {
             if (item != null) list.add(item);
         }
         if (list.isEmpty()) return "没有有效编号";
-        StringBuilder out = new StringBuilder();
-        android.net.Uri directory = MusicDownload.directory(ui);
-        for (AiChat.Item item : list) {
-            if (out.length() > 0) out.append('\n');
-            out.append(item.ref).append("：");
-            if ("local".equals(item.source)) { out.append("已在本地，无需下载"); continue; }
-            if ("artist".equals(item.type)) { out.append("艺人不能直接下载，请先查专辑"); continue; }
-            try {
-                boolean netease = "netease".equals(item.source);
-                boolean qobuz = "qobuz".equals(item.source);
-                String name = netease ? "网易云" : qobuz ? "Qobuz" : "TIDAL";
-                DownloadTasks.Resolve resolve = ui.downloadScreens.downloadResolver(name);
-                if (resolve == null) throw new java.io.IOException(netease ? "网易云接口未配置" : "尚未登录 " + name);
-                List<TidalClient.Track> items;
-                TidalClient.Collection metadata = null;
-                if (netease || qobuz) {
-                    items = tracksOf(item);
-                } else if ("album".equals(item.type)) {
-                    TidalClient api = tidal();
-                    metadata = DownloadTasks.album(api, item.id, item.collection);
-                    items = api.albumTracks(metadata);
-                } else {
-                    items = DownloadTasks.withAlbums(tidal(), java.util.Collections.singletonList(item.track));
-                }
-                if (items.isEmpty()) throw new java.io.IOException("暂无可下载的曲目");
-                int skipped = ui.downloadTasks.add(items, name, DownloadTasks.HIGHEST, directory, resolve, metadata);
-                out.append("「").append(item.title).append("」已加入 ").append(items.size() - skipped).append(" 首");
-                if (skipped > 0) out.append("，").append(skipped).append(" 首已存在");
-            } catch (Exception error) {
-                out.append("下载失败（").append(UiKit.readable(error)).append("）");
-            }
+        if (!MediaServerClient.canDownload(ui)) return "当前账号没有下载权限";
+        list.removeIf(item -> "local".equals(item.source));
+        if (list.isEmpty()) return "已在本机，无需下载";
+        AiChat.Item first = list.get(0);
+        if (list.size() == 1 && "artist".equals(first.type)) {
+            List<TidalClient.Collection> albums = "netease".equals(first.source) ? ui.playback.netease().artistAlbums(first.id)
+                    : "qobuz".equals(first.source) ? ui.playback.qobuz().artistAlbums(first.id) : tidal().artistAlbums(first.id);
+            if (albums.isEmpty()) return "没有找到可下载的专辑";
+            return confirmDownload(() -> ui.downloadScreens.downloadArtistAlbums(first.collection, albums));
         }
+        List<TidalClient.Collection> albums = new ArrayList<>();
+        for (AiChat.Item item : list) {
+            if ("artist".equals(item.type)) return "请单独选择一位艺人，再勾选要下载的专辑";
+            if (first.source.equals(item.source) && "album".equals(item.type)) albums.add(item.collection);
+        }
+        if (albums.size() == list.size()) {
+            if (albums.size() == 1) return confirmDownload(() -> ui.downloadScreens.downloadAlbum(first.collection));
+            return confirmDownload(() -> ui.downloadScreens.downloadArtistAlbums(first.collection, albums));
+        }
+        List<TidalClient.Track> tracks = new ArrayList<>();
+        for (AiChat.Item item : list) tracks.addAll(tracksOf(item));
+        if (tracks.isEmpty()) return "暂无可下载的曲目";
+        return confirmDownload(() -> ui.downloadScreens.downloadTracks(tracks));
+    }
+
+    private static final String PENDING_DOWNLOAD = "等待用户在下载窗口选择保存位置，尚未提交任务。请勿重复调用下载工具。";
+
+    private String confirmDownload(Runnable show) {
         ui.handler.post(() -> {
-            if (!ui.isDestroyed()) ui.downloadScreens.refreshDownloads();
+            if (!ui.isDestroyed() && !ui.isFinishing() && dialog != null && dialog.isShowing()) show.run();
         });
-        return out.toString();
+        return PENDING_DOWNLOAD;
     }
 }

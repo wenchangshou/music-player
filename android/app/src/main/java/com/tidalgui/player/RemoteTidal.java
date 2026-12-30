@@ -103,8 +103,9 @@ final class RemoteTidal {
     static int quality(String name) throws IOException {
         switch (name) {
             case "BEST": return DownloadTasks.HIGHEST;
-            case "HI_RES_LOSSLESS": return 3;
-            case "LOSSLESS": return 0;
+            case "27": case "7": case "HI_RES_LOSSLESS": return 3;
+            case "6": case "LOSSLESS": return 0;
+            case "5": return 1;
             case "HIGH": return 1;
             case "LOW": return 2;
             default: throw new IOException("无效的下载音质");
@@ -181,11 +182,17 @@ final class RemoteTidal {
             }
             List<TidalClient.Collection> items = new ArrayList<>();
             java.util.Set<String> seenIds = new java.util.HashSet<>();
+            java.util.Map<String, Integer> qualities = new java.util.HashMap<>();
             for (int i = 0; i < albums.length(); i++) {
                 Object entry = albums.get(i);
                 String id = entry instanceof JSONObject ? ((JSONObject) entry).optString("id") : String.valueOf(entry);
                 if (id == null || id.trim().isEmpty() || !seenIds.add(id.trim())) continue;
                 id = id.trim();
+                String token = entry instanceof JSONObject ? ((JSONObject) entry).optString("quality") : "";
+                if (!token.isEmpty()) {
+                    String key = qobuz ? QobuzClient.PREFIX + QobuzClient.nativeCollection(id) : id;
+                    qualities.put(key, quality(token));
+                }
                 if (qobuz) {
                     items.add(qobuzAlbum(id));
                     continue;
@@ -197,7 +204,7 @@ final class RemoteTidal {
             }
             if (items.isEmpty()) throw new IOException("没有找到可下载的专辑");
             plans.addAll(DownloadScreens.albumPlans(items, netease || qobuz ? null : login.get(),
-                    netease ? neteaseLogin.get() : null, qobuz ? qobuzLogin.get() : null));
+                    netease ? neteaseLogin.get() : null, qobuz ? qobuzLogin.get() : null, qualities));
         } else {
             JSONArray ids = command.optJSONArray("ids");
             JSONArray songs = command.optJSONArray("netease");
@@ -229,12 +236,13 @@ final class RemoteTidal {
         List<TidalClient.Track> all = DownloadPreview.all(plans);
         if (all.isEmpty()) throw new IOException("暂无可下载的曲目");
         DownloadTasks tasks = DownloadTasks.get(playback);
-        DownloadPreview summary = DownloadPreview.of(all, tasks.downloaded(main.run(() -> playback.localRevision)), quality);
+        DownloadPreview summary = DownloadPreview.ofPlans(plans, tasks.downloaded(main.run(() -> playback.localRevision)), quality);
         if (preview) return new JSONObject().put("preview", summary.json());
         int[] result = DownloadPreview.queue(tasks, plans, command.optBoolean("skipUnavailable") ? summary : null, quality,
                 MusicDownload.directory(playback), tidal[0] == null ? null : DownloadTasks.tidal(tidal[0]),
                 DownloadTasks.netease(neteaseApi[0]));
-        return list(tasks).put("queued", result[0]).put("skipped", result[1]);
+        return list(tasks).put("queued", result[0]).put("skipped", result[1]).put("missing", result[2])
+                .put("failedAlbums", summary.failedAlbums.size());
     }
 
     private interface Tidal { TidalClient get() throws Exception; }
@@ -444,6 +452,7 @@ final class RemoteTidal {
                 tasks.resumeAll(new Sources(playback, main));
                 break;
             case "album-check": {
+                if (command.optBoolean("all")) return new JSONObject().put("albums",tasks.albumInventory());
                 String batch = command.optString("batch");
                 if (batch.isEmpty()) throw new IOException("请选择专辑");
                 return new JSONObject().put("check", tasks.checkAlbum(batch).json());
@@ -582,6 +591,10 @@ final class RemoteTidal {
             job.speedBps = item.optLong("speedBps");
             job.targetLabel = item.optString("targetLabel");
             job.error = item.optString("error");
+            if (job.state == DownloadTasks.State.FAILED) {
+                job.error = item.optString("diagnosis", AlbumInventory.diagnosis(job.error)) + " · ID "
+                    + item.optLong("nativeId",job.track) + " · " + job.error;
+            }
             job.batch = item.optString("batch");
             job.order = item.optInt("order", Integer.MAX_VALUE);
             job.finished = item.optLong("finished");

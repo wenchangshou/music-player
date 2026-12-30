@@ -257,6 +257,9 @@ final class ActionSheet {
         String[][] rules = {
                 {"下一首", "next"}, {"上一位", "up"}, {"下一位", "down"}, {"队列", "queue"},
                 {"随机", "shuffle"}, {"歌词", "lyrics"}, {"评论", "comment"}, {"收藏", "heart"},
+                {"听感", "eq"}, {"以此歌开台", "play"}, {"为什么推荐", "info"}, {"调整这首歌的推荐", "eq"},
+                {"版本", "library"}, {"仅收录", "folder"}, {"恢复", "refresh"}, {"暂停推荐", "pause"},
+                {"不喜欢", "close"}, {"推荐类似", "sparkles"}, {"歌手", "user"},
                 {"喜欢", "heart"}, {"歌单", "plus"}, {"新建", "plus"}, {"添加", "plus"}, {"导入", "plus"},
                 {"下载", "download"}, {"重试", "refresh"}, {"重新", "refresh"}, {"更新", "refresh"},
                 {"扫描", "folder"}, {"文件夹", "folder"}, {"目录", "folder"}, {"文件", "note"},

@@ -1,4 +1,4 @@
-//! The local music library of the Android device being controlled. Songs play on that device.
+//! The selected player's music library. Songs play on that device.
 
 use eframe::egui::{self, Align, Color32, CursorIcon, Layout, RichText, Sense, UiBuilder, Vec2};
 
@@ -11,14 +11,15 @@ pub fn show(app: &App, st: &mut UiState, ui: &mut egui::Ui, acts: &mut Vec<Actio
     let Some(remote) = app.remote_target().filter(|remote| remote.target_has_library()) else {
         ui.add_space(8.0);
         ui.label(RichText::new("设备音乐库").size(30.0).strong());
-        empty_state(ui, "📱", "遥控一台 Android 设备后，这里会显示它的本地音乐库");
+        empty_state(ui, "📡", "请选择一台在线且支持浏览音乐库的播放设备");
         return;
     };
     let name = remote.target_name();
     let library = &remote.library;
     ui.add_space(8.0);
     ui.label(RichText::new(format!("{name} 的音乐库")).size(30.0).strong());
-    ui.label(RichText::new("这台设备上的本地音乐。播放、下一首和加入队列都在这台设备上执行。").color(TEXT_WEAK));
+    let source = if remote.target_device().is_some_and(|d| d.session_player()) { "云端曲库" } else { "设备本地音乐" };
+    ui.label(RichText::new(format!("{source} · 播放、下一首和加入队列都在这台设备上执行。")).color(TEXT_WEAK));
     ui.add_space(8.0);
 
     ui.horizontal(|ui| {

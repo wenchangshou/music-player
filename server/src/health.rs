@@ -611,10 +611,10 @@ impl Health {
 
     pub fn start_batch_enrich(self: &Arc<Self>, mode: &str, limit: i64, actor: &str) -> Value {
         let mut m = mode.trim().to_lowercase();
-        if !["lyrics", "classical", "metadata", "all"].contains(&m.as_str()) {
+        if !["lyrics", "classical", "metadata", "replaygain", "all"].contains(&m.as_str()) {
             m = "lyrics".into();
         }
-        let max_n = limit.clamp(1, if m == "metadata" { 2000 } else { 300 }) as usize;
+        let max_n = limit.clamp(1, if m == "metadata" || m == "replaygain" { 2000 } else { 300 }) as usize;
         {
             let mut st = self.state.lock();
             if st.get("running") == Some(&json!(true)) {
@@ -640,6 +640,12 @@ impl Health {
                         me.store.sync_mirror_from_db();
                     }
                     me.logs.add("INFO", "library", &format!("批量补全流派与国家结束: 处理 {} 首，成功补齐 {} 首", me.get_i("done"), me.get_i("fixed")), &actor);
+                } else if m == "replaygain" {
+                    me.enrich_replaygain(max_n);
+                    if me.get_i("fixed") > 0 {
+                        me.store.sync_mirror_from_db();
+                    }
+                    me.logs.add("INFO", "library", &format!("批量 ReplayGain/响度扫描结束: 处理 {} 首，成功计算 {} 首", me.get_i("done"), me.get_i("fixed")), &actor);
                 } else {
                     me.enrich_lyrics_classical(&m, max_n);
                     if me.get_i("fixed") > 0 {
@@ -670,6 +676,99 @@ impl Health {
 
     fn write_meta(&self, tid: i64, meta: &Value) {
         let _ = self.store.db().execute("UPDATE source_tracks SET meta_json = ?, tags_enriched = 1 WHERE id = ?", rusqlite::params![mjson(meta), tid]);
+    }
+
+    /// Background full-track EBU R128 loudness + TruePeak + Album ReplayGain scanner.
+    /// Computes accurate track LUFS/Peak/Gain and aggregates per-album `rgAlbumGain` & `rgAlbumPeak`.
+    fn enrich_replaygain(&self, max_n: usize) {
+        let (_types, rows) = self.rows(
+            "SELECT st.id, st.source_id, st.rel_path, st.file_name, st.lrc_rel_path, st.meta_json
+             FROM source_tracks st JOIN sources s ON s.id = st.source_id
+             WHERE s.enabled = 1 AND s.kind = 'local' ORDER BY st.source_id, st.ord",
+        );
+        let mut by_album: HashMap<String, Vec<(i64, String, String, Value)>> = HashMap::new();
+        let mut total_targets = 0usize;
+        for (tid, sid, rel, _fname, _lrc, mj) in rows {
+            let meta = util::parse_json_or(&mj, json!({}));
+            if util::b(&meta, "cueSheet") {
+                continue;
+            }
+            let has_tg = meta.get("rgTrackGain").and_then(Value::as_f64).is_some();
+            let has_ag = meta.get("rgAlbumGain").and_then(Value::as_f64).is_some();
+            if has_tg && has_ag {
+                continue;
+            }
+            let alb_key = format!(
+                "{}\0{}\0{}",
+                sid,
+                util::st(&meta, "album").to_lowercase(),
+                util::or(util::st(&meta, "albumArtist"), &util::st(&meta, "artist")).to_lowercase()
+            );
+            by_album.entry(alb_key).or_default().push((tid, sid, rel, meta));
+            total_targets += 1;
+            if total_targets >= max_n {
+                break;
+            }
+        }
+        self.set("total", json!(total_targets));
+        for (_alb_key, mut tracks) in by_album {
+            if self.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut linear_energies: Vec<f64> = Vec::new();
+            let mut max_peak = 0.0f64;
+            let mut updated_indices: Vec<usize> = Vec::new();
+            for (idx, (tid, sid, rel, meta)) in tracks.iter_mut().enumerate() {
+                if self.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let title = util::st(meta, "title");
+                self.set("current", json!(if title.is_empty() { rel.clone() } else { title }));
+                if let Some(l) = meta.get("lufs").and_then(Value::as_f64).filter(|v| *v > -60.0) {
+                    linear_energies.push(10.0f64.powf(l / 10.0));
+                    if let Some(pk) = meta.get("rgTrackPeak").and_then(Value::as_f64) {
+                        max_peak = max_peak.max(pk);
+                    }
+                    updated_indices.push(idx);
+                    self.set("done", json!(self.get_i("done") + 1));
+                    continue;
+                }
+                let local_path = self.store.get_driver(sid).ok().and_then(|d| d.local_path(rel));
+                if let Some(p) = local_path.filter(|p| p.is_file()) {
+                    if let Some((lufs, true_peak, rg_gain, rg_peak, dr)) = crate::probe::measure_full_loudness(&p.to_string_lossy()) {
+                        if let Some(obj) = meta.as_object_mut() {
+                            obj.insert("lufs".into(), util::jf(lufs));
+                            obj.insert("truePeakDb".into(), util::jf(true_peak));
+                            obj.insert("rgTrackGain".into(), util::jf(rg_gain));
+                            obj.insert("rgTrackPeak".into(), util::jf(rg_peak));
+                            if let Some(d) = dr {
+                                obj.insert("dr".into(), util::jf(d));
+                            }
+                        }
+                        linear_energies.push(10.0f64.powf(lufs / 10.0));
+                        max_peak = max_peak.max(rg_peak);
+                        updated_indices.push(idx);
+                        self.write_meta(*tid, meta);
+                        self.set("fixed", json!(self.get_i("fixed") + 1));
+                    }
+                }
+                self.set("done", json!(self.get_i("done") + 1));
+            }
+            if !linear_energies.is_empty() && !self.stop.load(Ordering::SeqCst) {
+                let avg_energy = linear_energies.iter().sum::<f64>() / (linear_energies.len() as f64);
+                let album_lufs = 10.0 * avg_energy.max(1e-7).log10();
+                let album_gain = util::py_round_n((-18.0 - album_lufs).clamp(-18.0, 12.0), 2);
+                let album_peak = util::py_round_n(max_peak.clamp(0.0001, 2.0), 4);
+                for idx in updated_indices {
+                    let (tid, _, _, ref mut meta) = tracks[idx];
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert("rgAlbumGain".into(), util::jf(album_gain));
+                        obj.insert("rgAlbumPeak".into(), util::jf(album_peak));
+                    }
+                    self.write_meta(tid, meta);
+                }
+            }
+        }
     }
 
     fn enrich_lyrics_classical(&self, mode: &str, max_n: usize) {

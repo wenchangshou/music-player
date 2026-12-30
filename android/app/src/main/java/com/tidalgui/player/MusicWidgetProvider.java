@@ -6,11 +6,16 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.os.Build;
 import android.widget.RemoteViews;
+
 import androidx.media3.common.util.UnstableApi;
 
 /**
- * Obsidian & Brushed Gold Android Home Screen Playback Control Widget.
+ * Obsidian &amp; Brushed Gold Android Home Screen Playback Control Widget.
+ * Renders cached album artwork and supports cold-start foreground service resume.
  */
 @UnstableApi
 public final class MusicWidgetProvider extends AppWidgetProvider {
@@ -40,11 +45,37 @@ public final class MusicWidgetProvider extends AppWidgetProvider {
             else if (ACTION_NEXT.equals(act)) svc.next();
             else svc.toggle();
             updateAll(context, svc.current(), svc.isPlaying());
-        } else {
-            // Wake app if PlaybackService is not currently running
-            Intent open = new Intent(context, MainActivity.class);
-            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            return;
+        }
+        // Cold-start foreground service resume when a persisted queue exists, otherwise open MainActivity.
+        if (hasSavedQueue(context)) {
+            try {
+                Intent start = new Intent(context, PlaybackService.class)
+                        .setAction(PlaybackService.ACTION_WIDGET_CMD)
+                        .putExtra(PlaybackService.EXTRA_WIDGET_CMD, act);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    context.startForegroundService(start);
+                } else {
+                    context.startService(start);
+                }
+                return;
+            } catch (Throwable ignored) {
+                // Fall back to launching UI if the OS blocks background foreground-service start.
+            }
+        }
+        Intent open = new Intent(context, MainActivity.class);
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        try {
             context.startActivity(open);
+        } catch (Throwable ignored) {}
+    }
+
+    private static boolean hasSavedQueue(Context context) {
+        try {
+            SharedPreferences sp = context.getSharedPreferences("tidal", Context.MODE_PRIVATE);
+            return sp.getInt(ServerProfiles.key("queueIndex"), -1) >= 0;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -71,9 +102,16 @@ public final class MusicWidgetProvider extends AppWidgetProvider {
                 sub = sub.isEmpty() ? track.album : (sub + " · " + track.album);
             }
             rv.setTextViewText(R.id.widget_artist, sub.isEmpty() ? "Hi-Res 无损听音室" : sub);
+            Bitmap art = ArtworkLoader.cachedSessionBitmap(track);
+            if (art != null && !art.isRecycled()) {
+                rv.setImageViewBitmap(R.id.widget_icon, scaleWidgetArt(art));
+            } else {
+                rv.setImageViewResource(R.id.widget_icon, R.drawable.player_icon);
+            }
         } else {
             rv.setTextViewText(R.id.widget_title, "听音室 · Hi-Res");
             rv.setTextViewText(R.id.widget_artist, "点击打开听音室开始聆听");
+            rv.setImageViewResource(R.id.widget_icon, R.drawable.player_icon);
         }
         rv.setTextViewText(R.id.widget_toggle, playing ? "⏸" : "▶");
 
@@ -86,6 +124,17 @@ public final class MusicWidgetProvider extends AppWidgetProvider {
         rv.setOnClickPendingIntent(R.id.widget_toggle, actionIntent(context, ACTION_TOGGLE, 102));
         rv.setOnClickPendingIntent(R.id.widget_next, actionIntent(context, ACTION_NEXT, 103));
         return rv;
+    }
+
+    /** Keeps widget RemoteViews IPC payloads tiny (&lt; 160×160) to avoid Binder TransactionTooLargeException. */
+    private static Bitmap scaleWidgetArt(Bitmap src) {
+        int maxEdge = 160;
+        int w = src.getWidth();
+        int h = src.getHeight();
+        if (w <= maxEdge && h <= maxEdge) return src;
+        float ratio = Math.min(maxEdge / (float) Math.max(1, w), maxEdge / (float) Math.max(1, h));
+        return Bitmap.createScaledBitmap(src, Math.max(1, Math.round(w * ratio)),
+                Math.max(1, Math.round(h * ratio)), true);
     }
 
     private static PendingIntent actionIntent(Context context, String action, int code) {

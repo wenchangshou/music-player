@@ -14,6 +14,7 @@ import android.widget.EditText;
 import com.tidalgui.player.ClassicalFacets.Field;
 import com.tidalgui.player.ClassicalPerformerProfile.Recording;
 import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
@@ -101,9 +102,13 @@ final class ClassicalScreens {
     private ClassicalRoonHelper.EditionSort editionSort = ClassicalRoonHelper.EditionSort.DEFAULT;
     private final String[] comparisonKeys = new String[2];
     private final Map<String, Boolean> expandedEditions = new HashMap<>();
+    static final String LOCAL_NOTES_PREFS = "classical_local_notes_v1";
+    private static final String LOCAL_NOTES_KEY = "notes_json";
     private final Map<String, ClassicalRoonHelper.RecordingNote> recordingNotes = new ConcurrentHashMap<>();
     private volatile boolean notesLoaded;
     private volatile boolean notesLoading;
+    /** -1 = unloaded, 0 = local mode notes loaded, 1 = cloud mode notes loaded. */
+    private volatile int notesMode = -1;
     private final Map<String, List<ClassicalRoonHelper.BookletInfo>> bookletCache = new ConcurrentHashMap<>();
     private final Set<String> bookletInFlight = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
@@ -165,7 +170,14 @@ final class ClassicalScreens {
         boolean cloudMode = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
         if (cloudMode) {
             guide.refreshRemoteAsync(false);
+            if (notesMode != 1) {
+                notesMode = 1;
+                notesLoaded = false;
+                recordingNotes.clear();
+            }
             refreshNotesAsync(false);
+        } else {
+            ensureLocalNotesLoaded();
         }
         if (cloudMode && !hasSearch()) {
             ui.content.addView(ui.toolbar(
@@ -173,6 +185,9 @@ final class ClassicalScreens {
                     ui.secondary("听感笔记", () -> showNotesHubDialog(cat)),
                     ui.secondary("已下载", () -> new DownloadCenter(ui).savedLibrary(CloudMusicKind.CLASSICAL)),
                     ui.secondary("下载管理", () -> MediaServerClient.showOfflineCacheManager(ui))));
+        } else if (!cloudMode && !hasSearch()) {
+            ui.content.addView(ui.toolbar(
+                    ui.secondary("听感笔记", () -> showNotesHubDialog(cat))));
         }
         if (!cloudMode && ui.localBusy) {
             ui.content.addView(ui.text(ui.localScanProgress.isEmpty() ? "正在扫描音乐…" : ui.localScanProgress, 12, ACCENT, false));
@@ -2799,16 +2814,93 @@ final class ClassicalScreens {
         return null;
     }
 
+    private void ensureLocalNotesLoaded() {
+        if (notesMode == 0 && notesLoaded) return;
+        notesMode = 0;
+        recordingNotes.clear();
+        String raw = ui.getApplicationContext()
+                .getSharedPreferences(LOCAL_NOTES_PREFS, android.content.Context.MODE_PRIVATE)
+                .getString(LOCAL_NOTES_KEY, "{}");
+        recordingNotes.putAll(decodeLocalNotesJson(raw));
+        notesLoaded = true;
+    }
+
+    private void saveLocalNotesToPrefs() {
+        String encoded = encodeLocalNotesJson(recordingNotes);
+        ui.getApplicationContext()
+                .getSharedPreferences(LOCAL_NOTES_PREFS, android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putString(LOCAL_NOTES_KEY, encoded)
+                .apply();
+    }
+
+    static String encodeLocalNotesJson(Map<String, ClassicalRoonHelper.RecordingNote> map) {
+        org.json.JSONObject root = new org.json.JSONObject();
+        if (map != null) {
+            for (Map.Entry<String, ClassicalRoonHelper.RecordingNote> e : map.entrySet()) {
+                ClassicalRoonHelper.RecordingNote n = e.getValue();
+                if (n == null || n.isEmpty()) continue;
+                try {
+                    root.put(e.getKey(), new org.json.JSONObject()
+                            .put("workKey", n.workKey)
+                            .put("recordingKey", n.recordingKey)
+                            .put("note", n.note)
+                            .put("rating", n.rating)
+                            .put("updatedAt", n.updatedAt)
+                            .put("workTitle", n.workTitle)
+                            .put("composer", n.composer)
+                            .put("performerLine", n.performerLine)
+                            .put("album", n.album));
+                } catch (org.json.JSONException ignored) {}
+            }
+        }
+        return root.toString();
+    }
+
+    static Map<String, ClassicalRoonHelper.RecordingNote> decodeLocalNotesJson(String raw) {
+        Map<String, ClassicalRoonHelper.RecordingNote> out = new LinkedHashMap<>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        try {
+            org.json.JSONObject root = new org.json.JSONObject(raw);
+            java.util.Iterator<String> keys = root.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                org.json.JSONObject o = root.optJSONObject(k);
+                if (o == null) continue;
+                String wk = o.optString("workKey", "");
+                String rk = o.optString("recordingKey", "");
+                if (wk.isEmpty() || rk.isEmpty()) continue;
+                ClassicalRoonHelper.RecordingNote rn = new ClassicalRoonHelper.RecordingNote(
+                        wk, rk,
+                        o.optString("note", ""),
+                        o.optInt("rating", 0),
+                        o.optLong("updatedAt", 0L),
+                        o.optString("workTitle", ""),
+                        o.optString("composer", ""),
+                        o.optString("performerLine", ""),
+                        o.optString("album", ""));
+                if (!rn.isEmpty()) out.put(ClassicalRoonHelper.noteStorageKey(wk, rk), rn);
+            }
+        } catch (org.json.JSONException ignored) {}
+        return out;
+    }
+
     private void refreshNotesAsync(boolean force) {
-        if (PureLocal.on(ui) || !MediaServerClient.isActive(ui)) return;
-        if ((!force && notesLoaded) || notesLoading) return;
+        if (PureLocal.on(ui) || !MediaServerClient.isActive(ui)) {
+            ensureLocalNotesLoaded();
+            return;
+        }
+        if ((!force && notesLoaded && notesMode == 1) || notesLoading) return;
+        notesMode = 1;
         notesLoading = true;
         ui.worker.execute(() -> {
             try {
                 Map<String, ClassicalRoonHelper.RecordingNote> fetched = MediaServerClient.fetchClassicalNotes(ui);
-                recordingNotes.clear();
-                recordingNotes.putAll(fetched);
-                notesLoaded = true;
+                if (notesMode == 1) {
+                    recordingNotes.clear();
+                    recordingNotes.putAll(fetched);
+                    notesLoaded = true;
+                }
                 ui.runOnUiThread(() -> {
                     if (ui.page == Page.CLASSICAL) ui.render();
                 });
@@ -2882,10 +2974,12 @@ final class ClassicalScreens {
         String storageKey = ClassicalRoonHelper.noteStorageKey(work.key, rk);
         boolean cloud = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
         if (!cloud) {
+            ensureLocalNotesLoaded();
             if (noteText.isEmpty() && rating == 0) recordingNotes.remove(storageKey);
             else recordingNotes.put(storageKey, new ClassicalRoonHelper.RecordingNote(
                     work.key, rk, noteText, rating, System.currentTimeMillis() / 1000L,
                     work.title, work.composer, perf.performerLine, perf.album));
+            saveLocalNotesToPrefs();
             ui.toast(noteText.isEmpty() && rating == 0 ? "已清除本机听感笔记" : "已保存本机听感笔记");
             ui.render();
             return;
@@ -2909,11 +3003,13 @@ final class ClassicalScreens {
     }
 
     private void showNotesHubDialog(ClassicalMeta.Catalogue cat) {
+        boolean cloud = !PureLocal.on(ui) && MediaServerClient.isActive(ui);
+        if (!cloud) ensureLocalNotesLoaded();
         List<ClassicalRoonHelper.RecordingNote> list = new ArrayList<>(recordingNotes.values());
         list.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));
         if (list.isEmpty()) {
             ui.toast("暂无听感笔记，可在任意作品录音卡片点击「笔记」记录");
-            refreshNotesAsync(true);
+            if (cloud) refreshNotesAsync(true);
             return;
         }
         String[] labels = new String[list.size()];
@@ -2963,7 +3059,7 @@ final class ClassicalScreens {
                     });
                 }
             } catch (Exception ignored) {
-                bookletCache.put(cacheKey, Collections.emptyList());
+                // Never cache empty list on network failure so the next visit retries cleanly.
             } finally {
                 bookletInFlight.remove(cacheKey);
             }
@@ -2971,35 +3067,11 @@ final class ClassicalScreens {
     }
 
     private void openBookletChooser(List<ClassicalRoonHelper.BookletInfo> booklets) {
-        if (booklets == null || booklets.isEmpty()) return;
-        if (booklets.size() == 1) {
-            launchBookletPdf(booklets.get(0));
-            return;
-        }
-        String[] names = new String[booklets.size()];
-        for (int i = 0; i < booklets.size(); i++) {
-            names[i] = booklets.get(i).name;
-        }
-        new AlertDialog.Builder(ui)
-                .setTitle("📖 选择唱片小册子 (PDF)")
-                .setItems(names, (d, which) -> launchBookletPdf(booklets.get(which)))
-                .setNegativeButton("取消", null)
-                .show();
+        BookletPdfViewer.chooseAndOpen(ui, booklets);
     }
 
     private void launchBookletPdf(ClassicalRoonHelper.BookletInfo booklet) {
-        Uri uri = MediaServerClient.bookletUri(ui, booklet.url);
-        if (uri == null) {
-            ui.toast("无法生成 PDF 小册子链接");
-            return;
-        }
-        try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ui.startActivity(intent);
-        } catch (Exception e) {
-            ui.toast("未找到可打开 PDF 的应用：" + e.getMessage());
-        }
+        BookletPdfViewer.open(ui, booklet);
     }
 
     private void renderRelatedWorksSection(ClassicalMeta.Catalogue cat, ClassicalMeta.WorkEntry work) {

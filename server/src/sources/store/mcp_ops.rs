@@ -209,7 +209,7 @@ pub fn redact_json_secrets(val: &mut Value) {
     }
 }
 
-fn value_contains_secret(val: &Value) -> bool {
+pub(crate) fn value_contains_secret(val: &Value) -> bool {
     match val {
         Value::Object(map) => map.iter().any(|(k, v)| {
             (is_sensitive_field_name(k) && !v.is_null() && v != &json!("")) || value_contains_secret(v)
@@ -2088,7 +2088,10 @@ impl Store {
     /// non-sensitive KV entries, while stripping all tokens/cookies/passwords/API keys.
     pub fn export_user_backup_sanitized(&self) -> Value {
         let mut raw = self.export_user_backup();
-        let mut redacted_keys: Vec<String> = Vec::new();
+        let mut redacted_keys: Vec<String> = util::as_arr(raw.get("redactedKvKeys"))
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
         if let Some(kv_arr) = raw.get("kv").and_then(Value::as_array) {
             let mut safe_kv = Vec::with_capacity(kv_arr.len());
             for item in kv_arr {

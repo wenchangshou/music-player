@@ -58,6 +58,30 @@ final class DsdExtractor implements Extractor {
     private static final int DFF_FIRST_CHUNK_FRAMES = 1024;
     /** Upper bound on the FIR length in DsdDecimator.designFilter, per channel. */
     private static final int FILTER_BITS = 2048;
+    /** Soft-clip threshold (-0.3 dBFS) used when optional +6 dB SACD gain is enabled. */
+    private static final double SOFT_CLIP_THRESH = 0.9660508789898134;
+    private static final double SOFT_CLIP_HEAD = 1.0 - SOFT_CLIP_THRESH;
+    /** Linear gain factor for +6.0 dB SACD level compensation (10^(6/20)). */
+    private static final double SACD_GAIN_LINEAR = 1.9952623149688795;
+
+    /** Optional +6 dB SACD gain compensation (off by default to preserve bit-accurate 0 dB SACD level). */
+    static volatile boolean sacdGainPlus6Db = false;
+
+    static void setSacdGainPlus6Db(android.content.Context context, boolean enabled) {
+        sacdGainPlus6Db = enabled;
+        if (context != null) {
+            context.getApplicationContext().getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE)
+                    .edit().putBoolean("dsd_sacd_gain_6db", enabled).apply();
+        }
+    }
+
+    static boolean loadSacdGainPlus6Db(android.content.Context context) {
+        boolean on = context != null && context.getApplicationContext()
+                .getSharedPreferences("tidal", android.content.Context.MODE_PRIVATE)
+                .getBoolean("dsd_sacd_gain_6db", false);
+        sacdGainPlus6Db = on;
+        return on;
+    }
 
     private ExtractorOutput output;
     private TrackOutput track;
@@ -79,7 +103,7 @@ final class DsdExtractor implements Extractor {
 
     private DsdDecimator[] decimators;
     private byte[] in;
-    private float[][] pcm;
+    private double[][] pcm;
     private byte[] out;
     private long framesOut;
     private long discardUntilFrame;
@@ -172,7 +196,7 @@ final class DsdExtractor implements Extractor {
         int bytesPerChannel = dff ? DFF_CHUNK_FRAMES * (ratio / 8) : blockSize;
         in = new byte[bytesPerChannel * channels];
         int frames = bytesPerChannel * 8 / ratio;
-        pcm = new float[channels][frames];
+        pcm = new double[channels][frames];
         out = new byte[frames * channels * 3];
         decimators = new DsdDecimator[channels];
         for (int c = 0; c < channels; c++) decimators[c] = new DsdDecimator(ratio, !msbFirst);
@@ -197,13 +221,23 @@ final class DsdExtractor implements Extractor {
         if (frames > left) frames = (int) Math.max(0, left);
         int skip = (int) Math.min(frames, Math.max(0, discardUntilFrame - framesOut));
         long firstFrame = framesOut + skip;
+        long baseFrame = framesOut;
         framesOut += frames;
         if (skip == frames) return;
+        boolean boost = sacdGainPlus6Db;
         int o = 0;
         for (int f = skip; f < frames; f++) {
+            long frameIdx = baseFrame + f;
             for (int c = 0; c < channels; c++) {
-                float v = pcm[c][f];
-                int s = v >= 1f ? 0x7fffff : v <= -1f ? -0x800000 : Math.round(v * 0x7fffff);
+                double v = pcm[c][f];
+                if (boost) {
+                    v = softClip(v * SACD_GAIN_LINEAR);
+                } else if (v > 1.0 || v < -1.0) {
+                    v = softClip(v);
+                }
+                double dither = tpdfDither(frameIdx, c);
+                long q = Math.round(v * 8388608.0 + dither);
+                int s = q > 0x7fffff ? 0x7fffff : q < -0x800000 ? -0x800000 : (int) q;
                 out[o++] = (byte) s;
                 out[o++] = (byte) (s >> 8);
                 out[o++] = (byte) (s >> 16);
@@ -212,6 +246,33 @@ final class DsdExtractor implements Extractor {
         long timeUs = Util.sampleCountToDurationUs(firstFrame, outRate);
         track.sampleData(new ParsableByteArray(out, o), o);
         track.sampleMetadata(timeUs, C.BUFFER_FLAG_KEY_FRAME, o, 0, null);
+    }
+
+    /** Soft-clip limiter above -0.3 dBFS so hot SACD peaks never hard-clip. */
+    static double softClip(double x) {
+        double ax = Math.abs(x);
+        if (ax <= SOFT_CLIP_THRESH) return x;
+        double limited = SOFT_CLIP_THRESH + SOFT_CLIP_HEAD * Math.tanh((ax - SOFT_CLIP_THRESH) / SOFT_CLIP_HEAD);
+        return x < 0.0 ? -limited : limited;
+    }
+
+    /**
+     * Stateless, seek-deterministic TPDF dither in (-1, +1) LSB using SplitMix64 on
+     * {@code (frameIndex, channel)} so seeks remain bit-identical to continuous playback.
+     */
+    static double tpdfDither(long frameIndex, int channel) {
+        long z1 = splitMix64((frameIndex << 4) ^ (channel & 0xFL) ^ 0x9E3779B97F4A7C15L);
+        long z2 = splitMix64(z1 ^ 0xBF58476D1CE4E5B9L);
+        double u1 = ((z1 >>> 11) * 0x1.0p-53);
+        double u2 = ((z2 >>> 11) * 0x1.0p-53);
+        return u1 - u2;
+    }
+
+    private static long splitMix64(long z) {
+        z += 0x9E3779B97F4A7C15L;
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        return z ^ (z >>> 31);
     }
 
     // ─── Headers ─────────────────────────────────────────────────────────────

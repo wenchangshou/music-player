@@ -39,3 +39,4 @@ player-account.json
 *.key
 *.log
 /server/target
+/deploy/qnap/updater/target/

@@ -3,8 +3,14 @@ services:
   listening-room:
     image: listening-room:qnap-amd64
     restart: unless-stopped
+    # Note: To enable LAN DLNA/UPnP SSDP discovery & casting inside Docker,
+    # replace `ports:` below with `network_mode: host` so multicast 239.255.255.250:1900
+    # and the NAS LAN IP are reachable by hardware network streamers.
     ports:
       - "8880:8880"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1024m
     volumes:
       - /share/Container/listening-room/data:/data
       - /share/Music:/music:ro

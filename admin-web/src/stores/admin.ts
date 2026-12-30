@@ -12,7 +12,8 @@ import {
 } from "../api/client";
 import type { AdminOverview, ScanStatus, UserPermissions } from "../types/api";
 
-const THEME_KEY = "listening_room_admin_theme";
+const THEME_KEY = "listening_room_theme";
+const LEGACY_THEME_KEY = "listening_room_admin_theme";
 const DEFAULT_PERMS: UserPermissions = {
   allowDownload: false,
   allowTidal: false,
@@ -37,7 +38,8 @@ export const useAdminStore = defineStore("admin", () => {
 
   const darkMode = ref<boolean>((() => {
     try {
-      return (localStorage.getItem(THEME_KEY) || "dark") !== "light";
+      const saved = localStorage.getItem(THEME_KEY) || localStorage.getItem(LEGACY_THEME_KEY) || "dark";
+      return saved !== "light";
     } catch {
       return true;
     }
@@ -49,6 +51,7 @@ export const useAdminStore = defineStore("admin", () => {
     darkMode.value = !darkMode.value;
     try {
       localStorage.setItem(THEME_KEY, darkMode.value ? "dark" : "light");
+      localStorage.removeItem(LEGACY_THEME_KEY);
     } catch {
       // ignore
     }

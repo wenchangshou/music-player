@@ -62,10 +62,7 @@
 
   function vsCommitSeekSec(targetSec) {
     const ms = Math.max(0, Math.round(targetSec * 1000));
-    if (typeof webPlayerMode !== "undefined" && webPlayerMode && typeof seekWebAudioMs === "function") {
-      seekWebAudioMs(ms);
-    }
-    call("seek", { ms });
+    runPlaybackControl("seek", { ms });
   }
 
   function vsShowScrubHud(text) {
@@ -989,9 +986,9 @@
     if ($(id)) $(id).addEventListener("click", openVinylScreensaver);
   }
   if ($("vsBtnClose")) $("vsBtnClose").addEventListener("click", closeVinylScreensaver);
-  if ($("vsBtnPrev")) $("vsBtnPrev").addEventListener("click", () => { call("previous"); bumpVsHudActivity(); });
-  if ($("vsBtnPlay")) $("vsBtnPlay").addEventListener("click", () => { call("toggle"); bumpVsHudActivity(); });
-  if ($("vsBtnNext")) $("vsBtnNext").addEventListener("click", () => { call("next"); bumpVsHudActivity(); });
+  if ($("vsBtnPrev")) $("vsBtnPrev").addEventListener("click", () => { runPlaybackControl("previous"); bumpVsHudActivity(); });
+  if ($("vsBtnPlay")) $("vsBtnPlay").addEventListener("click", () => { runPlaybackControl("toggle"); bumpVsHudActivity(); });
+  if ($("vsBtnNext")) $("vsBtnNext").addEventListener("click", () => { runPlaybackControl("next"); bumpVsHudActivity(); });
   if ($("vsBtnToggleLyrics")) {
     $("vsBtnToggleLyrics").addEventListener("click", () => {
       vsShowLyrics = !vsShowLyrics;
@@ -1163,6 +1160,28 @@
     if (vsOpen && document.visibilityState === "visible") requestVsWakeLock();
   });
 
+  function hasBlockingModalForVinyl() {
+    const hiddenModalIds = [
+      "quickSearchModal",
+      "peqModal",
+      "signalPathModal",
+      "classicalInsightsModal",
+      "artistMergeModal",
+      "creditWorksModal",
+    ];
+    for (const id of hiddenModalIds) {
+      const el = $(id);
+      if (el && !el.hidden) return true;
+    }
+    const booklet = $("bookletOverlay");
+    if (booklet && !booklet.hidden) return true;
+    if ($("fullscreenPlayer")?.classList.contains("active")) return true;
+    if (document.querySelector(".modal-overlay.active, .modal-overlay.open, .output-overlay, .cg-overlay, dialog[open]")) {
+      return true;
+    }
+    return false;
+  }
+
   window.addEventListener("keydown", e => {
     const tag = (e.target?.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select" || e.target?.isContentEditable) return;
@@ -1172,15 +1191,15 @@
       if (e.key === "Escape" || e.key === "v" || e.key === "V") { e.preventDefault(); closeVinylScreensaver(); return; }
       if (e.key === " ") {
         e.preventDefault();
-        if (webPlayerMode && typeof toggleWebAudioImmediate === "function") toggleWebAudioImmediate();
-        call("toggle");
+        runPlaybackControl("toggle");
         return;
       }
-      if (e.key === "ArrowRight" || e.key === "n" || e.key === "N") { e.preventDefault(); call("next"); return; }
-      if (e.key === "ArrowLeft" || e.key === "p" || e.key === "P") { e.preventDefault(); call("previous"); return; }
+      if (e.key === "ArrowRight" || e.key === "n" || e.key === "N") { e.preventDefault(); runPlaybackControl("next"); return; }
+      if (e.key === "ArrowLeft" || e.key === "p" || e.key === "P") { e.preventDefault(); runPlaybackControl("previous"); return; }
       return;
     }
     if (e.key === "v" || e.key === "V") {
+      if (hasBlockingModalForVinyl()) return;
       e.preventDefault();
       openVinylScreensaver();
     }

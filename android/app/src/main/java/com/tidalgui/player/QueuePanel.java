@@ -70,17 +70,22 @@ final class QueuePanel {
         header.addView(ui.iconButton("settings", "下载设置", () -> new DownloadCenter(ui).settings()));
         body.addView(header);
         phone = ui.column();
+        Button online = ui.action("本机下载", "查看在线音源下载到本机的任务", () -> {
+            dismiss();
+            ui.downloadScreens.showDownloadList(false);
+        });
         if (ServerDownloadPanel.available(ui)) {
             LinearLayout switcher = ui.row();
             phoneTab = ui.action("手机离线", "查看手机离线下载", () -> selectSource(false));
-            String name = ServerProfiles.label(ui) + " 入库";
+            String name = "云端入库";
             serverTab = ui.action(name, "查看 " + name + "进度", () -> selectSource(true));
             switcher.addView(phoneTab, stretch());
+            switcher.addView(online, stretch());
             switcher.addView(serverTab, stretch());
             body.addView(switcher);
             server = new ServerDownloadPanel(ui);
             body.addView(server.view(), new LinearLayout.LayoutParams(-1, 0, 1));
-        }
+        } else if (MediaServerClient.canDownload(ui)) body.addView(online);
         body.addView(phone, new LinearLayout.LayoutParams(-1, 0, 1));
 
         LinearLayout card = ui.column();
@@ -162,7 +167,7 @@ final class QueuePanel {
             rebuild();
         });
         control = ui.secondary("", () -> {
-            if (tab == CloudQueue.PENDING) queue.toggle();
+            if (tab == CloudQueue.PENDING) CloudOfflineCache.togglePause();
             else if (tab == CloudQueue.FAILED) retry(selecting ? new ArrayList<>(selected) : shown);
             else queue.clearCompleted(new ArrayList<>(shown));
             refresh();

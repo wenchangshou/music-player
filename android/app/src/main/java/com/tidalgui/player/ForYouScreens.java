@@ -36,6 +36,7 @@ final class ForYouScreens {
     /** Songs already offered for the current track, so 「换一批」 shows new ones. */
     private final Set<Long> offered = new HashSet<>();
     private long offeredFor = Long.MIN_VALUE;
+    private String offeredUser;
 
     private String shelvesKey = "";
     private List<Recommender.Shelf> shelves = new ArrayList<>();
@@ -71,7 +72,9 @@ final class ForYouScreens {
             ui.toast("先播放一首歌，再换下一首");
             return;
         }
-        if (current.id != offeredFor) {
+        CloudPersonal.Selection source = new CloudPersonal.Selection(ui.playback);
+        if (current.id != offeredFor || !java.util.Objects.equals(source.user, offeredUser)) {
+            offeredUser = source.user;
             offered.clear();
             offeredFor = current.id;
         }
@@ -81,27 +84,28 @@ final class ForYouScreens {
         rows.addView(status);
         AlertDialog dialog = new AlertDialog.Builder(ui).setTitle("接下来听什么")
                 .setView(rows).setNegativeButton("关闭", null).setNeutralButton("换一批", null).show();
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> fill(dialog, rows, current));
-        fill(dialog, rows, current);
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> fill(dialog, rows, current, source));
+        fill(dialog, rows, current, source);
     }
 
-    private void fill(AlertDialog dialog, LinearLayout rows, TidalClient.Track current) {
+    private void fill(AlertDialog dialog, LinearLayout rows, TidalClient.Track current, CloudPersonal.Selection source) {
+        if (!source.current(ui.playback)) { dialog.dismiss(); return; }
         List<TidalClient.Track> queue = new ArrayList<>(ui.playback.queue);
         int index = Math.max(0, ui.playback.index);
         List<TidalClient.Track> seeds = new ArrayList<>(queue.subList(Math.max(0, index - 2), Math.min(queue.size(), index + 1)));
         Set<Long> exclude = new HashSet<>(offered);
         for (TidalClient.Track t : queue) exclude.add(t.id);
-        LocalLibrary library = ui.activeLibrary();
+        LocalLibrary library = source.library;
         Button more = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
         more.setEnabled(false);
         ui.worker.execute(() -> {
-            List<ListeningLog.Entry> entries = ListeningLog.get(ui).entries();
-            AutoDj.Signals signals = ListeningStats.signals(entries, System.currentTimeMillis(), TimeZone.getDefault());
-            List<AutoDj.Candidate> pool = Recommender.nextPool(seeds, exclude, library.search("", null), signals, random);
+            List<TidalClient.Track> eligible = source.recommendations(library.search("", null), exclude);
+            AutoDj.Signals signals = source.signals(ui);
+            List<AutoDj.Candidate> pool = Recommender.nextPool(seeds, exclude, eligible, signals, random);
             List<Recommender.Suggestion> picks = Recommender.pickNext(pool, current, SUGGESTIONS);
             ui.handler.post(() -> {
                 if (ui.isDestroyed() || !dialog.isShowing()) return;
-                show(dialog, rows, picks, AiProxy.available(ui) && !pool.isEmpty() ? "AI 正在挑选…" : null);
+                show(dialog, rows, source, picks, AiProxy.available(ui) && !pool.isEmpty() ? "AI 正在挑选…" : null);
                 more.setEnabled(!picks.isEmpty());
             });
             if (picks.isEmpty() || !AiProxy.available(ui)) return;
@@ -126,12 +130,16 @@ final class ForYouScreens {
             List<Recommender.Suggestion> result = chosen;
             ui.handler.post(() -> {
                 if (ui.isDestroyed() || !dialog.isShowing()) return;
-                show(dialog, rows, result, null);
+                show(dialog, rows, source, result, null);
             });
         });
     }
 
-    private void show(AlertDialog dialog, LinearLayout rows, List<Recommender.Suggestion> picks, String note) {
+    private void show(AlertDialog dialog, LinearLayout rows, CloudPersonal.Selection source,
+                      List<Recommender.Suggestion> candidates, String note) {
+        if (!source.current(ui.playback)) { dialog.dismiss(); return; }
+        List<Recommender.Suggestion> picks = new ArrayList<>();
+        for (Recommender.Suggestion pick : candidates) if (source.allows(pick.track)) picks.add(pick);
         rows.removeAllViews();
         if (picks.isEmpty()) {
             rows.addView(ui.text("曲库里暂时没有合适的下一首了。", 13, MUTED, false));
@@ -153,7 +161,10 @@ final class ForYouScreens {
             if (!s.reason.isEmpty()) row.addView(ui.text(s.reason, 12, GOLD, false));
             row.setContentDescription("设为下一首：" + s.track.title);
             row.setOnClickListener(view -> {
-                if (ui.playback == null) return;
+                if (!source.current(ui.playback) || !source.allows(s.track)) {
+                    dialog.dismiss();
+                    return;
+                }
                 ui.playback.enqueue(s.track, true);
                 ui.toast("已设为下一首：" + s.track.title);
                 dialog.dismiss();
@@ -173,7 +184,8 @@ final class ForYouScreens {
 
     /** Refresh just this block. A late recommendation must never rebuild an unrelated page. */
     void homeShelves(LocalLibrary library, String account) {
-        if (library == null || library.size() == 0) return;
+        if (library == null || library.size() == 0 || ui.playback == null
+                || library == ui.playback.mediaServerLibrary) return;
         if (library != shelvesLibrary || !account.equals(shelvesAccount)) {
             shelvesLibrary = library;
             shelvesAccount = account;
@@ -288,7 +300,10 @@ final class ForYouScreens {
     private final Set<String> searchFailed = new HashSet<>();
 
     private String searchKey(String query, LocalLibrary library) {
-        return AiNotes.cacheKey("nlsearch", query.trim().toLowerCase(Locale.ROOT), String.valueOf(library.size()));
+        String scope = String.valueOf(library.size());
+        if (library == ui.playback.mediaServerLibrary)
+            scope += "|" + ServerProfiles.origin() + "|" + CloudPersonal.account(ui);
+        return AiNotes.cacheKey("nlsearch", query.trim().toLowerCase(Locale.ROOT), scope);
     }
 
     /**
@@ -327,10 +342,12 @@ final class ForYouScreens {
 
     private void startSearch(String query, String key, LocalLibrary library) {
         if (!searching.add(key)) return;
+        CloudPersonal.Selection source = new CloudPersonal.Selection(ui.playback);
         ui.worker.execute(() -> {
             LibrarySearch.Result result = null;
             try {
-                List<List<TidalClient.Track>> albums = LibrarySearch.albums(library.search("", null));
+                List<TidalClient.Track> candidates = source.recommendations(library.search("", null), java.util.Collections.emptySet());
+                List<List<TidalClient.Track>> albums = LibrarySearch.albums(candidates);
                 JSONObject request = new JSONObject()
                         .put("messages", new JSONArray().put(new JSONObject().put("role", "user")
                                 .put("content", LibrarySearch.prompt(query, albums))))
@@ -343,6 +360,7 @@ final class ForYouScreens {
             boolean ok = result != null;
             ui.handler.post(() -> {
                 searching.remove(key);
+                if (!source.current(ui.playback)) return;
                 // A network problem may pass; anything else is not retried this session.
                 if (!ok && AiProxy.reachable(ui)) searchFailed.add(key);
                 if (!ok) ui.toast("AI 没能理解这次搜索，已显示普通搜索结果");
@@ -352,13 +370,13 @@ final class ForYouScreens {
     }
 
     private void showSearchResult(LibrarySearch.Result result, LocalLibrary library) {
-        java.util.Map<Long, TidalClient.Track> byId = new java.util.HashMap<>();
-        for (TidalClient.Track t : library.search("", null)) byId.put(t.id, t);
-        List<TidalClient.Track> tracks = new ArrayList<>();
+        CloudPersonal.Selection source = new CloudPersonal.Selection(ui.playback);
+        List<TidalClient.Track> matches = new ArrayList<>();
         for (long id : result.ids) {
-            TidalClient.Track t = byId.get(id);
-            if (t != null) tracks.add(t);
+            TidalClient.Track t = library.trackOrNull(id);
+            if (t != null) matches.add(t);
         }
+        List<TidalClient.Track> tracks = source.recommendations(matches, java.util.Collections.emptySet());
         if (tracks.isEmpty()) return;
         ui.section("✨ AI 理解为：" + (result.intent.isEmpty() ? "按意思挑选" : result.intent) + " · " + tracks.size() + " 首");
         ui.content.addView(ui.toolbar(

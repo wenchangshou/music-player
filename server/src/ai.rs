@@ -207,10 +207,8 @@ impl Ai {
         if endpoint.is_empty() || model.is_empty() {
             return util::fail(503, "AI 大模型尚未配置，请联系管理员在管理后台 (/admin) 完成设置");
         }
-        let parsed_ep = url::Url::parse(&endpoint).map_err(|_| ApiError::bad("AI 接口地址格式无效"))?;
-        if !matches!(parsed_ep.scheme(), "http" | "https") || parsed_ep.host_str().is_none() {
-            return util::fail(400, "AI 接口地址必须为有效的 HTTP(S) URL");
-        }
+        let _parsed_ep = util::validate_outbound_url(&endpoint, false)
+            .map_err(|e| ApiError::bad(format!("AI 接口地址不合法：{e}")))?;
         let messages = match body.get("messages") {
             Some(Value::Array(a)) if !a.is_empty() => a.clone(),
             None | Some(Value::Null) => vec![json!({"role": "user", "content": "你好"})],

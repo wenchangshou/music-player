@@ -13,8 +13,6 @@ import android.widget.ImageView;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -52,7 +50,7 @@ final class ArtworkLoader {
         };
     }
     private final ExecutorService disk = Executors.newFixedThreadPool(2, background());
-    private final ExecutorService network = Executors.newFixedThreadPool(HEAP <= (128L << 20) ? 2 : 4, background());
+    private final ExecutorService network = Executors.newFixedThreadPool(HEAP <= (128L << 20) ? 2 : 6, background());
     private final Handler main = new Handler(Looper.getMainLooper());
     private static final class Targets extends HashSet<ImageView> {
         volatile boolean cancelled;
@@ -96,10 +94,19 @@ final class ArtworkLoader {
     }
 
     void load(ImageView image, String cover, int size) {
+        loadCover(image, cover, size, 0);
+    }
+
+    void loadRemote(ImageView image, RemoteDevices.Track track, int size, String name) {
+        seed(image, name);
+        loadCover(image, track == null ? "" : track.cover, size, track != null && track.cloud ? track.id : 0);
+    }
+
+    void loadCover(ImageView image, String cover, int size, long cloudId) {
         if (cover == null) cover = "";
         int tier = ArtworkBudget.tier(size);
         Uri uri = size >= 1000 ? highResCoverUri(cover) : TidalClient.artwork(cover, tier);
-        load(image, uri, tier, "", false, size == tier ? uri : TidalClient.artwork(cover, size), size);
+        load(image, uri, tier, "", false, size == tier ? uri : TidalClient.artwork(cover, size), size, cloudId);
     }
 
     static String highResCoverUrl(String cover) {
@@ -164,24 +171,21 @@ final class ArtworkLoader {
                 : (track != null ? track.cover : "");
         String urlStr = highResCoverUrl(rawSource);
         if (urlStr.isEmpty() || PureLocal.on()) return null;
-        HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) PlayerNetwork.open(new URL(urlStr));
+            okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(urlStr);
             String mediaAuth = MediaServerClient.authHeaderForUrl(context, urlStr);
             if (mediaAuth != null && !mediaAuth.isEmpty()) {
-                connection.setRequestProperty("Authorization", mediaAuth);
+                rb.header("Authorization", mediaAuth);
             }
-            connection.setConnectTimeout(8000);
-            connection.setReadTimeout(15000);
-            if (connection.getResponseCode() >= 400) return null;
-            try (InputStream input = connection.getInputStream()) {
-                byte[] data = readLimited(input, 20 * 1024 * 1024);
+            okhttp3.OkHttpClient client = MediaServerClient.isMediaServerUrl(context, urlStr)
+                    ? COVERS_DIRECT_HI : COVERS_EXTERNAL_HI;
+            try (okhttp3.Response response = client.newCall(rb.build()).execute()) {
+                if (!response.isSuccessful() || response.body() == null) return null;
+                byte[] data = readLimited(response.body().byteStream(), 20 * 1024 * 1024);
                 return data != null && data.length >= 128 ? data : null;
             }
         } catch (Exception ignored) {
             return null;
-        } finally {
-            if (connection != null) connection.disconnect();
         }
     }
 
@@ -214,9 +218,11 @@ final class ArtworkLoader {
             String revision = track.payload.optLong("scan_modified") + ":" + track.payload.optLong("scan_size");
             String cacheId = localCacheId(track);
             load(image, track.localUri, ArtworkBudget.tier(size), cacheId == null ? revision : cacheId,
-                    cacheId != null, track.localUri, size);
+                    cacheId != null, track.localUri, size, 0);
         } else {
-            load(image, track == null ? "" : track.cover, size);
+            long cloudId = track != null && track.isWebdav()
+                    && MediaServerClient.isMediaServerStreamUrl(context, track.webdavUrl) ? track.id : 0;
+            loadCover(image, track == null ? "" : track.cover, size, cloudId);
         }
     }
 
@@ -237,9 +243,11 @@ final class ArtworkLoader {
         final Uri uri;
         final int size;
         final String key, previous, larger;
+        final long cloudId;
         boolean loaded, diskMiss;
 
-        Binding(Uri uri, int size, String revision, boolean custom, Uri legacy, int requested) {
+        Binding(Uri uri, int size, String revision, boolean custom, Uri legacy, int requested, long cloudId) {
+            this.cloudId = cloudId;
             this.uri = uri;
             this.size = size;
             key = key(uri, size, revision, custom);
@@ -284,8 +292,10 @@ final class ArtworkLoader {
             new android.view.View.OnAttachStateChangeListener() {
         @Override public void onViewDetachedFromWindow(android.view.View view) {
             ImageView image = (ImageView) view;
+            // Temporary detach/re-attach is common during layout and adapter refreshes.
+            // Keep the displayed bitmap. Only an offscreen ScrollView row needs eviction.
             viewport.forget(image);
-            leaveRow(image);
+            cancelRow(image);
         }
         @Override public void onViewAttachedToWindow(android.view.View view) {
             attached((ImageView) view);
@@ -338,22 +348,25 @@ final class ArtworkLoader {
         image.setImageDrawable(null);
     }
 
-    private void load(ImageView image, Uri uri, int size, String revision, boolean custom, Uri legacy, int requested) {
+    private void load(ImageView image, Uri uri, int size, String revision, boolean custom, Uri legacy, int requested, long cloudId) {
         if (closed) return;
-        Binding binding = uri == null ? null : new Binding(uri, size, revision, custom, legacy, requested);
+        Binding binding = uri == null ? null : new Binding(uri, size, revision, custom, legacy, requested, cloudId);
         String key = binding == null ? "" : binding.key;
         Object old = image.getTag();
         if (key.equals(old)) {
-            // A recycled ViewHolder may retain the same tag after leaveRow() cleared its bitmap.
-            if (binding != null && !binding.loaded && image.isAttachedToWindow()) attached(image);
+            Binding current = bindings.get(image);
+            if (current != null && !current.loaded && image.isAttachedToWindow()) attached(image);
             return;
         }
         cancelRow(image);
         viewport.forget(image);
         if (bindings.remove(image) != null) image.removeOnAttachStateChangeListener(attachment);
         image.setTag(key);
-        // Only the zoom dialog starts with a supplied thumbnail and no prior request.
-        if (!(old == null && size >= 1000 && image.getDrawable() instanceof android.graphics.drawable.BitmapDrawable))
+        // A recycler binds only a small working set. Restore warm rows synchronously,
+        // even before attach. Large ScrollViews restore visible rows in onPreDraw.
+        boolean warm = binding != null && active && (viewport.isRecycler() || size > 320)
+                && showCached(image, binding);
+        if (!warm && !(old == null && size >= 1000 && image.getDrawable() instanceof android.graphics.drawable.BitmapDrawable))
             fallback(image);
         if (binding == null) return;
         bindings.put(image, binding);
@@ -361,16 +374,21 @@ final class ArtworkLoader {
         if (image.isAttachedToWindow()) attached(image);
     }
 
-    void request(ImageView image) {
+    private boolean showCached(ImageView image, Binding binding) {
+        Bitmap existing = cache.get(binding.key);
+        if (existing == null) return false;
+        binding.loaded = true;
+        image.setImageBitmap(existing);
+        return true;
+    }
+
+    void request(ImageView image) { request(image, false); }
+
+    void request(ImageView image, boolean fast) {
         Binding binding = bindings.get(image);
         if (!active || closed || binding == null || binding.loaded || !binding.key.equals(image.getTag())) return;
+        if (showCached(image, binding)) return;
         String key = binding.key;
-        Bitmap existing = cache.get(key);
-        if (existing != null) {
-            binding.loaded = true;
-            image.setImageBitmap(existing);
-            return;
-        }
         if (binding.diskMiss && PureLocal.on()) return;
         Long retryAfter = missing.get(key);
         if (retryAfter != null && retryAfter > SystemClock.elapsedRealtime()) return;
@@ -385,7 +403,10 @@ final class ArtworkLoader {
         Uri uri = binding.uri;
         int size = binding.size;
         boolean local = "content".equals(uri.getScheme());
-        // Cache hits must never queue behind slow HTTP or local tag reads.
+        // Give very short-lived rows two frames to leave before starting HTTP or
+        // extracting embedded art. This deadline belongs to the request and is never
+        // extended by another scroll event. Memory and disk hits are always immediate.
+        long sourceAt = SystemClock.uptimeMillis() + (fast ? 32 : 0);
         disk.submit(() -> {
             if (batch.cancelled) return;
             File file = thumbnailFile(key);
@@ -398,7 +419,7 @@ final class ArtworkLoader {
                 deliver(key, batch, saved);
                 return;
             }
-            main.post(() -> {
+            main.postAtTime(() -> {
                 if (pending.get(key) != batch || closed) return;
                 if (local) {
                     (size <= 320 ? localRows : localDetails).submit(() -> {
@@ -412,10 +433,21 @@ final class ArtworkLoader {
                     }
                 } else {
                     network.submit(() -> {
-                        if (!batch.cancelled) deliver(key, batch, remoteArtwork(uri, size, file, batch));
+                        if (batch.cancelled) return;
+                        Bitmap bitmap = remoteArtwork(uri, size, file, batch);
+                        // A peer may still advertise an expired mirror token after a rescan.
+                        // Resolve by id only for confirmed shared tracks, using our own session.
+                        if (bitmap == null && !batch.cancelled && binding.cloudId < 0
+                                && MediaServerClient.isCloudAuthorized(context)) {
+                            String fallback = ServerProfiles.origin() + "/api/artwork/" + binding.cloudId;
+                            if (!uri.toString().equals(fallback)) {
+                                bitmap = remoteArtwork(Uri.parse(fallback), size, file, batch);
+                            }
+                        }
+                        deliver(key, batch, bitmap);
                     });
                 }
-            });
+            }, sourceAt);
         });
     }
 
@@ -496,33 +528,146 @@ final class ArtworkLoader {
     }
 
     /** The cover inside a DSF/DFF file's ID3 tag, which Android's retriever does not read. */
-    private static byte[] dsdPicture(Context context, Uri uri) {
-        if (!DsdTags.isDsdName(Uri.decode(uri.toString()))) return null;
+    static byte[] dsdPicture(Context context, Uri uri) {
+        if (uri == null || !DsdTags.isDsdName(Uri.decode(uri.toString()))) return null;
         DsdTags tags = DsdTags.read(context, uri, true);
         return tags == null ? null : tags.cover;
     }
 
+    /** Common sidecar cover file names probed case-insensitively in the album directory. */
+    static final String[] SIDECAR_NAMES = {
+            "cover.jpg", "Cover.jpg", "folder.jpg", "Folder.jpg", "front.jpg",
+            "cover.png", "Cover.png", "folder.png", "Folder.png", "front.png"
+    };
+
     /**
-     * Reads a standalone cover.jpg in the same album subfolder as {@code uri}, avoiding a costly
-     * MediaMetadataRetriever open on large Hi-Res FLAC files when possible.
+     * Reads a standalone cover image (cover/folder/front .jpg/.png) in the same album subfolder as
+     * {@code uri}, avoiding a costly MediaMetadataRetriever open on large Hi-Res FLAC files.
      */
-    private static byte[] siblingCoverBytes(Context context, Uri uri) {
+    static byte[] siblingCoverBytes(Context context, Uri uri) {
+        if (context == null || uri == null) return null;
         try {
-            if (uri == null || !android.provider.DocumentsContract.isDocumentUri(context, uri)) return null;
+            if ("file".equals(uri.getScheme()) && uri.getPath() != null) {
+                File dir = new File(uri.getPath()).getParentFile();
+                if (dir != null && dir.isDirectory()) {
+                    for (String name : SIDECAR_NAMES) {
+                        File candidate = new File(dir, name);
+                        if (candidate.isFile() && candidate.length() >= 128 && candidate.length() <= 16 * 1024 * 1024) {
+                            try (InputStream input = new java.io.FileInputStream(candidate)) {
+                                return readLimited(input, 16 * 1024 * 1024);
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                }
+                return null;
+            }
+            if (!android.provider.DocumentsContract.isDocumentUri(context, uri)) return null;
             String treeId = android.provider.DocumentsContract.getTreeDocumentId(uri);
             String docId = android.provider.DocumentsContract.getDocumentId(uri);
             if (docId == null || treeId == null) return null;
             int slash = docId.lastIndexOf('/');
-            // Only read cover.jpg inside a subfolder below the authorized root, never at the root itself.
+            // Only read sidecars inside a subfolder below the authorized root, never at the root itself.
             if (slash <= treeId.length()) return null;
-            Uri sibling = android.provider.DocumentsContract.buildDocumentUriUsingTree(
-                    uri, docId.substring(0, slash + 1) + "cover.jpg");
-            try (InputStream input = context.getContentResolver().openInputStream(sibling)) {
-                return input == null ? null : readLimited(input, 16 * 1024 * 1024);
+            String prefix = docId.substring(0, slash + 1);
+            for (String name : SIDECAR_NAMES) {
+                Uri sibling = android.provider.DocumentsContract.buildDocumentUriUsingTree(uri, prefix + name);
+                try (InputStream input = context.getContentResolver().openInputStream(sibling)) {
+                    if (input != null) {
+                        byte[] bytes = readLimited(input, 16 * 1024 * 1024);
+                        if (bytes != null && bytes.length >= 128) return bytes;
+                    }
+                } catch (Exception ignored) {
+                    // Probe next sidecar candidate.
+                }
             }
+            return null;
         } catch (Exception absent) {
             return null;
         }
+    }
+
+    /** Small bounded cache shared by MediaSession notifications &amp; home-screen widget. */
+    private static final LruCache<String, Bitmap> SESSION_ART_CACHE = new LruCache<>(6);
+
+    static Bitmap cachedSessionBitmap(TidalClient.Track track) {
+        if (track == null) return null;
+        Uri uri = sessionArtworkUri(track);
+        if (uri == null) return null;
+        Bitmap hit = SESSION_ART_CACHE.get(uri.toString());
+        return (hit != null && !hit.isRecycled()) ? hit : null;
+    }
+
+    static Uri sessionArtworkUri(TidalClient.Track track) {
+        if (track == null) return null;
+        if (track.isLocal() && track.localUri != null) return track.localUri;
+        return TidalClient.artwork(track.cover, 640);
+    }
+
+    static Bitmap decodeScaledBitmap(byte[] data, int size) {
+        if (data == null || data.length == 0) return null;
+        return thumbnail(data, Math.max(64, size));
+    }
+
+    /**
+     * Loads artwork synchronously (off the main thread) for MediaSession notifications, lockscreen,
+     * smartwatch, Bluetooth AVRCP, and the home-screen widget. Supports local FLAC/DSD/MP3
+     * sidecar/embedded art AND authenticated {@code /api/artwork/} cloud covers.
+     */
+    static Bitmap loadMediaSessionBitmap(Context context, Uri uri, int size) {
+        if (context == null || uri == null) return null;
+        String cacheKey = uri.toString();
+        Bitmap cached = SESSION_ART_CACHE.get(cacheKey);
+        if (cached != null && !cached.isRecycled()) return cached;
+
+        Bitmap result = null;
+        String scheme = uri.getScheme();
+        if ("content".equals(scheme) || "file".equals(scheme)) {
+            byte[] sidecar = siblingCoverBytes(context, uri);
+            if (sidecar != null) result = thumbnail(sidecar, size);
+            if (result == null) {
+                byte[] dsd = dsdPicture(context, uri);
+                if (dsd != null) result = thumbnail(dsd, size);
+            }
+            if (result == null) {
+                android.media.MediaMetadataRetriever reader = new android.media.MediaMetadataRetriever();
+                try {
+                    reader.setDataSource(context, uri);
+                    byte[] embedded = reader.getEmbeddedPicture();
+                    if (embedded != null && embedded.length <= 16 * 1024 * 1024) {
+                        result = thumbnail(embedded, size);
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    try { reader.release(); } catch (Exception ignored) {}
+                }
+            }
+        } else if (("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) && !PureLocal.on()) {
+            try {
+                String urlStr = uri.toString();
+                Uri target = uri;
+                boolean isMediaServer = MediaServerClient.isMediaServerUrl(context, urlStr);
+                if (isMediaServer && uri.getPath() != null && uri.getPath().startsWith("/artwork/m/")
+                        && !"1".equals(uri.getQueryParameter("raw"))) {
+                    target = uri.buildUpon().appendQueryParameter("w", String.valueOf(coverWidth(size))).build();
+                }
+                okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(target.toString());
+                String auth = MediaServerClient.authHeaderForUrl(context, urlStr);
+                if (auth != null && !auth.isEmpty()) {
+                    rb.header("Authorization", auth);
+                }
+                okhttp3.OkHttpClient client = isMediaServer ? COVERS : COVERS_EXTERNAL;
+                try (okhttp3.Response response = client.newCall(rb.build()).execute()) {
+                    if (response.isSuccessful() && response.body() != null) {
+                        byte[] data = readResponse(response.body().byteStream(), response.body().contentLength(), size);
+                        if (data != null) result = thumbnail(data, Math.max(64, size));
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        if (result != null) {
+            SESSION_ART_CACHE.put(cacheKey, result);
+        }
+        return result;
     }
 
     /**
@@ -638,9 +783,29 @@ final class ArtworkLoader {
         return null;
     }
 
+    /** Shared OkHttp cover client for direct MediaServer covers (no redirects on /artwork/m/). */
     private static final okhttp3.OkHttpClient COVERS = MediaServerClient.HTTP.newBuilder()
             .followRedirects(false).connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build();
+
+    /** Shared OkHttp client for high-res MediaServer cover saves (follows redirects, direct). */
+    private static final okhttp3.OkHttpClient COVERS_DIRECT_HI = MediaServerClient.HTTP.newBuilder()
+            .followRedirects(true).connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS).build();
+
+    /** Shared OkHttp cover client for external CDNs (TIDAL/Qobuz/NetEase), honoring PlayerNetwork proxy. */
+    private static final okhttp3.OkHttpClient COVERS_EXTERNAL = new okhttp3.OkHttpClient.Builder()
+            .connectionPool(new okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .build();
+
+    private static final okhttp3.OkHttpClient COVERS_EXTERNAL_HI = COVERS_EXTERNAL.newBuilder()
+            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .build();
 
     static int coverWidth(int size) {
         return size <= 160 ? 160 : size <= 320 ? 320 : size <= 640 ? 640 : 1200;
@@ -648,41 +813,36 @@ final class ArtworkLoader {
 
     private Bitmap remoteArtwork(Uri uri, int size, File cachedFile, Targets batch) {
         if (PureLocal.on()) return null; // pure local mode: only covers already cached
-        HttpURLConnection connection = null;
         try {
             String urlStr = uri.toString();
-            if (MediaServerClient.isMediaServerUrl(context,urlStr)
-                    && uri.getPath() != null && uri.getPath().startsWith("/artwork/m/")) {
-                Uri target = "1".equals(uri.getQueryParameter("raw")) ? uri :
-                        uri.buildUpon().appendQueryParameter("w",String.valueOf(coverWidth(size))).build();
-                okhttp3.Request request = new okhttp3.Request.Builder().url(target.toString()).build();
-                batch.request = COVERS.newCall(request);
-                if (batch.cancelled) return null;
-                try (okhttp3.Response response = batch.request.execute()) {
-                    if (!response.isSuccessful() || response.body() == null) return null;
-                    byte[] data = readResponse(response.body().byteStream(), response.body().contentLength(), size);
-                    Bitmap bmp = data == null || batch.cancelled ? null : thumbnail(data,Math.max(1,size));
-                    if (bmp != null && cachedFile != null) saveThumbnail(cachedFile,bmp);
-                    return bmp;
-                }
+            boolean isMediaServer = MediaServerClient.isMediaServerUrl(context, urlStr);
+            Uri target = uri;
+            if (isMediaServer && uri.getPath() != null && uri.getPath().startsWith("/artwork/m/")
+                    && !"1".equals(uri.getQueryParameter("raw"))) {
+                target = uri.buildUpon().appendQueryParameter("w", String.valueOf(coverWidth(size))).build();
             }
-            connection = (HttpURLConnection) PlayerNetwork.open(new URL(urlStr));
+            okhttp3.Request.Builder rb = new okhttp3.Request.Builder().url(target.toString());
             String mediaAuth = MediaServerClient.authHeaderForUrl(context, urlStr);
             if (mediaAuth != null && !mediaAuth.isEmpty()) {
-                connection.setRequestProperty("Authorization", mediaAuth);
+                rb.header("Authorization", mediaAuth);
             }
-            connection.setConnectTimeout(6000);
-            connection.setReadTimeout(8000);
-            try (InputStream input = connection.getInputStream()) {
-                byte[] data = readResponse(input, connection.getContentLength(), size);
+            okhttp3.OkHttpClient client = (isMediaServer && uri.getPath() != null && uri.getPath().startsWith("/artwork/m/"))
+                    ? COVERS : (isMediaServer ? COVERS_DIRECT_HI : COVERS_EXTERNAL);
+            okhttp3.Call call = client.newCall(rb.build());
+            batch.request = call;
+            if (batch.cancelled) {
+                call.cancel();
+                return null;
+            }
+            try (okhttp3.Response response = call.execute()) {
+                if (!response.isSuccessful() || response.body() == null) return null;
+                byte[] data = readResponse(response.body().byteStream(), response.body().contentLength(), size);
                 Bitmap bmp = data == null || batch.cancelled ? null : thumbnail(data, Math.max(1, size));
                 if (bmp != null && cachedFile != null) saveThumbnail(cachedFile, bmp);
                 return bmp;
             }
         } catch (Exception ignored) {
             return null;
-        } finally {
-            if (connection != null) connection.disconnect();
         }
     }
 

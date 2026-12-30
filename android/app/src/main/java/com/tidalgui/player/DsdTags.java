@@ -161,10 +161,12 @@ final class DsdTags {
     private void readId3(byte[] header, byte[] tag, boolean withCover) {
         int version = header[3] & 0xff;
         if ((header[5] & 0x80) != 0) tag = unsynchronise(tag);
-        int position = 0;
+        int bodyStart = 0;
         if (version >= 3 && (header[5] & 0x40) != 0 && tag.length >= 4) { // extended header
-            position = version == 4 ? syncsafe(tag, 0) : be32(tag, 0) + 4;
+            bodyStart = version == 4 ? syncsafe(tag, 0) : be32(tag, 0) + 4;
+            if (bodyStart < 0 || bodyStart > tag.length) bodyStart = 0;
         }
+        int position = bodyStart;
         int idLength = version == 2 ? 3 : 4;
         int frameHeader = version == 2 ? 6 : 10;
         while (position + frameHeader <= tag.length) {
@@ -193,12 +195,17 @@ final class DsdTags {
                 default: break;
             }
         }
-        // Composer, lyricist, label, comments and the like, read the same way as for MP3 files.
-        if (version >= 3) {
-            byte[] whole = new byte[10 + tag.length];
+        // Composer, lyricist, label, comments, ReplayGain and the like, read the same way as for MP3 files.
+        if (version >= 3 && bodyStart < tag.length) {
+            int bodyLen = tag.length - bodyStart;
+            byte[] whole = new byte[10 + bodyLen];
             System.arraycopy(header, 0, whole, 0, 10);
-            whole[5] = 0; // already unsynchronised, no extended header handling needed below
-            System.arraycopy(tag, 0, whole, 10, tag.length);
+            whole[5] = 0; // already unsynchronised, extended header stripped
+            whole[6] = (byte) ((bodyLen >>> 21) & 0x7f);
+            whole[7] = (byte) ((bodyLen >>> 14) & 0x7f);
+            whole[8] = (byte) ((bodyLen >>> 7) & 0x7f);
+            whole[9] = (byte) (bodyLen & 0x7f);
+            System.arraycopy(tag, bodyStart, whole, 10, bodyLen);
             JSONObject read = AudioTags.read(new java.io.ByteArrayInputStream(whole));
             java.util.Iterator<String> keys = read.keys();
             while (keys.hasNext()) {

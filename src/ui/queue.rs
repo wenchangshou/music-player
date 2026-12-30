@@ -125,9 +125,7 @@ pub fn show(ctx: &egui::Context, app: &App, st: &mut UiState, acts: &mut Vec<Act
 
 /// The selected remote device's queue, laid out like this computer's.
 fn show_remote(ui: &mut egui::Ui, remote: &Remote, st: &mut UiState, acts: &mut Vec<Action>) {
-    let upcoming = remote.state.as_ref()
-        .and_then(|state| state.index.map(|index| state.queue.len().saturating_sub(index + 1)))
-        .unwrap_or(0);
+    let upcoming = remote.state.as_ref().map_or(0, crate::remote::RemoteState::upcoming);
     ui.horizontal(|ui| {
         ui.label(RichText::new("播放队列").size(18.0).strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -159,7 +157,11 @@ fn show_remote(ui: &mut egui::Ui, remote: &Remote, st: &mut UiState, acts: &mut 
 
     ui.add_space(10.0);
     let total = state.queue.len();
-    ui.label(RichText::new(format!("接下来 · {} 首", total - index - 1)).size(12.0).color(TEXT_WEAK).strong());
+    if total < state.queue_total {
+        ui.label(RichText::new(format!("显示第 {}–{} 首，共 {} 首", state.queue_offset + 1,
+            state.queue_offset + total, state.queue_total)).size(12.0).color(TEXT_WEAK));
+    }
+    ui.label(RichText::new(format!("接下来 · {upcoming} 首")).size(12.0).color(TEXT_WEAK).strong());
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         for i in index + 1..total {
             let (clicked, removed) = row(ui, &state.queue[i], false, true);

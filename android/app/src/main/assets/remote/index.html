@@ -1638,6 +1638,117 @@ body.right-drawer-open .right-drawer {
 }
 .track-actions .icon-btn { width: 32px; height: 32px; }
 .track-actions .icon-btn .icon { width: 16px; height: 16px; }
+.track-actions .btn-add-fav.is-fav, .personal-song .icon-btn.is-fav { color: var(--accent); }
+button.personal-archive { padding: 5px; font-size: 12px; min-height: 32px; }
+button.personal-archive[aria-pressed="true"] { color: var(--accent); background: var(--accent-tint); }
+button.personal-feedback-trigger {
+  min-width: 34px;
+  padding: 2px;
+  font-size: 19px;
+  letter-spacing: 1px;
+}
+button.personal-feedback-trigger:not([data-status=""]) { color: var(--accent); }
+.personal-feedback {
+  margin: auto;
+  padding: 12px 16px 16px;
+  width: min(420px, calc(100vw - 24px));
+  max-height: min(86dvh, 710px);
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  overscroll-behavior: contain;
+}
+.personal-feedback::backdrop { background: rgba(0,0,0,.54); }
+.personal-feedback header, .personal-feedback footer, .pref-select-tools {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.personal-feedback header {
+  min-width: 0; padding: 4px 4px 12px; margin-bottom: 5px; border-bottom: 1px solid var(--border);
+}
+.personal-feedback :is(span, strong, small) {
+  min-width: 0; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.personal-feedback header strong { font-size: 16px; }
+.personal-feedback header button { flex: none; }
+.personal-feedback .pref-action {
+  display: flex; align-items: center; gap: 15px; color: var(--ink); justify-content: start;
+  width: 100%; padding: 10px 9px; min-height: 44px; font-size: 14px; text-align: left;
+}
+.personal-feedback .pref-action svg { color: var(--accent); }
+.personal-feedback small { line-height: 1.5; font-weight: 400; }
+.personal-feedback .pref-action small { margin-top: 2px; }
+.song-learning :is(strong, span, small) { white-space: normal; overflow-wrap: anywhere; }
+.song-learning > small, .song-questions > small { margin: 14px 2px 6px; }
+.song-learning > small[role="status"] { min-height: 3em; }
+.song-learning .song-reason {
+  margin-top: 10px; border-radius: var(--radius-md); padding: 10px 12px; background: var(--accent-tint);
+  font-size: 14px; line-height: 1.55;
+}
+.song-reason small { color: var(--accent); }
+.song-choices {
+  display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px;
+}
+.song-choices button.ghost {
+  min-height: 44px; padding: 6px; font-size: 13px; font-weight: 500; line-height: 1.5;
+  border: 1px solid var(--border); white-space: normal; color: var(--ink); flex-direction: column; gap: 2px;
+}
+.song-choices button.ghost small { font-size: 11px; }
+.song-choices button.ghost:is(:hover,:focus-visible) { color: var(--accent); border-color: currentColor; }
+.song-choices button[data-signal="today"] { grid-column: 1/-1; flex-direction: row; gap: 8px; }
+.sound-meters { display: grid; grid-template-columns: repeat(6, minmax(0,1fr)); gap: 8px; }
+.song-learning .song-reason:has(.sound-meters) span, .music-profile .profile-sound span { word-break: keep-all; text-wrap: balance; }
+.sound-meters span {
+  font-size: 12px; text-align: center; margin-top: 10px; padding-bottom: 7px;
+  background: linear-gradient(to right,var(--accent) var(--score),var(--border-strong) var(--score)) left bottom/100% 3px no-repeat;
+}
+.song-learning footer { flex-wrap: wrap; column-gap: 4px; }
+.song-learning footer button { padding-inline: 7px; }
+.song-learning footer button:last-child { color: var(--accent); margin-left: auto; }
+#toggleTrackVersions { padding-inline: 9px; font-size: 12px; }
+#toggleTrackVersions[aria-pressed=true] { color: var(--accent); }
+button.track-version-button {
+  gap: 0; flex: none; min-height: 26px; font-size: 11px; font-weight: 550; padding: 3px 6px;
+  border: 1px solid var(--border-strong); color: var(--muted); white-space: nowrap;
+}
+button.track-version-button.is-preferred,
+.track-version-row .version-prefer[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+.qs-version-result { display: flex; align-items: center; gap: 4px; padding-right: 8px; }
+.qs-version-result .qs-row { flex: 1; min-width: 0; }
+.track-versions-dialog[open] {
+  display: flex; flex-direction: column; width: min(560px, calc(100vw - 24px));
+}
+.track-versions-dialog > small { padding: 4px; white-space: normal; }
+@media (max-width: 500px) {
+  .qs-version-result .qs-row .badge { display: none; }
+  .track-row:has(.track-version-button) .track-duration { display: none; }
+  .track-row:has(.track-version-button) .track-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .personal-song .track-version-button, .qs-version-result .track-version-button { min-height: 34px; line-height: 1.3; }
+  .personal-song .track-version-button.is-preferred, .qs-version-result .track-version-button.is-preferred {
+    flex-direction: column; gap: 0; padding: 2px 6px;
+  }
+  .personal-song .track-version-button.is-preferred span::after, .qs-version-result .track-version-button.is-preferred span::after { content: none; }
+}
+.track-version-button.is-preferred span::after { content: " · "; }
+.track-versions-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.track-version-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+.track-version-row + .track-version-row { border-top: 1px solid var(--border); }
+.track-version-row .version-play {
+  display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; text-align: left;
+  padding: 8px 5px; color: var(--ink); justify-content: start;
+}
+.track-version-row .version-play svg { flex: none; color: var(--accent); }
+.track-version-row .version-play :is(strong, small) { white-space: normal; overflow-wrap: anywhere; }
+.track-version-row .version-play small { margin-top: 4px; }
+.track-version-row .version-prefer { flex: none; font-size: 12px; min-height: 36px; padding: 5px 9px; }
+.personal-feedback.pref-select[open] { display: flex; flex-direction: column; gap: 6px; }
+.pref-select-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.pref-select-list label { display: flex; align-items: center; gap: 12px; padding: 9px 5px; cursor: pointer; }
+.pref-select-list label:hover { background: var(--surface-hover); }
+.pref-select-list strong { font-size: 13px; }
+.pref-select-list input { accent-color: var(--accent); flex: none; width: 18px; height: 18px; }
+.personal-feedback footer { justify-content: end; border-top: 1px solid var(--border); padding-top: 12px; }
 .track-row:not(:hover):not(:focus-within) .track-actions .icon-btn.hover-only {
   opacity: 0;
   pointer-events: none;
@@ -3346,6 +3457,35 @@ body.right-drawer-open .right-drawer {
   color: var(--muted);
 }
 .dl-parallel-pill select { padding: 2px 4px; background: transparent; border: none; font-size: 12.5px; font-weight: 650; }
+dialog.downloadHistory summary { cursor:pointer; padding:12px 0; border-top:1px solid #8885; line-height:1.6; }
+dialog.downloadHistory header strong { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+dialog.downloadHistory td:last-child { width:auto; font-variant-numeric:tabular-nums; }
+dialog.downloadHistory td:nth-child(3) { width:34%; }
+@media(max-width:640px){dialog.downloadHistory td:nth-child(3){width:auto}}
+dialog.albumCompare { width:min(920px,94vw); max-height:82vh; border:1px solid #8886; border-radius:16px; padding:0 20px 20px; color:CanvasText; background:Canvas; overflow:auto; overflow-wrap:anywhere; }
+.albumCompare::backdrop { background:#0008; }
+.albumCompare header { display:flex; gap:12px; align-items:center; justify-content:space-between; position:sticky; top:0; padding:16px 0; background:Canvas; }
+.albumCompare header button { flex:none; color:inherit; }
+.albumCompare p { white-space:pre-line; line-height:1.65; }
+.albumCompare table { width:100%; text-align:left; border-collapse:collapse; font-size:14px; margin:14px 0; }
+.albumCompare td,.albumCompare th { padding:12px 8px; border-bottom:1px solid #8884; }
+.albumCompare td:first-child,.albumCompare td:nth-child(3) { min-width:76px; }
+.albumCompare td:last-child { width:38%; line-height:1.6; }
+.albumCompare .issue { background:#e99a2626; }
+@media(max-width:640px) {
+  .albumCompare thead {display:none}
+  .albumCompare tr {display:grid;grid-template-columns:auto 1fr; border-bottom:1px solid #8884; padding:8px;}
+  .albumCompare td,.albumCompare td:last-child {width:auto; border:none; padding:4px;}
+}
+#dlAudit { margin:12px 0; border:1px solid rgba(var(--accent-rgb),.26); border-radius:14px; padding:14px; overflow-wrap:anywhere; }
+#dlAudit summary { cursor:pointer; font-weight:600; line-height:1.55; }
+#dlAudit small { display:block; color:var(--accent); font-weight:500; }
+#dlAudit p { white-space:pre-line; font-size:13px; line-height:1.65; }
+#dlAudit .auditControls { display:flex; flex-wrap:wrap; gap:8px; }
+#dlAudit input { flex:1 1 210px; min-width:0; }
+#dlAudit input,#dlAudit select { border-radius:9px; padding:8px; color:inherit; background:rgba(var(--accent-rgb),.08); border:1px solid rgba(var(--accent-rgb),.26); }
+#dlAudit option { color:CanvasText; background:Canvas; }
+#auditRows details { padding:10px 0; border-top:1px solid rgba(var(--accent-rgb),.16); }
 #btnDlGroup[aria-pressed="true"] {
   background: var(--accent-tint);
   color: var(--accent);
@@ -5085,9 +5225,12 @@ body:has(.fullscreen-player.active) { overflow: hidden; }
     padding: max(12px, env(safe-area-inset-top)) 18px max(16px, env(safe-area-inset-bottom));
   }
   .fs-topbar {
-    grid-template-columns: auto 1fr auto;
+    grid-template-columns: max-content minmax(0,1fr) max-content;
     gap: 6px;
   }
+  .fs-nav-strip { justify-content: safe center; overflow-x: auto; scrollbar-width: none; gap: 2px; }
+  .fs-top-right > .fs-ghost-btn { padding-inline: 6px; }
+  .fs-top-right > .fs-ghost-btn span { display: none; }
   .fs-nav-cover-only { display: inline-flex; }
   .fs-nav-tab { padding: 6px 8px 8px; font-size: 12.5px; }
   .fs-output-pill,
@@ -5328,6 +5471,7 @@ body:has(.fullscreen-player.active) { overflow: hidden; }
   pointer-events: none;
   transition: opacity 0.2s ease;
 }
+#customModalOverlay { z-index: 9600; }
 .modal-overlay.active { opacity: 1; pointer-events: auto; }
 .modal-box {
   background: var(--surface);
@@ -5685,7 +5829,15 @@ body:has(.fullscreen-player.active) { overflow: hidden; }
   .track-row { flex-wrap: wrap; gap: 4px 10px; padding: 8px 6px; }
   .track-actions .btn-more-actions { display: inline-grid; }
   .track-row:not(.actions-open) .track-actions .icon-btn.hover-only:not(.btn-dl-track) { display: none; }
-  .track-row.actions-open .track-actions { flex-basis: 100%; justify-content: flex-end; }
+  .track-row:not(.actions-open) .track-actions .personal-archive { display: none; }
+  .track-row.actions-open .track-actions .personal-feedback-trigger { font-size: 0; padding: 0 4px; }
+  .track-row.actions-open .track-actions .personal-feedback-trigger::before { content: "推荐设置"; font-size: 12px; }
+  .track-row:not(.actions-open):has(.btn-add-fav[data-personal-id]) .track-actions .btn-lyrics.needed { display: none; }
+  .track-row:not(.actions-open):has(.btn-add-fav[data-personal-id]) .track-actions .btn-dl-track:not(:hover) { opacity: 1; pointer-events: auto; }
+  .track-row:has(.personal-archive:not(.personal-feedback-trigger)[aria-pressed="true"]) .track-title-wrap::after {
+    content: "仅收录"; color: var(--accent); font-weight: 500; font-size: 11px;
+  }
+  .track-row.actions-open .track-actions { flex-basis: 100%; flex-wrap: wrap; justify-content: flex-end; }
   .track-row.actions-open .track-actions .btn-more-actions { order: 9; color: var(--accent); }
   .shelf-people { grid-template-columns: 1fr; }
   .shelf-score header { grid-template-columns: 64px minmax(0, 1fr); }
@@ -6455,6 +6607,7 @@ html[data-web-player="1"]:not(.perm-allow-download) #btnDownloadAlbum,
 html[data-web-player="1"]:not(.perm-allow-download) #btnDetailDownload,
 html[data-web-player="1"]:not(.perm-allow-download) #btnSearchDownloadAlbum,
 html[data-web-player="1"]:not(.perm-allow-download) #aiSelectionBar,
+html[data-web-player="1"]:not(.perm-allow-download) .btn-card-dl,
 html[data-web-player="1"]:not(.perm-allow-download) .btn-dl-track {
   display: none !important;
 }
@@ -7217,6 +7370,444 @@ body.cloud-locked #btnMobileAdminConsole { display: none !important; }
    ROON-STYLE HOME DISCOVER & LISTENING RITUALS (SLEEP / CROSSFADE / PIP / PWA)
    ========================================================================== */
 /* 今日听音室 */
+.personal-home {
+  scroll-margin-top: 90px;
+  border-block: 1px solid var(--border);
+  padding: 14px 0 8px;
+  background: linear-gradient(to bottom,rgba(var(--accent-rgb),.045), transparent 70%);
+}
+.personal-radio {
+  container: station / inline-size;
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 9px;
+  border-bottom: 1px solid var(--border); margin-bottom: 12px; padding-bottom: 12px;
+}
+.personal-radio + .personal-head .primary {
+  color: var(--accent); background: var(--accent-tint); border-color: transparent;
+}
+.radio-head, .radio-track, .radio-stations > div { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.radio-head > strong { font-size: 17px; color: var(--accent); }
+.radio-head > button { flex: none; font-size: 14px; min-height: 40px; border-radius: 24px; }
+.radio-head button.radio-start { padding: 10px 22px; box-shadow: none; }
+.radio-head button.radio-picker { margin-left: auto; padding-inline: 12px; border: 1px solid var(--border); }
+.radio-head button.radio-stop { padding-inline: 6px; }
+.radio-head button .icon, .radio-entry .icon { width: 16px; height: 16px; }
+.radio-track { align-items: baseline; flex-wrap: wrap; gap: 2px 12px; }
+.radio-track strong { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.radio-track button.radio-feedback { color: var(--accent); padding: 6px 0; font-size: 13px; }
+.personal-radio small { color: var(--muted); font-size: 13px; line-height: 1.55; white-space: normal; overflow-wrap: anywhere; }
+.personal-radio small[role="status"] { color: var(--accent); }
+.radio-stations { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px),1fr)); gap: 4px 22px; }
+.radio-stations > div { gap: 0; border-top: 1px solid var(--border); }
+.radio-stations button.radio-choose {
+  flex: 1; min-width: 0; text-align: left; display: grid; gap: 2px; justify-content: start;
+  color: var(--ink); padding: 10px 4px; white-space: normal;
+}
+.radio-stations button.radio-default { padding-inline: 8px; flex: none; font-size: 12px; }
+.radio-stations button[aria-pressed="true"] { color: var(--accent); opacity: 1; }
+.radio-stations small { font-size: 12px; }
+.radio-dialog .personal-radio { margin: 12px 0 0; border: 0; padding: 0; }
+.radio-actions { display: flex; align-items: center; gap: 6px; }
+.radio-actions button.ghost {
+  min-width: 0; min-height: 35px; padding: 6px 12px; color: var(--accent);
+  background: var(--accent-tint); border-radius: var(--radius-full); font-size: 13px;
+}
+.radio-actions button.ghost:hover { border-color: var(--accent); }
+#miniRadio { flex: none; margin-left: auto; }
+.mini-title-row:has(#miniRadio:not([hidden])) .mini-quality-pill { display: none; }
+.radio-entry.ghost { color: var(--accent); padding: 4px; border-radius: 8px; font-size: 12px; }
+.radio-playing { min-width: 0; container: station / inline-size; }
+.radio-playing small {
+  display: inline; color: inherit; font-size: 12px; opacity: .8;
+  white-space: normal; overflow-wrap: anywhere;
+}
+.radio-playing .radio-actions { justify-content: center; margin-top: 4px; }
+#fsRadio .radio-entry, #fsRadio .radio-actions button {
+  color: var(--fs-gold); background: rgba(255,255,255,.07);
+}
+#fsRadio .radio-entry { margin-right: 6px; }
+@container station (max-width: 530px) {
+  .radio-head > small { display: none; }
+  .radio-actions button.ghost { flex: auto; padding-inline: 4px; }
+}
+@container station (max-width: 335px) {
+  .radio-head { gap: 4px; }
+  .radio-head button.radio-start { padding-inline: 12px; }
+  .radio-head button.radio-picker { padding-inline: 6px; }
+  .radio-actions { gap: 2px; }
+  .radio-actions button.ghost { font-size: 12px; padding-inline: 2px; }
+}
+.personal-head, .personal-nav, .personal-foot, .personal-song { display: flex; align-items: center; }
+.personal-head { gap: 12px; margin-bottom: 9px; }
+.personal-head .primary { flex: none; border-radius: 24px; box-shadow: none; }
+.personal-head .icon { width: 16px; height: 16px; }
+.personal-head .personal-all { padding: 8px 6px; margin-left: auto; color: var(--ink); }
+.personal-nav { flex-wrap: wrap; gap: 3px; }
+.personal-nav button { padding: 8px 10px; font-size: 14px; border-radius: 20px; }
+.personal-nav button[aria-pressed="true"] { color: var(--accent); background: var(--accent-tint); font-weight: 650; }
+.personal-grid { display: grid; gap: 0 3%; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.personal-song { min-width: 0; gap: 2px; padding: 7px 0; }
+.personal-song > .icon-btn { flex: none; }
+.personal-start {
+  min-width: 0;
+  flex: 1;
+  justify-content: flex-start;
+  gap: 11px;
+  padding: 0;
+  text-align: left;
+  background: none;
+  border-color: transparent;
+}
+.personal-start .home-art { flex: none; width: 52px; }
+.personal-start > span:last-child { min-width: 0; }
+.personal-start :is(strong, small, em) { display: block; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; }
+.personal-start strong { font-size: 14px; }
+.personal-start em { font-size: 11px; color: var(--accent); font-style: normal; }
+.personal-start:hover strong { color: var(--accent-hover); }
+.personal-foot { justify-content: center; min-height: 32px; gap: 8px; color: var(--muted); font-size: 12px; }
+.personal-foot button { padding: 6px 8px; font-size: 12px; color: var(--ink); }
+@container home (max-width: 1010px) {
+  .personal-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container home (max-width: 709px) {
+  .personal-head { flex-wrap: wrap; gap: 9px; }
+  .personal-nav { order: 3; width: 100%; justify-content: space-between; }
+  .personal-nav button { padding: 8px 5px; font-size: 13px; }
+}
+@container home (max-width: 565px) {
+  .personal-grid { grid-template-columns: minmax(0,1fr); }
+  .personal-start .home-art { width: 47px; }
+  .personal-song { padding: 5px 0; }
+  .personal-song button.personal-archive { min-height: 40px; }
+}
+@container home (max-width: 326px) {
+  .personal-nav button { font-size: 12px; padding: 8px 3px; }
+}
+.personal-head.personal-extended {
+  display: grid;
+  grid-template-columns: max-content max-content minmax(120px, 180px) 1fr;
+  gap: 10px 12px;
+}
+.personal-modes {
+  background: var(--surface);
+  padding: 3px;
+  border-radius: 24px;
+  border: 1px solid var(--border);
+}
+.personal-modes button { padding: 8px 14px; }
+.personal-extended .personal-playlists {
+  min-width: 0; width: 100%; font-size: 13px; color: var(--ink);
+  background-color: var(--surface); cursor: pointer;
+}
+.personal-extended .personal-playlists.is-active { border-color: var(--accent); color: var(--accent); }
+.personal-shortcuts { grid-column: 1/-1; display: flex; align-items: center; gap: 16px; }
+.personal-shortcuts button { padding: 7px 3px; border-radius: 0; }
+.personal-shortcuts button[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+.personal-shortcuts button[data-section="excluded"] { margin-left: auto; }
+.personal-grid h4 {
+  grid-column: 1/-1; font-size: 14px; margin: 8px 0; padding-top: 10px;
+  border-top: 1px solid var(--border); overflow-wrap: anywhere;
+}
+@container home (max-width: 765px) {
+  .personal-head.personal-extended { grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; }
+  .personal-extended .personal-modes { grid-row: 1; grid-column: 1/-1; order: 0; justify-content: space-evenly; }
+  .personal-modes button { flex: auto; padding: 8px 4px; font-size: 13px; }
+  .personal-head.personal-extended .personal-all { padding: 8px 3px; }
+  .personal-head.personal-extended .primary { padding: 8px 10px; }
+  .personal-extended .personal-playlists { max-width: 230px; padding: 7px 5px; }
+  .personal-shortcuts { justify-content: space-between; gap: 2px; }
+  .personal-shortcuts button, .personal-extended .personal-playlists,
+  .personal-head.personal-extended button:not(.personal-modes button) { font-size: 12px; }
+  .personal-shortcuts button[data-section="excluded"] { margin-left: 0; }
+}
+@container home (max-width: 355px) {
+  .personal-head.personal-extended .icon { display: none; }
+  .personal-modes button { padding-inline: 1px; }
+  .personal-shortcuts button { padding-inline: 0; }
+}
+.personal-shortcuts button:is(.personal-tune, .personal-sync-entry) {
+  color: var(--accent); border: 1px solid var(--border); padding: 6px 10px; border-radius: var(--radius-full);
+}
+.tuning-notice {
+  grid-column: 1/-1; display: flex; gap: 4px 10px; align-items: center; justify-content: space-between;
+  background: var(--accent-tint); color: var(--accent); border-radius: var(--radius-sm);
+  padding: 3px 6px 3px 12px; font-size: 13px;
+}
+.tuning-notice button.tuning-resume { color: inherit; padding: 7px; }
+#miniLearningPaused { font-size: 11px; flex: none; color: var(--accent); padding: 2px 4px; border-radius: 5px; background: var(--accent-tint); }
+.mini-title-row:has(#miniLearningPaused:not([hidden])) .mini-quality-pill { display: none; }
+@container home (max-width: 460px) {
+  .personal-shortcuts { flex-wrap: wrap; }
+  .personal-shortcuts:not(:has(.personal-sync-entry)) button.personal-tune { border-color: transparent; padding-inline: 0; gap: 0; }
+  .personal-shortcuts:not(:has(.personal-sync-entry)) .personal-tune .icon { display: none; }
+  .tuning-notice { font-size: 12px; gap: 4px; }
+}
+@container home (max-width: 545px) {
+  .personal-shortcuts:has(.personal-sync-entry) {
+    display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 4px 0;
+  }
+  .personal-shortcuts:has(.personal-sync-entry) button[data-section] { grid-column: span 2; padding-inline: 0; }
+  .personal-shortcuts:has(.personal-sync-entry) button.personal-tune,
+  .personal-shortcuts button.personal-sync-entry {
+    grid-row: 2; grid-column: 1/6; width: calc(100% - 4px); min-height: 36px; padding-inline: 4px;
+  }
+  .personal-shortcuts button.personal-sync-entry { grid-column: 6/-1; justify-self: end; }
+}
+.personal-sync[open] { width: min(418px, calc(100vw - 20px)); overflow-y: auto; font-size: 14px; }
+.personal-sync :is(strong, small) { white-space: normal; overflow-wrap: anywhere; }
+.personal-sync header small { margin-top: 3px; }
+.personal-sync section { display: grid; gap: 8px; padding: 14px 2px; }
+.personal-sync section + section { border-top: 1px solid var(--border); }
+.personal-sync .sync-summary { padding-top: 8px; line-height: 1.65; }
+.personal-sync .sync-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.personal-sync .sync-actions .primary { flex: 1; }
+.personal-sync button:not(.icon-btn) { min-height: 40px; font-size: 13px; }
+.personal-sync input { width: 100%; text-align: center; letter-spacing: .08em; font-size: 16px; }
+.personal-sync output {
+  display: block; padding: 12px 0; border-radius: var(--radius-sm); text-align: center;
+  font: 600 clamp(17px, 5vw, 24px) monospace; letter-spacing: .06em;
+  background: var(--accent-tint); color: var(--accent); user-select: text; -webkit-user-select: text;
+}
+.personal-sync [role="status"]:not(:empty) { margin-top: 10px; color: var(--accent); }
+.personal-tuning[open] {
+  display: flex; flex-direction: column; width: min(440px, calc(100vw - 20px));
+  max-height: min(94dvh, 720px); padding: 12px 12px 14px;
+}
+.personal-tuning :is(span, small, strong) { white-space: normal; }
+.personal-tuning header, .personal-tuning footer { flex: none; padding-inline: 6px; }
+.personal-tuning .tuning-body {
+  min-height: 0; padding: 6px 8px 12px; overflow-y: auto; overscroll-behavior: contain; font-size: 14px;
+}
+.personal-tuning .tuning-label {
+  display: flex; gap: 12px; justify-content: space-between; align-items: center; margin: 10px 0 4px;
+}
+.personal-tuning .tuning-label:first-child { margin-top: 0; margin-bottom: 7px; }
+.personal-tuning .tuning-label:first-child small:not(.danger-text) { color: var(--accent); }
+.personal-tuning .tuning-label select { min-width: 112px; cursor: pointer; }
+.personal-tuning .tuning-row {
+  display: grid; gap: 6px; grid-template-columns: 4.5em minmax(0, 1fr) 60px 1em;
+  align-items: center; padding-block: 3px; font-size: 13px;
+}
+.personal-tuning .tuning-row input[type=range] { height: 30px; }
+.personal-tuning .tuning-row input[type=number]:not([type=range]) {
+  min-width: 0; padding: 6px 4px; text-align: center; font-variant-numeric: tabular-nums;
+}
+.personal-tuning .tuning-row input[type=number]:invalid { border-color: var(--danger); }
+.personal-tuning .tuning-temporary { border-top: 1px solid var(--border); padding-top: 14px; margin-top: 16px; }
+.personal-tuning .tuning-pause { width: 100%; margin-bottom: 6px; min-height: 38px; }
+.personal-tuning footer { gap: 8px; }
+.personal-tuning footer button { flex: none; min-height: 38px; }
+.personal-tuning footer small { flex: 1; text-align: center; }
+.personal-tuning .tuning-default { padding-inline: 3px; color: var(--ink); }
+.personal-tuning .tuning-save { min-width: 72px; }
+.tuning-smart input[type="checkbox"] {
+  width: 21px; height: 21px; accent-color: var(--accent); cursor: pointer;
+}
+.personal-shortcuts button.personal-profile-entry {
+  color: var(--accent); border: 1px solid var(--border); padding: 6px 10px; border-radius: var(--radius-full);
+}
+.personal-seed { grid-column: 1/-1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sound-fallback { grid-column: 1/-1; line-height: 1.5; white-space: normal; }
+.sound-filters { grid-column: 1/-1; display: flex; gap: 4px; }
+.sound-filters button.ghost {
+  border: 1px solid var(--border); border-radius: var(--radius-full); font-size: 13px;
+  min-height: 36px; padding: 6px 12px; color: var(--ink);
+}
+.personal-feedback .sound-filters { margin: 0 4px 6px; }
+.personal-feedback .sound-filters button.ghost { flex: 1; padding-inline: 2px; }
+.sound-filters button.ghost[aria-pressed="true"] { background: var(--accent-tint); color: var(--accent); border-color: currentColor; }
+.personal-head button.personal-scene {
+  grid-column: 1/-1; justify-self: start; max-width: 100%; text-align: left; min-height: 34px;
+  display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 2px 12px;
+  white-space: normal; color: var(--muted); padding: 4px 2px; line-height: 1.55; font-size: 13px;
+}
+.personal-scene strong { color: var(--accent); font-weight: 600; }
+.personal-scene span { overflow-wrap: anywhere; font-weight: 400; }
+.personal-dna-picks {
+  position: relative; grid-column: 1/-1; display: flex; align-items: center; min-width: 0; gap: 6px;
+  overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; padding: 2px 0;
+}
+.personal-dna-picks:empty { display: none; }
+.personal-dna-picks button.ghost {
+  flex: none; border: 1px solid var(--border); border-radius: var(--radius-full);
+  padding: 7px 12px; font-size: 13px; min-height: 34px; color: var(--muted);
+}
+.personal-dna-picks button.ghost:is([aria-pressed="true"],:focus-visible,:hover) {
+  color: var(--accent); border-color: currentColor; background: var(--accent-tint);
+}
+.song-learning .dna-song-tags { color: var(--accent); text-wrap: balance; word-break: keep-all; }
+.personal-learning .personal-shortcuts { flex-wrap: wrap; gap: 4px 12px; }
+@container home (max-width: 860px) {
+  .personal-head.personal-learning { grid-template-columns: auto minmax(0,1fr) auto; gap: 8px; }
+  .personal-learning .personal-modes { grid-row: 1; grid-column: 1/-1; order: 0; justify-content: space-evenly; }
+  .personal-learning .personal-modes button { flex: auto; padding: 8px 3px; font-size: 13px; }
+  .personal-learning .personal-shortcuts {
+    display: grid; grid-template-columns: repeat(30, minmax(0,1fr)); gap: 6px 0;
+  }
+  .personal-learning .personal-shortcuts button[data-section] { grid-column: span 6; margin: 0; padding-inline: 0; }
+  .personal-learning .personal-shortcuts button:is(.personal-tune,.personal-profile-entry,.personal-sync-entry) {
+    grid-row: 2; grid-column: span 10; width: calc(100% - 4px); min-height: 36px; padding-inline: 2px; justify-self: center;
+  }
+}
+@container home (max-width: 390px) {
+  .personal-learning .personal-modes button { font-size: 12px; padding-inline: 0; }
+  .personal-learning .sound-filters button.ghost { flex: 1; font-size: 12px; padding-inline: 0; }
+}
+.music-profile[open] {
+  display: flex; flex-direction: column; width: min(540px, calc(100vw - 16px)); max-height: min(92dvh, 740px);
+  padding: 12px; font-size: 14px;
+}
+.music-profile :is(small, span, strong) { white-space: normal; overflow-wrap: anywhere; }
+.music-profile :is(header,.profile-nav,.profile-status) { flex: none; }
+.music-profile .profile-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px; }
+.music-profile :is(.profile-nav,.profile-periods,.profile-summary,.profile-actions) {
+  display: flex; align-items: stretch; gap: 4px;
+}
+.music-profile .profile-nav { border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+.music-profile .profile-nav button { flex: 1; border-radius: 0; padding: 10px 2px; font-size: 14px; }
+.music-profile .profile-nav button[aria-pressed="true"] { color: var(--accent); border-bottom-color: currentColor; }
+.music-profile .profile-periods button {
+  flex: 1; font-size: 13px; padding: 8px 2px; border-radius: var(--radius-full);
+}
+.music-profile .profile-periods [aria-pressed="true"] { background: var(--accent-tint); color: var(--accent); }
+.music-profile .profile-analysis { display: inline-block; color: var(--accent); font-size: 13px; padding-block: 6px; }
+.profile-sound {
+  display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: baseline; gap: 4px 10px;
+  padding: 10px 12px; margin-block: 6px; background: var(--surface-raised); border-radius: var(--radius-md);
+}
+.profile-sound strong { color: var(--accent); font-weight: 600; }
+.profile-sound span { grid-column: 1/-1; line-height: 1.55; }
+.music-profile .sound-transitions button { min-height: 38px; border: 1px solid var(--border); }
+.music-profile .sound-transitions [aria-pressed="true"] { border-color: currentColor; }
+.music-profile .profile-summary {
+  background: var(--surface-raised); border-radius: var(--radius-md); padding: 14px 6px; margin: 12px 0;
+  text-align: center; font-variant-numeric: tabular-nums;
+}
+.music-profile .profile-summary > div { flex: 1; min-width: 0; display: grid; align-content: start; gap: 5px; }
+.music-profile .profile-summary strong { font-size: 19px; font-weight: 600; }
+.music-profile .profile-results { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); row-gap: 16px; }
+.music-profile .profile-heading {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 12px 0 4px;
+}
+.music-profile .profile-heading select { min-width: 110px; padding: 6px; font-size: 14px; cursor: pointer; }
+.music-profile .profile-bar {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center;
+  gap: 8px; padding-block: 5px; font-variant-numeric: tabular-nums;
+}
+.music-profile .profile-bar > span { white-space: nowrap; padding-block: 9px; position: relative; }
+.music-profile .profile-bar > span::after {
+  content: ""; position: absolute; inset: auto auto 1px 0; width: var(--score); height: 3px;
+  background: var(--accent); border-radius: 3px;
+}
+.music-profile .profile-edit { flex: none; color: var(--accent); font-size: 13px; min-height: 36px; padding: 6px; }
+.music-profile .profile-song { width: 100%; justify-content: flex-start; text-align: left; font-size: 14px; }
+.music-profile .profile-song .icon { color: var(--accent); flex: none; }
+.music-profile .profile-body > small { margin: 8px 0 16px; }
+.music-profile .profile-actions { flex-wrap: wrap; margin-top: 8px; }
+.music-profile .profile-actions button { flex: auto; padding-inline: 8px; min-height: 40px; font-size: 13px; }
+.music-profile .profile-status { display: flex; align-items: center; gap: 4px; padding: 0 6px; }
+.music-profile .profile-status small { flex: 1; color: var(--accent); }
+.music-profile .profile-status small:not(:empty) { padding-block: 8px; }
+.music-profile.with-dna[open] { width: min(620px, calc(100vw - 16px)); }
+.music-profile .profile-dna {
+  background: var(--surface-raised); padding: 4px; border-radius: var(--radius-full);
+  margin-bottom: 14px;
+}
+.music-profile .profile-dna button { min-height: 36px; }
+.music-profile .profile-dna [aria-pressed="true"] { background: var(--surface); box-shadow: var(--shadow-sm); }
+.dna-group {
+  background: var(--surface-raised); border-radius: var(--radius-md); padding: 12px 14px;
+  margin-top: 8px; line-height: 1.55;
+}
+.dna-title, .dna-actions, .dna-votes, .dna-interests > div > div {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+}
+.dna-title strong { font-size: 15px; font-weight: 600; word-break: keep-all; text-wrap: balance; }
+.dna-title small, .dna-interests small { flex: none; }
+.dna-actions { justify-content: start; flex-wrap: wrap; padding-top: 8px; }
+.dna-actions button.ghost, .dna-votes button.ghost {
+  min-height: 36px; padding: 5px 10px; gap: 5px; border: 1px solid var(--border);
+  border-radius: var(--radius-full); font-size: 13px;
+}
+.dna-actions button.dna-play { color: var(--accent); background: var(--accent-tint); border-color: transparent; }
+.dna-actions button.dna-basis { margin-left: auto; border-color: transparent; padding-inline: 2px; }
+.dna-actions button .icon { width: 15px; height: 15px; }
+.dna-actions .dna-basis[aria-expanded="true"] { color: var(--accent); }
+.dna-details { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+.dna-details span { font-size: 13px; color: var(--muted); }
+.dna-votes { margin-top: 8px; justify-content: start; flex-wrap: wrap; }
+.dna-votes button.ghost[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
+.dna-interests { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 16px; margin: 14px 0 8px; }
+.dna-interests > button { grid-column: 1/-1; justify-self: center; }
+.dna-interests strong { margin-bottom: 8px; color: var(--accent); }
+.dna-interests > div > div { font-size: 13px; padding-block: 8px; border-top: 1px solid var(--border); }
+.dna-weight {
+  display: grid; grid-template-columns: minmax(0,1fr) auto minmax(120px, .7fr); gap: 10px; align-items: center;
+  font-size: 13px; padding: 6px 0 8px; margin-bottom: 4px; font-variant-numeric: tabular-nums;
+  background: linear-gradient(to right,var(--accent) var(--weight),var(--border) var(--weight)) left bottom / 100% 3px no-repeat;
+}
+.dna-weight strong { color: var(--accent); }
+.dna-weight small { text-align: right; }
+.music-profile .dna-exploration button { border: 1px solid var(--border); min-height: 36px; }
+.music-profile .dna-exploration [aria-pressed="true"] { border-color: currentColor; }
+@media (max-width: 460px) {
+  .music-profile.with-dna .profile-nav { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 2px; }
+  .music-profile.with-dna .profile-nav button { font-size: 13px; padding: 8px 2px; }
+  .dna-interests { column-gap: 12px; }
+  .dna-group { padding-inline: 10px; }
+  .dna-weight { gap: 6px; grid-template-columns: minmax(0,1fr) auto 110px; }
+  .dna-weight small { font-size: 11px; }
+}
+@media (max-width: 375px) {
+  .dna-actions, .dna-votes { gap: 4px; }
+  .dna-actions button.ghost, .dna-votes button.ghost { font-size: 12px; padding-inline: 6px; }
+  .dna-actions button .icon { display: none; }
+  .music-profile .profile-dna button { font-size: 12px; }
+  .dna-interests > div > div { display: block; }
+}
+.music-profile .profile-scene {
+  display: grid; gap: 6px; padding: 14px; background: var(--accent-tint);
+  border-radius: var(--radius-md); line-height: 1.5;
+}
+.profile-scene strong { color: var(--accent); }
+.music-profile .profile-switch {
+  border: 1px solid var(--border); border-radius: var(--radius-full); padding-inline: 14px;
+}
+.profile-switch[aria-checked="true"] { background: var(--accent-tint); }
+.music-profile .profile-link {
+  display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr) auto; align-items: center; gap: 8px;
+  padding: 12px 0; border-top: 1px solid var(--border);
+}
+.profile-link span:nth-child(2), .profile-link small { color: var(--accent); }
+.profile-trends {
+  width: 100%; table-layout: fixed; border-collapse: collapse; font-variant-numeric: tabular-nums;
+  line-height: 1.5; font-size: 13px; text-align: center; overflow-wrap: anywhere;
+}
+.profile-trends :is(th,td) { padding: 10px 2px; }
+.profile-trends th { font-weight: 500; }
+.profile-trends th:first-child { width: 36%; text-align: left; }
+.profile-trends tr { border-bottom: 1px solid var(--border); }
+.profile-trends td { position: relative; }
+.music-profile .profile-trends td small { font-size: 11px; }
+.profile-trends td strong::after {
+  content: ""; position: absolute; height: 3px; border-radius: 4px;
+  background: currentColor; width: calc(var(--rate) * .84); left: 8%; bottom: 0;
+}
+.profile-trends td:nth-child(2) strong { color: var(--accent); }
+.profile-trends td:nth-child(3) strong { color: var(--muted); }
+.profile-correction { border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+@media (max-width: 390px) {
+  .music-profile .profile-nav button, .profile-trends, .song-choices button.ghost { font-size: 12px; }
+  .music-profile .profile-nav { gap: 0; }
+  .music-profile .profile-nav button { padding-inline: 0; }
+  .music-profile .sound-transitions button { font-size: 12px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .profile-scene, .song-learning[open] { animation: learning-enter .16s ease-out; }
+  @keyframes learning-enter { from { opacity: .4; transform: translateY(4px); } }
+}
+@media (pointer: coarse) {
+  .personal-tuning .tuning-row input[type=number]:not([type=range]), .personal-tuning .tuning-label select { font-size: 16px; }
+}
 .home-discover-body {
   container: home / inline-size;
   display: flex;
@@ -8165,8 +8756,52 @@ body.is-desktop-app .app-sidebar {
   height: calc(100dvh - var(--dtb-h, 38px) - var(--player-bar-h)) !important;
 }
 body.is-desktop-app .fullscreen-player,
-body.is-desktop-app .vinyl-screensaver {
+body.is-desktop-app .vinyl-screensaver,
+body.is-desktop-app #bookletOverlay,
+body.is-desktop-app #quickSearchModal,
+body.is-desktop-app .output-overlay,
+body.is-desktop-app #peqModal,
+body.is-desktop-app .cg-overlay,
+body.is-desktop-app .signal-path-backdrop,
+body.is-desktop-app .modal-overlay,
+body.is-desktop-app .modal-backdrop {
   top: var(--dtb-h, 38px);
+}
+body.is-desktop-app .bk-sheet {
+  height: min(calc(100dvh - var(--dtb-h, 38px) - 32px), 880px);
+}
+body.is-desktop-app .modal-card,
+body.is-desktop-app .output-sheet {
+  max-height: calc(100dvh - var(--dtb-h, 38px) - 32px);
+}
+.dtb-usb-slot {
+  display: inline-flex;
+  align-items: center;
+  max-width: 260px;
+  -webkit-app-region: no-drag;
+}
+.dtb-usb-slot:empty { display: none; }
+#desktopUsbSlot #lrUsbOutput {
+  position: static !important;
+  inset: auto !important;
+  z-index: auto !important;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(var(--accent-rgb), 0.36);
+  background: var(--accent-tint);
+  color: var(--accent);
+  font: 600 11px/1 system-ui, -apple-system, sans-serif;
+  max-width: 260px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: filter 0.15s ease, border-color 0.15s ease;
+}
+#desktopUsbSlot #lrUsbOutput:hover {
+  filter: brightness(1.1);
+  border-color: var(--accent);
 }
 .desktop-titlebar {
   position: fixed;
@@ -9318,6 +9953,34 @@ body.is-desktop-app .vinyl-screensaver {
   border: 1px solid var(--border);
   font-weight: 500;
 }
+#customModalOverlay .modal-box {
+  min-width: 0;
+  max-height: calc(100dvh - 36px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.dl-local-files { color: var(--ink); width: min(460px, calc(100% - 32px)); margin: auto; }
+.dl-local-files::backdrop { background: rgba(0,0,0,.62); }
+.dl-local-files .dl-album-list { display: grid; gap: 4px; margin: 12px 0; }
+.dl-local-files .dl-album-list button { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+.dl-album-select, #dlTargetPicker { display: grid; gap: 10px; min-width: 0; }
+.dl-album-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.dl-album-tools span { margin-right: auto; color: var(--muted); font-size: 13px; }
+.dl-album-tools button { padding: 6px 10px; font-size: 13px; }
+.dl-album-list { max-height: min(38dvh, 340px); overflow: auto; overscroll-behavior: contain; }
+.dl-album-list label {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  font-size: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.dl-album-list label:has(input:checked) { background: var(--surface-raised); color: var(--gold); }
+.dl-album-list input { flex: none; width: 17px; height: 17px; accent-color: var(--gold); }
+.dl-album-list small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.dl-album-select select, #dlTargetPicker select { min-width: 0; text-overflow: ellipsis; }
 #dlTargetPicker {
   font-size: 13px;
   color: var(--muted);
@@ -9808,6 +10471,185 @@ button.cg-tab[aria-pressed="true"]:hover {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
 }
+.bk-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  flex-shrink: 0;
+}
+.bk-tab {
+  flex-shrink: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.bk-tab:hover { color: var(--ink); border-color: var(--border-strong); }
+.bk-tab.active {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.peq-curve-wrap {
+  position: relative;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  padding: 8px 10px 6px;
+  margin-bottom: 10px;
+}
+.peq-curve-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.peq-peak-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--accent);
+}
+.peq-peak-badge.is-clip {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #f87171;
+  font-weight: 650;
+}
+.peq-peak-badge.is-bypass { color: var(--muted); }
+#peqCurveSvg {
+  display: block;
+  width: 100%;
+  height: auto;
+  color: var(--ink);
+}
+.peq-bands-scroll {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 12px 8px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.peq-band-col {
+  flex: 1 0 58px;
+  min-width: 58px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+.peq-band-gain {
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--accent);
+  min-height: 14px;
+}
+.peq-band-slider {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  height: 118px;
+  width: 24px;
+  cursor: pointer;
+}
+.peq-band-freq {
+  font-size: 10px;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.peq-band-params {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  margin-top: 2px;
+}
+.peq-param-input {
+  width: 100%;
+  padding: 2px 3px;
+  font-size: 10px;
+  text-align: center;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+#btnPeqAbBypass.active {
+  background: rgba(234, 179, 8, 0.16);
+  border-color: rgba(234, 179, 8, 0.5);
+  color: #eab308;
+}
+.lyrics-offset-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.lyrics-offset-group[hidden] { display: none !important; }
+.lyrics-offset-group button {
+  border: 0 !important;
+  border-radius: 0 !important;
+  padding: 3px 7px !important;
+  font-size: 11px !important;
+  min-height: 24px;
+}
+.lyrics-offset-group button.active {
+  color: var(--accent) !important;
+  font-weight: 650;
+}
+.queue-reorder-btn {
+  width: 24px !important;
+  height: 24px !important;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 0 !important;
+}
+.queue-reorder-btn:disabled { opacity: 0.25; pointer-events: none; }
+.mc-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.mc-instant-ab {
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  border-color: rgba(var(--accent-rgb), 0.42);
+}
+.signal-path-foot {
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.signal-path-foot:has(button[hidden]) { display: none; }
 .bk-frame {
   flex: 1;
   width: 100%;
@@ -10082,6 +10924,7 @@ button.cg-tab[aria-pressed="true"]:hover {
             <p><button type="button" id="trackArtist" class="fs-search-link" disabled>请在曲库选择唱片或加入播放队列</button></p>
             <p><button type="button" id="trackAlbum" class="fs-search-link" hidden></button></p>
             <button type="button" id="stageVersions" class="fs-search-link" hidden></button>
+            <div id="stageRadio" class="radio-playing" hidden></div>
           </div>
 
           <div class="stage-actions">
@@ -10103,6 +10946,11 @@ button.cg-tab[aria-pressed="true"]:hover {
             <button type="button" class="ghost" data-guide-generate hidden>生成指南</button>
             <button type="button" class="ghost" data-lyrics-tr-toggle aria-pressed="true" hidden title="切换是否显示歌词译文">译文: 开</button>
             <button type="button" class="ghost" data-lyrics-ai-translate hidden title="使用 AI 大模型将当前歌词逐行翻译为中文">✨ AI 翻译</button>
+            <span class="lyrics-offset-group" data-lyrics-offset-group hidden>
+              <button type="button" class="ghost" data-lyrics-offset-minus title="歌词提前 0.5 秒">-0.5s</button>
+              <button type="button" class="ghost" data-lyrics-offset-reset title="重置歌词时间偏移">同步</button>
+              <button type="button" class="ghost" data-lyrics-offset-plus title="歌词延后 0.5 秒">+0.5s</button>
+            </span>
             <button type="button" class="ghost" data-lyrics-replace hidden title="搜索并更换其他版本的歌词字幕">更换歌词</button>
           </div>
           <div class="stage-lyrics-wrap" id="stageLyricsWrap">
@@ -10193,6 +11041,7 @@ button.cg-tab[aria-pressed="true"]:hover {
               <svg class="icon"><use href="#i-sliders"/></svg><span>筛选</span>
             </button>
             <select id="playlistSelect" hidden><option value="">全部歌曲</option></select>
+            <button type="button" id="toggleTrackVersions" class="subtle" aria-pressed="false" hidden>显示所有版本</button>
             <select id="localSort">
               <option value="added">按入库时间</option>
               <option value="artist">按艺人名称</option>
@@ -10303,7 +11152,7 @@ button.cg-tab[aria-pressed="true"]:hover {
               <div class="album-hero-actions">
                 <button type="button" id="btnDetailPlayAll" class="primary"><svg class="icon"><use href="#i-play"/></svg> 播放全部</button>
                 <button type="button" id="btnDetailShuffle" class="subtle"><svg class="icon"><use href="#i-shuffle"/></svg> 随机播放</button>
-                <button type="button" id="btnDetailDownload" class="subtle" hidden><svg class="icon"><use href="#i-download"/></svg> 下载整张专辑到手机</button>
+                <button type="button" id="btnDetailDownload" class="subtle" hidden><svg class="icon"><use href="#i-download"/></svg> 下载整张专辑</button>
                 <button type="button" id="btnDetailDeleteAlbum" class="ghost danger lr-delete-only" hidden><svg class="icon"><use href="#i-trash"/></svg> 删除专辑</button>
                 <button type="button" id="btnDetailBack" class="ghost"><svg class="icon"><use href="#i-back"/></svg> 返回</button>
               </div>
@@ -10411,7 +11260,7 @@ button.cg-tab[aria-pressed="true"]:hover {
           <button type="button" id="btnSearchBack" class="subtle"><svg class="icon"><use href="#i-back"/></svg> 返回搜索</button>
           <h3 id="searchDetailTitle" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:18px;"></h3>
         </div>
-        <button type="button" id="btnSearchDownloadAlbum" class="primary" hidden><svg class="icon"><use href="#i-download"/></svg> 下载整张专辑到手机</button>
+        <button type="button" id="btnSearchDownloadAlbum" class="primary" hidden><svg class="icon"><use href="#i-download"/></svg> 下载整张专辑</button>
       </div>
 
       <div id="searchAlbumAiCuratorCard" class="album-ai-curator-card" hidden>
@@ -10516,6 +11365,7 @@ button.cg-tab[aria-pressed="true"]:hover {
               <span>并发</span>
               <select id="dlParallel"></select>
             </label>
+            <button type="button" id="btnAudit" class="subtle">缺失曲目</button>
             <button type="button" id="btnDlGroup" class="subtle" aria-pressed="true">
               <svg class="icon"><use href="#i-album"/></svg> <span id="dlGroupBtnText">专辑分组</span>
             </button>
@@ -10563,8 +11413,8 @@ button.cg-tab[aria-pressed="true"]:hover {
       <!-- Multi-Target Storage Bar (Local Folder / WebDAV / Samba) -->
       <div id="webDlTargetBar" hidden style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 14px; padding:12px 16px; margin-bottom:14px; border-radius:var(--radius-md); background:var(--surface); border:1px solid var(--border);">
         <div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px; flex:1; min-width:260px;">
-          <span style="font-size:12.5px; font-weight:650; color:var(--gold); white-space:nowrap;">📁 下载落盘存储源：</span>
-          <select id="dlTargetSourceSelect" style="min-width:200px; max-width:300px; flex:1;" title="选择下载音频保存到的本地文件夹、WebDAV 网盘或 Samba 共享"></select>
+          <span style="font-size:12.5px; font-weight:650; color:var(--gold); white-space:nowrap;">📁 云端默认目录：</span>
+          <select id="dlTargetSourceSelect" style="min-width:200px; max-width:300px; flex:1;" title="选择服务器文件夹、WebDAV 网盘或 Samba 共享"></select>
           <select id="dlQobuzSafeSelect" style="min-width:175px; max-width:225px;" title="Qobuz 账号防封护航策略（强制单并发 + 随机抖动间隔 + 阶段小憩 + 小时配额保护）">
             <option value="balanced">🛡️ Qobuz防封: 均衡 (90首/h)</option>
             <option value="strict">🔒 Qobuz防封: 严格保号 (45首/h)</option>
@@ -10596,6 +11446,19 @@ button.cg-tab[aria-pressed="true"]:hover {
         </div>
       </div>
 
+      <details id="dlAudit">
+        <summary>专辑完整性与缺失曲目</summary>
+        <p>按整张专辑的清单与媒体库索引核对，不读取音频文件。旧记录或清单不全时，缺失数仅含已知曲目。</p>
+        <div class="auditControls">
+          <input type="search" placeholder="专辑、艺术家、乐章或曲目 ID" id="auditSearch" aria-label="搜索收录记录">
+          <select id="auditMode" aria-label="筛选核对结果"><option value="missing">有缺失</option><option value="unknown">待核实</option><option value="complete">已齐全</option><option value="all">全部专辑</option></select>
+          <button class="subtle" id="auditRefresh">重新核对</button>
+          <button class="ghost" id="auditExport">导出筛选结果</button>
+        </div>
+        <p id="auditCount" role="status"></p>
+        <div id="auditRows"></div>
+        <button class="subtle" id="auditMore" hidden>显示更多</button>
+      </details>
       <p id="dlSummary" class="dl-summary" hidden></p>
       <ul class="track-list" id="dlList"></ul>
       <div style="text-align:center; margin:20px 0 40px;">
@@ -10699,7 +11562,8 @@ button.cg-tab[aria-pressed="true"]:hover {
             <span class="auto-dj-dot"></span>
             <span>智能续播</span>
           </button>
-          <button type="button" id="btnClearQueue" class="ghost danger" style="padding:4px 8px; font-size:12px;">清空</button>
+          <button type="button" id="btnSaveQueuePlaylist" class="ghost" style="padding:4px 8px; font-size:12px;" title="将当前播放队列保存为歌单">存为歌单</button>
+          <button type="button" id="btnClearQueue" class="ghost danger" style="padding:4px 8px; font-size:12px;">清空后续</button>
         </div>
       </div>
       <ul class="track-list" id="queueList"></ul>
@@ -10711,6 +11575,11 @@ button.cg-tab[aria-pressed="true"]:hover {
         <button type="button" class="ghost" data-guide-generate hidden>生成指南</button>
         <button type="button" class="ghost" data-lyrics-tr-toggle aria-pressed="true" hidden title="切换是否显示歌词译文">译文: 开</button>
         <button type="button" class="ghost" data-lyrics-ai-translate hidden title="使用 AI 大模型将当前歌词逐行翻译为中文">✨ AI 翻译</button>
+        <span class="lyrics-offset-group" data-lyrics-offset-group hidden>
+          <button type="button" class="ghost" data-lyrics-offset-minus title="歌词提前 0.5 秒">-0.5s</button>
+          <button type="button" class="ghost" data-lyrics-offset-reset title="重置歌词时间偏移">同步</button>
+          <button type="button" class="ghost" data-lyrics-offset-plus title="歌词延后 0.5 秒">+0.5s</button>
+        </span>
         <button type="button" class="ghost" data-lyrics-replace hidden title="搜索并更换其他版本的歌词字幕">更换歌词</button>
       </div>
       <div class="lyrics-empty" id="sideLyricsEmpty">正在读取动态歌词…</div>
@@ -10763,7 +11632,9 @@ button.cg-tab[aria-pressed="true"]:hover {
     <div class="mini-info">
       <div class="mini-title-row">
         <div class="mini-title" id="miniTrackTitle">未播放</div>
+        <span id="miniRadio" hidden></span>
         <span class="mini-quality-pill" id="miniQualityTag" hidden></span>
+        <button type="button" class="ghost" id="miniLearningPaused" hidden aria-label="本次不计入偏好，点击调整推荐" aria-haspopup="dialog">不计偏好</button>
       </div>
       <div class="mini-artist" id="miniTrackArtist">听音室 · 选择曲目开始聆听</div>
     </div>
@@ -10809,10 +11680,11 @@ button.cg-tab[aria-pressed="true"]:hover {
         <div>
           <div class="deck-pop-sec-title">音质与发烧声学引擎</div>
           <select id="qualitySelect" class="deck-quality-select" title="流媒体音质档位">
-            <option value="3">MAX · Hi-Res 无损直通</option>
-            <option value="0">HIGH · 无损稳流</option>
-            <option value="1">320k AAC 畅听</option>
-            <option value="2">96k AAC 极速省流</option>
+            <option value="3">Max · Hi-Res 无损</option>
+            <option value="0">High · 无损</option>
+            <option value="1">Low · 320 kbps</option>
+            <option value="2">Low · 96 kbps</option>
+            <option value="device" disabled hidden>音质由播放端设置</option>
           </select>
           <div class="deck-pop-grid">
             <button type="button" id="btnGaplessToggle" class="deck-quality-select" style="cursor:pointer;" hidden title="双缓冲无缝播放（古典乐章/现场专辑零间隙衔接）">无缝: 开</button>
@@ -10901,11 +11773,11 @@ button.cg-tab[aria-pressed="true"]:hover {
     </nav>
 
     <div class="fs-top-right">
-      <button type="button" id="fsBtnVinylScreensaver" class="fs-ghost-btn" title="进入黑胶唱片机客厅极简屏保模式（快捷键 V）">
+      <button type="button" id="fsBtnVinylScreensaver" class="fs-ghost-btn" aria-label="黑胶屏保" title="进入黑胶唱片机客厅极简屏保模式（快捷键 V）">
         <svg class="icon"><use href="#i-disc"/></svg>
         <span>黑胶屏保</span>
       </button>
-      <button type="button" id="fsBtnVizMode" class="fs-ghost-btn" title="切换模拟双指针 VU 表 / Hi-Fi 实时频谱仪">
+      <button type="button" id="fsBtnVizMode" class="fs-ghost-btn" aria-label="VU / 频谱" title="切换模拟双指针 VU 表 / Hi-Fi 实时频谱仪">
         <svg class="icon"><use href="#i-sliders"/></svg>
         <span class="viz-lbl">VU / 频谱</span>
       </button>
@@ -10955,6 +11827,7 @@ button.cg-tab[aria-pressed="true"]:hover {
           <button type="button" id="fsTrackAlbum" class="fs-search-link" hidden></button>
           <span class="fs-track-pos" id="fsTrackPos" hidden>1 / 1</span>
         </div>
+        <div id="fsRadio" class="radio-playing" hidden></div>
         <div class="fs-signal-row">
           <button type="button" id="fsSignalPill" class="fs-signal-pill" title="查看完整音频信号链路与 DSP 设置 (I)">
             <span class="fs-signal-codec" id="fsSignalCodec">FLAC</span>
@@ -10976,6 +11849,7 @@ button.cg-tab[aria-pressed="true"]:hover {
         <div class="fs-queue-head">
           <span id="fsQueueTitle" class="fs-queue-meta">队列空闲</span>
           <div style="display:flex; gap:6px; align-items:center;">
+            <button type="button" id="btnFsSaveQueuePlaylist" class="fs-clear-btn" title="将当前播放队列保存为歌单">存为歌单</button>
             <button type="button" id="btnFsClearQueue" class="fs-clear-btn">清空后续</button>
             <button type="button" id="fsQueueClose" hidden>关闭</button>
           </div>
@@ -10990,6 +11864,11 @@ button.cg-tab[aria-pressed="true"]:hover {
           <button type="button" class="ghost" data-guide-generate hidden>生成指南</button>
           <button type="button" class="ghost" data-lyrics-tr-toggle aria-pressed="true" hidden title="切换是否显示歌词译文">译文: 开</button>
           <button type="button" class="ghost" data-lyrics-ai-translate hidden title="使用 AI 大模型将当前歌词逐行翻译为中文">✨ AI 翻译</button>
+          <span class="lyrics-offset-group" data-lyrics-offset-group hidden>
+            <button type="button" class="ghost" data-lyrics-offset-minus title="歌词提前 0.5 秒">-0.5s</button>
+            <button type="button" class="ghost" data-lyrics-offset-reset title="重置歌词时间偏移">同步</button>
+            <button type="button" class="ghost" data-lyrics-offset-plus title="歌词延后 0.5 秒">+0.5s</button>
+          </span>
           <button type="button" class="ghost" data-lyrics-replace hidden title="搜索并更换其他版本的歌词字幕">更换歌词</button>
         </div>
         <div class="fs-lyrics-container" id="fsLyricsScroll">
@@ -11062,9 +11941,9 @@ button.cg-tab[aria-pressed="true"]:hover {
             <div class="fs-info-label">Streaming Tier · 传输档位</div>
             <div class="fs-chip-row" id="fsQualityChips">
               <button type="button" class="fs-chip" data-fs-q="3">原盘直通 · Hi-Res</button>
-              <button type="button" class="fs-chip" data-fs-q="0">无损稳流 · 48k FLAC</button>
+              <button type="button" class="fs-chip" data-fs-q="0">无损稳流 · 44.1/48k SoX FLAC</button>
               <button type="button" class="fs-chip" data-fs-q="1">弱网畅听 · 320k AAC</button>
-              <button type="button" class="fs-chip" data-fs-q="2">极速省流 · 96k AAC</button>
+              <button type="button" class="fs-chip" data-fs-q="2">极速省流 · 128k AAC</button>
             </div>
           </div>
 
@@ -11091,6 +11970,7 @@ button.cg-tab[aria-pressed="true"]:hover {
               <button type="button" class="fs-chip" data-fs-sleep="45">45 分钟</button>
               <button type="button" class="fs-chip" data-fs-sleep="60">60 分钟</button>
               <button type="button" class="fs-chip" data-fs-sleep="-1">播完本首</button>
+              <button type="button" class="fs-chip" data-fs-sleep="-2">播完本专辑</button>
             </div>
           </div>
 
@@ -11928,22 +12808,30 @@ button.cg-tab[aria-pressed="true"]:hover {
   </div>
 </div>
 
-<!-- 10-Band PEQ Modal -->
+<!-- True Parametric Equalizer (PEQ) Modal -->
 <div id="peqModal" class="modal-backdrop" hidden>
-  <div class="modal-card" style="max-width:680px;width:94vw;">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;">
+  <div class="modal-card" style="max-width:740px;width:95vw;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
       <div>
-        <h3 style="margin:0;font-size:17px;">🎛️ 10 段参数均衡器 (PEQ · 云端同步)</h3>
-        <div id="peqPresetDesc" style="font-size:12px;color:var(--muted);margin-top:2px;">零染色直出，支持耳机曲线预设并同步至手机 APK</div>
+        <h3 style="margin:0;font-size:17px;">🎛️ 参数均衡器 (True PEQ · 云端同步)</h3>
+        <div id="peqPresetDesc" style="font-size:12px;color:var(--muted);margin-top:2px;">32-bit Float WebAudio 实时参量均衡 · 支持 AutoEQ .txt 导入与云端同步</div>
       </div>
-      <div style="display:flex;align-items:center;gap:8px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" id="btnPeqAbBypass" class="subtle" style="padding:4px 10px;font-size:12px;" title="一键盲听对比 EQ 生效 vs 原始直通">A/B 对比: EQ</button>
         <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
           <input type="checkbox" id="peqEnableToggle"> 启用 PEQ
         </label>
-        <button type="button" id="btnClosePeq" class="icon-btn" title="关闭">✕</button>
+        <button type="button" id="btnClosePeq" class="icon-btn" title="关闭 (Esc)">✕</button>
       </div>
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;" id="peqPresetPills"></div>
+    <div class="peq-curve-wrap">
+      <div class="peq-curve-head">
+        <span>实时频响曲线（20 Hz – 20 kHz 对数坐标 · 含 Preamp）</span>
+        <span id="peqPeakBadge" class="peq-peak-badge">峰值 0.0 dB · 安全余量</span>
+      </div>
+      <svg id="peqCurveSvg" viewBox="0 0 600 156" role="img" aria-label="参数均衡器实时频率响应曲线"></svg>
+    </div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--border);margin-bottom:10px;">
       <span style="font-size:12px;color:var(--accent);font-weight:600;">✨ AI 智能调音</span>
       <label style="display:flex;align-items:center;gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer;" title="开启后每次切歌都会按当前耳机与曲风自动匹配 EQ">
@@ -11953,15 +12841,18 @@ button.cg-tab[aria-pressed="true"]:hover {
       <button type="button" id="btnPeqAiTune" class="primary" style="padding:5px 12px;font-size:12px;">✨ AI 智能匹配</button>
     </div>
     <div id="peqAiReason" style="display:none;font-size:12px;color:var(--accent);padding:6px 10px;border-radius:8px;background:rgba(212,175,55,0.08);border:1px solid rgba(212,175,55,0.22);margin-bottom:10px;line-height:1.45;"></div>
-    <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border);margin-bottom:12px;font-size:12px;">
+    <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--border);margin-bottom:10px;font-size:12px;flex-wrap:wrap;">
       <span style="min-width:86px;color:var(--muted);">前置增益 Preamp</span>
-      <input type="range" id="peqPreampSlider" min="-12" max="6" step="0.5" value="0" style="flex:1;">
-      <span id="peqPreampVal" style="min-width:52px;text-align:right;font-family:monospace;">0.0 dB</span>
+      <input type="range" id="peqPreampSlider" min="-18" max="6" step="0.1" value="0" style="flex:1;min-width:140px;">
+      <span id="peqPreampVal" style="min-width:56px;text-align:right;font-family:monospace;">0.0 dB</span>
+      <button type="button" id="btnPeqAutoPreamp" class="subtle" style="padding:3px 9px;font-size:11.5px;" title="按级联滤波器精确峰值自动计算防削波前级衰减">Auto Preamp</button>
+      <button type="button" id="btnPeqToggleParams" class="ghost" style="padding:3px 9px;font-size:11.5px;" title="展开或收起每段滤波器的类型(PK/LS/HS)、频率与 Q 值微调">展开 Type/Hz/Q</button>
     </div>
-    <div id="peqBandsGrid" style="display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:6px;padding:12px 8px;border-radius:10px;background:var(--surface);border:1px solid var(--border);margin-bottom:12px;"></div>
+    <div id="peqBandsGrid" class="peq-bands-scroll"></div>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-      <div style="display:flex;gap:8px;align-items:center;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <button type="button" id="btnPeqReset" class="ghost">归零直通</button>
+        <button type="button" id="btnPeqImportAutoeq" class="subtle">导入 AutoEQ .txt</button>
         <button type="button" id="btnPeqSaveCustom" class="ghost">另存为预设</button>
       </div>
       <div style="display:flex;gap:8px;align-items:center;">
@@ -12055,6 +12946,9 @@ button.cg-tab[aria-pressed="true"]:hover {
       </button>
     </div>
     <div id="spNodes" class="signal-path-nodes"></div>
+    <div class="signal-path-foot">
+      <button type="button" id="btnSignalPathVerify" class="subtle" hidden>FFmpeg 真假无损频谱验真</button>
+    </div>
   </div>
 </div>
 
@@ -12195,6 +13089,6 @@ button.cg-tab[aria-pressed="true"]:hover {
   </footer>
 </section>
 
-<script src="/app.js?v=2026122001" defer></script>
+<script src="/app.js?v=2026122903" defer></script>
 </body>
 </html>

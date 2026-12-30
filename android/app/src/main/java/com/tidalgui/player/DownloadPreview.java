@@ -19,6 +19,7 @@ final class DownloadPreview {
     final List<String> unavailable = new ArrayList<>();
     final List<String> member = new ArrayList<>();
     final List<String> lossy = new ArrayList<>();
+    final List<String> failedAlbums = new ArrayList<>();
     /** Ids of the songs flagged unavailable, so "只下载可用的" can leave them out. */
     final java.util.Set<Long> unavailableIds = new java.util.HashSet<>();
 
@@ -45,25 +46,38 @@ final class DownloadPreview {
 
     static DownloadPreview of(List<TidalClient.Track> tracks, DownloadTasks.Downloaded downloaded, int quality) {
         DownloadPreview preview = new DownloadPreview();
-        preview.total = tracks.size();
+        preview.add(tracks, downloaded, quality);
+        return preview;
+    }
+
+    static DownloadPreview ofPlans(List<Plan> plans, DownloadTasks.Downloaded downloaded, int quality) {
+        DownloadPreview preview = new DownloadPreview();
+        for (Plan plan : plans) {
+            if (plan.tracks.isEmpty() && plan.album != null) preview.failedAlbums.add(plan.album.title);
+            preview.add(plan.tracks, downloaded, plan.quality(quality));
+        }
+        return preview;
+    }
+
+    private void add(List<TidalClient.Track> tracks, DownloadTasks.Downloaded downloaded, int quality) {
+        total += tracks.size();
         for (TidalClient.Track track : tracks) {
             String name = track.title;
             if (downloaded != null && downloaded.label(track) != null) {
-                preview.saved.add(name);
+                saved.add(name);
                 continue;
             }
             Issue issue = issue(track, quality);
             if (issue == null) continue;
             switch (issue) {
                 case UNAVAILABLE:
-                    preview.unavailable.add(name);
-                    preview.unavailableIds.add(track.id);
+                    unavailable.add(name);
+                    unavailableIds.add(track.id);
                     break;
-                case MEMBER: preview.member.add(name); break;
-                default: preview.lossy.add(name);
+                case MEMBER: member.add(name); break;
+                default: lossy.add(name);
             }
         }
-        return preview;
     }
 
     /** Songs that would be added to the queue (not yet saved). */
@@ -72,7 +86,7 @@ final class DownloadPreview {
     }
 
     boolean worthShowing() {
-        return !saved.isEmpty() || !unavailable.isEmpty() || !member.isEmpty() || !lossy.isEmpty();
+        return !failedAlbums.isEmpty() || !saved.isEmpty() || !unavailable.isEmpty() || !member.isEmpty() || !lossy.isEmpty();
     }
 
     /** The tracks without the ones flagged unavailable. */
@@ -85,6 +99,10 @@ final class DownloadPreview {
     String summary() {
         StringBuilder text = new StringBuilder();
         text.append("共 ").append(total).append(" 首，将加入下载 ").append(toQueue()).append(" 首");
+        if (!failedAlbums.isEmpty()) {
+            text.append("\n\n无法读取 ").append(failedAlbums.size()).append(" 张专辑，这次将跳过\n")
+                    .append(String.join("、", failedAlbums.subList(0, Math.min(MAX_NAMES, failedAlbums.size()))));
+        }
         line(text, "已下载（会跳过并检查文件）", saved);
         line(text, "可能无版权或已下架，大概率下载失败", unavailable);
         line(text, "可能需要网易云会员或购买专辑", member);
@@ -107,6 +125,9 @@ final class DownloadPreview {
         final TidalClient.Collection album;
         /** Its own source's download access (Qobuz); null for TIDAL and 网易云, which {@link #queue} is given. */
         final DownloadTasks.Resolve resolve;
+        int selectedQuality = -1;
+
+        int quality(int fallback) { return selectedQuality < 0 ? fallback : selectedQuality; }
 
         Plan(String source, List<TidalClient.Track> tracks, TidalClient.Collection album) {
             this(source, tracks, album, null);
@@ -139,7 +160,7 @@ final class DownloadPreview {
                 missing += tracks.size();
                 continue;
             }
-            int already = tasks.add(tracks, plan.source, quality, directory, resolve, plan.album);
+            int already = tasks.add(tracks, plan.source, plan.quality(quality), directory, resolve, plan.album);
             skipped += already;
             queued += tracks.size() - already;
         }

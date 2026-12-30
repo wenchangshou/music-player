@@ -111,6 +111,8 @@ export interface SourceItem {
 }
 
 export interface QobuzAccountItem {
+  disabled?: boolean;
+  subscription?: { state: string; end: string; at: number } | null;
   id: string;
   name: string;
   label: string;

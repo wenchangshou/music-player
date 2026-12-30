@@ -232,6 +232,12 @@ final class RecyclerListKit {
             else notifyItemRemoved(footerPos);
         }
 
+        private static final Object TRACK_MARKS = new Object();
+
+        void refreshTrackMarks() {
+            notifyItemRangeChanged(bodyOffset(), body.getCount(), TRACK_MARKS);
+        }
+
         void notifyBodyItemChanged(int bodyIndex) {
             if (bodyIndex < 0 || bodyIndex >= body.getCount()) return;
             notifyItemChanged(toAdapterPos(bodyIndex));
@@ -278,6 +284,17 @@ final class RecyclerListKit {
                 return new StaticViewHolder(footer);
             }
             return body.onCreateHolder(parent, viewType);
+        }
+
+        @Override public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position,
+                                                @NonNull List<Object> payloads) {
+            // A background download refresh must not recycle the row or touch its artwork.
+            if (holder instanceof TrackVH && !payloads.isEmpty()
+                    && java.util.Collections.frequency(payloads, TRACK_MARKS) == payloads.size()) {
+                ((TrackVH) holder).refreshMark();
+                return;
+            }
+            onBindViewHolder(holder, position);
         }
 
         @Override public void onBindViewHolder(@NonNull RecyclerView.ViewHolder holder, int position) {
@@ -355,6 +372,7 @@ final class RecyclerListKit {
         private final MainActivity ui;
         private final ImageView image;
         private final TextView titleView;
+        private final TextView versionView;
         private final TextView specView;
         private final TextView sourceView;
         private final TextView genreView;
@@ -415,6 +433,8 @@ final class RecyclerListKit {
             metaRow.addView(artistView, new LinearLayout.LayoutParams(0, -2, 1));
 
             info.addView(metaRow);
+            versionView = ui.versions.newBadge();
+            info.addView(versionView, new LinearLayout.LayoutParams(-2, -2));
             row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
 
             durView = ui.text("", 10, MUTED, false);
@@ -450,23 +470,8 @@ final class RecyclerListKit {
             return row;
         }
 
-        void bind(TidalClient.Track track, int index) {
-            boundTrack = track;
-            boundIndex = index;
-            itemView.setTag(track.id);
-            ui.artwork.load(image, track, 160);
-            titleView.setText(UiKit.displayTitle(track));
-
-            AudioBadge spec = ui.audioSpecBadge(track);
-            if (spec != null) {
-                specView.setVisibility(View.VISIBLE);
-                specView.setText(spec.text);
-                specView.setTextColor(spec.textColor);
-                specView.setBackground(ui.shapeWithStroke(spec.bgColor, spec.borderColor, 1, 3));
-            } else {
-                specView.setVisibility(View.GONE);
-            }
-
+        void refreshMark() {
+            TidalClient.Track track = boundTrack;
             String sourceName = track.isLocal() ? "本地"
                     : track.isNetease() ? "网易云"
                     : track.isQobuz() ? "Qobuz"
@@ -489,6 +494,33 @@ final class RecyclerListKit {
             sourceView.setTextColor(offline ? ACCENT : MUTED);
             sourceView.setTypeface(null, offline ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
 
+            String byline = track.artist;
+            if (!track.album.isEmpty()) byline += (byline.isEmpty() ? "" : " · ") + track.album;
+            if (byline.isEmpty()) byline = sourceName;
+            boundInspectSub = byline;
+            artistView.setText(byline);
+        }
+
+        void bind(TidalClient.Track track, int index) {
+            boundTrack = track;
+            boundIndex = index;
+            itemView.setTag(track.id);
+            ui.artwork.load(image, track, 160);
+            titleView.setText(UiKit.displayTitle(track));
+            ui.versions.bind(versionView, track);
+
+            AudioBadge spec = ui.audioSpecBadge(track);
+            if (spec != null) {
+                specView.setVisibility(View.VISIBLE);
+                specView.setText(spec.text);
+                specView.setTextColor(spec.textColor);
+                specView.setBackground(ui.shapeWithStroke(spec.bgColor, spec.borderColor, 1, 3));
+            } else {
+                specView.setVisibility(View.GONE);
+            }
+
+            refreshMark();
+
             String genreText = LocalLibrary.trackGenre(track);
             if (!genreText.isEmpty()) {
                 genreView.setVisibility(View.VISIBLE);
@@ -504,12 +536,6 @@ final class RecyclerListKit {
             } else {
                 countryView.setVisibility(View.GONE);
             }
-
-            String byline = track.artist;
-            if (!track.album.isEmpty()) byline += (byline.isEmpty() ? "" : " · ") + track.album;
-            if (byline.isEmpty()) byline = sourceName;
-            boundInspectSub = byline;
-            artistView.setText(byline);
 
             long dur = DownloadTasks.length(track);
             if (dur > 0) {

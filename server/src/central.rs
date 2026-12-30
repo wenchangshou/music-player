@@ -157,7 +157,7 @@ impl Central {
         }
     }
 
-    fn relay_jpeg(eng: &Engine, tid: i64) -> Option<Vec<u8>> {
+    pub(crate) fn relay_jpeg(eng: &Engine, tid: i64) -> Option<Vec<u8>> {
         if tid >= 0 {
             return None;
         }

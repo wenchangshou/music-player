@@ -73,7 +73,7 @@
             <svg class="icon" style="width:12px;height:12px;"><use href="#i-add"/></svg>
           </button>
           ${canDl ? `
-          <button type="button" class="btn-card-dl ghost" title="下载整张专辑到手机" style="padding:5px 8px; display:inline-flex; align-items:center; justify-content:center;">
+          <button type="button" class="btn-card-dl ghost" title="选择整张专辑的下载位置" style="padding:5px 8px; display:inline-flex; align-items:center; justify-content:center;">
             <svg class="icon" style="width:12px;height:12px;"><use href="#i-download"/></svg>
           </button>` : ""}
         </div>`;
@@ -189,12 +189,7 @@
       card.querySelector(".btn-card-dl")?.addEventListener("click", async e => {
         e.stopPropagation();
         if (item.rawAlbum && item.canDownload) {
-          try {
-            await call("downloads", { action: "add", kind: "ALBUM", id: item.rawAlbum.id });
-            toast(`已添加专辑「${item.title}」到下载队列`);
-          } catch (err) {
-            toast(`下载添加失败：${err.message}`, "i-trash");
-          }
+          downloadAlbumWithEditionPicker(item.rawAlbum, { source: "tidal" });
         }
       });
 
@@ -271,14 +266,7 @@
         toast("请先勾选需要下载的唱片（或点击全选）", "i-info");
         return;
       }
-      toast(`正在将选中的 ${toDownload.length} 张专辑添加至下载队列…`);
-      let count = 0;
-      for (const it of toDownload) {
-        try {
-          await call("downloads", { action: "add", kind: "ALBUM", id: it.rawAlbum.id });
-          count++;
-        } catch {}
-      }
-      toast(`已成功添加 ${count} 张所选发烧唱片至下载队列！`);
+      const albums = buildArtistDownloadItems(toDownload.map(item => item.rawAlbum), "max");
+      if (albums.length) previewAndDownload(`选中的 ${albums.length} 张专辑`, { source: "tidal", albums });
     });
   }

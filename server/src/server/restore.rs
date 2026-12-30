@@ -15,6 +15,14 @@ const MAX: u64 = 8 << 30;
 pub(super) static RESTARTING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static UPLOAD: Mutex<Option<Upload>> = Mutex::new(None);
+
+pub(super) fn busy() -> bool {
+    RESTARTING.load(std::sync::atomic::Ordering::SeqCst)
+        || UPLOAD.try_lock().map_or(true, |slot| {
+            slot.as_ref().is_some_and(|u| u.checking || u.updated.elapsed().as_secs() < 1800)
+        })
+}
+
 struct Upload {
     id: String,
     owner: String,
@@ -109,6 +117,7 @@ fn inspect(dir: &Path, local: bool) -> Result<Value> {
     auth.execute("DELETE FROM sessions", [])?;
     let users = count(&auth, "SELECT count(*) FROM users")?;
     let mut db = open("web_player.sqlite3")?;
+    crate::sources::Store::strip_personal_sync(&db)?;
     if local {
         backup::convert(&mut db)?;
     }
@@ -144,12 +153,13 @@ pub(super) fn request(st: &AppState, r: &Req, s: &Session) -> Reply {
     if action == "start" {
         let body = info();
         let password = util::s(&body, "password");
+        let ip = r.client_ip();
         if password.is_empty()
             || password.len() > 1024
             || st
                 .eng
                 .auth
-                .confirm_password(s.username.clone(), &password, &r.peer)
+                .confirm_password(s.username.clone(), &password, &ip)
                 .is_err()
         {
             return Reply::error(403, "管理员密码错误或尝试过于频繁");
@@ -303,6 +313,7 @@ pub(super) fn request(st: &AppState, r: &Req, s: &Session) -> Reply {
             st.eng
                 .logs
                 .add("INFO", "backup", "确认恢复并重启服务", &s.username);
+            st.eng.checkpoint_all_wals();
             RESTARTING.store(true, std::sync::atomic::Ordering::SeqCst);
             drop(guard);
             std::thread::spawn(move || {

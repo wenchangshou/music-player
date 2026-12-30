@@ -105,6 +105,23 @@ final class MediaServerClient {
         // A refresh must not roll back a tap whose write is queued or failed offline.
         final java.util.concurrent.ConcurrentMap<Long, Boolean> pendingLikes =
                 new java.util.concurrent.ConcurrentHashMap<>();
+        volatile CloudPersonal.Feedback feedback = new CloudPersonal.Feedback(new JSONObject());
+
+        synchronized void acceptFeedback(CloudPersonal.Feedback incoming) {
+            for (Map.Entry<Long, Boolean> edit : pendingLikes.entrySet())
+                if (edit.getValue()) incoming = incoming.withHeart(edit.getKey());
+            feedback = incoming;
+        }
+
+        synchronized void noteHeart(long id) {
+            feedback = feedback.withHeart(id);
+        }
+
+        synchronized void applyChange(JSONObject result, CloudPersonal.Change action, java.util.Set<Long> ids)
+                throws Exception {
+            feedback = feedback.withResponse(result, action, ids);
+        }
+
         final Object syncLock = new Object();
         volatile boolean manual, leaving;
         volatile Thread syncThread;
@@ -263,6 +280,15 @@ final class MediaServerClient {
         if (!prefs.getBoolean(KEY_PERMS_LOADED, false)) return true;
         if (prefs.getBoolean(KEY_IS_ADMIN, false)) return true;
         return prefs.getBoolean(KEY_ALLOW_DOWNLOAD, false);
+    }
+
+    /** A background save must have confirmed permissions for the same signed-in listener. */
+    static boolean canSavePlaying(Context context, String user) {
+        if (user == null || user.isEmpty() || !ServerProfiles.current().active() || state().leaving
+                || PureLocal.on(context) || !user.equals(username(context))) return false;
+        SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
+        return prefs.getBoolean(KEY_PERMS_LOADED, false) && user.equals(prefs.getString(KEY_USERNAME, ""))
+                && isCloudAuthorized(context) && canDownload(context);
     }
 
     static boolean isSourceAllowed(Context context, SearchSource source) {
@@ -639,6 +665,8 @@ final class MediaServerClient {
                 .remove(KEY_TOKEN);
         if (!nextUser.equalsIgnoreCase(prevUser)) {
             ed.remove(KEY_SYNCED_REV);
+            state().pendingLikes.clear();
+            state().acceptFeedback(new CloudPersonal.Feedback(new JSONObject()));
         }
         savePermissionsFromJson(ed, loginResponse);
         ed.apply();
@@ -653,6 +681,7 @@ final class MediaServerClient {
         if (context == null) return;
         state().cachedToken = "";
         state().pendingLikes.clear();
+        state().acceptFeedback(new CloudPersonal.Feedback(new JSONObject()));
         state().cachedCloudNeteaseReady = false;
         state().lastSyncError = "";
         state().autoSyncedOrigin = "";
@@ -698,6 +727,7 @@ final class MediaServerClient {
             if (!resp.isSuccessful() || resp.body() == null) return;
             JSONObject obj = new JSONObject(resp.body().string());
             state().checkActive();
+            if (!tok.equals(token(context))) return;
             SharedPreferences.Editor ed = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE).edit();
             if (obj.optBoolean("authenticated", false)) {
                 savePermissionsFromJson(ed, obj);
@@ -737,10 +767,12 @@ final class MediaServerClient {
     @UnstableApi
     static void backgroundRefreshIfStale(MainActivity ui) {
         if (ui == null || state().leaving || PureLocal.on(ui) || !isLoggedIn(ui)) return;
+        CloudPersonal.retry(ui);
         long now = System.currentTimeMillis();
         if (now - state().lastPermsRefreshMs >= 5 * 60_000L) {
             boolean beforeCloud = isCloudAuthorized(ui);
             boolean beforeDl = canDownload(ui);
+            boolean beforeSave = canSavePlaying(ui, username(ui));
             boolean beforeAi = isCloudAiAvailable(ui);
             boolean beforeTidal = isCloudTidalReady(ui);
             boolean beforeQobuz = isCloudQobuzReady(ui);
@@ -753,6 +785,7 @@ final class MediaServerClient {
                 boolean afterQobuz = isCloudQobuzReady(ui);
                 boolean afterNetease = isCloudNeteaseReady(ui);
                 if (afterCloud != beforeCloud || afterDl != beforeDl || afterAi != beforeAi
+                        || beforeSave != canSavePlaying(ui, username(ui))
                         || afterTidal != beforeTidal || afterQobuz != beforeQobuz || afterNetease != beforeNetease) {
                     ui.runOnUiThread(() -> {
                         if (!ui.isDestroyed()) ui.render();
@@ -1515,6 +1548,7 @@ final class MediaServerClient {
             return loadSnapshot(context, target, true, summary);
         }
         state().checkActive();
+        if (!tok.equals(token(context))) throw new IOException("已切换账号");
         migratePlaylists(context, target);
         if (upToDate) {
             pullPlaylists(context, target);
@@ -1523,6 +1557,7 @@ final class MediaServerClient {
         }
 
         state().checkActive();
+        if (!tok.equals(token(context))) throw new IOException("已切换账号");
         target.replaceMediaServerSnapshot(loaded, patch.delta && patch.listsUnchanged ? null : playlists,
                 rev, patch.delta ? patch : null);
         if (!patch.delta || patch.updated > 0 || !patch.removed.isEmpty()) {
@@ -1536,8 +1571,7 @@ final class MediaServerClient {
                 .putInt(KEY_CLS_SOURCES, clsSrc)
                 .apply();
         try {
-            if (patch.delta) pullPlaylists(context, target);
-            else syncProfileInternal(context, target, null);
+            pullPlaylists(context, target);
         } catch (Exception ignored) {}
         return loaded.size();
     }
@@ -1578,6 +1612,23 @@ final class MediaServerClient {
                 case "bitrate": {
                     int v = reader.nextInt();
                     if (v > 0) payload.put(k, v);
+                    break;
+                }
+                case "rgTrackGain":
+                case "rgAlbumGain":
+                case "rgTrackPeak":
+                case "rgAlbumPeak": {
+                    if (reader.peek() == android.util.JsonToken.NUMBER) {
+                        double v = reader.nextDouble();
+                        if (Double.isFinite(v)) payload.put(k, v);
+                    } else if (reader.peek() == android.util.JsonToken.STRING) {
+                        try {
+                            double v = Double.parseDouble(reader.nextString().trim());
+                            if (Double.isFinite(v)) payload.put(k, v);
+                        } catch (NumberFormatException ignored) {}
+                    } else {
+                        reader.skipValue();
+                    }
                     break;
                 }
                 case "origNames": payload.put("orig_names", reader.nextString()); break;
@@ -1759,59 +1810,111 @@ final class MediaServerClient {
                 return t;
             });
 
-    static void recordCloudPlayAsync(Context context, TidalClient.Track track) {
-        if (context == null || track == null || track.id >= 0 || !isLoggedIn(context)) return;
-        Context appCtx = context.getApplicationContext();
-        String dev = android.os.Build.MODEL != null && !android.os.Build.MODEL.isEmpty()
-                ? android.os.Build.MODEL : "Android 播放器";
+    static void pushFavoriteToggleAsync(Context context, long trackId, boolean liked) {
+        String user = CloudPersonal.account(context);
+        if (user.isEmpty() || trackId >= 0) return;
+        State owner = state();
+        owner.pendingLikes.put(trackId, liked);
+        if (liked) owner.noteHeart(trackId);
+        Context app = context.getApplicationContext();
         BG_SYNC.submit(ServerProfiles.scoped(() -> {
-            try {
-                postControl(appCtx, new JSONObject()
-                        .put("op", "listening-stats")
-                        .put("action", "record")
-                        .put("trackId", track.id)
-                        .put("playedMs", track.payload != null ? Math.max(0L, track.payload.optLong("duration", 0L) * 1000L) : 0L)
-                        .put("device", dev));
-            } catch (Exception ignored) {}
+            synchronized (owner.syncLock) {
+                try {
+                    flushLikes(app, user);
+                } catch (Exception ignored) { /* The next profile pull retries unconfirmed changes. */ }
+            }
         }));
     }
 
-
-
-    static void pushFavoriteToggleAsync(Context context, long trackId, boolean liked) {
-        if (context == null || trackId >= 0 || !isLoggedIn(context)) return;
-        Context appCtx = context.getApplicationContext();
-        state().pendingLikes.put(trackId, liked);
-        BG_SYNC.submit(ServerProfiles.scoped(() -> {
+    private static void flushLikes(Context context, String user) throws Exception {
+        for (Map.Entry<Long, Boolean> edit : new LinkedHashMap<>(state().pendingLikes).entrySet()) {
             try {
-                JSONArray arr = new JSONArray().put(trackId);
-                JSONObject req = new JSONObject().put("op", "profile-sync");
-                req.put(liked ? "favoritesAdd" : "favoritesRemove", arr);
-                postControl(appCtx, req);
-                state().pendingLikes.remove(trackId, liked);
-            } catch (Exception ignored) {}
+                JSONObject response = CloudPersonal.request(context, user, CloudPersonal.preference(edit.getKey(), false, edit.getValue()));
+                state().applyChange(response, CloudPersonal.Change.HEART, java.util.Collections.singleton(edit.getKey()));
+                RadioController.heartConfirmed(user, edit.getKey(), response.optBoolean("favorite", edit.getValue()));
+            } catch (ControlFailure failure) {
+                if (failure.status != 404) throw failure;
+            }
+            state().pendingLikes.remove(edit.getKey(), edit.getValue());
+        }
+    }
+
+    @UnstableApi
+    static void editPersonal(MainActivity ui, TidalClient.Track track, boolean archive, boolean value) {
+        editPersonal(ui, track, archive ? CloudPersonal.Change.ARCHIVE : CloudPersonal.Change.HEART, value, null);
+    }
+
+    @UnstableApi
+    static void editPersonal(MainActivity ui, TidalClient.Track track, CloudPersonal.Change action,
+                             boolean value, List<Long> batch) {
+        if (ui.playback == null || !CloudPersonal.cloudTrack(track)) return;
+        String user = CloudPersonal.account(ui);
+        if (user.isEmpty()) return;
+        LocalLibrary library = ui.playback.mediaServerLibrary;
+        Context app = ui.getApplicationContext();
+        ServerProfiles.Profile owner = ServerProfiles.current();
+        boolean bulk = action == CloudPersonal.Change.ALBUM || action == CloudPersonal.Change.BATCH;
+        BG_SYNC.submit(owner.wrap(() -> {
+            try {
+                final int count;
+                synchronized (owner.media.syncLock) {
+                    JSONObject result = CloudPersonal.request(app, user, action.request(track.id, value, batch));
+                    if (result.getLong("id") != track.id) throw new IOException("歌曲已变更");
+                    boolean liked = result.getBoolean("favorite");
+                    java.util.Set<Long> ids = CloudPersonal.ids(result.optJSONArray("affectedIds"));
+                    ids.add(track.id);
+                    count = result.optInt("affected", ids.size());
+                    owner.media.applyChange(result, action, ids);
+                    if (action == CloudPersonal.Change.HEART) RadioController.heartConfirmed(user, track.id, liked);
+                    if (bulk && value) {
+                        for (Long id : ids) owner.media.pendingLikes.remove(id);
+                        library.removeCloudLikes(ids);
+                    } else {
+                        owner.media.pendingLikes.remove(track.id);
+                        library.setCloudLike(track.id, liked);
+                    }
+                }
+                ui.runOnUiThread(() -> {
+                    if (!owner.active() || ui.isDestroyed() || ui.playback == null
+                            || ui.playback.mediaServerLibrary != library || !user.equals(CloudPersonal.account(ui))) return;
+                    if (action == CloudPersonal.Change.HEART && value && CloudOfflineCache.saveLikes(ui)
+                            && !CloudOfflineCache.isCachedRecently(ui, track))
+                        CloudOfflineCache.enqueue(ui, java.util.Collections.singletonList(track), false);
+                    ui.homeScreens.invalidatePersonal();
+                    ui.playback.libraryIngested();
+                    ui.toast((value ? action.enabled : action.disabled) + (bulk ? " · " + count + " 首" : ""));
+                });
+            } catch (Exception error) {
+                ui.runOnUiThread(() -> {
+                    if (owner.active() && !ui.isDestroyed() && user.equals(CloudPersonal.account(ui)))
+                        ui.toast("偏好未更新 · " + error.getMessage());
+                });
+            }
         }));
     }
 
     // Older clients stored cloud edits on the phone until the next profile sync.
     private static void migratePlaylists(Context context, LocalLibrary library) throws Exception {
         SharedPreferences prefs = context.getSharedPreferences(ServerProfiles.key("media_server"), Context.MODE_PRIVATE);
-        String key = "playlist_migrated:" + origin(context) + ":" + username(context);
+        String user = CloudPersonal.account(context);
+        String key = "playlist_migrated:" + origin(context) + ":" + user;
         if (prefs.getBoolean(key, false) || !library.isReady()) return;
         Map<String, List<Long>> old = library.snapshotPlaylists();
         old.remove(CloudPlaylists.LIKES);
         if (!old.isEmpty() && !prefs.getString(KEY_SYNCED_REV, "").isEmpty()) {
-            JSONObject res = postControl(context, new JSONObject().put("op", "profile-sync")
+            JSONObject res = CloudPersonal.request(context, user, new JSONObject().put("op", "profile-sync")
                     .put("playlists", new JSONObject(old)));
             if (res.optJSONObject("playlists") == null) throw new IOException("未能同步旧歌单");
         }
         prefs.edit().putBoolean(key, true).apply();
     }
 
-    private static void pullPlaylists(Context context, LocalLibrary lib) throws Exception {
+    private static JSONObject pullPlaylists(Context context, LocalLibrary lib) throws Exception {
+        String user = CloudPersonal.account(context);
+        flushLikes(context, user);
         long before = lib.revision();
         Map<Long, Boolean> edits = new LinkedHashMap<>(state().pendingLikes);
-        JSONObject profile = postControl(context, new JSONObject().put("op", "profile-sync"));
+        JSONObject profile = CloudPersonal.request(context, user, new JSONObject().put("op", "profile-sync"));
         JSONArray likes = profile.optJSONArray("favorites");
         List<Long> ids = null;
         if (likes != null) {
@@ -1823,7 +1926,14 @@ final class MediaServerClient {
             }
             ids = new ArrayList<>(favorites);
         }
+        CloudVersionSearch versions = CloudVersions.snapshot(profile);
+        if (!user.equals(CloudPersonal.account(context))) throw new IOException("已切换账号");
+        lib.setVersionSearch(versions);
+        if (profile.has("archiveIds") && lib.revision() == before) {
+            state().acceptFeedback(new CloudPersonal.Feedback(profile));
+        }
         applyPlaylists(lib, profile, ids, before);
+        return profile;
     }
 
     @UnstableApi
@@ -2064,52 +2174,14 @@ final class MediaServerClient {
                 .show();
     }
 
-    private static JSONObject syncProfileInternal(Context context, LocalLibrary cloudLib, List<TidalClient.Track> recentHistory)
-            throws Exception {
+    // The recent queue contains titles, not measured play sessions. Never turn it into
+    // history or upload a stale mirror of likes that the listener removed on another device.
+    private static JSONObject syncProfileInternal(Context context, LocalLibrary cloudLib) throws Exception {
         synchronized (state().syncLock) {
             state().checkActive();
-            return syncProfileLocked(context, cloudLib, recentHistory);
+            migratePlaylists(context, cloudLib);
+            return pullPlaylists(context, cloudLib);
         }
-    }
-
-    private static JSONObject syncProfileLocked(Context context, LocalLibrary cloudLib, List<TidalClient.Track> recentHistory)
-            throws Exception {
-        migratePlaylists(context, cloudLib);
-        Map<String, List<Long>> snap = cloudLib.snapshotPlaylists();
-        JSONArray favAdd = new JSONArray();
-        List<Long> likes = snap.get("我喜欢的");
-        if (likes != null) {
-            for (Long id : likes) if (id != null && id < 0) favAdd.put(id);
-        }
-        JSONArray histArr = new JSONArray();
-        if (recentHistory != null) {
-            long nowSec = System.currentTimeMillis() / 1000L;
-            for (int i = 0; i < Math.min(30, recentHistory.size()); i++) {
-                TidalClient.Track t = recentHistory.get(i);
-                if (t != null && t.id < 0) {
-                    histArr.put(new JSONObject()
-                            .put("trackId", t.id)
-                            .put("playedMs", t.payload != null ? Math.max(0L, t.payload.optLong("duration", 0L) * 1000L) : 0L)
-                            .put("playedAt", nowSec - i * 180L));
-                }
-            }
-        }
-        String dev = android.os.Build.MODEL != null && !android.os.Build.MODEL.isEmpty()
-                ? android.os.Build.MODEL : "Android 播放器";
-        JSONObject req = new JSONObject()
-                .put("op", "profile-sync")
-                .put("favoritesAdd", favAdd)
-                .put("history", histArr)
-                .put("device", dev);
-        JSONObject res = postControl(context, req);
-
-        List<Long> mergedFavs = new ArrayList<>();
-        JSONArray rf = res.optJSONArray("favorites");
-        if (rf != null) {
-            for (int i = 0; i < rf.length(); i++) mergedFavs.add(rf.optLong(i));
-        }
-        applyPlaylists(cloudLib, res, mergedFavs);
-        return res;
     }
 
     private static void applyPlaylists(LocalLibrary cloudLib, JSONObject res, List<Long> mergedFavs) throws IOException {
@@ -2145,11 +2217,11 @@ final class MediaServerClient {
         }
         Context appCtx = ui.getApplicationContext();
         LocalLibrary cloudLib = ui.playback.mediaServerLibrary;
-        List<TidalClient.Track> histCopy = new ArrayList<>(ui.playback.history);
+        CloudPersonal.retry(ui);
         ui.toast("正在双向同步收藏、歌单与播放记录…");
         ui.worker.submit(() -> {
             try {
-                JSONObject res = syncProfileInternal(appCtx, cloudLib, histCopy);
+                JSONObject res = syncProfileInternal(appCtx, cloudLib);
                 int favCnt = res.optJSONArray("favorites") != null ? res.optJSONArray("favorites").length() : 0;
                 int plCnt = res.optJSONObject("playlists") != null ? res.optJSONObject("playlists").length() : 0;
                 ui.runOnUiThread(() -> {
@@ -2351,9 +2423,17 @@ final class MediaServerClient {
         });
     }
 
+    static final class ControlFailure extends IOException {
+        final int status;
+        ControlFailure(int status, String message) { super(message); this.status = status; }
+    }
+
     static JSONObject postControl(Context context, JSONObject body) throws Exception {
+        return postControl(context, body, token(context));
+    }
+
+    static JSONObject postControl(Context context, JSONObject body, String tok) throws Exception {
         String base = origin(context);
-        String tok = token(context);
         Request.Builder rb = new Request.Builder()
                 .url(base + "/api/control")
                 .header("Accept", "application/json")
@@ -2364,7 +2444,7 @@ final class MediaServerClient {
             String raw = resp.body() != null ? resp.body().string() : "{}";
             JSONObject obj = new JSONObject(raw.isEmpty() ? "{}" : raw);
             if (!resp.isSuccessful()) {
-                throw new IOException(obj.optString("error", "HTTP " + resp.code()));
+                throw new ControlFailure(resp.code(), obj.optString("error", "HTTP " + resp.code()));
             }
             return obj;
         }
@@ -2688,27 +2768,114 @@ final class MediaServerClient {
         return out;
     }
 
-    /** Build an authenticated PDF booklet URI for launching an external/system PDF viewer. */
+    /**
+     * Build a clean, token-free PDF booklet URL (never embed bearer tokens in query parameters).
+     * Use {@link #downloadBookletPdf(Context, String, String)} to fetch via {@code Authorization: Bearer}.
+     */
     static Uri bookletUri(Context context, String relUrl) {
         if (context == null || relUrl == null || relUrl.isEmpty()) return null;
         String base = origin(context);
-        String tok = token(context);
         if (base == null || base.isEmpty()) return null;
         String full = relUrl.startsWith("http") ? relUrl
                 : base + (relUrl.startsWith("/") ? relUrl : "/" + relUrl);
-        if (tok != null && !tok.isEmpty()) {
-            full += (full.contains("?") ? "&" : "?") + "token=" + Uri.encode(tok);
-        }
         return Uri.parse(full);
     }
 
-    /** Instant cross-category search supporting pinyin initials and full-text lyrics FTS. */
-    static JSONObject quickSearch(Context context, String query) throws IOException {
-        if (context == null || query == null || query.trim().isEmpty() || !isLoggedIn(context)) return new JSONObject();
-        try {
-            return library(context, new JSONObject().put("action", "quick-search").put("query", query.trim()));
-        } catch (org.json.JSONException ignored) {
-            return new JSONObject();
+    /**
+     * Fetches a PDF booklet using authenticated OkHttp ({@code Authorization: Bearer}) into
+     * {@code cacheDir/booklets/} so it can be rendered in-app via {@code PdfRenderer} or shared
+     * via {@code FileProvider} {@code content://} URI without leaking credentials in URLs.
+     */
+    static java.io.File downloadBookletPdf(Context context, String relUrl, String displayName) throws IOException {
+        if (context == null || relUrl == null || relUrl.isEmpty()) {
+            throw new IOException("小册子地址无效");
         }
+        Uri targetUri = bookletUri(context, relUrl);
+        if (targetUri == null) throw new IOException("未配置云端服务器地址");
+        String url = targetUri.toString();
+
+        java.io.File dir = new java.io.File(context.getCacheDir(), "booklets");
+        if (!dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory()) {
+            throw new IOException("无法创建小册子缓存目录");
+        }
+        String keyHash;
+        try {
+            byte[] dig = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((url + "|" + (displayName == null ? "" : displayName))
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(16);
+            for (int i = 0; i < 12; i++) hex.append(String.format(Locale.ROOT, "%02x", dig[i] & 0xff));
+            keyHash = hex.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            keyHash = Long.toHexString(url.hashCode() & 0xffffffffL);
+        }
+        java.io.File dst = new java.io.File(dir, "booklet_" + keyHash + ".pdf");
+        if (dst.isFile() && dst.length() >= 8) {
+            //noinspection ResultOfMethodCallIgnored
+            dst.setLastModified(System.currentTimeMillis());
+            return dst;
+        }
+
+        Request.Builder rb = new Request.Builder()
+                .url(url)
+                .header("Accept", "application/pdf,*/*")
+                .header("User-Agent", browserUserAgent())
+                .header("X-Client-ID", clientId(context));
+        String auth = authHeaderForUrl(context, url);
+        if (auth != null && !auth.isEmpty()) {
+            rb.header("Authorization", auth);
+        }
+        java.io.File tmp = java.io.File.createTempFile("booklet-", ".tmp", dir);
+        try (Response resp = HTTP.newCall(rb.build()).execute()) {
+            if (!resp.isSuccessful() || resp.body() == null) {
+                throw new IOException("下载 PDF 小册子失败 (HTTP " + resp.code() + ")");
+            }
+            long total = 0L;
+            byte[] head = new byte[5];
+            int headRead = 0;
+            try (java.io.InputStream in = resp.body().byteStream();
+                 java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n == 0) continue;
+                    total += n;
+                    if (total > 80L * 1024L * 1024L) {
+                        throw new IOException("PDF 小册子体积超过 80 MB 上限");
+                    }
+                    if (headRead < 5) {
+                        int take = Math.min(5 - headRead, n);
+                        System.arraycopy(buf, 0, head, headRead, take);
+                        headRead += take;
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            if (headRead < 4 || head[0] != '%' || head[1] != 'P' || head[2] != 'D' || head[3] != 'F') {
+                throw new IOException("返回内容不是有效的 PDF 文档");
+            }
+            if (dst.exists()) dst.delete();
+            if (!tmp.renameTo(dst)) throw new IOException("保存 PDF 缓存失败");
+            pruneBookletCache(dir, 20);
+            return dst;
+        } finally {
+            if (tmp.exists()) tmp.delete();
+        }
+    }
+
+    private static void pruneBookletCache(java.io.File dir, int maxFiles) {
+        java.io.File[] files = dir.listFiles((d, name) -> name.endsWith(".pdf"));
+        if (files == null || files.length <= maxFiles) return;
+        java.util.Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+        for (int i = maxFiles; i < files.length; i++) {
+            //noinspection ResultOfMethodCallIgnored
+            files[i].delete();
+        }
+    }
+
+    /** Instant cross-category search supporting pinyin initials and full-text lyrics FTS. */
+    static JSONObject quickSearch(Context context, String user, String query) throws Exception {
+        return CloudPersonal.request(context, user, new JSONObject().put("op", "library")
+                .put("action", "quick-search").put("query", query.trim()));
     }
 }

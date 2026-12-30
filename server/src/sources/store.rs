@@ -23,6 +23,11 @@ pub use ingest::DownloadIngest;
 mod classical_extras;
 mod classical_guide;
 mod mcp_ops;
+mod personal;
+mod dna;
+mod sound;
+mod cross_sync;
+pub(crate) use personal::LIKES;
 pub use mcp_ops::redact_json_secrets;
 mod watch;
 pub use watch::WatchState;
@@ -420,6 +425,12 @@ pub struct Store {
     art_warming: AtomicBool,
     pub scan_status: Mutex<Map<String, Value>>,
     pub files_revision: AtomicI64,
+    cross_sync: cross_sync::State,
+    personal_revisions: Mutex<HashMap<String, personal::Revision>>,
+    personal_features: Mutex<Option<personal::Catalog>>,
+    sound: sound::State,
+    recording_index: Mutex<Option<personal::IndexCache>>,
+    search_cache: Mutex<HashMap<String,(String,Arc<mirror::versions::VersionView>)>>,
 }
 
 const SCHEMA: &str = "
@@ -455,7 +466,9 @@ CREATE TABLE IF NOT EXISTS play_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, track_id INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '', artist TEXT NOT NULL DEFAULT '',
     composer TEXT NOT NULL DEFAULT '', album TEXT NOT NULL DEFAULT '', genre TEXT NOT NULL DEFAULT '', duration_ms INTEGER NOT NULL DEFAULT 0,
     played_ms INTEGER NOT NULL DEFAULT 0, sample_rate INTEGER NOT NULL DEFAULT 0, bit_depth INTEGER NOT NULL DEFAULT 0, fmt TEXT NOT NULL DEFAULT '',
-    device TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', played_at INTEGER NOT NULL);
+    device TEXT NOT NULL DEFAULT '', username TEXT NOT NULL DEFAULT '', played_at INTEGER NOT NULL,
+    end_reason TEXT NOT NULL DEFAULT '', rec_section TEXT NOT NULL DEFAULT '', rec_bucket TEXT NOT NULL DEFAULT '',
+    rec_batch TEXT NOT NULL DEFAULT '', learn_meta TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_play_events_time ON play_events(played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_play_events_track_dev ON play_events(track_id, device, played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_play_events_user_time ON play_events(username, played_at DESC);
@@ -490,6 +503,42 @@ CREATE TABLE IF NOT EXISTS classical_recording_notes (
     note TEXT NOT NULL DEFAULT '', rating INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL DEFAULT 0, updated_by TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (work_key, recording_key));
+CREATE TABLE IF NOT EXISTS user_favorites (
+    username TEXT NOT NULL, track_id INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, track_id));
+CREATE INDEX IF NOT EXISTS idx_user_favorites_user ON user_favorites(username, created_at DESC);
+CREATE TABLE IF NOT EXISTS user_archive_only (
+    username TEXT NOT NULL, track_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY (username, track_id));
+CREATE TABLE IF NOT EXISTS user_music_feedback (
+    username TEXT NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL, value INTEGER NOT NULL,
+    PRIMARY KEY(username, kind, subject));
+CREATE TABLE IF NOT EXISTS user_tuning (
+    username TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL,
+    familiar INTEGER NOT NULL, rediscover INTEGER NOT NULL, explore INTEGER NOT NULL,
+    taste TEXT NOT NULL, fatigue TEXT NOT NULL, smart_mix INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS user_learning (
+    username TEXT NOT NULL, subject TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY(username,subject));
+CREATE TABLE IF NOT EXISTS user_learning_pauses (
+    username TEXT NOT NULL, started_at INTEGER NOT NULL, until INTEGER NOT NULL,
+    PRIMARY KEY(username, started_at));
+-- Track IDs are stable hashes, not arrival order. Preserve the original date
+-- when a rescan rebuilds a source. Don't invent dates for pre-upgrade tracks.
+CREATE TABLE IF NOT EXISTS track_arrivals(track_id INTEGER PRIMARY KEY, added_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_track_arrivals_time ON track_arrivals(added_at DESC);
+CREATE TRIGGER IF NOT EXISTS track_arrival AFTER INSERT ON source_tracks
+    WHEN NOT EXISTS(SELECT 1 FROM track_arrivals WHERE track_id=NEW.id)
+    BEGIN INSERT INTO track_arrivals(track_id,added_at) VALUES(NEW.id,unixepoch()); END;
+CREATE TABLE IF NOT EXISTS user_tags_v2 (
+    username TEXT NOT NULL, entity_key TEXT NOT NULL, tag TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, entity_key, tag));
+CREATE INDEX IF NOT EXISTS idx_user_tags_v2_user_tag ON user_tags_v2(username, tag);
+CREATE TABLE IF NOT EXISTS user_classical_notes (
+    username TEXT NOT NULL, work_key TEXT NOT NULL, recording_key TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '', rating INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (username, work_key, recording_key));
+CREATE INDEX IF NOT EXISTS idx_user_classical_notes_user ON user_classical_notes(username, updated_at DESC);
 ";
 
 /// A driver's mtime as Unix seconds: the local driver gives seconds, WebDAV an HTTP date.
@@ -547,10 +596,26 @@ impl Store {
         util::enable_sqlite_incremental_vacuum(&conn);
         util::tune_sqlite_writer(&conn, 4000);
         conn.execute_batch(SCHEMA)?;
+        for (name, definition) in [
+            ("play_id", "TEXT NOT NULL DEFAULT ''"),
+            ("intent", "TEXT NOT NULL DEFAULT ''"),
+            ("ended", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('play_events') WHERE name=?)", [name], |r| r.get::<_, bool>(0))? {
+                conn.execute_batch(&format!("ALTER TABLE play_events ADD COLUMN {name} {definition}"))?;
+            }
+        }
+        conn.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_play_events_user_play ON play_events(username, play_id) WHERE play_id <> '';
+            CREATE INDEX IF NOT EXISTS idx_play_events_user_track ON play_events(username, track_id, played_at DESC)")?;
+        personal::learning::install(&conn)?;
+        sound::install(&conn)?;
+        dna::install(&conn)?;
+        cross_sync::install(&conn)?;
         let _ = conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_zh_name_changes_track ON zh_name_changes(track_id, rolled_back_at)",
             [],
         );
+        let _ = conn.execute("ALTER TABLE playlists ADD COLUMN owner TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute_batch("PRAGMA optimize;");
         util::compact_sqlite_if_bloated(&conn, &db_path);
         let readers = util::SqliteReadPool::open(&db_path, 4, 2000)?;
@@ -585,6 +650,12 @@ impl Store {
             art_warming: AtomicBool::new(false),
             scan_status: Mutex::new(status),
             files_revision: AtomicI64::new(util::now_secs()),
+            cross_sync: cross_sync::State::default(),
+            personal_revisions: Mutex::new(HashMap::new()),
+            personal_features: Mutex::new(None),
+            sound: sound::State::default(),
+            recording_index: Mutex::new(None),
+            search_cache: Mutex::new(HashMap::new()),
         });
         store.migrate_webdav_connections();
         store.sync_mirror_from_db();
@@ -828,11 +899,114 @@ impl Store {
                     .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
+        let mut redacted_kv_keys: Vec<String> = Vec::new();
         let kv: Vec<Value> = db
             .prepare("SELECT key, value FROM kv_store WHERE key NOT LIKE 'lrc:%' AND key NOT LIKE 'guide:%' AND key NOT LIKE 'saved_queue_%' ORDER BY key")
             .and_then(|mut s| {
-                s.query_map([], |r| Ok(json!({"key": r.get::<_, String>(0)?, "value": r.get::<_, String>(1)?})))
-                    .map(|it| it.flatten().collect())
+                s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map(|it| {
+                        let mut out = Vec::new();
+                        for (k, v) in it.flatten() {
+                            if mcp_ops::is_sensitive_kv_key(&k) {
+                                redacted_kv_keys.push(k);
+                                continue;
+                            }
+                            let parsed = serde_json::from_str::<Value>(&v).unwrap_or_else(|_| Value::String(v.clone()));
+                            if mcp_ops::value_contains_secret(&parsed) {
+                                redacted_kv_keys.push(k);
+                                continue;
+                            }
+                            out.push(json!({"key": k, "value": v}));
+                        }
+                        out
+                    })
+            })
+            .unwrap_or_default();
+        let classical_notes: Vec<Value> = db
+            .prepare("SELECT work_key, recording_key, note, rating, updated_at, updated_by FROM classical_recording_notes ORDER BY updated_at DESC")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({
+                        "workKey": r.get::<_, String>(0)?, "recordingKey": r.get::<_, String>(1)?,
+                        "note": r.get::<_, String>(2)?, "rating": r.get::<_, i64>(3)?,
+                        "updatedAt": r.get::<_, i64>(4)?, "updatedBy": r.get::<_, String>(5)?,
+                    }))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let user_classical_notes: Vec<Value> = db
+            .prepare("SELECT username, work_key, recording_key, note, rating, updated_at FROM user_classical_notes ORDER BY updated_at DESC")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({
+                        "username": r.get::<_, String>(0)?, "workKey": r.get::<_, String>(1)?,
+                        "recordingKey": r.get::<_, String>(2)?, "note": r.get::<_, String>(3)?,
+                        "rating": r.get::<_, i64>(4)?, "updatedAt": r.get::<_, i64>(5)?,
+                    }))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let artist_merges: Vec<Value> = db
+            .prepare("SELECT alias_key, alias_name, canonical_name, created_at FROM artist_merges ORDER BY created_at DESC")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({
+                        "aliasKey": r.get::<_, String>(0)?, "aliasName": r.get::<_, String>(1)?,
+                        "canonicalName": r.get::<_, String>(2)?, "createdAt": r.get::<_, i64>(3)?,
+                    }))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let guide_intros: Vec<Value> = db
+            .prepare("SELECT composer_key, code, introduction, revision, updated_at, updated_by FROM classical_guide_introductions")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({
+                        "composerKey": r.get::<_, String>(0)?, "code": r.get::<_, String>(1)?,
+                        "introduction": r.get::<_, String>(2)?, "revision": r.get::<_, i64>(3)?,
+                        "updatedAt": r.get::<_, i64>(4)?, "updatedBy": r.get::<_, String>(5)?,
+                    }))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let user_favorites: Vec<Value> = db
+            .prepare("SELECT username, track_id, created_at FROM user_favorites ORDER BY created_at DESC")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({"username": r.get::<_, String>(0)?, "trackId": r.get::<_, i64>(1)?, "createdAt": r.get::<_, i64>(2)?}))
+                })
+                .map(|it| it.flatten().collect())
+            })
+            .unwrap_or_default();
+        let archive_only: Vec<Value> = db
+            .prepare("SELECT username, track_id, created_at FROM user_archive_only ORDER BY created_at DESC")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({"username": r.get::<_, String>(0)?, "trackId": r.get::<_, i64>(1)?, "createdAt": r.get::<_, i64>(2)?}))
+                })
+                .and_then(|it| it.collect())
+            })
+            .unwrap_or_default();
+        let music_feedback: Vec<Value> = db
+            .prepare("SELECT username,kind,subject,value FROM user_music_feedback WHERE kind!='snooze' OR value>unixepoch()")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({"username":r.get::<_,String>(0)?, "kind":r.get::<_,String>(1)?,
+                        "subject":r.get::<_,String>(2)?, "value":r.get::<_,i64>(3)?}))
+                }).and_then(|it| it.collect())
+            }).unwrap_or_default();
+        let user_tuning = personal::tuning::export(&db).unwrap_or_default();
+        let user_tags_v2: Vec<Value> = db
+            .prepare("SELECT username, entity_key, tag, created_at FROM user_tags_v2 ORDER BY created_at DESC")
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok(json!({"username": r.get::<_, String>(0)?, "entityKey": r.get::<_, String>(1)?, "tag": r.get::<_, String>(2)?, "createdAt": r.get::<_, i64>(3)?}))
+                })
+                .map(|it| it.flatten().collect())
             })
             .unwrap_or_default();
         let zh_dict: Vec<Value> = db
@@ -872,29 +1046,52 @@ impl Store {
             .unwrap_or_default();
         json!({
             "ok": true,
-            "version": 1,
+            "version": 2,
+            "sanitized": true,
+            "containsCredentials": false,
+            "redactedKvCount": redacted_kv_keys.len(),
+            "redactedKvKeys": redacted_kv_keys,
             "exportedAt": util::now_secs(),
             "counts": {
                 "favorites": favorites.len(),
+                "userFavorites": user_favorites.len(),
+                "userArchiveOnly": archive_only.len(),
+                "musicFeedback": music_feedback.len(),
+                "userTuning": user_tuning.len(),
                 "playlists": playlists.len(),
                 "userTags": user_tags.len(),
+                "userTagsV2": user_tags_v2.len(),
                 "kv": kv.len(),
                 "zhDict": zh_dict.len(),
                 "zhArtistDict": zh_artist_dict.len(),
                 "recentPlays": recent_plays.len(),
+                "classicalRecordingNotes": classical_notes.len(),
+                "userClassicalNotes": user_classical_notes.len(),
+                "artistMerges": artist_merges.len(),
+                "classicalGuideIntroductions": guide_intros.len(),
             },
             "favorites": favorites,
+            "userFavorites": user_favorites,
+            "userArchiveOnly": archive_only,
+            "musicFeedback": music_feedback,
+            "userTuning": user_tuning,
             "playlists": playlists,
             "userTags": user_tags,
+            "userTagsV2": user_tags_v2,
             "kv": kv,
             "zhDict": zh_dict,
             "zhArtistDict": zh_artist_dict,
             "recentPlays": recent_plays,
+            "classicalRecordingNotes": classical_notes,
+            "userClassicalNotes": user_classical_notes,
+            "artistMerges": artist_merges,
+            "classicalGuideIntroductions": guide_intros,
         })
     }
 
     pub fn import_user_backup(&self, data: &Value) -> Value {
         let now = util::now_secs();
+        let mut tuning_n = 0;
         let (mut fav_n, mut pl_n, mut tag_n, mut kv_n, mut dict_n, mut rp_n) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         {
             let db = self.db();
@@ -951,7 +1148,11 @@ impl Store {
             for item in util::as_arr(data.get("kv")) {
                 let k = util::st(item, "key");
                 let v = util::s(item, "value");
-                if k.is_empty() || k.starts_with("lrc:") || k.starts_with("guide:") {
+                if k.is_empty() || k.starts_with("lrc:") || k.starts_with("guide:") || mcp_ops::is_sensitive_kv_key(&k) {
+                    continue;
+                }
+                let parsed = serde_json::from_str::<Value>(&v).unwrap_or_else(|_| Value::String(v.clone()));
+                if mcp_ops::value_contains_secret(&parsed) {
                     continue;
                 }
                 if db
@@ -1011,12 +1212,129 @@ impl Store {
                     rp_n += 1;
                 }
             }
+            for uf in util::as_arr(data.get("userFavorites")) {
+                let u = util::st(uf, "username").to_lowercase();
+                let tid = util::i(uf, "trackId", 0);
+                let ca = util::i(uf, "createdAt", now);
+                if !u.is_empty() && tid != 0 {
+                    let _ = db.execute(
+                        "INSERT OR IGNORE INTO user_favorites (username, track_id, created_at)
+                         SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM user_archive_only WHERE username=?1 AND track_id=?2)
+                           AND NOT EXISTS(SELECT 1 FROM user_music_feedback WHERE username=?1 AND subject=CAST(?2 AS TEXT) AND kind='disliked')",
+                        params![u, tid, ca],
+                    );
+                }
+            }
+            for item in util::as_arr(data.get("userArchiveOnly")) {
+                let user = util::st(item, "username").to_lowercase();
+                let id = util::i(item, "trackId", 0);
+                if !user.is_empty() && id < 0 {
+                    let _ = db.execute(
+                        "INSERT OR IGNORE INTO user_archive_only(username,track_id,created_at)
+                         SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM user_favorites WHERE username=?1 AND track_id=?2)",
+                        params![user, id, util::i(item, "createdAt", now)],
+                    );
+                }
+            }
+            for item in util::as_arr(data.get("userTuning")) {
+                if personal::tuning::restore(&db, item, now).unwrap_or(false) {
+                    self.personal_changed(&util::st(item, "username").to_lowercase());
+                    tuning_n += 1;
+                }
+            }
+            for item in util::as_arr(data.get("musicFeedback")) {
+                let user = util::st(item,"username").to_lowercase();
+                let kind = util::st(item,"kind");
+                let subject = util::st(item,"subject");
+                let value = util::i(item,"value",0);
+                if user.is_empty() || subject.is_empty() || subject.len() > 2048 { continue; }
+                if kind != "artist" && !subject.parse::<i64>().is_ok_and(|id| id < 0) { continue; }
+                if !matches!(kind.as_str(),"artist"|"similar"|"disliked"|"snooze"|"preferredVersion") ||
+                    (match kind.as_str() { "snooze" => value <= now, "preferredVersion" => value <= 0, _ => value != 1 }) { continue; }
+                let _ = db.execute(
+                    "INSERT OR IGNORE INTO user_music_feedback(username,kind,subject,value)
+                     SELECT ?1,?2,?3,?4 WHERE NOT (
+                        (?2='disliked' AND EXISTS(SELECT 1 FROM user_favorites WHERE username=?1 AND track_id=?3))
+                        OR (?2='similar' AND EXISTS(SELECT 1 FROM user_archive_only WHERE username=?1 AND track_id=?3))
+                        OR EXISTS(SELECT 1 FROM user_music_feedback WHERE username=?1 AND subject=?3
+                            AND ((?2='similar' AND kind='disliked') OR (?2='disliked' AND kind='similar'))))",
+                    params![user,kind,subject,value]);
+            }
+            for ut in util::as_arr(data.get("userTagsV2")) {
+                let u = util::st(ut, "username").to_lowercase();
+                let ek = util::clip(&util::st(ut, "entityKey"), 160);
+                let tag = util::clip(&util::st(ut, "tag"), 32);
+                let ca = util::i(ut, "createdAt", now);
+                if !u.is_empty() && !ek.is_empty() && !tag.is_empty() {
+                    let _ = db.execute(
+                        "INSERT OR IGNORE INTO user_tags_v2 (username, entity_key, tag, created_at) VALUES (?, ?, ?, ?)",
+                        params![u, ek, tag, ca],
+                    );
+                }
+            }
+            for cn in util::as_arr(data.get("classicalRecordingNotes")) {
+                let wk = util::st(cn, "workKey");
+                let rk = util::st(cn, "recordingKey");
+                if wk.is_empty() || rk.is_empty() {
+                    continue;
+                }
+                let _ = db.execute(
+                    "INSERT INTO classical_recording_notes (work_key, recording_key, note, rating, updated_at, updated_by)
+                     VALUES (?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(work_key, recording_key) DO UPDATE SET
+                       note=excluded.note, rating=excluded.rating, updated_at=MAX(classical_recording_notes.updated_at, excluded.updated_at), updated_by=excluded.updated_by",
+                    params![wk, rk, util::s(cn, "note"), util::i(cn, "rating", 0).clamp(0, 5), util::i(cn, "updatedAt", now), util::or(util::st(cn, "updatedBy"), "backup")],
+                );
+            }
+            for ucn in util::as_arr(data.get("userClassicalNotes")) {
+                let u = util::st(ucn, "username").to_lowercase();
+                let wk = util::st(ucn, "workKey");
+                let rk = util::st(ucn, "recordingKey");
+                if u.is_empty() || wk.is_empty() || rk.is_empty() {
+                    continue;
+                }
+                let _ = db.execute(
+                    "INSERT INTO user_classical_notes (username, work_key, recording_key, note, rating, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(username, work_key, recording_key) DO UPDATE SET
+                       note=excluded.note, rating=excluded.rating, updated_at=MAX(user_classical_notes.updated_at, excluded.updated_at)",
+                    params![u, wk, rk, util::s(ucn, "note"), util::i(ucn, "rating", 0).clamp(0, 5), util::i(ucn, "updatedAt", now)],
+                );
+            }
+            for am in util::as_arr(data.get("artistMerges")) {
+                let ak = util::st(am, "aliasKey");
+                let an = util::st(am, "aliasName");
+                let cn = util::st(am, "canonicalName");
+                if !ak.is_empty() && !an.is_empty() && !cn.is_empty() {
+                    let _ = db.execute(
+                        "INSERT INTO artist_merges (alias_key, alias_name, canonical_name, created_at) VALUES (?, ?, ?, ?)
+                         ON CONFLICT(alias_key) DO UPDATE SET alias_name=excluded.alias_name, canonical_name=excluded.canonical_name",
+                        params![ak, an, cn, util::i(am, "createdAt", now)],
+                    );
+                }
+            }
+            for gi in util::as_arr(data.get("classicalGuideIntroductions")) {
+                let ck = util::st(gi, "composerKey");
+                let code = util::st(gi, "code");
+                let intro = util::s(gi, "introduction");
+                if !ck.is_empty() && !code.is_empty() && !intro.is_empty() {
+                    let _ = db.execute(
+                        "INSERT INTO classical_guide_introductions (composer_key, code, introduction, revision, updated_at, updated_by)
+                         VALUES (?, ?, ?, ?, ?, ?)
+                         ON CONFLICT(composer_key, code) DO UPDATE SET
+                           introduction=excluded.introduction, revision=MAX(classical_guide_introductions.revision, excluded.revision),
+                           updated_at=MAX(classical_guide_introductions.updated_at, excluded.updated_at), updated_by=excluded.updated_by",
+                        params![ck, code, intro, util::i(gi, "revision", 1).max(1), util::i(gi, "updatedAt", now), util::or(util::st(gi, "updatedBy"), "backup")],
+                    );
+                }
+            }
         }
         self.sync_mirror_from_db();
         json!({
             "ok": true,
             "restored": {
                 "favorites": fav_n,
+                "userTuning": tuning_n,
                 "playlists": pl_n,
                 "userTags": tag_n,
                 "kv": kv_n,
@@ -1348,6 +1666,139 @@ impl Store {
             .unwrap_or_default()
     }
 
+    pub fn list_all_user_tags_for_user(&self, username: &str, is_admin: bool) -> Vec<(String, usize)> {
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.list_all_user_tags();
+        }
+        let db = self.read_db();
+        let mut counts: HashMap<String, HashSet<String>> = HashMap::new();
+        if let Ok(mut st) = db.prepare("SELECT entity_key, tag FROM user_tags_v2 WHERE username = ?") {
+            if let Ok(rows) = st.query_map([&u], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (ek, tag) in rows.flatten() {
+                    counts.entry(tag).or_default().insert(ek);
+                }
+            }
+        }
+        if is_admin {
+            if let Ok(mut st) = db.prepare("SELECT entity_key, tag FROM user_tags") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for (ek, tag) in rows.flatten() {
+                        counts.entry(tag).or_default().insert(ek);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().map(|(t, set)| (t, set.len())).collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    }
+
+    pub fn get_entity_tags_for_user(&self, entity_key: &str, username: &str, is_admin: bool) -> Vec<String> {
+        let key = entity_key.trim();
+        if key.is_empty() {
+            return vec![];
+        }
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.get_entity_tags(key);
+        }
+        let db = self.read_db();
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        if let Ok(mut st) = db.prepare("SELECT tag FROM user_tags_v2 WHERE username = ? AND entity_key = ? ORDER BY created_at ASC") {
+            if let Ok(rows) = st.query_map(params![&u, key], |r| r.get::<_, String>(0)) {
+                for tag in rows.flatten() {
+                    if seen.insert(tag.clone()) {
+                        out.push(tag);
+                    }
+                }
+            }
+        }
+        if is_admin {
+            if let Ok(mut st) = db.prepare("SELECT tag FROM user_tags WHERE entity_key = ? ORDER BY created_at ASC") {
+                if let Ok(rows) = st.query_map([key], |r| r.get::<_, String>(0)) {
+                    for tag in rows.flatten() {
+                        if seen.insert(tag.clone()) {
+                            out.push(tag);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn add_entity_tag_for_user(&self, entity_key: &str, tag: &str, username: &str, is_admin: bool) -> Vec<String> {
+        let key = entity_key.trim();
+        let t = util::clip(tag.trim(), 32);
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.add_entity_tag(key, &t);
+        }
+        if !key.is_empty() && !t.is_empty() {
+            let now = util::now_secs();
+            let db = self.db();
+            let _ = db.execute(
+                "INSERT OR IGNORE INTO user_tags_v2 (username, entity_key, tag, created_at) VALUES (?, ?, ?, ?)",
+                params![&u, key, &t, now],
+            );
+            if is_admin {
+                let _ = db.execute(
+                    "INSERT OR IGNORE INTO user_tags (entity_key, tag, created_at) VALUES (?, ?, ?)",
+                    params![key, &t, now],
+                );
+            }
+        }
+        self.get_entity_tags_for_user(key, username, is_admin)
+    }
+
+    pub fn remove_entity_tag_for_user(&self, entity_key: &str, tag: &str, username: &str, is_admin: bool) -> Vec<String> {
+        let key = entity_key.trim();
+        let t = tag.trim();
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.remove_entity_tag(key, t);
+        }
+        if !key.is_empty() && !t.is_empty() {
+            let db = self.db();
+            let _ = db.execute(
+                "DELETE FROM user_tags_v2 WHERE username = ? AND entity_key = ? AND tag = ?",
+                params![&u, key, t],
+            );
+            if is_admin {
+                let _ = db.execute("DELETE FROM user_tags WHERE entity_key = ? AND tag = ?", params![key, t]);
+            }
+        }
+        self.get_entity_tags_for_user(key, username, is_admin)
+    }
+
+    pub fn entities_with_tag_for_user(&self, tag: &str, username: &str, is_admin: bool) -> HashSet<String> {
+        let t = tag.trim();
+        if t.is_empty() {
+            return HashSet::new();
+        }
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.entities_with_tag(t);
+        }
+        let db = self.read_db();
+        let mut set: HashSet<String> = db
+            .prepare("SELECT entity_key FROM user_tags_v2 WHERE username = ? AND tag = ?")
+            .and_then(|mut st| st.query_map(params![&u, t], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        if is_admin {
+            if let Ok(mut st) = db.prepare("SELECT entity_key FROM user_tags WHERE tag = ?") {
+                if let Ok(rows) = st.query_map([t], |r| r.get::<_, String>(0)) {
+                    for ek in rows.flatten() {
+                        set.insert(ek);
+                    }
+                }
+            }
+        }
+        set
+    }
+
     pub fn get_listening_history(&self, limit: usize, offset: usize, username: &str) -> Value {
         let lim = limit.clamp(1, 200) as i64;
         let off = offset.min(50_000) as i64;
@@ -1356,7 +1807,7 @@ impl Store {
         let (sql, has_user) = if !username.trim().is_empty() {
             (
                 "SELECT id, track_id, title, artist, album, genre, duration_ms, played_ms, sample_rate, bit_depth, fmt, device, played_at
-                 FROM play_events WHERE (username = ? OR username = '') ORDER BY played_at DESC LIMIT ? OFFSET ?",
+                 FROM play_events WHERE username = ? ORDER BY played_at DESC, id DESC LIMIT ? OFFSET ?",
                 true,
             )
         } else {
@@ -1399,7 +1850,7 @@ impl Store {
             };
             items = collected;
         }
-        if items.is_empty() && off == 0 {
+        if !has_user && items.is_empty() && off == 0 {
             if let Ok(mut st) = db.prepare(
                 "SELECT rp.track_id, rp.played_at, st.meta_json FROM recent_plays rp
                  LEFT JOIN source_tracks st ON st.id = rp.track_id ORDER BY rp.played_at DESC LIMIT ?",
@@ -4211,74 +4662,20 @@ impl Store {
         self.mirror.load(DEVICE_ID)
     }
 
-    // ------------------------------------------------------------------ plays & statistics
+    pub fn record_online_play(&self, track: &Value, played_ms: i64, device: &str, username: &str) {
+        if util::i(track,"id",0)>0 {
+            let _ = self.record_listening(username, &json!({"track":track, "trackId":track["id"], "playedMs":played_ms,"device":device}));
+        }
+    }
 
     pub fn record_play(&self, track_id: i64, played_ms: i64, device: &str, username: &str, played_at: i64) {
-        let now = if played_at > 0 { played_at } else { util::now_secs() };
-        let dev = util::clip(device, 64);
-        let user = util::clip(username, 64);
-        let db = self.db();
-        let _ = db.execute(
-            "INSERT INTO recent_plays (track_id, played_at) VALUES (?, ?)
-             ON CONFLICT(track_id) DO UPDATE SET played_at=MAX(recent_plays.played_at, excluded.played_at)",
-            params![track_id, now],
-        );
-        let meta: Value = db
-            .query_row("SELECT meta_json FROM source_tracks WHERE id = ?", [track_id], |r| r.get::<_, String>(0))
-            .optional()
-            .ok()
-            .flatten()
-            .map(|m| Value::Object(parse_meta(&m)))
-            .unwrap_or(json!({}));
-        let mut dur_ms = util::i(&meta, "duration", 0) * 1000;
-        if dur_ms <= 0 {
-            dur_ms = util::i(&meta, "durationMs", 0);
-        }
-        let eff = if played_ms > 0 { played_ms } else if dur_ms > 0 { dur_ms } else { 180_000 };
-        let prev: Option<(i64, i64)> = db
-            .query_row(
-                "SELECT id, played_ms FROM play_events WHERE track_id = ? AND device = ? AND played_at BETWEEN ? AND ? ORDER BY played_at DESC LIMIT 1",
-                params![track_id, dev, now.saturating_sub(90), now.saturating_add(90)],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .ok()
-            .flatten();
-        match prev {
-            Some((id, pms)) => {
-                if eff > pms {
-                    let _ = db.execute("UPDATE play_events SET played_ms = ? WHERE id = ?", params![eff, id]);
-                }
-            }
-            None => {
-                let _ = db.execute(
-                    "INSERT INTO play_events (track_id, title, artist, composer, album, genre, duration_ms, played_ms, sample_rate, bit_depth, fmt, device, username, played_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![
-                        track_id,
-                        util::clip(&util::s(&meta, "title"), 180),
-                        util::clip(&util::s(&meta, "artist"), 180),
-                        util::clip(&util::s(&meta, "composer"), 180),
-                        util::clip(&util::s(&meta, "album"), 180),
-                        util::clip(&util::s(&meta, "genre"), 80),
-                        dur_ms,
-                        eff,
-                        util::i(&meta, "sampleRate", 0),
-                        util::i(&meta, "bitDepth", 0),
-                        util::clip(&util::s(&meta, "format").to_uppercase(), 24),
-                        dev,
-                        user,
-                        now
-                    ],
-                );
-            }
-        }
+        let _ = self.record_listening(username, &json!({"trackId":track_id,"playedMs":played_ms,"device":device,"playedAt":played_at}));
     }
 
     pub fn get_listening_stats(&self, days: i64, username: &str) -> Value {
         use chrono::{Local, TimeZone};
         let now = util::now_secs();
-        let days = days.max(0);
+        let days = days.clamp(0, 36500);
         let since = if days > 0 { now - days * 86400 } else { 0 };
         struct Ev {
             track_id: i64,
@@ -4286,7 +4683,6 @@ impl Store {
             artist: String,
             composer: String,
             album: String,
-            duration_ms: i64,
             played_ms: i64,
             sample_rate: i64,
             bit_depth: i64,
@@ -4296,7 +4692,7 @@ impl Store {
         let mut events: Vec<Ev> = Vec::new();
         {
             let db = self.read_db();
-            let mut sql = "SELECT track_id, title, artist, composer, album, duration_ms, played_ms, sample_rate, bit_depth, fmt, played_at FROM play_events".to_string();
+            let mut sql = "SELECT track_id, title, artist, composer, album, played_ms, sample_rate, bit_depth, fmt, played_at FROM play_events".to_string();
             let mut where_: Vec<&str> = Vec::new();
             let mut ps: Vec<rusqlite::types::Value> = Vec::new();
             if since > 0 {
@@ -4304,8 +4700,8 @@ impl Store {
                 ps.push(since.into());
             }
             if !username.is_empty() {
-                where_.push("(username = ? OR username = '')");
-                ps.push(username.to_string().into());
+                where_.push("username = ?");
+                ps.push(username.trim().to_lowercase().into());
             }
             if !where_.is_empty() {
                 sql += &format!(" WHERE {}", where_.join(" AND "));
@@ -4320,18 +4716,17 @@ impl Store {
                             artist: r.get(2)?,
                             composer: r.get(3)?,
                             album: r.get(4)?,
-                            duration_ms: r.get(5)?,
-                            played_ms: r.get(6)?,
-                            sample_rate: r.get(7)?,
-                            bit_depth: r.get(8)?,
-                            fmt: r.get(9)?,
-                            played_at: r.get(10)?,
+                            played_ms: r.get(5)?,
+                            sample_rate: r.get(6)?,
+                            bit_depth: r.get(7)?,
+                            fmt: r.get(8)?,
+                            played_at: r.get(9)?,
                         })
                     })
                     .map(|it| it.flatten().collect())
                     .unwrap_or_default();
             }
-            if events.is_empty() {
+            if events.is_empty() && username.is_empty() {
                 let mut sql = "SELECT rp.track_id, rp.played_at, st.meta_json FROM recent_plays rp LEFT JOIN source_tracks st ON st.id = rp.track_id".to_string();
                 let mut ps: Vec<i64> = vec![];
                 if since > 0 {
@@ -4356,7 +4751,6 @@ impl Store {
                             artist: util::s(&m, "artist"),
                             composer: util::s(&m, "composer"),
                             album: util::s(&m, "album"),
-                            duration_ms: dur,
                             played_ms: dur,
                             sample_rate: util::i(&m, "sampleRate", 0),
                             bit_depth: util::i(&m, "bitDepth", 0),
@@ -4398,7 +4792,7 @@ impl Store {
         let mut track_order: Vec<i64> = Vec::new();
         let mut tracks: HashMap<i64, (String, String, String, i64, i64)> = HashMap::new();
         for ev in &events {
-            let pms = (if ev.played_ms != 0 { ev.played_ms } else { ev.duration_ms }).max(0);
+            let pms = ev.played_ms.max(0);
             total_ms += pms;
             if ev.track_id != 0 {
                 uniq_tracks.insert(ev.track_id);
@@ -4488,21 +4882,27 @@ impl Store {
 
     /// Bidirectional sync of favorites, custom playlists, and play history across devices.
     #[allow(clippy::too_many_arguments)]
-    pub fn sync_profile(&self, fav_add: &[Value], fav_remove: &[Value], playlists_in: Option<&Value>, playlists_delete: &[Value], history: &[Value], device: &str, username: &str) -> Value {
+    pub fn sync_profile(&self, fav_add: &[Value], fav_remove: &[Value], playlists_in: Option<&Value>, playlists_delete: &[Value], history: &[Value], device: &str, username: &str) -> ApiResult<Value> {
         let now = util::now_secs();
+        let user = username.trim().to_lowercase();
         let mut changed = false;
         {
-            let db = self.db();
-            for (ids, val) in [(fav_add, 1), (fav_remove, 0)] {
-                for x in ids.iter().filter(|x| !x.is_null()) {
-                    let _ = db.execute("UPDATE source_tracks SET favorite = ? WHERE id = ?", params![val, util::py_int(x, 0)]);
-                    changed = true;
+            let mut db = self.db();
+            let tx = db.transaction()?;
+            for (ids, liked) in [(fav_add, true), (fav_remove, false)] {
+                for x in ids {
+                    let id = util::py_int(x, 0);
+                    if id < 0 {
+                        Self::write_like(&tx, &user, id, liked)?;
+                    }
                 }
             }
+            tx.commit()?;
+            if !fav_add.is_empty() || !fav_remove.is_empty() { self.personal_changed(&user); }
             for p in playlists_delete {
                 let clean = util::py_str(p).trim().to_string();
-                if !clean.is_empty() {
-                    let _ = db.execute("DELETE FROM playlists WHERE name = ?", [clean]);
+                if !clean.is_empty() && clean != LIKES {
+                    db.execute("DELETE FROM playlists WHERE name = ? AND owner = ?", params![clean, user])?;
                     changed = true;
                 }
             }
@@ -4510,7 +4910,7 @@ impl Store {
                 for (name, tids) in pl {
                     let clean = util::clip(name.trim(), 64);
                     let Value::Array(tids) = tids else { continue };
-                    if clean.is_empty() {
+                    if clean.is_empty() || clean == LIKES {
                         continue;
                     }
                     let existing: Vec<i64> = db
@@ -4529,51 +4929,42 @@ impl Store {
                         }
                     }
                     let _ = db.execute(
-                        "INSERT INTO playlists (name, ids_json, updated_at) VALUES (?, ?, ?)
-                         ON CONFLICT(name) DO UPDATE SET ids_json=excluded.ids_json, updated_at=excluded.updated_at",
-                        params![clean, ids_json(&merged), now],
+                        "INSERT INTO playlists (name, ids_json, updated_at, owner) VALUES (?, ?, ?, ?)
+                         ON CONFLICT(name) DO UPDATE SET ids_json=excluded.ids_json, updated_at=excluded.updated_at
+                         WHERE playlists.owner = excluded.owner",
+                        params![clean, ids_json(&merged), now, user],
                     );
                     changed = true;
                 }
             }
         }
-        for item in history.iter().take(200) {
-            if !item.is_object() {
-                continue;
-            }
-            let tid = {
-                let t = util::i(item, "trackId", 0);
-                if t != 0 { t } else { util::i(item, "id", 0) }
-            };
-            if tid != 0 {
-                let dev = {
-                    let d = util::s(item, "device");
-                    if d.is_empty() { device.to_string() } else { d }
-                };
-                self.record_play(tid, util::i(item, "playedMs", 0), &dev, username, util::i(item, "playedAt", 0));
-            }
+        // Older mobile snapshots fabricated times for the latest queue. Only
+        // accept measured events with a stable ID when replaying a sync batch.
+        for item in history.iter().take(200).filter(|item| !util::st(item,"playId").is_empty()) {
+            let mut event = item.clone();
+            if util::st(item,"device").is_empty() { event["device"] = json!(device); }
+            self.record_listening(&user, &event)?;
         }
         if changed {
             self.sync_mirror_from_db();
         }
-        let db = self.db();
-        let favorites: Vec<i64> = db
-            .prepare("SELECT id FROM source_tracks WHERE favorite = 1")
-            .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|it| it.flatten().collect()))
-            .unwrap_or_default();
+        let prefs = self.preferences(&user)?;
+        let versions = self.search_versions(&user)?;
+        let tuning = self.tuning(&user)?;
+        let recent: Vec<_> = self.user_recent(&user,200)?.into_iter()
+            .map(|(id,at)| json!({"trackId": id, "playedAt":at})).collect();
+        let db = self.read_db();
         let mut playlists = Map::new();
-        if let Ok(mut s) = db.prepare("SELECT name, ids_json FROM playlists ORDER BY name ASC") {
-            if let Ok(it) = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                for (n, ids) in it.flatten() {
-                    playlists.insert(n, util::parse_json_or(if ids.is_empty() { "[]" } else { &ids }, json!([])));
-                }
-            }
+        let mut s = db.prepare("SELECT name, ids_json FROM playlists WHERE owner = '' OR owner = ? ORDER BY name ASC")?;
+        for row in s.query_map([user], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (name, ids) = row?;
+            if name != LIKES { playlists.insert(name, util::parse_json_or(&ids, json!([]))); }
         }
-        let recent: Vec<Value> = db
-            .prepare("SELECT track_id, played_at FROM recent_plays ORDER BY played_at DESC LIMIT 200")
-            .and_then(|mut s| s.query_map([], |r| Ok(json!({"trackId": r.get::<_, i64>(0)?, "playedAt": r.get::<_, i64>(1)?}))).map(|it| it.flatten().collect()))
-            .unwrap_or_default();
-        json!({"ok": true, "favorites": favorites, "playlists": playlists, "recent": recent, "revision": self.files_revision.load(Ordering::SeqCst), "syncedAt": now})
+        let mut result = json!({"ok":true,"personalSyncSupported":true,"tuning":tuning,"favorites":prefs.favorites,"archiveIds":prefs.archive,"playlists":playlists,
+            "recent":recent,"revision":self.files_revision.load(Ordering::SeqCst),"syncedAt":now});
+        prefs.feedback_json(&mut result);
+        versions.snapshot(&mut result);
+        Ok(result)
     }
 
     /// Zero-loss in-place migration of a track to another source (keeps id, favorites, plays).
@@ -5376,19 +5767,24 @@ impl Store {
             return json!({"lyrics": saved, "subtitles": saved});
         }
         let rel = if guide { &rec.guide_rel_path } else { &rec.lrc_rel_path };
-        if rel.is_empty() {
-            return empty;
-        }
-        match self.get_driver(&rec.source_id).ok().and_then(|d| d.read_bytes(rel, 512 * 1024).ok()) {
-            Some(raw) => {
+        if !rel.is_empty() {
+            if let Some(raw) = self.get_driver(&rec.source_id).ok().and_then(|d| d.read_bytes(rel, 512 * 1024).ok()) {
                 let t = String::from_utf8_lossy(&raw).trim().to_string();
-                if !guide && !t.is_empty() {
-                    self.index_lyrics_text(track_id, &t);
+                if !t.is_empty() {
+                    if !guide {
+                        self.index_lyrics_text(track_id, &t);
+                    }
+                    return json!({"lyrics": t, "subtitles": t});
                 }
-                json!({"lyrics": t, "subtitles": t})
             }
-            None => empty,
         }
+        if !guide {
+            if let Some(emb) = rec.meta.get("embeddedLyrics").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                self.index_lyrics_text(track_id, emb);
+                return json!({"lyrics": emb, "subtitles": emb});
+            }
+        }
+        empty
     }
 
     pub fn save_lyrics(&self, track_id: i64, text: &str, guide: bool) -> ApiResult<Value> {
@@ -5418,6 +5814,123 @@ impl Store {
         self.db().execute("UPDATE source_tracks SET favorite = ? WHERE id = ?", params![next, track_id])?;
         self.sync_mirror_from_db();
         Ok(json!({"ok": true, "favorite": next != 0}))
+    }
+
+    pub fn toggle_favorite_for_user(&self, track_id: i64, favorite: Option<bool>, username: &str, _is_admin: bool) -> ApiResult<Value> {
+        if username.trim().is_empty() {
+            return self.toggle_favorite(track_id, favorite);
+        }
+        self.set_legacy_like(username, track_id, favorite)
+    }
+
+    pub fn favorite_track_ids_for_user(&self, username: &str, _is_admin: bool) -> Vec<i64> {
+        if username.trim().is_empty() {
+            return self.favorite_track_ids();
+        }
+        self.preferences(username).map(|p| p.favorites).unwrap_or_default()
+    }
+
+    pub fn assert_playlist_writable(&self, name: &str, username: &str, is_admin: bool) -> ApiResult<()> {
+        if is_admin || username.trim().is_empty() {
+            return Ok(());
+        }
+        let u = username.trim().to_lowercase();
+        let owner: Option<String> = self
+            .read_db()
+            .query_row("SELECT owner FROM playlists WHERE name = ?", [name.trim()], |r| r.get(0))
+            .optional()?;
+        if let Some(ow) = owner {
+            let ow = ow.trim().to_lowercase();
+            if !ow.is_empty() && ow != u {
+                return util::fail(403, "无权修改其他用户的私人歌单");
+            }
+            if ow.is_empty() {
+                return util::fail(403, "共享歌单仅管理员可修改");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn create_playlist_for_user(&self, name: &str, username: &str, is_admin: bool) -> ApiResult<Value> {
+        let clean = util::clip(name.trim(), 64);
+        if clean.is_empty() {
+            return util::fail(400, "歌单名称不能为空");
+        }
+        self.assert_playlist_writable(&clean, username, is_admin)?;
+        let owner = if is_admin || username.trim().is_empty() { String::new() } else { username.trim().to_lowercase() };
+        let now = util::now_secs();
+        {
+            let db = self.db();
+            db.execute("INSERT OR IGNORE INTO playlists (name, ids_json, updated_at, owner) VALUES (?, '[]', ?, ?)", params![clean, now, owner])?;
+            db.execute(
+                "INSERT OR IGNORE INTO playlist_meta (name, description, cover_url, items_json, updated_at) VALUES (?, '', '', '[]', ?)",
+                params![clean, now],
+            )?;
+        }
+        self.sync_mirror_from_db();
+        Ok(json!({"ok": true, "name": clean, "owner": owner}))
+    }
+
+    pub fn list_playlists_summary_for_user(&self, username: &str, is_admin: bool) -> Vec<Value> {
+        let u = username.trim().to_lowercase();
+        if u.is_empty() {
+            return self.list_playlists_summary();
+        }
+        let favs = self.favorite_track_ids_for_user(&u, is_admin);
+        let mirror = self.mirror_entry();
+        let db = self.read_db();
+        let rows: Vec<(String, String)> = db
+            .prepare("SELECT name, owner FROM playlists WHERE owner = '' OR lower(owner) = ? OR ? ORDER BY updated_at DESC, name ASC")
+            .and_then(|mut s| s.query_map(params![u, is_admin], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|it| it.flatten().collect()))
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        if !favs.is_empty() {
+            out.push(json!({
+                "name": "♥ 我喜欢的音乐",
+                "description": "个人红心收藏曲目",
+                "coverUrl": favs.first().map(|id| format!("/api/artwork/{id}")).unwrap_or_default(),
+                "count": favs.len(),
+                "localCount": favs.len(),
+                "onlineCount": 0,
+                "owner": u,
+            }));
+        }
+        for (name, owner) in rows {
+            let (desc, cov, items) = Self::load_hybrid_items_locked(&db, &name);
+            let local_n = items.iter().filter(|v| {
+                let id = util::i(v, "id", 0);
+                id < 0 && mirror.as_ref().and_then(|entry| entry.track(id)).is_some()
+            }).count();
+            let online_n = items.iter().filter(|v| util::i(v, "id", 0) > 0).count();
+            let missing_n = items.len().saturating_sub(local_n + online_n);
+            let resolved_cover = if !cov.is_empty() {
+                cov
+            } else {
+                items.iter().find_map(|v| {
+                    let id = util::i(v, "id", 0);
+                    if id < 0 && mirror.as_ref().and_then(|entry| entry.track(id)).is_some() {
+                        Some(format!("/api/artwork/{id}"))
+                    } else if id > 0 {
+                        let c = util::st(v, "cover");
+                        (!c.is_empty()).then_some(c)
+                    } else {
+                        None
+                    }
+                }).unwrap_or_default()
+            };
+            out.push(json!({
+                "name": name,
+                "description": desc,
+                "coverUrl": resolved_cover,
+                "count": local_n + online_n,
+                "localCount": local_n,
+                "onlineCount": online_n,
+                "missingCount": missing_n,
+                "storedCount": items.len(),
+                "owner": owner,
+            }));
+        }
+        out
     }
 
     pub fn create_playlist(&self, name: &str) -> ApiResult<Value> {
@@ -5687,12 +6200,16 @@ impl Store {
     }
 
     pub fn playlist_detail(&self, name: &str) -> ApiResult<Value> {
+        self.playlist_detail_for_user(name, "")
+    }
+
+    pub fn playlist_detail_for_user(&self, name: &str, username: &str) -> ApiResult<Value> {
         let clean = name.trim();
         if clean.is_empty() {
             return util::fail(400, "歌单名称不能为空");
         }
-        if clean == "♥ 我喜欢的音乐" {
-            let favs = self.favorite_track_ids();
+        if clean == LIKES {
+            let favs = self.favorite_track_ids_for_user(username, false);
             let tracks: Vec<Value> = favs.iter().filter_map(|id| self.get_remote_track(*id)).collect();
             return Ok(json!({
                 "ok": true,
@@ -6693,7 +7210,34 @@ impl Store {
             "ttlHours": ttl,
         });
         self.set_kv(&format!("share_link:{token}"), &util::to_json(&rec));
+        self.purge_expired_share_links(now);
         rec
+    }
+
+    pub fn purge_expired_share_links(&self, now: i64) {
+        let expired: Vec<String> = {
+            let db = self.read_db();
+            db.prepare("SELECT key, value FROM kv_store WHERE key LIKE 'share_link:%'")
+                .and_then(|mut st| {
+                    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                        .map(|it| {
+                            it.flatten()
+                                .filter_map(|(k, raw)| {
+                                    let v = util::parse_json_or(&raw, json!(null));
+                                    let exp = util::i(&v, "expiresAt", 0);
+                                    (exp > 0 && exp <= now).then_some(k)
+                                })
+                                .collect()
+                        })
+                })
+                .unwrap_or_default()
+        };
+        if !expired.is_empty() {
+            let db = self.db();
+            for k in expired {
+                let _ = db.execute("DELETE FROM kv_store WHERE key = ?", [k]);
+            }
+        }
     }
 
     pub fn get_share_link(&self, token: &str) -> Option<Value> {
@@ -6755,12 +7299,18 @@ impl Store {
     }
 }
 
-/// Tags and audio spec of a file in a source: its first 64 KB, and for DSF also the ID3 tag
-/// the header points to at the end of the file.
+/// Tags and audio spec of a file in a source: its first 64 KB, plus range-walked
+/// FLAC VORBIS_COMMENT past large leading PICTURE blocks, and DSF/DFF ID3v2 tags.
 fn probe_source_file(drv: &dyn Driver, rel: &str, name: &str, size: i64) -> Option<Map<String, Value>> {
     let head = drv.read_range(rel, 0, 65536).ok()?;
     let mut probed = probe::probe_header_bytes(&head, name, size);
-    if head.starts_with(b"DSD ") {
+    if head.starts_with(b"fLaC") && !probed.contains_key("title") {
+        probe::probe_flac_vorbis_with_reader(
+            &head,
+            |at, len| drv.read_range(rel, at, len).ok(),
+            &mut probed,
+        );
+    } else if head.starts_with(b"DSD ") {
         match probe::dsf_metadata_offset(&head, size) {
             Some(at) => {
                 let len = if size > 0 { ((size as u64 - at) as usize).min(512 * 1024) } else { 256 * 1024 };
@@ -6773,23 +7323,35 @@ fn probe_source_file(drv: &dyn Driver, rel: &str, name: &str, size: i64) -> Opti
                 probed.insert("dsfTags".into(), json!(1));
             }
         }
+    } else if head.starts_with(b"FRM8") && head.get(12..16) == Some(b"DSD ") {
+        if let Some(at) = probe::dff_metadata_offset_with_reader(&head, size, |off, len| drv.read_range(rel, off, len).ok()) {
+            let len = if size > 0 { ((size as u64 - at) as usize).min(512 * 1024) } else { 256 * 1024 };
+            if let Ok(tail) = drv.read_range(rel, at, len) {
+                probe::merge_dsf_tail(&mut probed, &tail);
+            }
+        } else {
+            probed.insert("dsfTags".into(), json!(1));
+        }
     }
     Some(probed)
 }
 
 fn post_alert_webhook(url: &str, title: &str, text: &str) -> Result<(), String> {
+    let parsed = util::validate_outbound_url(url, true)?;
+    let safe_url = parsed.as_str();
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
-    let payload = if url.contains("feishu.cn") || url.contains("larksuite.com") {
+    let payload = if safe_url.contains("feishu.cn") || safe_url.contains("larksuite.com") {
         json!({"msg_type": "text", "content": {"text": text}})
-    } else if url.contains("dingtalk.com") {
+    } else if safe_url.contains("dingtalk.com") {
         json!({"msgtype": "text", "text": {"content": text}})
     } else {
         json!({"title": title, "text": text, "content": text})
     };
-    let resp = client.post(url).json(&payload).send().map_err(|e| format!("发送失败: {e}"))?;
+    let resp = client.post(safe_url).json(&payload).send().map_err(|e| format!("发送失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("Webhook 返回 HTTP {}", resp.status().as_u16()));
     }

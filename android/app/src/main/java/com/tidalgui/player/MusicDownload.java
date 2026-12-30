@@ -29,6 +29,7 @@ final class MusicDownload {
     }
 
     interface Progress {
+        default void event(String stage,String label) {}
         void created(Uri document) throws IOException;
         void transferred(long bytes, long total) throws IOException;
     }
@@ -79,6 +80,7 @@ final class MusicDownload {
                     directory, path, extension, progress, tags);
         } catch (IOException directFailure) {
             if (!hasFallback || isUserCancelled(directFailure)) throw directFailure;
+            progress.event("音频传输","首次连接失败，重新请求");
             // Direct CDN unreachable from this device (e.g. no VPN): seamlessly fall back to cloud proxy stream.
             return saveUri(context, job, audio.fallbackUri, audio.fallbackAuth, 15_000,
                     directory, path, extension, progress, tags);
@@ -163,6 +165,7 @@ final class MusicDownload {
                 connection.setRequestProperty("Authorization", authHeader);
             }
             int status = connection.getResponseCode();
+            progress.event("音频传输","HTTP "+status);
             if (status != 200) throw new IOException("下载服务器返回 HTTP " + status);
             String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
             android.content.ContentValues values = new android.content.ContentValues();
@@ -658,6 +661,7 @@ final class MusicDownload {
                 connection.setRequestProperty("Authorization", authHeader);
             }
             int status = connection.getResponseCode();
+            progress.event("音频传输","HTTP "+status);
             if (status != 200) throw new IOException("下载服务器返回 HTTP " + status);
             Uri parent = folder(resolver, directory, folder(resolver, directory, root, path[0]), path[1]);
             String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);

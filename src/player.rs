@@ -17,6 +17,8 @@ pub struct PlayerState {
     /// Bumped on every play/stop so a stale monitor thread can't overwrite newer state.
     pub generation: u64,
     pub active: bool,
+    /// mpv has started playing media, not just opened its IPC socket.
+    pub started: bool,
     pub paused: bool,
     pub position: f64,
     pub duration: f64,
@@ -129,6 +131,23 @@ impl Player {
         self.send(json!(["cycle", "pause"]));
     }
 
+    pub fn set_paused(&self, paused: bool) -> Result<(), String> {
+        let mut socket = UnixStream::connect(&self.sock).map_err(|_| "本机播放器尚未就绪")?;
+        socket.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e| e.to_string())?;
+        writeln!(socket, "{}", json!({"command":["set_property","pause",paused],"request_id":1}))
+            .map_err(|e| e.to_string())?;
+        for line in BufReader::new(socket).lines().map_while(Result::ok) {
+            let Ok(response) = serde_json::from_str::<Value>(&line) else { continue };
+            if response["request_id"] != 1 { continue; }
+            if response["error"] != "success" { break; }
+            if let Ok(mut state) = self.state.lock() {
+                state.paused = paused;
+            }
+            return Ok(());
+        }
+        Err("本机播放器未确认播放状态".into())
+    }
+
     pub fn seek(&self, secs: f64) {
         self.send(json!(["seek", secs, "absolute"]));
         if let Ok(mut st) = self.state.lock() {
@@ -150,10 +169,7 @@ impl Player {
 
     pub fn stop(&mut self) {
         if let Ok(mut st) = self.state.lock() {
-            st.generation += 1;
-            st.active = false;
-            st.paused = false;
-            st.finished = false;
+            *st = PlayerState { generation: st.generation + 1, ..Default::default() };
         }
         self.kill_child();
     }
@@ -223,12 +239,22 @@ fn monitor(gen: u64, sock: PathBuf, state: Arc<Mutex<PlayerState>>, ctx: egui::C
     for line in BufReader::new(stream).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         match v.get("event").and_then(Value::as_str) {
+            Some("playback-restart") => {
+                update(&mut |st| st.started = true);
+                ctx.request_repaint();
+            }
             Some("property-change") => {
                 let data = v.get("data");
                 match v.get("name").and_then(Value::as_str) {
                     Some("time-pos") => {
                         if let Some(p) = data.and_then(Value::as_f64) {
-                            update(&mut |st| st.position = p);
+                            update(&mut |st| {
+                                // IPC can attach after the initial playback-restart event.
+                                if last_sec >= 0 && !st.paused && p > st.position {
+                                    st.started = true;
+                                }
+                                st.position = p;
+                            });
                             if p as i64 != last_sec {
                                 last_sec = p as i64;
                                 ctx.request_repaint();

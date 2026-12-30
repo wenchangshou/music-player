@@ -1,7 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <MediaPlayer/MediaPlayer.h>
 
-// Keep Now Playing and device notifications alive across per-track decoders.
+// Keep Now Playing (with Album Artwork) and device notifications alive across sessions.
 static void reportDevices() {
     @autoreleasepool {
         try { sendState(@{@"devices":devices()}); } catch(...) {}
@@ -10,6 +10,9 @@ static void reportDevices() {
 static void updateNowPlaying(NSDictionary *item) {
     MPRemoteCommand *seek=MPRemoteCommandCenter.sharedCommandCenter.changePlaybackPositionCommand;
     static std::atomic<unsigned long long> activeSession{0};
+    static NSString *cachedArtworkPath = nil;
+    static MPMediaItemArtwork *cachedArtwork = nil;
+
     activeSession=[item[@"session"] unsignedLongLongValue];
     seek.enabled=[item[@"seekable"] boolValue];
     static dispatch_once_t once;
@@ -28,6 +31,8 @@ static void updateNowPlaying(NSDictionary *item) {
     if(![item[@"title"] length]) {
         center.playbackState=MPNowPlayingPlaybackStateStopped;
         center.nowPlayingInfo=nil;
+        cachedArtworkPath=nil;
+        cachedArtwork=nil;
         return;
     }
     NSMutableDictionary *state=[@{
@@ -38,6 +43,29 @@ static void updateNowPlaying(NSDictionary *item) {
         MPNowPlayingInfoPropertyPlaybackRate: [item[@"playing"] boolValue]?@1:@0
     } mutableCopy];
     if([item[@"duration"] doubleValue]>0) state[MPMediaItemPropertyPlaybackDuration]=item[@"duration"];
+
+    id rawArtPath = item[@"artworkPath"];
+    if([rawArtPath isKindOfClass:[NSString class]] && [(NSString *)rawArtPath length] > 0) {
+        NSString *artPath = (NSString *)rawArtPath;
+        if(![artPath isEqualToString:cachedArtworkPath]) {
+            NSImage *img = [[NSImage alloc] initWithContentsOfFile:artPath];
+            if(img && img.size.width > 0 && img.size.height > 0) {
+                NSSize sz = img.size;
+                cachedArtwork = [[MPMediaItemArtwork alloc] initWithBoundsSize:sz requestHandler:^NSImage * _Nonnull(CGSize) {
+                    return img;
+                }];
+                cachedArtworkPath = [artPath copy];
+            } else {
+                cachedArtwork = nil;
+                cachedArtworkPath = nil;
+            }
+        }
+        if(cachedArtwork) state[MPMediaItemPropertyArtwork] = cachedArtwork;
+    } else {
+        cachedArtwork = nil;
+        cachedArtworkPath = nil;
+    }
+
     center.nowPlayingInfo=state;
     center.playbackState=[item[@"playing"] boolValue]?MPNowPlayingPlaybackStatePlaying:MPNowPlayingPlaybackStatePaused;
 }

@@ -299,7 +299,7 @@ final class LocalLibraryScreens {
     }
 
     void localMusic() {
-        if (ui.remoteScreens.remoteMode()) {
+        if (ui.remoteScreens.browsingPeerLibrary()) {
             ui.remoteScreens.remoteLibraryPage(true);
             return;
         }
@@ -327,7 +327,7 @@ final class LocalLibraryScreens {
         LinearLayout meta = ui.row();
         meta.setGravity(Gravity.CENTER_VERTICAL);
         meta.setPadding(0, 0, 0, ui.dp(2));
-        boolean mixedMode = cloudMode && ui.getPreferences(0).getInt("library_start", -1) == 2;
+        boolean mixedMode = cloudMode && !ui.remoteScreens.remoteMode() && ui.getPreferences(0).getInt("library_start", -1) == 2;
         boolean mixed = mixedMode && ui.localTab == 0 && !cachedOnly();
         LocalLibrary phone = mixed ? ui.playback.localLibrary : null;
         int totalTracks = library.popularSize() + (phone == null ? 0 : phone.popularSize());
@@ -1137,6 +1137,13 @@ final class LocalLibraryScreens {
         if (isCloudAlbum && !PureLocal.on(ui)) {
             Button addCloudPl = ui.secondary(scoped ? "匹配歌曲加入云端歌单" : "整张专辑加入云端歌单",
                     () -> CloudPlaylists.choose(ui, tracks));
+            if (MediaServerClient.state().feedback.extended) {
+                List<Button> actions = new ArrayList<>();
+                if (!scoped && PersonalFeedback.knownAlbum(sample.album))
+                    actions.add(ui.secondary("专辑推荐设置", () -> PersonalFeedback.album(ui, sample)));
+                if (tracks.size() > 1) actions.add(PersonalFeedback.batchButton(ui, tracks));
+                if (!actions.isEmpty()) ui.content.addView(ui.toolbar(actions.toArray(new Button[0])));
+            }
             if (!scoped && MediaServerClient.isAdmin(ui)) {
                 Button delAlbumBtn = ui.secondary("删除专辑", () -> MediaServerClient.confirmDeleteCloudItems(
                         ui, tracks, true, resolvedAlbum, () -> {
@@ -1233,15 +1240,27 @@ final class LocalLibraryScreens {
             List<String> tags = Collections.emptyList();
             org.json.JSONArray credits = new org.json.JSONArray();
             org.json.JSONArray versions = new org.json.JSONArray();
+            List<ClassicalRoonHelper.BookletInfo> booklets = Collections.emptyList();
             try { tags = MediaServerClient.fetchAlbumTags(appCtx, entityKey); } catch (Exception ignored) {}
             try { credits = MediaServerClient.fetchAlbumCredits(appCtx, tracks); } catch (Exception ignored) {}
             try { versions = MediaServerClient.fetchAlbumVersions(appCtx, resolvedAlbum, artistName, groupKey); } catch (Exception ignored) {}
+            try {
+                List<Long> sampleIds = new ArrayList<>();
+                for (int i = 0; i < Math.min(tracks.size(), 6); i++) {
+                    long tid = tracks.get(i).id;
+                    if (tid < 0) sampleIds.add(tid);
+                }
+                if (!sampleIds.isEmpty()) {
+                    booklets = MediaServerClient.fetchAlbumBooklets(appCtx, sampleIds);
+                }
+            } catch (Exception ignored) {}
             final List<String> finalTags = tags;
             final org.json.JSONArray finalCredits = credits;
             final org.json.JSONArray finalVersions = versions;
+            final List<ClassicalRoonHelper.BookletInfo> finalBooklets = booklets;
             ui.runOnUiThread(() -> {
                 if (ui.isDestroyed() || host.getParent() == null) return;
-                renderCloudAlbumRoonChips(host, entityKey, resolvedAlbum, finalTags, finalCredits, finalVersions);
+                renderCloudAlbumRoonChips(host, entityKey, resolvedAlbum, finalTags, finalCredits, finalVersions, finalBooklets);
             });
         });
     }
@@ -1252,18 +1271,33 @@ final class LocalLibraryScreens {
             String resolvedAlbum,
             List<String> tags,
             org.json.JSONArray credits,
-            org.json.JSONArray versions) {
+            org.json.JSONArray versions,
+            List<ClassicalRoonHelper.BookletInfo> booklets) {
         host.removeAllViews();
 
-        // 1. Multi-version edition switcher banner (only when >1 version exists in cloud library)
-        if (versions != null && versions.length() > 1) {
+        // 1. Multi-version edition switcher & PDF booklet banner
+        boolean hasVersions = versions != null && versions.length() > 1;
+        boolean hasBooklets = booklets != null && !booklets.isEmpty();
+        if (hasVersions || hasBooklets) {
             LinearLayout verRow = ui.row();
             verRow.setPadding(0, ui.dp(2), 0, ui.dp(6));
-            TextView verBtn = ui.text("💿 切换专辑版本 (" + versions.length() + " 个版本) ▾", 12, GOLD, true);
-            verBtn.setPadding(ui.dp(11), ui.dp(6), ui.dp(11), ui.dp(6));
-            verBtn.setBackground(ui.shapeWithStroke(SURFACE, GOLD, 1, 16));
-            verBtn.setOnClickListener(v -> showAlbumVersionsDialog(resolvedAlbum, versions));
-            verRow.addView(verBtn);
+            if (hasVersions) {
+                TextView verBtn = ui.text("💿 切换专辑版本 (" + versions.length() + " 个版本) ▾", 12, GOLD, true);
+                verBtn.setPadding(ui.dp(11), ui.dp(6), ui.dp(11), ui.dp(6));
+                verBtn.setBackground(ui.shapeWithStroke(SURFACE, GOLD, 1, 16));
+                verBtn.setOnClickListener(v -> showAlbumVersionsDialog(resolvedAlbum, versions));
+                LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(-2, -2);
+                vlp.rightMargin = ui.dp(8);
+                verRow.addView(verBtn, vlp);
+            }
+            if (hasBooklets) {
+                String bkLabel = booklets.size() == 1 ? "📖 唱片小册子 (PDF)" : ("📖 唱片小册子 (" + booklets.size() + " PDF)");
+                TextView bkBtn = ui.text(bkLabel, 12, ACCENT, true);
+                bkBtn.setPadding(ui.dp(11), ui.dp(6), ui.dp(11), ui.dp(6));
+                bkBtn.setBackground(ui.shapeWithStroke(SURFACE, ACCENT, 1, 16));
+                bkBtn.setOnClickListener(v -> BookletPdfViewer.chooseAndOpen(ui, booklets));
+                verRow.addView(bkBtn);
+            }
             host.addView(verRow);
         }
 
@@ -1290,7 +1324,7 @@ final class LocalLibraryScreens {
                         ui.runOnUiThread(() -> {
                             if (ui.isDestroyed() || host.getParent() == null) return;
                             ui.toast("已移除标签 #" + tag);
-                            renderCloudAlbumRoonChips(host, entityKey, resolvedAlbum, updated, credits, versions);
+                            renderCloudAlbumRoonChips(host, entityKey, resolvedAlbum, updated, credits, versions, booklets);
                         });
                     } catch (Exception err) {
                         ui.runOnUiThread(() -> ui.toast("移除标签失败"));
@@ -1323,7 +1357,7 @@ final class LocalLibraryScreens {
                                 ui.runOnUiThread(() -> {
                                     if (ui.isDestroyed() || host.getParent() == null) return;
                                     ui.toast("已添加标签 #" + raw);
-                                    renderCloudAlbumRoonChips(host, entityKey, resolvedAlbum, updated, credits, versions);
+                                    renderCloudAlbumRoonChips(host, entityKey, resolvedAlbum, updated, credits, versions, booklets);
                                 });
                             } catch (Exception err) {
                                 ui.runOnUiThread(() -> ui.toast("添加标签失败"));
@@ -1636,6 +1670,8 @@ final class LocalLibraryScreens {
      * Instant Pinyin Initials & Full-Text Lyrics Search dialog powered by server `quick-search`.
      */
     void openCloudQuickSearchDialog(LocalLibrary library) {
+        String user = CloudPersonal.account(ui);
+        if (user.isEmpty()) return;
         LinearLayout root = ui.column();
         root.setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(6));
 
@@ -1670,26 +1706,23 @@ final class LocalLibraryScreens {
             @Override public void afterTextChanged(android.text.Editable s) {
                 if (pending[0] != null) handler.removeCallbacks(pending[0]);
                 String q = s == null ? "" : s.toString().trim();
-                if (q.isEmpty()) {
-                    resultsBox.removeAllViews();
-                    status.setText("支持中英文、拼音首字母与歌词全文毫秒级检索");
-                    return;
-                }
                 int mySeq = ++seq[0];
                 pending[0] = () -> {
-                    status.setText("正在检索「" + q + "」…");
+                    if (!dlg.isShowing() || !user.equals(CloudPersonal.account(ui))) return;
+                    status.setText(q.isEmpty() ? "正在读取最近播放…" : "正在检索「" + q + "」…");
                     android.content.Context appCtx = ui.getApplicationContext();
                     ui.worker.submit(() -> {
                         try {
-                            org.json.JSONObject res = MediaServerClient.quickSearch(appCtx, q);
+                            org.json.JSONObject res = MediaServerClient.quickSearch(appCtx, user, q);
                             ui.runOnUiThread(() -> {
-                                if (ui.isDestroyed() || !dlg.isShowing() || mySeq != seq[0]) return;
+                                if (ui.isDestroyed() || !dlg.isShowing() || mySeq != seq[0]
+                                        || library != ui.activeLibrary() || !user.equals(CloudPersonal.account(ui))) return;
                                 resultsBox.removeAllViews();
                                 int totalHits = 0;
 
                                 org.json.JSONArray trs = res.optJSONArray("tracks");
                                 if (trs != null && trs.length() > 0) {
-                                    resultsBox.addView(ui.text("匹配歌曲 (" + trs.length() + ")", 12, GOLD, true));
+                                    resultsBox.addView(ui.text((q.isEmpty() ? "最近播放 (" : "匹配歌曲 (") + trs.length() + ")", 12, GOLD, true));
                                     for (int i = 0; i < Math.min(12, trs.length()); i++) {
                                         org.json.JSONObject o = trs.optJSONObject(i);
                                         if (o == null) continue;
@@ -1702,10 +1735,17 @@ final class LocalLibraryScreens {
                                         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
                                         lp.topMargin = ui.dp(4);
                                         row.setOnClickListener(v -> {
+                                            if (library != ui.activeLibrary() || !user.equals(CloudPersonal.account(ui))) return;
                                             dlg.dismiss();
-                                            ui.catalogueScreens.playList(Collections.singletonList(t), 0, false);
+                                            ui.catalogueScreens.playTrackInList(Collections.singletonList(t), 0);
                                         });
                                         resultsBox.addView(row, lp);
+                                        ui.versions.addBadge(resultsBox, t, o, () -> {
+                                            if (dlg.isShowing() && q.equals(inp.getText().toString().trim())) {
+                                                inp.setText(q);
+                                                inp.setSelection(q.length());
+                                            }
+                                        }, dlg::dismiss);
                                     }
                                 }
 
@@ -1727,8 +1767,9 @@ final class LocalLibraryScreens {
                                         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
                                         lp.topMargin = ui.dp(4);
                                         row.setOnClickListener(v -> {
+                                            if (library != ui.activeLibrary() || !user.equals(CloudPersonal.account(ui))) return;
                                             dlg.dismiss();
-                                            ui.catalogueScreens.playList(Collections.singletonList(t), 0, false);
+                                            ui.catalogueScreens.playTrackInList(Collections.singletonList(t), 0);
                                         });
                                         resultsBox.addView(row, lp);
                                     }
@@ -1762,7 +1803,7 @@ final class LocalLibraryScreens {
                                     }
                                 }
 
-                                status.setText(totalHits > 0 ? "共找到 " + totalHits + " 条结果（点击直接播放/打开）" : "未找到匹配结果，可尝试拼音首字母或换个关键词");
+                                status.setText(q.isEmpty() ? "可搜索拼音首字母或歌词" : totalHits > 0 ? "共找到 " + totalHits + " 条结果（点击直接播放/打开）" : "未找到匹配结果，可尝试拼音首字母或换个关键词");
                             });
                         } catch (Exception err) {
                             ui.runOnUiThread(() -> {
@@ -1774,6 +1815,7 @@ final class LocalLibraryScreens {
                 handler.postDelayed(pending[0], 220);
             }
         });
+        inp.setText("");
     }
 
     void openArtistByName(String artistName) {
@@ -1913,9 +1955,12 @@ final class LocalLibraryScreens {
         final String query;
         final int sortOrder;
         final SmartSearch.Result result;
+        final CloudVersionSearch versions;
         final int[] counts;
 
-        LocalSearchBundle(LocalLibrary library, long revision, String query, int sortOrder, SmartSearch.Result result) {
+        LocalSearchBundle(LocalLibrary library, long revision, String query, int sortOrder, SmartSearch.Result result,
+                          CloudVersionSearch versions) {
+            this.versions = versions;
             this.sortOrder = sortOrder;
             this.library = library;
             this.revision = revision;
@@ -1938,7 +1983,7 @@ final class LocalLibraryScreens {
     }
 
     void localResults(String query) {
-        if (ui.remoteScreens.remoteMode()) {
+        if (ui.remoteScreens.browsingPeerLibrary()) {
             ui.remoteLibTab = 0;
             ui.remoteLibQuery = query;
             ui.remoteLibPlaylist = "";
@@ -1972,8 +2017,9 @@ final class LocalLibraryScreens {
         }
         long rev = activeLib.revision();
         int sortOrder = ui.localSort;
+        CloudVersionSearch versions = activeLib.versionSearch();
         LocalSearchBundle cached = cachedSearch;
-        if (cached != null && cached.library == activeLib && cached.revision == rev
+        if (cached != null && cached.library == activeLib && cached.revision == rev && cached.versions == versions
                 && cached.query.equals(query) && cached.sortOrder == sortOrder) {
             renderLocalSearchBundle(activeLib, cloudMode, query, cached);
             return;
@@ -1989,25 +2035,27 @@ final class LocalLibraryScreens {
         boolean showSongsFirst = ui.filter == 0 && (query.equals(ui.liveQuery)
                 || SmartSearch.structured(query) || !LibrarySearch.looksNatural(query));
         activeSearchFuture = libraryWorker.submit(() -> {
-            List<TidalClient.Track> result = SmartSearch.songs(activeLib, query, ties -> sortLocal(ties, sortOrder));
+            SmartSearch.Prepared prepared = SmartSearch.prepare(activeLib, query, ties -> sortLocal(ties, sortOrder));
+            List<TidalClient.Track> result = prepared.tracks;
             if (Thread.currentThread().isInterrupted()) return;
             boolean early = showSongsFirst && !result.isEmpty();
             if (early) ui.handler.post(() -> {
                 if (ui.isDestroyed() || seq != searchSeq || ui.page != Page.SEARCH || ui.content != destination
-                        || activeLib.revision() != rev || activeLib != ui.activeLibrary()) return;
+                        || activeLib.revision() != rev || activeLib != ui.activeLibrary()
+                        || activeLib.versionSearch() != versions) return;
                 ui.resetListStageForReplace();
                 ui.searchKinds(new int[]{result.size(), 0, 0, 0});
                 ui.catalogueScreens.showTracks(result, false);
                 kindPickedFor = query;
             });
-            SmartSearch.Result complete = SmartSearch.finish(activeLib, query, result);
+            SmartSearch.Result complete = SmartSearch.finish(activeLib, query, prepared);
             if (Thread.currentThread().isInterrupted()) return;
-            LocalSearchBundle bundle = new LocalSearchBundle(activeLib, rev, query, sortOrder, complete);
+            LocalSearchBundle bundle = new LocalSearchBundle(activeLib, rev, query, sortOrder, complete, versions);
             ui.handler.post(() -> {
                 if (ui.isDestroyed() || seq != searchSeq || ui.page != Page.SEARCH || ui.content != destination) return;
                 searching = false;
                 activeSearchFuture = null;
-                if (activeLib != ui.activeLibrary() || activeLib.revision() != rev) {
+                if (activeLib != ui.activeLibrary() || activeLib.revision() != rev || activeLib.versionSearch() != versions) {
                     ui.refreshLocalResults();
                     return;
                 }
