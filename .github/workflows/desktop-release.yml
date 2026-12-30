@@ -1,4 +1,4 @@
-name: Build Listening Room Desktop (Linux / Windows / macOS)
+name: Build Listening Room (Linux / Windows / macOS / Android)
 
 on:
   workflow_dispatch:
@@ -33,3 +33,52 @@ jobs:
       os: ${{ matrix.os }}
       cmd: ${{ matrix.cmd }}
       artifact: ${{ matrix.artifact }}
+
+  build-android:
+    if: github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew assembleRelease --no-daemon
+        working-directory: android
+      - name: Sign and verify APK
+        id: sign
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -z "$KEYSTORE" ]]; then
+            echo "::warning::ANDROID_KEYSTORE_BASE64 missing, skipping APK publication"
+            exit 0
+          fi
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 --decode > "$key"
+          unset KEYSTORE
+          bash scripts/sign_android.sh "$key"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.sign.outputs.signed == 'true'
+        with:
+          name: listening-room-android
+          path: installers/*.apk
+          if-no-files-found: error
+
+  release-android:
+    needs: build-android
+    if: github.event_name == 'push' && needs.build-android.outputs.signed == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-installers.yml
+    with:
+      artifact: listening-room-android

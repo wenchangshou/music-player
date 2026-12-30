@@ -1,0 +1,35 @@
+name: Publish installers
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        required: true
+        type: string
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: installers
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          tag="desktop-main-${GITHUB_RUN_ID}-${GITHUB_SHA:0:8}"
+          # The first successful platform creates the release. Another may win the race.
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh api --method POST "repos/$GH_REPO/releases" \
+              -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
+              -f name="Listening Room #${GITHUB_RUN_NUMBER} (${GITHUB_SHA:0:8})" \
+              -F generate_release_notes=true --silent \
+              || gh release view "$tag" >/dev/null
+          fi
+          gh release upload "$tag" installers/* --clobber
